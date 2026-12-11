@@ -24,6 +24,7 @@
   <a href="#quick-start">90 秒上手</a> &nbsp;·&nbsp;
   <a href="#faq">常见问题</a> &nbsp;·&nbsp;
   <a href="#dev-guide">开发者与共建</a> &nbsp;·&nbsp;
+  <a href="#acknowledgements">社区致谢</a> &nbsp;·&nbsp;
   <a href=".github/SECURITY.md">安全政策</a> &nbsp;·&nbsp;
   <a href="#license">免责与许可</a> &nbsp;·&nbsp;
   <a href="doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md">更新日志</a>
@@ -130,7 +131,7 @@
 
 - **零迁移只读接管 + 免登录央国企与出海频道**：对 Boss、智联、猎聘、51job、外聘网单向只读同步自选 **求职方向、收藏职位与在线简历**，绝不改动原账号；另内置免登录 **「央国企招聘」**（国聘网 / 24365 / 国资委公告与央企银行官网直连），支持导入外部 Excel/CSV 招聘表并按个人学历、专业与城市 **0-Key 一键筛岗**，附报名截止倒计时。
 - **傻瓜式选策略 + 学历与驻外红线排雷**：懒得细调可直接点选 **5 套策略预设**（长期蹲好岗 / 应届校招 / 冲刺高薪 / 稳健避雷 / 成长镀金），也可像评电影一样打 **0~10 星**权重；自动按个人学历做**学历硬门槛分级预警**，并内置劳务派遣/培训贷及驻外预交押金、扣护照等 **0-Key 红线排雷**。
-- **多方向分轨 + 受控批量确认投递**：单账号可同时追踪 2~4 个方向，各自绑定母版简历、期望薪资与平台开关，同平台严格串行轮转；5 个商业平台均默认纯采集并开启防风控限额保护（经二次风险确认可按需解锁），支持单岗或勾选多岗进入 **「批量确认弹窗」** 逐条核对后再按低风控上限串行发出（自动标出跨平台已投、红线与停招岗）。
+- **多方向分轨 + 受控批量确认投递**：单账号可同时追踪 2~4 个方向，各自绑定母版简历、期望薪资与平台开关，同平台严格串行轮转并支持按方向微调 **采集比重（1x–5x）**；5 个商业平台均默认纯采集并开启防风控限额保护（经二次风险确认可按需解锁），支持单岗或勾选多岗进入 **「批量确认弹窗」** 逐条核对后再按低风控上限串行发出（自动标出跨平台已投、红线与停招岗），亦支持原页手动投递补记、列表一键 **「同步已投」** 与按需补拉原岗 JD。
 
 <p align="center">
   <img src="doc/screenshots/04-preferences-weights.png" alt="求职意向与10维打星权重配置" width="100%" /><br/>
@@ -273,7 +274,7 @@
 <details>
 <summary><b>Q2 · 接入 AI 大模型费用高吗？暂时没有 API Key 能不能先试用？</b></summary>
 
-日常打分、去重、行情统计、公告附件筛岗、红线排雷与 0-Key 沟通模板全部本地计算、**不消耗任何 AI Token**；仅在你对心仪岗位点击 AI 深度研判或简历优化时按需调用，用 DeepSeek / 通义千问等主流模型分析一岗通常只需几分钱，且通义千问、智谱 GLM、Kimi 支持原生联网背调、无需另购搜索 API Key。暂没有 Key 也可在向导里先跳过，完整体验行情、采集、打分与推送，后续随时补配。
+日常打分、去重、行情统计、公告附件筛岗、红线排雷与 0-Key 沟通模板全部本地计算、**不消耗任何 AI Token**；仅在你对心仪岗位主动发起 AI 深度研判、行情解读或简历优化时按需调用，每次手动调用前均会弹窗确认用途与脱敏外发范围、避免误触消耗额度。用 DeepSeek / 通义千问等主流模型分析一岗通常只需几分钱，且通义千问、智谱 GLM、Kimi 支持原生联网背调、无需另购搜索 API Key。暂没有 Key 也可在向导里先跳过，完整体验行情、采集、打分与推送，后续随时补配。
 
 </details>
 
@@ -382,6 +383,27 @@ zeqi/
 - **“按现状”提供、责任限制与品牌声明**：本软件按“现状（AS IS）”提供，不作任何明示或默示担保。开发者不对第三方平台页面改版失效、网络波动、账号风控/限流/封禁或用户自行开启自动操作导致的任何后果承担责任；如遇平台页面调整导致解析异常，欢迎提交 [Issue](https://github.com/banbanzhige/zeqi/issues)。「择栖」「ZeQi」名称及原创品牌视觉素材保留权利，非官方分发请更换标识（见 [`NOTICE`](NOTICE)）；第三方开源依赖与便携包内嵌运行时许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；安全漏洞与隐私清理请见 [`.github/SECURITY.md`](.github/SECURITY.md)；参与贡献请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
 
 > `Required Notice: Copyright (c) 2026 banbanzhige (https://github.com/banbanzhige/zeqi)`
+
+<p align="center">
+  <img src="doc/assets/divider-celadon.png" alt="" width="640" />
+</p>
+
+<a id="acknowledgements"></a>
+
+## <img src="doc/assets/icons/leaf.svg" width="22" height="22" alt="" />&nbsp;&nbsp;社区贡献与致谢
+
+择栖的每一次迭代，都离不开社区伙伴的真实反馈、产品建议与代码共建。衷心感谢以下为项目出力与建言的贡献者们：
+
+- **代码与文档共建**：
+  - **[@Acfufu](https://github.com/Acfufu)**：扩充跨行业 217 条内置技能词库与英文别名（[#15](https://github.com/banbanzhige/zeqi/pull/15)）、新增多方向采集「分配比重」微调面板（[#18](https://github.com/banbanzhige/zeqi/pull/18)），并推动完善贡献守则与安全披露渠道（[#7](https://github.com/banbanzhige/zeqi/issues/7) / [#8](https://github.com/banbanzhige/zeqi/pull/8)）。
+  - **[@Sisyphus-seeker](https://github.com/Sisyphus-seeker)**：修复受限 Windows 环境下系统托盘初始化失败导致的桌面壳闪退问题（[#1](https://github.com/banbanzhige/zeqi/pull/1)）。
+- **产品建议与社区反馈**：
+  - **[@SIGEER2222](https://github.com/SIGEER2222)**：连续提出沟通回复参谋、岗位池防积压水位闸、卡片消息分流、拒岗原因回流与每日跟进简报等 5 项高价值方案建议（[#2](https://github.com/banbanzhige/zeqi/issues/2)–[#6](https://github.com/banbanzhige/zeqi/issues/6)），均已落地正式版本。
+  - 同时感谢 **[@bfrontend](https://github.com/bfrontend)**（[#16](https://github.com/banbanzhige/zeqi/issues/16)）以及所有在 GitHub Issues 与 B 站评论区反馈使用体验、提供平台改版线索、分享求职场景与点亮 Star 的朋友们——每一条认真写下的反馈，都在让择栖变得更稳、更顺手。
+
+<a href="https://github.com/banbanzhige/zeqi/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=banbanzhige/zeqi" alt="择栖代码贡献者" />
+</a>
 
 ## Star History
 
