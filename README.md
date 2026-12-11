@@ -335,6 +335,8 @@ zeqi/
 
 ### 从源码运行（Windows / macOS / Linux）
 > 若仅修改后端或前端，无需安装 Rust 或完整打包工具链，详见 [`CONTRIBUTING.md`](CONTRIBUTING.md) 第三节「本地最小开发环境搭建」。
+>
+> 在 Mac 上跑桌面壳，或排查 JDK 21、patchright 驱动、偏好目录落点与 Gatekeeper 等问题，见 [`doc/macOS-本地运行.md`](doc/macOS-%E6%9C%AC%E5%9C%B0%E8%BF%90%E8%A1%8C.md)。
 
 1. 准备 **JDK 21**、**Node.js 20.9+**（含 `npm` / `corepack`）以及本机 Chrome / Edge / Chromium。
 2. 克隆代码：

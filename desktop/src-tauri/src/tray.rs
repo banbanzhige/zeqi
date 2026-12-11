@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 use crate::backend::{open_logs_dir, stop_backend_gracefully};
@@ -42,7 +44,8 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id("zeqi-tray")
         .menu(&menu)
         .tooltip("择栖 ZeQi · AI 求职决策工作台")
-        .show_menu_on_left_click(false)
+        // macOS 菜单栏惯例是左键展开菜单；其余平台保留左键唤回窗口、右键出菜单。
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_and_focus_main(app),
             "logs" => {
@@ -69,8 +72,11 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 initiate_app_exit(app);
             }
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
+        });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -80,7 +86,10 @@ pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_and_focus_main(tray.app_handle());
             }
         });
+    }
 
+    // 品牌图标是实心彩色圆角方块，不做 template 处理（macOS 默认 false）：
+    // 一旦按模板取 alpha 通道，整块都会渲染成不透明黑色剪影。
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }

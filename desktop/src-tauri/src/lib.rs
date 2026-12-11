@@ -158,7 +158,7 @@ pub fn run() {
             spawn_backend_worker(app_handle);
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("启动择栖桌面壳失败")
         .run(|app_handle, event| {
             if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
@@ -168,7 +168,19 @@ pub fn run() {
                     .store(true, Ordering::SeqCst);
                 stop_backend_gracefully(app_handle, true);
             }
+            // 主窗口隐藏到托盘后，macOS 点击 Dock 图标只派发 Reopen 而不重建窗口，需显式唤回。
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_and_focus_main(app_handle);
+            }
         });
+}
+
+/// 全 crate 唯一的 `generate_context!` 展开点。macOS 上每次展开都会定义同名
+/// `_EMBED_INFO_PLIST`，因此 `run()` 与单测各展开一处时 `cargo test` 会在编译期报
+/// 重复定义；`cargo build` 只涉及一处展开，问题不显形。
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }
 
 #[cfg(test)]
@@ -177,7 +189,7 @@ mod tests {
     fn workbench_remote_acl_allows_only_set_window_theme() {
         use tauri::ipc::Origin;
 
-        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let mut ctx: tauri::Context<tauri::Wry> = super::app_context();
         let authority = ctx.runtime_authority_mut();
         let loopback_url = tauri::Url::parse("http://127.0.0.1:9527/boss").expect("parse loopback url");
         let loopback_origin = Origin::Remote { url: loopback_url };

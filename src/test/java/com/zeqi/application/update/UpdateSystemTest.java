@@ -98,7 +98,7 @@ class UpdateSystemTest {
     }
 
     @Test
-    void fullCheckDownloadMirrorFallbackBackupAndApplyFlow(@TempDir Path tempDir) throws Exception {
+    void fullCheckDownloadMirrorFallbackBackupAndApplyFlow(@TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
         // 1. 构造模拟便携目录与带活跃 WAL 的 SQLite 库
         Path workDir = tempDir.resolve("ZeQi-Portable");
         Path dataDir = workDir.resolve("data");
@@ -287,7 +287,7 @@ class UpdateSystemTest {
     }
 
     @Test
-    void backupRotationKeepsAtMostFivePreUpdateSnapshots(@TempDir Path tempDir) throws Exception {
+    void backupRotationKeepsAtMostFivePreUpdateSnapshots(@TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
         Path workDir = tempDir.resolve("ZeQi");
         Path dataDir = workDir.resolve("data");
         Files.createDirectories(dataDir.resolve("db"));
@@ -325,7 +325,7 @@ class UpdateSystemTest {
     }
 
     @Test
-    void checkFallsBackAfterAnInvalidManifestSignaturePair(@TempDir Path tempDir) throws Exception {
+    void checkFallsBackAfterAnInvalidManifestSignaturePair(@TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
         var props = new ZeQiRuntimeProperties();
         props.setDataDir(tempDir.toString());
         String mirror = "https://mirror.example.test";
@@ -401,7 +401,7 @@ class UpdateSystemTest {
     }
 
     @Test
-    void backupUsesTheLiveDatasourceFile(@TempDir Path tempDir) throws Exception {
+    void backupUsesTheLiveDatasourceFile(@TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
         Path db = tempDir.resolve("custom location.db");
         var source = new SQLiteDataSource();
         source.setUrl("jdbc:sqlite:" + db.toString().replace('\\', '/'));
@@ -425,7 +425,7 @@ class UpdateSystemTest {
     }
 
     @Test
-    void stalledResponseTimesOutAndCancellationClosesTheActiveBody(@TempDir Path tempDir) throws Exception {
+    void stalledResponseTimesOutAndCancellationClosesTheActiveBody(@TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
         byte[] content = "test update bytes".getBytes(StandardCharsets.UTF_8);
         var entered = new CountDownLatch(2);
         var release = new CountDownLatch(1);
@@ -479,7 +479,7 @@ class UpdateSystemTest {
     }
 
     @Test
-    void updatePathsRejectsWindowsJunctionsAndAllowsNormalPaths(@TempDir Path tempDir) throws Exception {
+    void updatePathsRejectsWindowsJunctionsAndAllowsNormalPaths(@TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
         Path work = tempDir.resolve("work");
         Path outside = tempDir.resolve("outside");
         Files.createDirectories(work);
@@ -512,7 +512,7 @@ class UpdateSystemTest {
     }
 
     @Test
-    void zipBundleWhitelistAndEndToEndFlow(@TempDir Path tempDir) throws Exception {
+    void zipBundleWhitelistAndEndToEndFlow(@TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
         List<String> standardEntries = List.of(
                 "app/zeqi.jar",
                 "app/template/zeqi.db",
@@ -665,5 +665,14 @@ class UpdateSystemTest {
         sig.initSign(privateKey);
         sig.update(payload);
         return Base64.getEncoder().encodeToString(sig.sign());
+    }
+    /** macOS 的 $TMPDIR 位于 /var -> /private/var 软链之下，更新路径守卫拒绝任何符号链接祖先。 */
+    static final class RealPathTempDir implements org.junit.jupiter.api.io.TempDirFactory {
+        @Override
+        public java.nio.file.Path createTempDirectory(
+                org.junit.jupiter.api.extension.AnnotatedElementContext annotatedElement,
+                org.junit.jupiter.api.extension.ExtensionContext context) throws java.io.IOException {
+            return java.nio.file.Files.createTempDirectory("junit-").toRealPath();
+        }
     }
 }

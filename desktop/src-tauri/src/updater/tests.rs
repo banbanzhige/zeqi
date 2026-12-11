@@ -45,8 +45,14 @@ fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
     zw.finish().expect("finish zip");
 }
 
+/// `$TMPDIR` 在 macOS 上位于 `/var -> /private/var` 符号链接之下，而更新器的路径守卫
+/// 会拒绝任何符号链接祖先，因此夹具根目录需要先解析成真实路径。
+fn temp_fixture_base() -> PathBuf {
+    std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+}
+
 fn setup_portable_env(tag: &str) -> (PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!(
+    let root = temp_fixture_base().join(format!(
         "zeqi-updater-test-{}-{}-{}",
         tag,
         std::process::id(),

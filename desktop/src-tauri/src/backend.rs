@@ -5,6 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -137,6 +139,13 @@ pub(crate) fn stop_backend_gracefully(app: &AppHandle, detach_webview: bool) {
                 let _ = Command::new("taskkill")
                     .args(["/PID", &pid, "/T", "/F"])
                     .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            #[cfg(unix)]
+            {
+                let pgid = format!("-{}", child.id());
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &pgid])
                     .output();
             }
             let _ = child.kill();
@@ -364,6 +373,11 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             if let Ok(sys_root) = std::env::var("SystemRoot") {
                 cmd.arg(format!("-Djdk.net.unixdomain.tmpdir={}\\Temp", sys_root));
             }
+        }
+        // 独立成组，使 Java 派生的 patchright driver 与浏览器进程能随整组一并回收。
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
         }
 
         let child = match cmd.spawn() {
