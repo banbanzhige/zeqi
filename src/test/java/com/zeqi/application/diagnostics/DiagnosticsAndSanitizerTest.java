@@ -44,10 +44,10 @@ class DiagnosticsAndSanitizerTest {
     Path tempDir;
 
     @Test
-    void ringBufferEvictsOldestAt200AndIsThreadSafe() throws Exception {
+    void ringBufferEvictsOldestAtCapacityAndIsThreadSafe() throws Exception {
         BrowserDiagnosticsService service = new BrowserDiagnosticsService();
         int threads = 8;
-        int perThread = 40; // total 320 > 200
+        int perThread = 90; // total 720 > 600
         var pool = Executors.newFixedThreadPool(threads);
         CountDownLatch latch = new CountDownLatch(threads);
         try {
@@ -74,8 +74,8 @@ class DiagnosticsAndSanitizerTest {
         assertEquals(BrowserDiagnosticsService.MAX_EVENTS, service.getEventCount());
         List<BrowserDiagnosticsService.DiagnosticEvent> recent = service.getRecentEvents(BrowserDiagnosticsService.MAX_EVENTS);
         assertEquals(BrowserDiagnosticsService.MAX_EVENTS, recent.size());
-        // 最新事件序号应为 320，最旧保留序号应为 121
-        assertEquals(320L, recent.get(0).seq());
+        // 最新事件序号应为 720，最旧保留序号应为 121
+        assertEquals(720L, recent.get(0).seq());
         assertEquals(121L, recent.get(recent.size() - 1).seq());
         // 入队即脱敏
         assertFalse(recent.get(0).summary().contains("secret-val"));
@@ -375,6 +375,16 @@ class DiagnosticsAndSanitizerTest {
         Map<?, ?> runtime = (Map<?, ?>) result.getBody().get("runtime");
         assertEquals(true, runtime.get("fellBack"));
         assertEquals(false, runtime.get("pendingApply"));
+    }
+
+    @Test
+    void betaSemVerPrecedencePreventsDowngradeAndAllowsOfficialUpgrade() {
+        assertTrue(com.zeqi.application.update.UpdateModels.compareVersions("1.1.9", "1.1.10-beta.1") < 0,
+                "线上 v1.1.9 不应被判定为比内测版 1.1.10-beta.1 更新");
+        assertTrue(com.zeqi.application.update.UpdateModels.compareVersions("1.1.10", "1.1.10-beta.1") > 0,
+                "正式版 v1.1.10 应能无缝升级替换内测版 1.1.10-beta.1");
+        assertTrue(com.zeqi.application.update.UpdateModels.compareVersions("1.1.10-beta.2", "1.1.10-beta.1") > 0,
+                "后续内测版应可递增比较");
     }
 
     private static MockHttpServletRequest loopbackRequest(String method, String uri) {

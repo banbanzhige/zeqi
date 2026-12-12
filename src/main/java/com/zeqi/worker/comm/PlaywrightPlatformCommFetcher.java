@@ -7,6 +7,8 @@ import com.microsoft.playwright.Page;
 import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
+import com.zeqi.application.diagnostics.DiagnosticLogSanitizer;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PlatformCommFetcher;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
@@ -79,6 +81,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
     @Autowired(required = false)
     private PlatformRiskCooldown platformRiskCooldown;
+
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
 
     @Override
     public boolean isPlatformLoggedIn(String platform) {
@@ -820,8 +825,13 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         waitUntil(page, () -> !feedbackPayloads.isEmpty() || isZhilianLoginOrVerify(page), 6_000);
         FetchedCommBatch blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
-        if (blocked != null) return blocked;
+        if (blocked != null) {
+            recordZhilianCommSyncDiag(blocked.status(), feedbackPayloads.size(), "BLOCKED_ON_SCHEDULE", 0, 0, 0, 0, 0);
+            return blocked;
+        }
 
+        int initialFeedbackBatches = feedbackPayloads.size();
+        List<String> tabTrace = new ArrayList<>();
         // 智联「求职进展」按状态分栏（默认仅拉取 status=send 投递成功），顺手只读切换「被查看 / 有意向 / 不合适」以补全已流转的投递反馈
         for (String statusTab : List.of("被查看", "有意向", "不合适")) {
             try {
@@ -834,10 +844,19 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 if (tab.count() > 0 && tab.isVisible()) {
                     tab.click(new com.microsoft.playwright.Locator.ClickOptions().setTimeout(2_000));
                     waitUntil(page, () -> feedbackPayloads.size() > before || isZhilianLoginOrVerify(page), 2_000);
+                    tabTrace.add(statusTab + ":" + (feedbackPayloads.size() > before ? "ok" : "noResp"));
+                } else {
+                    tabTrace.add(statusTab + ":missing");
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                tabTrace.add(statusTab + ":err");
+            }
             blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
-            if (blocked != null) return blocked;
+            if (blocked != null) {
+                recordZhilianCommSyncDiag(blocked.status(), initialFeedbackBatches, String.join(",", tabTrace),
+                        feedbackPayloads.size(), 0, 0, 0, 0);
+                return blocked;
+            }
         }
 
         // 只读访问消息页列表（绝不点击任何会话项）
@@ -865,8 +884,12 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
         Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
         boolean anyNonEmptyUnparsed = false;
+        int feedbackItemsCount = 0;
+        int talkDeliveredCount = 0;
+        int talkChatOnlyCount = 0;
         for (String payload : feedbackPayloads) {
             List<FetchedCommItem> parsed = parseZhilianFeedbackJson(payload);
+            feedbackItemsCount += parsed.size();
             if (parsed.isEmpty() && hasNonEmptyListPayload(payload, PlaywrightPlatformCommFetcher::zhilianListArray)) {
                 anyNonEmptyUnparsed = true;
             }
@@ -880,6 +903,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 anyNonEmptyUnparsed = true;
             }
             for (FetchedCommItem item : parsed) {
+                if ("ZHILIAN_IM_DELIVERED".equals(item.rawSource())) {
+                    talkDeliveredCount++;
+                } else {
+                    talkChatOnlyCount++;
+                }
                 mergeItem(merged, item);
             }
         }
@@ -894,16 +922,54 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
         // 任一来源返回非空数组但解析不出记录时绝不让其他来源的空列表掩盖失败，保留上次同步结果并跳过成功冷却
         if (anyNonEmptyUnparsed) {
+            recordZhilianCommSyncDiag("UNPARSED", initialFeedbackBatches, String.join(",", tabTrace),
+                    feedbackItemsCount, talkDeliveredCount, talkChatOnlyCount, interviewPayloads.size(), merged.size());
             return missingList(ScoringModels.PLATFORM_ZHILIAN);
         }
         boolean feedbackOrTalkEmpty = confirmedEmpty(feedbackPayloads, PlaywrightPlatformCommFetcher::zhilianListArray)
                 || confirmedEmpty(talkPayloads, PlaywrightPlatformCommFetcher::zhilianListArray);
         if (merged.isEmpty() && !feedbackOrTalkEmpty) {
+            recordZhilianCommSyncDiag("MISSING_LIST", initialFeedbackBatches, String.join(",", tabTrace),
+                    feedbackItemsCount, talkDeliveredCount, talkChatOnlyCount, interviewPayloads.size(), 0);
             return missingList(ScoringModels.PLATFORM_ZHILIAN);
         }
+        recordZhilianCommSyncDiag(STATUS_SUCCESS, initialFeedbackBatches, String.join(",", tabTrace),
+                feedbackItemsCount, talkDeliveredCount, talkChatOnlyCount, interviewPayloads.size(), merged.size());
         int unreadSum = merged.values().stream().mapToInt(FetchedCommItem::unreadCount).sum();
         return new FetchedCommBatch(ScoringModels.PLATFORM_ZHILIAN, STATUS_SUCCESS,
                 "智联招聘同步成功", reportedUnread.get() >= 0 ? reportedUnread.get() : unreadSum, new ArrayList<>(merged.values()));
+    }
+
+    private void recordZhilianCommSyncDiag(
+            String status,
+            int initialFeedbackBatches,
+            String tabTrace,
+            int feedbackItems,
+            int talkDelivered,
+            int talkChatOnly,
+            int interviewBatches,
+            int mergedCount
+    ) {
+        if (diagnosticsService == null) return;
+        try {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("status", status);
+            meta.put("initialFeedbackBatches", initialFeedbackBatches);
+            meta.put("tabs", tabTrace);
+            meta.put("feedbackItems", feedbackItems);
+            meta.put("talkDelivered", talkDelivered);
+            meta.put("talkChatOnly", talkChatOnly);
+            meta.put("interviewBatches", interviewBatches);
+            meta.put("mergedCount", mergedCount);
+            String level = STATUS_SUCCESS.equals(status) ? "INFO" : "WARN";
+            diagnosticsService.record("zhilian", BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG, level,
+                    "ZHILIAN_COMM_SYNC_" + status,
+                    "智联进展同步诊断: " + status + "（feedback=" + feedbackItems
+                            + ", imDelivered=" + talkDelivered + ", imChatOnly=" + talkChatOnly
+                            + ", merged=" + mergedCount + "）",
+                    meta);
+        } catch (Exception ignored) {
+        }
     }
 
     public static List<FetchedCommItem> parseZhilianFeedbackJson(String json) {
@@ -1133,10 +1199,16 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         page.waitForTimeout(2000);
         FetchedCommBatch blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
-        if (blocked != null) return blocked;
+        if (blocked != null) {
+            recordJob51CommSyncDiag(page, blocked.status(), -1, 0, 0, 0);
+            return blocked;
+        }
 
         List<Map<String, Object>> firstPageRows = extractJob51ApplyRowsFromDom(page);
-        if (firstPageRows == null) return missingList(ScoringModels.PLATFORM_JOB51);
+        if (firstPageRows == null) {
+            recordJob51CommSyncDiag(page, "MISSING_LIST", -1, 0, 0, 0);
+            return missingList(ScoringModels.PLATFORM_JOB51);
+        }
         List<Map<String, Object>> allRows = new ArrayList<>(firstPageRows);
         // 有记录时轻量翻读最多前 3 页，覆盖用户连续手动投递多条岗位的场景
         if (!firstPageRows.isEmpty()) {
@@ -1147,7 +1219,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     nextBtn.click(new com.microsoft.playwright.Locator.ClickOptions().setTimeout(3_000));
                     page.waitForTimeout(1500);
                     blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
-                    if (blocked != null) return blocked;
+                    if (blocked != null) {
+                        recordJob51CommSyncDiag(page, blocked.status(), firstPageRows.size(), allRows.size(), 0, 0);
+                        return blocked;
+                    }
                     List<Map<String, Object>> nextRows = extractJob51ApplyRowsFromDom(page);
                     if (nextRows == null || nextRows.isEmpty()) break;
                     allRows.addAll(nextRows);
@@ -1156,7 +1231,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 }
             }
             blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
-            if (blocked != null) return blocked;
+            if (blocked != null) {
+                recordJob51CommSyncDiag(page, blocked.status(), firstPageRows.size(), allRows.size(), 0, 0);
+                return blocked;
+            }
         }
         List<Map<String, Object>> interviewRows = List.of();
         try {
@@ -1165,16 +1243,65 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             page.waitForTimeout(1500);
             blocked = checkSyncPage(ScoringModels.PLATFORM_JOB51, page);
-            if (blocked != null) return blocked;
+            if (blocked != null) {
+                recordJob51CommSyncDiag(page, blocked.status(), firstPageRows.size(), allRows.size(), 0, 0);
+                return blocked;
+            }
             List<Map<String, Object>> iv = extractJob51ApplyRowsFromDom(page);
             if (iv != null) interviewRows = iv;
         } catch (Exception ignored) {}
 
         List<FetchedCommItem> items = parseJob51ApplyRows(allRows, interviewRows);
-        if (items.isEmpty() && !allRows.isEmpty()) return missingList(ScoringModels.PLATFORM_JOB51);
+        if (items.isEmpty() && !allRows.isEmpty()) {
+            recordJob51CommSyncDiag(page, "UNPARSED", firstPageRows.size(), allRows.size(), interviewRows.size(), 0);
+            return missingList(ScoringModels.PLATFORM_JOB51);
+        }
+        recordJob51CommSyncDiag(page, STATUS_SUCCESS, firstPageRows.size(), allRows.size(), interviewRows.size(), items.size());
         int unread = items.stream().mapToInt(FetchedCommItem::unreadCount).sum();
         return new FetchedCommBatch(ScoringModels.PLATFORM_JOB51, STATUS_SUCCESS,
                 "51job 同步成功", unread, items);
+    }
+
+    private void recordJob51CommSyncDiag(
+            Page page,
+            String status,
+            int firstPageRows,
+            int totalRows,
+            int interviewRows,
+            int parsedItems
+    ) {
+        if (diagnosticsService == null) return;
+        try {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("status", status);
+            meta.put("pagePath", DiagnosticLogSanitizer.stripUrlQuery(safeUrl(page)));
+            meta.put("firstPageRows", firstPageRows);
+            meta.put("totalRows", totalRows);
+            meta.put("interviewRows", interviewRows);
+            meta.put("parsedItems", parsedItems);
+            if (firstPageRows < 0 && page != null) {
+                try {
+                    Object skel = page.evaluate("""
+                        () => {
+                          const classes = Array.from(document.querySelectorAll('main, section, table, ul, div[class]'))
+                            .map(el => String(el.className || '').trim().split(/\\s+/)[0] || '')
+                            .filter(c => c && /(apply|list|job|item|apox|exrt|myCont|none|empty|waf|captcha)/i.test(c));
+                          return Array.from(new Set(classes)).slice(0, 14).join(',');
+                        }
+                        """);
+                    if (skel != null && !String.valueOf(skel).isBlank()) {
+                        meta.put("domClasses", String.valueOf(skel));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            String level = STATUS_SUCCESS.equals(status) ? "INFO" : "WARN";
+            diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG, level,
+                    "JOB51_COMM_SYNC_" + status,
+                    "51job 进展同步诊断: " + status + "（rows=" + totalRows + ", interview=" + interviewRows + ", parsed=" + parsedItems + "）",
+                    meta);
+        } catch (Exception ignored) {
+        }
     }
 
     @SuppressWarnings("unchecked")

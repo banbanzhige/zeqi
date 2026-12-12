@@ -638,4 +638,57 @@ class ZhilianApplyReceiptTest {
         }
         verifyNoInteractions(svc2);
     }
+
+    @Test
+    void continueChatSkipRecordsSanitizedDiagnosticEventWithoutLeakingBusinessInfo() {
+        ZhilianService svc = mock(ZhilianService.class);
+        when(svc.findPeerDeliveredRelation(eq(609L), eq("张私密HR"), eq("机密科技有限公司")))
+                .thenReturn(new ZhilianService.PeerDeliveredRelation(true, true));
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC609.htm?refcode=secretToken");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.evaluate(anyString())).thenAnswer(inv -> {
+            String js = inv.getArgument(0, String.class);
+            if (js != null && js.contains("actions:")) {
+                return java.util.Map.of("actions", "A.summary-planes__prechat[VP]=继续沟通", "dialogs", "");
+            }
+            return "岗位正文";
+        });
+        Locator continueChat = visibleLocator("继续沟通", "summary-planes__prechat");
+        when(continueChat.locator(anyString())).thenReturn(empty);
+        when(page.locator(argThat(s -> s != null && s.contains(".summary-planes button:has-text('继续沟通')")
+                && !s.contains("已投递")))).thenReturn(continueChat);
+
+        var diag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService();
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        worker.setDiagnosticsServiceForTest(diag);
+
+        ZhilianJobDataEntity job = applicationJob();
+        job.setId(609L);
+        job.setJobTitle("绝密架构师岗");
+        job.setCompanyName("机密科技有限公司");
+        job.setHrName("张私密HR");
+        job.setJobLink("https://www.zhaopin.com/jobdetail/CC609.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertTrue(res.skipped());
+        }
+
+        var events = diag.getRecentEvents(5);
+        assertEquals(1, events.size());
+        var ev = events.get(0);
+        assertEquals("ZHILIAN_APPLY_CONTINUE_CHAT_SKIP", ev.code());
+        assertEquals(true, ev.meta().get("sameHrDeliveredInDb"));
+        assertEquals(true, ev.meta().get("sameCompDeliveredInDb"));
+        assertEquals("www.zhaopin.com/jobdetail/{id}", ev.meta().get("urlPattern"));
+        String serialized = ev.toString();
+        assertFalse(serialized.contains("机密科技有限公司"), serialized);
+        assertFalse(serialized.contains("张私密HR"), serialized);
+        assertFalse(serialized.contains("绝密架构师岗"), serialized);
+        assertFalse(serialized.contains("secretToken"), serialized);
+    }
 }

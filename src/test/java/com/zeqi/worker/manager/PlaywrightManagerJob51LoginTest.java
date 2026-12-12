@@ -336,4 +336,21 @@ class PlaywrightManagerJob51LoginTest {
         mgr.check51jobLoginStatus(page);
         assertTrue(mgr.isLoggedIn("51job"), "重新登录获得新 51job 凭证后应恢复在线");
     }
+
+    @Test
+    void classifies51jobLoginErrorMessagesIntoSafeBucketsAndReportsObservationReason() {
+        assertEquals("NETWORK_ERR", PlaywrightManager.classify51jobLoginMsgBucket("网络异常，请稍后重试"));
+        assertEquals("CAPTCHA_OR_RISK", PlaywrightManager.classify51jobLoginMsgBucket("请先完成安全滑块验证"));
+        assertEquals("FREQ_LIMIT", PlaywrightManager.classify51jobLoginMsgBucket("发送过于频繁，请稍后再试"));
+        assertEquals("ACCOUNT_OR_INPUT", PlaywrightManager.classify51jobLoginMsgBucket("手机号 13800138000 格式不正确"));
+        assertEquals("EMPTY", PlaywrightManager.classify51jobLoginMsgBucket(""));
+
+        PlaywrightManager mgr = new PlaywrightManager();
+        Page page = mockLoginPage();
+        when(page.url()).thenReturn("https://login.51job.com/login.php?phone=13800138000");
+        var obs = mgr.observe51jobLoginDetailed(page);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, obs.state());
+        assertEquals("LOGIN_URL", obs.reason());
+        assertEquals("https://login.51job.com/login.php", obs.pagePath());
+    }
 }

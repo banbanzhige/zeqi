@@ -47,7 +47,7 @@ public class HealthController {
     public HealthController(
             ObjectProvider<BuildProperties> buildPropertiesProvider,
             ObjectProvider<ZeQiRuntimeProperties> runtimePropertiesProvider,
-            @Value("${spring.info.app.version:1.1.9}") String fallbackVersion,
+            @Value("${spring.info.app.version:1.1.10-beta.1}") String fallbackVersion,
             @Value("${spring.info.app.name:择栖}") String appName,
             @Value("${spring.info.app.slogan:良禽择善木而栖}") String appSlogan
     ) {

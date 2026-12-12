@@ -222,6 +222,9 @@ public class ManualBatchDeliverService {
     private final ConcurrentHashMap<String, ActiveRun> runsByPlatform = new ConcurrentHashMap<>();
     private final Object startLock = new Object();
 
+    @Autowired(required = false)
+    private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
+
     @Autowired
     public ManualBatchDeliverService(
             @Autowired(required = false) BossJobService bossJobService,
@@ -490,7 +493,50 @@ public class ManualBatchDeliverService {
             } else {
                 run.state = "COMPLETED";
             }
+            recordBatchDeliverSummary(run, consecutiveFailures);
         }
+    }
+
+    private void recordBatchDeliverSummary(ActiveRun run, int consecutiveFailures) {
+        if (diagnosticsService == null || run == null) {
+            return;
+        }
+        try {
+            BatchDeliverSnapshot snap = run.toSnapshot();
+            String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(run.platform) ? "51job"
+                    : ScoringModels.PLATFORM_ZHILIAN.equals(run.platform) ? "zhilian"
+                    : ScoringModels.PLATFORM_LIEPIN.equals(run.platform) ? "liepin"
+                    : ScoringModels.PLATFORM_WPIN.equals(run.platform) ? "wpin" : "boss";
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("state", snap.state());
+            meta.put("total", snap.total());
+            meta.put("processed", snap.processed());
+            meta.put("success", snap.successCount());
+            meta.put("skipped", snap.skippedCount());
+            meta.put("failed", snap.failedCount());
+            meta.put("consecutiveFailures", consecutiveFailures);
+            String breakCode = classifyCircuitBreakCode(snap.circuitBreakReason());
+            meta.put("circuitBreakCode", breakCode);
+            String level = "CIRCUIT_BROKEN".equals(snap.state()) ? "WARN" : "INFO";
+            diagnosticsService.record(diagPlatform,
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    level, "BATCH_DELIVER_" + snap.state(),
+                    diagPlatform + " 批量投递汇总: " + snap.state()
+                            + "（成功=" + snap.successCount() + "，跳过=" + snap.skippedCount()
+                            + "，失败=" + snap.failedCount() + "，熔断=" + breakCode + "）",
+                    meta);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String classifyCircuitBreakCode(String reason) {
+        if (reason == null || reason.isBlank()) return "NONE";
+        if (reason.contains("连续")) return "CONSECUTIVE_FAIL";
+        if (reason.contains("待核对")) return "UNCONFIRMED";
+        if (reason.contains("登录")) return "LOGIN_EXPIRED";
+        if (reason.contains("上限") || reason.contains("次数")) return "LIMIT_OR_CEILING";
+        if (reason.contains("验证") || reason.contains("风控")) return "RISK_VERIFY";
+        return "OTHER";
     }
 
     private String getSkipReason(String platform, Long jobId) {

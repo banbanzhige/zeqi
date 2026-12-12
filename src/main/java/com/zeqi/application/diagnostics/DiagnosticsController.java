@@ -76,6 +76,8 @@ public class DiagnosticsController {
 
     static final int LOG_TAIL_MAX_LINES = 1000;
     private static final URI BOSS_PROBE = URI.create("https://www.zhipin.com");
+    private static final URI JOB51_LOGIN_PROBE = URI.create("https://login.51job.com");
+    private static final URI ZHILIAN_PROBE = URI.create("https://www.zhaopin.com");
     private static final List<String> MONITORED_PLATFORMS = List.of("boss", "zhilian", "liepin", "51job", "wpin");
     private static final List<String> ECHO_HEADER_ALLOWLIST = List.of(
             "User-Agent",
@@ -112,7 +114,7 @@ public class DiagnosticsController {
             @Autowired(required = false) ZeQiRuntimeProperties runtimeProperties,
             @Autowired(required = false) PlatformMonitorCoordinator monitorCoordinator,
             @Autowired(required = false) ObjectProvider<BuildProperties> buildPropertiesProvider,
-            @Value("${spring.info.app.version:1.1.9}") String fallbackVersion
+            @Value("${spring.info.app.version:1.1.10-beta.1}") String fallbackVersion
     ) {
         this.diagnosticsService = diagnosticsService;
         this.sanitizer = sanitizer;
@@ -608,16 +610,26 @@ public class DiagnosticsController {
             summary = "已检测到系统代理，可达性请以采集浏览器实际访问为准";
         } else if (runReachabilityProbe) {
             InetSocketAddress address = proxyMode == BrowserProxyMode.SYSTEM ? systemProxy.address() : null;
-            Map<String, Object> bossProbe = probeUrlHead(address);
+            Map<String, Object> bossProbe = probeUrlHead(BOSS_PROBE, address);
+            Map<String, Object> job51Probe = probeUrlHead(JOB51_LOGIN_PROBE, address);
+            Map<String, Object> zhilianProbe = probeUrlHead(ZHILIAN_PROBE, address);
             details.put("bossReachability", bossProbe);
-            boolean reachable = Boolean.TRUE.equals(bossProbe.get("reachable"));
-            if (!reachable) {
+            details.put("job51LoginReachability", job51Probe);
+            details.put("zhilianReachability", zhilianProbe);
+
+            boolean bossOk = Boolean.TRUE.equals(bossProbe.get("reachable"));
+            boolean job51Ok = Boolean.TRUE.equals(job51Probe.get("reachable"));
+            boolean zhilianOk = Boolean.TRUE.equals(zhilianProbe.get("reachable"));
+            List<String> parts = new ArrayList<>();
+            parts.add(formatProbePart("Boss", bossProbe));
+            parts.add(formatProbePart("51job登录页", job51Probe));
+            parts.add(formatProbePart("智联", zhilianProbe));
+            if (!bossOk || !job51Ok || !zhilianOk) {
                 status = "WARN";
-                summary = "访问 Boss 主站超时或失败（" + bossProbe.getOrDefault("error", "网络不可达") + "）";
-                suggestions.add("请检查网络连接；若处于企业/校园代理网络，可在「设置 → 外观与系统」中尝试切换「跟随系统代理」");
+                summary = String.join("；", parts) + " · 当前策略：" + proxyMode.getLabel();
+                suggestions.add("部分招聘站点探测异常，请检查网络连接；若处于企业/校园代理网络，可在「设置 → 外观与系统」中尝试切换「跟随系统代理」");
             } else {
-                summary = "Boss 主站基础可达（HTTP " + bossProbe.get("httpStatus") + "，"
-                        + bossProbe.get("latencyMs") + "ms）· 当前策略：" + proxyMode.getLabel();
+                summary = String.join("；", parts) + " · 当前策略：" + proxyMode.getLabel();
             }
         } else {
             summary = "当前浏览器代理策略：" + proxyMode.getLabel()
@@ -797,7 +809,7 @@ public class DiagnosticsController {
                 "events", diagnosticsService.getRecentEvents(BrowserDiagnosticsService.MAX_EVENTS)
         ));
         mergeCounts(totalCounts, eventsSanitized.categoryCounts());
-        files.add(buildBundleFile("events.json", "黑匣子最近事件流（最多 200 条）", eventsSanitized));
+        files.add(buildBundleFile("events.json", "黑匣子最近事件流（最多 " + BrowserDiagnosticsService.MAX_EVENTS + " 条）", eventsSanitized));
 
         Path zeqiLog = runtimeProperties.resolveLogFile();
         if (Files.isRegularFile(zeqiLog)) {
@@ -932,7 +944,18 @@ public class DiagnosticsController {
         return m.find() ? m.group(1) : null;
     }
 
-    private Map<String, Object> probeUrlHead(InetSocketAddress address) {
+    private static String formatProbePart(String label, Map<String, Object> probe) {
+        if (probe == null || !Boolean.TRUE.equals(probe.get("reachable"))) {
+            Object httpStatus = probe != null ? probe.get("httpStatus") : null;
+            if (httpStatus != null) {
+                return label + " 异常（HTTP " + httpStatus + "，" + probe.getOrDefault("latencyMs", 0) + "ms）";
+            }
+            return label + " 不可达（" + (probe != null ? probe.getOrDefault("error", "连接失败") : "连接失败") + "）";
+        }
+        return label + " 可达（HTTP " + probe.get("httpStatus") + "，" + probe.get("latencyMs") + "ms）";
+    }
+
+    private Map<String, Object> probeUrlHead(URI target, InetSocketAddress address) {
         Map<String, Object> out = new LinkedHashMap<>();
         long start = System.currentTimeMillis();
         try {
@@ -941,14 +964,15 @@ public class DiagnosticsController {
                     .followRedirects(HttpClient.Redirect.NORMAL)
                     .proxy(ProxySelector.of(address))
                     .build();
-            HttpRequest req = HttpRequest.newBuilder(BOSS_PROBE)
+            HttpRequest req = HttpRequest.newBuilder(target)
                     .method("HEAD", HttpRequest.BodyPublishers.noBody())
                     .timeout(Duration.ofSeconds(3))
                     .header("User-Agent", "Mozilla/5.0")
                     .build();
             HttpResponse<Void> resp = client.send(req, HttpResponse.BodyHandlers.discarding());
-            out.put("reachable", resp.statusCode() < 500 && resp.statusCode() != 407);
-            out.put("httpStatus", resp.statusCode());
+            int code = resp.statusCode();
+            out.put("reachable", code < 500 && code != 405 && code != 407);
+            out.put("httpStatus", code);
             out.put("latencyMs", System.currentTimeMillis() - start);
         } catch (Exception e) {
             out.put("reachable", false);

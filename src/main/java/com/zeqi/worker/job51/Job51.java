@@ -2,6 +2,8 @@ package com.zeqi.worker.job51;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
+import com.zeqi.application.diagnostics.DiagnosticLogSanitizer;
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
@@ -20,6 +22,7 @@ import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Scope;
 import org.springframework.stereotype.Component;
 
@@ -225,6 +228,13 @@ public class Job51 {
     private String activeSourceExpectLabel = null;
 
     private final Job51Service job51Service;
+
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
+
+    void setDiagnosticsServiceForTest(BrowserDiagnosticsService diagnosticsService) {
+        this.diagnosticsService = diagnosticsService;
+    }
 
     @Getter
     private int currentPageNum = 0;
@@ -514,9 +524,11 @@ public class Job51 {
             }
             DeliveryBlock block = findDeliveryBlock(page);
             if (block != DeliveryBlock.NONE) {
+                record51jobApplyDiag(page, "BLOCKED", block, null);
                 return new SingleDeliverResult(false, "未投递", "检测到 51job 登录跳转或访问验证，请在浏览器完成验证/登录后重试", block);
             }
             if (!verifyDetailPageMatchesJob(page, entity.getJobId())) {
+                record51jobApplyDiag(page, "WRONG_JOB_PAGE", DeliveryBlock.NONE, null);
                 return new SingleDeliverResult(false, "未投递",
                         "51job 详情页已跳转至其他岗位（目标岗位 ID " + entity.getJobId() + " 与当前页面主岗位不符），已取消投递");
             }
@@ -540,6 +552,7 @@ public class Job51 {
                 if (job51Service != null) {
                     job51Service.syncAlreadyDelivered(entity.getJobId());
                 }
+                record51jobApplyDiag(page, "ALREADY_APPLIED", DeliveryBlock.NONE, null);
                 return new SingleDeliverResult(true, "已投递",
                         "51job 详情页申请按钮显示「已申请/已投递」，已同步为已投递", DeliveryBlock.NONE, true);
             }
@@ -547,6 +560,7 @@ public class Job51 {
             // 2. 查找可点击的「立即投递 / 申请职位」按钮（兼容 2026 新版 div.apply-btn-new 与旧版 a/button）
             Locator applyBtn = findDetailApplyButton(page, primaryActionScope);
             if (applyBtn == null) {
+                record51jobApplyDiag(page, "NO_BUTTON", DeliveryBlock.NONE, null);
                 return new SingleDeliverResult(false, "未投递",
                         "未在 51job 详情页找到可点击的「立即投递 / 申请职位」按钮（岗位可能已下线或需跳转企业官网申请），建议打开原页手动投递");
             }
@@ -595,18 +609,23 @@ public class Job51 {
                 if (job51Service != null) {
                     job51Service.markDelivered(entity.getJobId());
                 }
+                record51jobApplyDiag(page, "CONFIRMED_SUCCESS", DeliveryBlock.NONE, apiOutcome.get());
                 return new SingleDeliverResult(true, "已投递",
                         "已向 51job 岗位【" + safeStr(entity.getCompName()) + " - " + safeStr(entity.getJobTitle()) + "】提交申请");
             }
             if (outcome.state() == ApplyState.EXPLICIT_FAILURE) {
+                record51jobApplyDiag(page, "EXPLICIT_FAILURE", outcome.block(), apiOutcome.get());
                 return new SingleDeliverResult(false, "投递失败", outcome.message(), outcome.block());
             }
+            record51jobApplyDiag(page, "UNCONFIRMED", DeliveryBlock.NONE, apiOutcome.get());
             return new SingleDeliverResult(false, "待核对", outcome.message());
         } catch (Exception e) {
             log.error("51job 单岗投递失败 (jobId={}): {}", entity.getJobId(), e.getMessage());
+            DeliveryBlock block = findDeliveryBlock(page);
+            record51jobApplyDiag(page, "EXCEPTION", block, apiOutcome.get());
             return new SingleDeliverResult(false, "投递失败",
                     com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 单岗申请失败"),
-                    findDeliveryBlock(page));
+                    block);
         } finally {
             if (clickedHandle != null) {
                 try { clickedHandle.dispose(); } catch (Exception ignored) {}
@@ -1154,21 +1173,26 @@ public class Job51 {
         try {
             String url = response.url();
             if (url == null || !url.contains("/api/job/search-pc")
-                    || !"GET".equalsIgnoreCase(response.request().method())
-                    || response.status() != 200) {
+                    || !"GET".equalsIgnoreCase(response.request().method())) {
+                return;
+            }
+            Map<String, String> headers = response.headers();
+            String ct = headers != null ? headers.getOrDefault("content-type", headers.get("Content-Type")) : null;
+            if (response.status() != 200) {
+                record51jobSearchDiag("JOB51_SEARCH_HTTP_" + response.status(), response.status(), ct, null);
                 return;
             }
             String requestId = extractQueryParam(url, "requestId");
             if (requestId != null && !requestId.isBlank() && !processedRequestIds.add(requestId)) {
                 return;
             }
-            Map<String, String> headers = response.headers();
-            String ct = headers != null ? headers.getOrDefault("content-type", headers.get("Content-Type")) : null;
             if (ct != null && !ct.toLowerCase(Locale.ROOT).contains("json")) {
+                record51jobSearchDiag("JOB51_SEARCH_NON_JSON", 200, ct, "non-json content-type");
                 return;
             }
             String text = response.text();
             if (text == null || text.isBlank() || text.trim().startsWith("<")) {
+                record51jobSearchDiag("JOB51_SEARCH_HTML_BODY", 200, ct, "startsWithHtml");
                 return;
             }
             List<Job51Entity> parsed = parseSearchApiJson(text);
@@ -1181,9 +1205,114 @@ public class Job51 {
                     }
                 }
                 log.debug("拦截到 51job 搜索接口 {} 条岗位数据", parsed.size());
+            } else {
+                record51jobSearchDiag("JOB51_SEARCH_EMPTY_PARSED", 200, ct, summarize51jobSearchJsonSchema(text));
             }
         } catch (Exception e) {
             log.debug("解析 51job 搜索接口响应异常: {}", e.getMessage());
+        }
+    }
+
+    private void record51jobSearchDiag(String code, int httpStatus, String contentType, String schemaNote) {
+        if (diagnosticsService == null) return;
+        try {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("httpStatus", httpStatus);
+            if (contentType != null && !contentType.isBlank()) {
+                meta.put("contentType", contentType.length() > 60 ? contentType.substring(0, 60) : contentType);
+            }
+            if (schemaNote != null && !schemaNote.isBlank()) {
+                meta.put("schema", schemaNote);
+            }
+            diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_COLLECT_DIAG, "WARN", code,
+                    "51job 搜索接口异常（" + code + "，HTTP " + httpStatus + "）", meta);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String summarize51jobSearchJsonSchema(String text) {
+        try {
+            JsonNode root = OBJECT_MAPPER.readTree(text.trim());
+            if (root == null || !root.isObject()) return "non-object";
+            List<String> keys = new ArrayList<>();
+            root.fieldNames().forEachRemaining(k -> {
+                if (keys.size() < 10) keys.add(k);
+            });
+            String status = root.path("status").asText("");
+            String code = root.path("code").asText("");
+            JsonNode rb = root.path("resultbody");
+            List<String> rbKeys = new ArrayList<>();
+            if (rb.isObject()) {
+                rb.fieldNames().forEachRemaining(k -> {
+                    if (rbKeys.size() < 8) rbKeys.add(k);
+                });
+            }
+            return "status=" + status + ",code=" + code + ",keys=[" + String.join(",", keys)
+                    + "],rbKeys=[" + String.join(",", rbKeys) + "]";
+        } catch (Exception e) {
+            return "parse-error";
+        }
+    }
+
+    private void record51jobApplyDiag(Page targetPage, String outcomeCode, DeliveryBlock block, ApplyOutcome apiOutcome) {
+        if (diagnosticsService == null) return;
+        try {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("outcome", outcomeCode);
+            meta.put("pagePath", DiagnosticLogSanitizer.stripUrlQuery(safeUrl(targetPage)));
+            if (block != null && block != DeliveryBlock.NONE) {
+                meta.put("block", block.name());
+            }
+            if (apiOutcome != null) {
+                meta.put("apiState", apiOutcome.state().name());
+            }
+            if (targetPage != null) {
+                try {
+                    Object raw = targetPage.evaluate("""
+                        () => {
+                          const vis = (el) => {
+                            if (!el) return false;
+                            const st = window.getComputedStyle(el);
+                            if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                          };
+                          const bucket = (txt) => {
+                            const t = (txt || '').trim().replace(/\\s+/g, '');
+                            if (!t) return 'EMPTY';
+                            if (t.includes('已投递')) return '已投递';
+                            if (t.includes('已申请')) return '已申请';
+                            if (t.includes('立即投递')) return '立即投递';
+                            if (t.includes('申请职位')) return '申请职位';
+                            if (t.includes('立即申请')) return '立即申请';
+                            if (t.includes('已下线') || t.includes('已暂停') || t.includes('停止招聘')) return '已下线';
+                            if (t.includes('继续沟通')) return '继续沟通';
+                            return 'OTHER';
+                          };
+                          const btns = Array.from(document.querySelectorAll('.tHeader .op a, .tHeader .op button, .tHeader .op div[class*="apply"], .apply-btn-new, .apply-btn, a#app_ck'))
+                            .slice(0, 8)
+                            .map(el => (el.tagName || '') + '.' + String(el.className || '').trim().replace(/\\s+/g, '.').slice(0, 32)
+                              + (vis(el) ? '[V]' : '[H]') + '=' + bucket(el.textContent));
+                          const dialogs = Array.from(document.querySelectorAll('.el-dialog, .el-message-box, .el-message, [role="dialog"], .apply-component-resume-dialog, .success-popup'))
+                            .filter(vis).slice(0, 5)
+                            .map(el => (el.tagName || '') + '.' + String(el.className || '').trim().replace(/\\s+/g, '.').slice(0, 32));
+                          return { btns: btns.join(' | '), dialogs: dialogs.join(' | ') };
+                        }
+                        """);
+                    if (raw instanceof Map<?, ?> m) {
+                        Object b = m.get("btns");
+                        Object d = m.get("dialogs");
+                        if (b != null && !String.valueOf(b).isBlank()) meta.put("actionButtons", String.valueOf(b));
+                        if (d != null && !String.valueOf(d).isBlank()) meta.put("visibleDialogs", String.valueOf(d));
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            String level = ("CONFIRMED_SUCCESS".equals(outcomeCode) || "ALREADY_APPLIED".equals(outcomeCode)) ? "INFO" : "WARN";
+            diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_DELIVER_DIAG, level,
+                    "JOB51_APPLY_" + outcomeCode,
+                    "51job 单岗投递诊断: " + outcomeCode, meta);
+        } catch (Exception ignored) {
         }
     }
 

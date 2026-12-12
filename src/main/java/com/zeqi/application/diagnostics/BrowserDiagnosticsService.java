@@ -29,7 +29,8 @@ import java.util.concurrent.atomic.AtomicLong;
 @Service
 public class BrowserDiagnosticsService {
 
-    public static final int MAX_EVENTS = 200;
+    public static final int MAX_EVENTS = 600;
+    private static final int META_STRING_MAX_LEN = 420;
 
     public static final String CAT_BROWSER_LAUNCH = "BROWSER_LAUNCH";
     public static final String CAT_BROWSER_FALLBACK = "BROWSER_FALLBACK";
@@ -38,6 +39,10 @@ public class BrowserDiagnosticsService {
     public static final String CAT_AUTH_TRANSITION = "AUTH_TRANSITION";
     public static final String CAT_PLATFORM_API_ANOMALY = "PLATFORM_API_ANOMALY";
     public static final String CAT_RISK_VERIFY_HIT = "RISK_VERIFY_HIT";
+    public static final String CAT_LOGIN_DIAG = "LOGIN_DIAG";
+    public static final String CAT_DELIVER_DIAG = "DELIVER_DIAG";
+    public static final String CAT_COMM_SYNC_DIAG = "COMM_SYNC_DIAG";
+    public static final String CAT_COLLECT_DIAG = "COLLECT_DIAG";
 
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
@@ -188,11 +193,11 @@ public class BrowserDiagnosticsService {
                 String cleaned = lowerKey.contains("url")
                         ? DiagnosticLogSanitizer.stripUrlQuery(s)
                         : sanitizer.sanitizeText(s);
-                out.put(key, truncate(cleaned, 200));
+                out.put(key, truncate(cleaned, META_STRING_MAX_LEN));
             } else if (val instanceof Number || val instanceof Boolean) {
                 out.put(key, val);
             } else {
-                out.put(key, truncate(sanitizer.sanitizeText(String.valueOf(val)), 200));
+                out.put(key, truncate(sanitizer.sanitizeText(String.valueOf(val)), META_STRING_MAX_LEN));
             }
         }
         return Collections.unmodifiableMap(out);

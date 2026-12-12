@@ -163,6 +163,9 @@ public class PlatformCommSyncService {
     @Autowired(required = false)
     private PlatformRiskCooldown platformRiskCooldown;
 
+    @Autowired(required = false)
+    private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
+
     private final Map<String, LocalDateTime> lastAutoAttemptAt = new ConcurrentHashMap<>();
     private final AtomicBoolean syncRunning = new AtomicBoolean(false);
     private final AtomicBoolean detailFetchRunning = new AtomicBoolean(false);
@@ -519,6 +522,9 @@ public class PlatformCommSyncService {
         int autoAdvanced = 0;
         int newPending = 0;
         int unreadSum = 0;
+        int matchedCount = 0;
+        int unmatchedCount = 0;
+        int deliveryBackfilledCount = 0;
 
         for (FetchedCommItem item : items) {
             if (item == null || isBlank(item.externalThreadKey())) continue;
@@ -526,14 +532,37 @@ public class PlatformCommSyncService {
                     this::primeSnapshotWriteLock, () -> ingestItem(platform, jobIndex, item, ts));
             if (result.advanced()) autoAdvanced++;
             if (result.newPending()) newPending++;
+            if (result.matched()) matchedCount++; else unmatchedCount++;
+            if (result.deliveryBackfilled()) deliveryBackfilledCount++;
             unreadSum += Math.max(0, item.unreadCount());
+        }
+
+        if (diagnosticsService != null
+                && (ScoringModels.PLATFORM_ZHILIAN.equals(platform) || ScoringModels.PLATFORM_JOB51.equals(platform))) {
+            try {
+                Map<String, Object> meta = new LinkedHashMap<>();
+                meta.put("fetched", items.size());
+                meta.put("matchedLocal", matchedCount);
+                meta.put("unmatchedLocal", unmatchedCount);
+                meta.put("deliveryBackfilled", deliveryBackfilledCount);
+                meta.put("autoAdvanced", autoAdvanced);
+                meta.put("newPending", newPending);
+                String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(platform) ? "51job" : "zhilian";
+                diagnosticsService.record(diagPlatform,
+                        com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
+                        "INFO", "COMM_INGEST_SUMMARY",
+                        diagPlatform + " 进展入库匹配汇总（拉取=" + items.size()
+                                + "，命中本地=" + matchedCount + "，回写已投=" + deliveryBackfilledCount + "）",
+                        meta);
+            } catch (Exception ignored) {
+            }
         }
 
         int finalUnread = batch != null ? Math.max(0, batch.unreadTotal()) : unreadSum;
         return new IngestStats(items.size(), autoAdvanced, newPending, finalUnread);
     }
 
-    private record IngestedItem(boolean advanced, boolean newPending) {}
+    private record IngestedItem(boolean advanced, boolean newPending, boolean matched, boolean deliveryBackfilled) {}
 
     private IngestedItem ingestItem(String platform, LocalJobIndex jobIndex, FetchedCommItem item, LocalDateTime now) {
         String threadKey = item.externalThreadKey().trim();
@@ -558,7 +587,8 @@ public class PlatformCommSyncService {
                 && existing.getExternalJobKey().trim().equals(item.externalJobKey().trim()))
                 ? existing.getRawSource()
                 : null;
-        syncLocalDeliveryFromHistory(platform, item, mergeSnapshotRawSource(preservedSource, item.rawSource()), matched);
+        boolean deliveryBackfilled = syncLocalDeliveryFromHistory(
+                platform, item, mergeSnapshotRawSource(preservedSource, item.rawSource()), matched);
         String matchedKey = matched != null ? BossService.buildBossJobKey(matched) : null;
         Long matchedRowId = matched != null ? matched.getId() : null;
         String previousKey = existing != null ? existing.getMatchedJobKey() : null;
@@ -598,10 +628,11 @@ public class PlatformCommSyncService {
                 company, title, salary, commStatus, statusLabel, unread, nextClaim, now);
         boolean advanced = outcome == ApplicationTrackerService.OneWayAdvanceOutcome.CREATED
                 || outcome == ApplicationTrackerService.OneWayAdvanceOutcome.ADVANCED;
-        return new IngestedItem(advanced, CLAIM_PENDING.equals(nextClaim) && !CLAIM_PENDING.equals(previousClaim));
+        return new IngestedItem(advanced, CLAIM_PENDING.equals(nextClaim) && !CLAIM_PENDING.equals(previousClaim),
+                matched != null, deliveryBackfilled);
     }
 
-    private void syncLocalDeliveryFromHistory(
+    private boolean syncLocalDeliveryFromHistory(
             String platform,
             FetchedCommItem item,
             String effectiveRawSource,
@@ -610,15 +641,18 @@ public class PlatformCommSyncService {
         // 同名岗位可用于展示待认领动态，投递状态只接受本次记录明确携带的平台岗位 ID。
         if (matched == null || matched.getId() == null || !platform.equals(item.platform())
                 || isBlank(item.externalJobKey()) || PlatformJobAdapter.isDeliveredStatus(matched.getDeliveryStatus())) {
-            return;
+            return false;
         }
         if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && zhilianService != null
                 && isZhilianApplicationHistory(effectiveRawSource)) {
             zhilianService.syncAlreadyDeliveredById(matched.getId());
+            return true;
         } else if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null
                 && isJob51ApplicationHistory(effectiveRawSource)) {
             job51Service.syncAlreadyDelivered(matched.getId());
+            return true;
         }
+        return false;
     }
 
     private static boolean hasNewHrMessage(FetchedCommItem item, PlatformCommSnapshotEntity existing) {

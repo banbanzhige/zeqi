@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.9',
+  version: process.env.APP_VERSION || '1.1.10-beta.1',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,28 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.10-beta.1',
+    date: '2026-12-12',
+    title: '智联与 51job 实机内测修复与脱敏诊断增强',
+    summary:
+      '内测补丁版：修复智联详情页「继续沟通」触发批量投递熔断与 51job 会话初始化/过期凭证清理问题，并扩充智联与 51job 脱敏诊断黑匣子探针，支持后续直接应用内一键热更升级至正式版 v1.1.10。',
+    highlight: true,
+    items: [
+      {
+        category: 'fix',
+        text: '智联批量投递「继续沟通」防误熔断：扩展详情页主操作区按钮与非 button 元素识别，对已与同 HR 沟通过或仅显示「继续沟通」的岗位改为安全跳过，不再连续计为失败触发熔断暂停',
+      },
+      {
+        category: 'fix',
+        text: '51job 登录初始化与过期凭证清理：初始化阶段等待页面渲染稳定，检测到未登录或掉线时自动登记并清理残留的旧鉴权与风控 Cookie，重新打开干净的登录页',
+      },
+      {
+        category: 'improve',
+        text: '智联与 51job 全链路脱敏诊断增强：黑匣子事件缓存扩充至 600 条，体检网络探测新增 51job 登录页与智联主站，并在导出脱敏诊断包中补充登录网络/WAF/脚本异常、进展同步与操作区结构诊断（严格零隐私）',
+      },
+    ],
+  },
   {
     version: '1.1.9',
     date: '2026-12-12',
