@@ -421,15 +421,22 @@ public class ManualBatchDeliverService {
                     boolean riskPaused = flag(res, "riskPaused");
                     boolean ok = !unconfirmed && flag(res, "success");
                     boolean alreadyApplied = ok && flag(res, "alreadyApplied");
+                    boolean nonFailureSkipped = !unconfirmed && !loginExpired && !riskPaused
+                            && (alreadyApplied || flag(res, "skipped"));
                     String msg = res != null && res.get("message") != null && !String.valueOf(res.get("message")).isBlank()
                             ? String.valueOf(res.get("message")).trim()
                             : unconfirmed ? "投递结果待核对" : loginExpired ? "登录已过期" : riskPaused ? "平台要求验证或限制发送"
-                            : ok ? "已完成投递" : "投递未成功";
+                            : ok ? "已完成投递" : nonFailureSkipped ? "已跳过本次投递" : "投递未成功";
 
                     item.message = msg;
-                    item.status = alreadyApplied ? "SKIPPED" : ok ? "SUCCESS" : unconfirmed ? "UNCONFIRMED" : "FAILED";
-                    consecutiveFailures = ok ? 0 : consecutiveFailures + 1;
-                    if (unconfirmed || loginExpired || riskPaused || (!ok && CIRCUIT_BREAKER_PATTERN.matcher(msg).find())) {
+                    item.status = nonFailureSkipped ? "SKIPPED" : ok ? "SUCCESS" : unconfirmed ? "UNCONFIRMED" : "FAILED";
+                    if (ok) {
+                        consecutiveFailures = 0;
+                    } else if (!nonFailureSkipped) {
+                        consecutiveFailures++;
+                    }
+                    if (unconfirmed || loginExpired || riskPaused
+                            || (!ok && !nonFailureSkipped && CIRCUIT_BREAKER_PATTERN.matcher(msg).find())) {
                         breakReason = "触发安全熔断（" + msg + "），已自动暂停后续投递，请先在受控浏览器核对页面状态。";
                     } else if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                         breakReason = "连续 " + MAX_CONSECUTIVE_FAILURES + " 个岗位投递失败，为防异常操作已自动暂停队列。";

@@ -587,6 +587,7 @@ public class ZhilianJobService implements JobPlatformService {
 
             result.put("success", ok);
             result.put("alreadyApplied", alreadyApplied);
+            result.put("skipped", deliverRes != null && deliverRes.skipped());
             boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
             result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());

@@ -274,4 +274,66 @@ class PlaywrightManagerJob51LoginTest {
         assertFalse(pattern.matcher("liepin.com").find());
         assertFalse(pattern.matcher("zhaopin.com").find());
     }
+
+    @Test
+    void sessionLostRejectsStale51jobCookiesAndClearsDomainBeforeRelogin() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        mgr.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        Locator empty = emptyLocator();
+        Locator loginBtn = visibleLocator("登录 / 注册");
+        mgr.setJob51PageForTest(page);
+
+        long future = (System.currentTimeMillis() / 1000L) + 3600L;
+        var staleAuth = new com.microsoft.playwright.options.Cookie("ps", "stale-51job-token");
+        staleAuth.domain = ".51job.com";
+        staleAuth.path = "/";
+        staleAuth.expires = (double) future;
+        var staleWaf = new com.microsoft.playwright.options.Cookie("acw_sc__v2", "stale-waf-token");
+        staleWaf.domain = ".51job.com";
+        staleWaf.path = "/";
+        staleWaf.expires = (double) future;
+
+        var liveCookies = new java.util.concurrent.atomic.AtomicReference<>(java.util.List.of(staleAuth, staleWaf));
+        when(ctx.cookies()).thenAnswer(inv -> liveCookies.get());
+        doAnswer(inv -> {
+            liveCookies.set(java.util.List.of());
+            return null;
+        }).when(ctx).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+
+        // 1. 初始在线
+        when(page.url()).thenReturn("https://www.51job.com/");
+        when(page.locator(anyString())).thenReturn(empty);
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"));
+
+        // 2. 页面出现登录按钮 -> 触发掉线并登记旧凭证失效
+        when(page.locator(argThat(s -> s != null && s.contains("span.login.loginBtnClick")))).thenReturn(loginBtn);
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"));
+
+        // 3. 页面瞬时切回无登录按钮的加载过渡态时，残留旧 ps Cookie 不得再触发假在线回弹
+        when(page.locator(anyString())).thenReturn(empty);
+        assertEquals(PlaywrightManager.Job51LoginState.SIGNED_OUT, mgr.observe51jobLogin(page));
+        mgr.check51jobLoginStatus(page);
+        assertFalse(mgr.isLoggedIn("51job"), "掉线后残留旧 51job Cookie 不应反弹回已登录");
+
+        // 4. 主动点击登录 -> 清空 51job.com 全部残留会话与 WAF Cookie，并干净重载登录页
+        when(page.url()).thenReturn("https://login.51job.com/login.php");
+        assertFalse(mgr.trigger51jobLoginOnPage(page));
+        verify(ctx).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+        verify(page).navigate(eq("https://login.51job.com/login.php"), any(Page.NavigateOptions.class));
+        assertTrue(liveCookies.get().isEmpty());
+
+        // 5. 登录成功后拿到新 Cookie -> 正常恢复在线
+        var freshAuth = new com.microsoft.playwright.options.Cookie("ps", "fresh-51job-token");
+        freshAuth.domain = ".51job.com";
+        freshAuth.path = "/";
+        freshAuth.expires = (double) future;
+        liveCookies.set(java.util.List.of(freshAuth));
+        when(page.url()).thenReturn("https://www.51job.com/");
+        mgr.check51jobLoginStatus(page);
+        assertTrue(mgr.isLoggedIn("51job"), "重新登录获得新 51job 凭证后应恢复在线");
+    }
 }

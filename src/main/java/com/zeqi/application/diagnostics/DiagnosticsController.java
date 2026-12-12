@@ -112,7 +112,7 @@ public class DiagnosticsController {
             @Autowired(required = false) ZeQiRuntimeProperties runtimeProperties,
             @Autowired(required = false) PlatformMonitorCoordinator monitorCoordinator,
             @Autowired(required = false) ObjectProvider<BuildProperties> buildPropertiesProvider,
-            @Value("${spring.info.app.version:1.1.8}") String fallbackVersion
+            @Value("${spring.info.app.version:1.1.9}") String fallbackVersion
     ) {
         this.diagnosticsService = diagnosticsService;
         this.sanitizer = sanitizer;
@@ -539,7 +539,7 @@ public class DiagnosticsController {
                                 && (b.source() == BrowserSource.SYSTEM_CHROME || b.source() == BrowserSource.SYSTEM_EDGE))
                         .toList();
                 if (!hostCommercial.isEmpty()) {
-                    suggestions.add("当前使用开源 Chromium，若 Boss 等平台频繁掉线，可点击下方按钮一键切换为「本机 Chrome / Edge 优先」做对照测试");
+                    suggestions.add("当前使用开源 Chromium，若 Boss 频繁掉线或 51job 登录提示网络异常/验证码点不动，可点击下方按钮一键切换为「本机 Chrome / Edge 优先」做对照测试");
                     quickFixOut.put("action", "SWITCH_TO_SYSTEM_FIRST");
                     quickFixOut.put("recommendedMode", BrowserEngineMode.SYSTEM_FIRST.name());
                     quickFixOut.put("label", "一键切换为本机 Chrome / Edge 优先");

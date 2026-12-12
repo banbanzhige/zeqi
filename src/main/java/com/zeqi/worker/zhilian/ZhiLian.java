@@ -126,14 +126,19 @@ public class ZhiLian {
             String deliveryStatus,
             String message,
             DeliveryBlock block,
-            boolean alreadyApplied
+            boolean alreadyApplied,
+            boolean skipped
     ) {
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
-            this(success, deliveryStatus, message, DeliveryBlock.NONE);
+            this(success, deliveryStatus, message, DeliveryBlock.NONE, false, false);
         }
 
         public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
-            this(success, deliveryStatus, message, block, false);
+            this(success, deliveryStatus, message, block, false, false);
+        }
+
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block, boolean alreadyApplied) {
+            this(success, deliveryStatus, message, block, alreadyApplied, alreadyApplied);
         }
     }
 
@@ -448,8 +453,9 @@ public class ZhiLian {
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             try {
                 page.waitForSelector(
-                        ".summary-planes__action button, .summary-plane__action button, button.summary-plane__action, " +
-                        "button.job-detail-summary__apply, a.a-job-apply-button",
+                        ".summary-planes__action button, .summary-planes__action a, .summary-planes__action .a-button, " +
+                        ".summary-plane__action button, .summary-plane__action a, button.summary-plane__action, a.summary-plane__action, " +
+                        "button.job-detail-summary__apply, a.a-job-apply-button, button.collect-and-apply__btn",
                         new Page.WaitForSelectorOptions().setTimeout(5_000)
                 );
             } catch (Exception ignored) {}
@@ -483,6 +489,19 @@ public class ZhiLian {
             // 2. 查找主申请按钮（兼容 2026 新版 .summary-planes__action 立即投递/同意并投递 与旧版）
             Locator applyBtn = findDetailApplyButton(page::locator);
             if (applyBtn == null) {
+                // 二次复查主操作区：防止 SPA 在 waitForSelector 后短窗口内晚水合为「继续沟通/已投递/已申请」
+                if (isAlreadyAppliedButtonVisible(page::locator)) {
+                    zhilianService.syncAlreadyDeliveredById(entity.getId());
+                    return new SingleDeliverResult(true, "已投递",
+                            "智联详情页主按钮显示已投递/继续沟通，已同步为已投递", DeliveryBlock.NONE, true);
+                }
+                // 岗位未下线且页面无「立即投递」按钮、仅可见摘要区「继续沟通」（例如同一 HR 发布的不同岗位或操作区变体）：
+                // 保持本地未投递状态不误标，但记为非失败跳过，避免批量投递连续 2 岗触发熔断暂停
+                if (!isDetailJobClosedOnPage(page) && hasSummaryContinueChatAction(page::locator)) {
+                    return new SingleDeliverResult(false, safeDeliveryStatus(entity),
+                            "智联详情页当前仅显示「继续沟通」（可能已投递或已与同一 HR 沟通过），已跳过本次投递",
+                            DeliveryBlock.NONE, false, true);
+                }
                 return new SingleDeliverResult(false, "未投递", "未在智联详情页找到可点击的「立即投递 / 申请职位」按钮（岗位可能已下线或页面结构变化），建议点原页手动投递");
             }
 
@@ -739,24 +758,131 @@ public class ZhiLian {
         );
     }
 
+    private static final String ZHILIAN_ALREADY_APPLIED_SELECTOR =
+            ".summary-planes__action button:has-text('继续沟通'), " +
+            ".summary-planes__action button:has-text('已投递'), " +
+            ".summary-planes__action button:has-text('已申请'), " +
+            ".summary-planes__action a:has-text('继续沟通'), " +
+            ".summary-planes__action a:has-text('已投递'), " +
+            ".summary-planes__action a:has-text('已申请'), " +
+            ".summary-planes__action .a-button:has-text('继续沟通'), " +
+            ".summary-planes__action .a-button:has-text('已投递'), " +
+            ".summary-planes__action .a-button:has-text('已申请'), " +
+            ".summary-planes__action [role='button']:has-text('继续沟通'), " +
+            ".summary-planes__action [role='button']:has-text('已投递'), " +
+            ".summary-planes__action [role='button']:has-text('已申请'), " +
+            ".summary-planes__action--applied, " +
+            "button.job-detail-summary__apply:has-text('已申请'), button.job-detail-summary__apply:has-text('已投递'), " +
+            "button.job-detail-summary__apply:has-text('继续沟通'), " +
+            "a.job-detail-summary__apply:has-text('已申请'), a.job-detail-summary__apply:has-text('已投递'), " +
+            "a.job-detail-summary__apply:has-text('继续沟通'), " +
+            ".job-detail-summary__apply--applied, " +
+            "button.summary-plane__action:has-text('已申请'), button.summary-plane__action:has-text('已投递'), " +
+            "button.summary-plane__action:has-text('继续沟通'), " +
+            "a.summary-plane__action:has-text('已申请'), a.summary-plane__action:has-text('已投递'), " +
+            "a.summary-plane__action:has-text('继续沟通'), " +
+            ".summary-plane__action button:has-text('已申请'), .summary-plane__action button:has-text('已投递'), " +
+            ".summary-plane__action button:has-text('继续沟通'), " +
+            ".summary-plane__action a:has-text('已申请'), .summary-plane__action a:has-text('已投递'), " +
+            ".summary-plane__action a:has-text('继续沟通'), " +
+            ".summary-plane__action .a-button:has-text('已申请'), .summary-plane__action .a-button:has-text('已投递'), " +
+            ".summary-plane__action .a-button:has-text('继续沟通'), " +
+            "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
+            "a.a-job-apply-button:has-text('继续沟通'), " +
+            "button.a-job-apply-button:has-text('已申请'), button.a-job-apply-button:has-text('已投递'), " +
+            "button.a-job-apply-button:has-text('继续沟通'), " +
+            "button.collect-and-apply__btn:has-text('已申请'), button.collect-and-apply__btn:has-text('已投递'), " +
+            "button.collect-and-apply__btn:has-text('继续沟通'), " +
+            ".summary-plane__action--applied, " +
+            "button:text-is('已申请'), button:text-is('已投递')";
+
+    private static final String ZHILIAN_SUMMARY_CONTINUE_CHAT_SELECTOR =
+            ".summary-planes button:has-text('继续沟通'), .summary-planes a:has-text('继续沟通'), " +
+            ".summary-planes .a-button:has-text('继续沟通'), .summary-planes [role='button']:has-text('继续沟通'), " +
+            ".summary-plane button:has-text('继续沟通'), .summary-plane a:has-text('继续沟通'), " +
+            ".summary-plane .a-button:has-text('继续沟通'), .summary-plane [role='button']:has-text('继续沟通'), " +
+            ".job-detail-summary button:has-text('继续沟通'), .job-detail-summary a:has-text('继续沟通'), " +
+            ".job-detail-summary .a-button:has-text('继续沟通'), " +
+            "button:text-is('继续沟通'), a:text-is('继续沟通')";
+
     private boolean isAlreadyAppliedButtonVisible(Function<String, Locator> locator) {
         try {
-            // 现网智联已投递后，主操作区 .summary-planes__action 内按钮会变为「继续沟通」或「已投递」（必须限定在主操作区，绝不匹配左侧 .summary-planes__prechat）
-            Locator appliedBtn = locator.apply(
-                    ".summary-planes__action button:has-text('继续沟通'), " +
-                    ".summary-planes__action button:has-text('已投递'), " +
-                    ".summary-planes__action button:has-text('已申请'), " +
-                    "button.job-detail-summary__apply:has-text('已申请'), button.job-detail-summary__apply:has-text('已投递'), " +
-                    "button.job-detail-summary__apply:has-text('继续沟通'), " +
-                    ".job-detail-summary__apply--applied, " +
-                    "button.summary-plane__action:has-text('已申请'), button.summary-plane__action:has-text('已投递'), " +
-                    ".summary-plane__action button:has-text('已申请'), .summary-plane__action button:has-text('已投递'), " +
-                    "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
-                    "button.collect-and-apply__btn:has-text('已申请'), button.collect-and-apply__btn:has-text('已投递'), " +
-                    ".summary-plane__action--applied, " +
-                    "button:text-is('已申请'), button:text-is('已投递')"
-            ).first();
-            return appliedBtn.count() > 0 && isVisibleSafe(appliedBtn);
+            // 现网智联已投递后，主操作区 .summary-planes__action / .summary-plane__action / a.a-job-apply-button 内按钮会变为「继续沟通」或「已投递」
+            // 必须限定在主操作区并遍历可见节点（避开未滚动前隐藏的吸顶栏节点，也绝不匹配左侧 .summary-planes__prechat）
+            return hasAnyVisibleMatch(locator.apply(ZHILIAN_ALREADY_APPLIED_SELECTOR), 8);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean hasSummaryContinueChatAction(Function<String, Locator> locator) {
+        try {
+            Locator candidates = locator.apply(ZHILIAN_SUMMARY_CONTINUE_CHAT_SELECTOR);
+            if (candidates == null) return false;
+            int count = candidates.count();
+            if (count <= 0) return false;
+            int limit = Math.min(count, 8);
+            for (int i = 0; i < limit; i++) {
+                Locator el = (i == 0) ? candidates.first() : candidates.nth(i);
+                if (el != null && isVisibleSafe(el) && !isInsideRecommendationSection(el)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private boolean isDetailJobClosedOnPage(Page targetPage) {
+        if (targetPage == null) return false;
+        try {
+            Locator closedBtn = targetPage.locator(
+                    ".summary-planes__action :is(button, a, .a-button):has-text('已下线'), " +
+                    ".summary-planes__action :is(button, a, .a-button):has-text('已失效'), " +
+                    ".summary-planes__action :is(button, a, .a-button):has-text('停止招聘'), " +
+                    ".summary-plane__action :is(button, a, .a-button):has-text('已下线'), " +
+                    ".summary-plane__action :is(button, a, .a-button):has-text('已失效'), " +
+                    ".summary-plane__action :is(button, a, .a-button):has-text('停止招聘'), " +
+                    "a.a-job-apply-button:has-text('已下线'), a.a-job-apply-button:has-text('已失效')"
+            );
+            if (hasAnyVisibleMatch(closedBtn, 6)) {
+                return true;
+            }
+            Object raw = targetPage.evaluate("() => (document.body?.innerText || '').slice(0, 500)");
+            if (raw != null) {
+                String head = String.valueOf(raw);
+                if (head.contains("职位已下线") || head.contains("岗位已失效") || head.contains("该职位已失效")
+                        || head.contains("停止招聘") || head.contains("该职位不存在") || head.contains("职位已关闭")) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private boolean hasAnyVisibleMatch(Locator locator, int maxInspect) {
+        if (locator == null) return false;
+        try {
+            int count = locator.count();
+            if (count <= 0) return false;
+            int limit = Math.min(count, Math.max(1, maxInspect));
+            for (int i = 0; i < limit; i++) {
+                Locator candidate = (i == 0) ? locator.first() : locator.nth(i);
+                if (candidate != null && isVisibleSafe(candidate)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private boolean isInsideRecommendationSection(Locator el) {
+        if (el == null) return false;
+        try {
+            Locator recAncestor = el.locator(
+                    "xpath=ancestor::*[self::aside or @role='complementary' or contains(@class,'recommend') " +
+                            "or contains(@class,'similar') or contains(@class,'related') or contains(@class,'other-job')]"
+            );
+            return recAncestor != null && recAncestor.count() > 0;
         } catch (Exception ignored) {
             return false;
         }
@@ -793,17 +919,28 @@ public class ZhiLian {
                     ".summary-planes__action button:has-text('继续沟通'), " +
                     ".summary-planes__action button:has-text('已投递'), " +
                     ".summary-planes__action button:has-text('已申请'), " +
+                    ".summary-planes__action a:has-text('继续沟通'), " +
+                    ".summary-planes__action a:has-text('已投递'), " +
+                    ".summary-planes__action a:has-text('已申请'), " +
+                    ".summary-planes__action .a-button:has-text('继续沟通'), " +
+                    ".summary-planes__action .a-button:has-text('已投递'), " +
+                    ".summary-planes__action .a-button:has-text('已申请'), " +
                     ".a-attachment-resume-tip:has-text('在线简历已投递'), " +
+                    ".summary-planes__action--applied, " +
                     ".summary-plane__action--applied, " +
                     "button.summary-plane__action:has-text('已申请'), button.summary-plane__action:has-text('已投递'), " +
+                    "button.summary-plane__action:has-text('继续沟通'), " +
+                    ".summary-plane__action button:has-text('已申请'), .summary-plane__action button:has-text('已投递'), " +
+                    ".summary-plane__action button:has-text('继续沟通'), " +
                     "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
+                    "a.a-job-apply-button:has-text('继续沟通'), " +
                     "div.deliver-dialog:has-text('申请成功'), div.deliver-dialog:has-text('投递成功'), " +
                     "[role='dialog']:has-text('申请成功'), [role='dialog']:has-text('投递成功'), " +
                     "[class*='dialog']:has-text('申请成功'), [class*='dialog']:has-text('投递成功'), " +
                     "[class*='toast']:has-text('申请成功'), [class*='toast']:has-text('投递成功'), " +
                     "[class*='message']:has-text('申请成功'), [class*='message']:has-text('投递成功')"
-            ).first();
-            return receipt.count() > 0 && isVisibleSafe(receipt);
+            );
+            return hasAnyVisibleMatch(receipt, 8);
         } catch (Exception ignored) {
             return false;
         }
@@ -2283,18 +2420,35 @@ public class ZhiLian {
     }
 
     private Locator findDetailApplyButton(Function<String, Locator> locator) {
-        String[] selectors = new String[] {
+        String[] scopedSelectors = new String[] {
                 // 优先绑定带明确投递/申请文案的主操作按钮，确保 Playwright 点击重定位时天然不命中「继续沟通」；仍保留无文案类选择器兜底防 A/B 文案变化
                 ".summary-planes__action button:has-text('立即投递')",
                 ".summary-planes__action button:has-text('同意并投递')",
                 ".summary-planes__action button:has-text('申请职位')",
                 ".summary-planes__action button:has-text('立即申请')",
+                ".summary-planes__action a:has-text('立即投递')",
+                ".summary-planes__action a:has-text('同意并投递')",
+                ".summary-planes__action a:has-text('申请职位')",
+                ".summary-planes__action a:has-text('立即申请')",
                 ".summary-planes__action button",
+                ".summary-planes__action a",
                 "button.job-detail-summary__apply",
+                "a.job-detail-summary__apply",
                 "button.summary-plane__action",
+                "a.summary-plane__action",
                 ".summary-plane__action button",
+                ".summary-plane__action a",
                 "a.a-job-apply-button",
-                "button.collect-and-apply__btn",
+                "button.a-job-apply-button",
+                "button.collect-and-apply__btn"
+        };
+        for (String sel : scopedSelectors) {
+            Locator found = findFirstVisibleActionableApplyButton(locator.apply(sel), false);
+            if (found != null) {
+                return found;
+            }
+        }
+        String[] fallbackSelectors = new String[] {
                 "button:has-text('立即投递')",
                 "button:has-text('同意并投递')",
                 "button:has-text('申请职位')",
@@ -2302,14 +2456,29 @@ public class ZhiLian {
                 "a:has-text('立即投递')",
                 "a:has-text('申请职位')"
         };
-        for (String sel : selectors) {
-            try {
-                Locator loc = locator.apply(sel).first();
-                if (loc.count() > 0 && isVisibleSafe(loc) && isActionableApplyButton(loc)) {
-                    return loc;
-                }
-            } catch (Exception ignored) {}
+        for (String sel : fallbackSelectors) {
+            Locator found = findFirstVisibleActionableApplyButton(locator.apply(sel), true);
+            if (found != null) {
+                return found;
+            }
         }
+        return null;
+    }
+
+    private Locator findFirstVisibleActionableApplyButton(Locator loc, boolean excludeRecommendations) {
+        if (loc == null) return null;
+        try {
+            int count = loc.count();
+            if (count <= 0) return null;
+            int limit = Math.min(count, 6);
+            for (int i = 0; i < limit; i++) {
+                Locator candidate = (i == 0) ? loc.first() : loc.nth(i);
+                if (candidate != null && isVisibleSafe(candidate) && isActionableApplyButton(candidate)
+                        && (!excludeRecommendations || !isInsideRecommendationSection(candidate))) {
+                    return candidate;
+                }
+            }
+        } catch (Exception ignored) {}
         return null;
     }
 

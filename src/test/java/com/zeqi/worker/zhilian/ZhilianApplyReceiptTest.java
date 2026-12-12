@@ -541,4 +541,101 @@ class ZhilianApplyReceiptTest {
         verify(svc, never()).markDeliveredById(anyLong());
         verify(svc).syncAlreadyDeliveredById(777L);
     }
+
+    @Test
+    void hiddenStickyHeaderDoesNotHideVisibleContinueChatAndLegacyContinueChatVariantsSyncAsAlreadyApplied() {
+        // 1. DOM 第 1 个匹配节点为未滚动前隐藏的吸顶栏按钮，第 2 个才是可见的主按钮「继续沟通」-> 仍须识别为已投递跳过
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC601.htm");
+        when(page.locator(anyString())).thenReturn(empty);
+
+        Locator hiddenSticky = mock(Locator.class);
+        when(hiddenSticky.isVisible()).thenReturn(false);
+        Locator visibleMain = visibleLocator("继续沟通", "a-button a--filled");
+        Locator multiApplied = mock(Locator.class);
+        when(multiApplied.count()).thenReturn(2);
+        when(multiApplied.first()).thenReturn(hiddenSticky);
+        when(multiApplied.nth(1)).thenReturn(visibleMain);
+        when(page.locator(argThat(s -> s != null && s.contains("button.summary-plane__action:has-text('继续沟通')")
+                && s.contains("a.a-job-apply-button:has-text('继续沟通')")
+                && s.contains(".summary-planes__action a:has-text('继续沟通')")))).thenReturn(multiApplied);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity job = applicationJob();
+        job.setId(601L);
+        job.setJobLink("https://www.zhaopin.com/jobdetail/CC601.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertTrue(res.success());
+            assertTrue(res.alreadyApplied());
+            assertTrue(res.skipped());
+            assertEquals("已投递", res.deliveryStatus());
+        }
+        verify(svc).syncAlreadyDeliveredById(601L);
+        verify(svc, never()).recordDeliverAttempt();
+        verify(svc, never()).markDeliveredById(anyLong());
+    }
+
+    @Test
+    void summaryOnlyContinueChatSkipsWithoutMarkingDeliveredAndClosedJobDoesNotSkip() {
+        // 1. 同一 HR 发布的不同岗位（页面未下线、无「立即投递」按钮、仅摘要区显示「继续沟通」）-> 非失败跳过且不误标已投
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC602.htm");
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.evaluate(anyString())).thenReturn("高级产品经理 20-30K 某科技公司 职位描述");
+
+        Locator continueChat = visibleLocator("继续沟通", "summary-planes__prechat");
+        when(continueChat.locator(anyString())).thenReturn(empty);
+        when(page.locator(argThat(s -> s != null && s.contains(".summary-planes button:has-text('继续沟通')")
+                && !s.contains("已投递")))).thenReturn(continueChat);
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity job = applicationJob();
+        job.setId(602L);
+        job.setJobLink("https://www.zhaopin.com/jobdetail/CC602.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
+            assertFalse(res.success());
+            assertFalse(res.alreadyApplied());
+            assertTrue(res.skipped(), "仅显示「继续沟通」的在招岗位必须标记 skipped 防止批量连续 2 岗误熔断");
+            assertEquals("未投递", res.deliveryStatus());
+        }
+        verify(svc, never()).syncAlreadyDeliveredById(anyLong());
+        verify(svc, never()).markDeliveredById(anyLong());
+        verify(svc, never()).recordDeliverAttempt();
+
+        // 2. 已下线岗位即使页内残留「继续沟通」也不得误判为非失败跳过
+        ZhilianService svc2 = mock(ZhilianService.class);
+        Page closedPage = mock(Page.class);
+        when(closedPage.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC603.htm");
+        when(closedPage.locator(anyString())).thenReturn(empty);
+        when(closedPage.evaluate(anyString())).thenReturn("抱歉，该职位已下线或停止招聘");
+        when(closedPage.locator(argThat(s -> s != null && s.contains(".summary-planes button:has-text('继续沟通')")
+                && !s.contains("已投递")))).thenReturn(continueChat);
+
+        ZhiLian worker2 = new ZhiLian(svc2);
+        worker2.setPage(closedPage);
+        worker2.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity closedJob = applicationJob();
+        closedJob.setId(603L);
+        closedJob.setJobLink("https://www.zhaopin.com/jobdetail/CC603.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res2 = worker2.deliverSingleJob(closedJob);
+            assertFalse(res2.success());
+            assertFalse(res2.alreadyApplied());
+            assertFalse(res2.skipped(), "已下线岗位不应按继续沟通跳过");
+        }
+        verifyNoInteractions(svc2);
+    }
 }

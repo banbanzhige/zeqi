@@ -826,7 +826,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         for (String statusTab : List.of("被查看", "有意向", "不合适")) {
             try {
                 int before = feedbackPayloads.size();
-                var tab = page.locator(".scheduletab li a:has-text('" + statusTab + "'), .st li a:has-text('" + statusTab + "')").first();
+                var tab = page.locator(
+                        ".scheduletab li a:has-text('" + statusTab + "'), .st li a:has-text('" + statusTab + "'), " +
+                        ".scheduletab :is(button, span, li):has-text('" + statusTab + "'), " +
+                        "[role='tab']:has-text('" + statusTab + "')"
+                ).first();
                 if (tab.count() > 0 && tab.isVisible()) {
                     tab.click(new com.microsoft.playwright.Locator.ClickOptions().setTimeout(2_000));
                     waitUntil(page, () -> feedbackPayloads.size() > before || isZhilianLoginOrVerify(page), 2_000);

@@ -1610,11 +1610,51 @@ public class PlaywrightManager {
             log.warn("51job页面导航失败");
         }
 
+        if (directToLogin) {
+            try {
+                job51Page.waitForTimeout(600);
+            } catch (Exception ignored) {
+            }
+            Job51LoginState initialState = observe51jobLogin(job51Page);
+            if (initialState == Job51LoginState.SIGNED_IN) {
+                setLoginStatus("51job", true);
+                syncAuthCookiesIfRotated("51job", "51job init sync", false);
+            } else {
+                if (initialState == Job51LoginState.SIGNED_OUT) {
+                    recordStale51jobAuthIfNeeded(false);
+                }
+                setLoginStatus("51job", false);
+            }
+            setup51jobLoginMonitoring(job51Page);
+            return;
+        }
+
+        // 等待页面网络空闲与顶栏登录/用户区渲染稳定，避免 DOMCONTENTLOADED 后顶栏未挂载时仅凭 Profile 残留 Cookie 瞬间误判在线
+        try {
+            job51Page.waitForLoadState(LoadState.NETWORKIDLE, new Page.WaitForLoadStateOptions().setTimeout(LOAD_STATE_TIMEOUT));
+        } catch (Exception e) {
+            log.debug("等待51job页面网络空闲失败: {}", e.getMessage());
+        }
+
+        Job51LoginState initialState = observe51jobLogin(job51Page);
+        long settleDeadline = System.currentTimeMillis() + 3000L;
+        while (initialState == Job51LoginState.UNKNOWN && System.currentTimeMillis() < settleDeadline) {
+            try {
+                job51Page.waitForTimeout(300);
+            } catch (Exception ignored) {
+                break;
+            }
+            initialState = observe51jobLogin(job51Page);
+        }
+
         // 初始化登录状态并通知（纯只读探测，绝不在懒启动初始化阶段自动跳转/点击登录）
-        if (checkIf51jobLoggedIn()) {
+        if (initialState == Job51LoginState.SIGNED_IN) {
             setLoginStatus("51job", true);
             syncAuthCookiesIfRotated("51job", "51job init sync", false);
         } else {
+            if (initialState == Job51LoginState.SIGNED_OUT) {
+                recordStale51jobAuthIfNeeded(false);
+            }
             setLoginStatus("51job", false);
         }
         // 设置登录状态监控
@@ -1774,6 +1814,20 @@ public class PlaywrightManager {
     }
 
     /**
+     * 当 51job 页面明确处于未登录态且刚从在线掉线或 Profile 仍残留旧鉴权 Cookie 时，
+     * 登记失效会话以便后续：1) 防止旧 Cookie 反复触发假在线抖动；2) 主动点击登录时清掉 51job.com 过期/WAF Cookie 并干净重载登录页。
+     */
+    private void recordStale51jobAuthIfNeeded(boolean wasLoggedIn) {
+        if (context == null || browserClosed) {
+            return;
+        }
+        if (wasLoggedIn || hasActivePlatformAuthCookie("51job")) {
+            rememberRejectedAuth("51job");
+            clearSavedAuthCookieHash("51job");
+        }
+    }
+
+    /**
      * 检查51job登录状态（支持会话过期回写未登录态）
      *
      * @param page 页面实例
@@ -1781,6 +1835,8 @@ public class PlaywrightManager {
     void check51jobLoginStatus(Page page) {
         Job51LoginState observed = observe51jobLogin(page);
         if (observed == Job51LoginState.SIGNED_OUT) {
+            boolean wasLoggedIn = isLoggedIn("51job");
+            recordStale51jobAuthIfNeeded(wasLoggedIn);
             setLoginStatus("51job", false);
         } else if (observed == Job51LoginState.SIGNED_IN) {
             if (!isLoggedIn("51job")) {
