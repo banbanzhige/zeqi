@@ -6,6 +6,11 @@ import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.Route;
+import com.microsoft.playwright.Request;
+import com.microsoft.playwright.Response;
+import com.microsoft.playwright.options.Cookie;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.mockito.ArgumentCaptor;
@@ -13,6 +18,8 @@ import org.mockito.ArgumentCaptor;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
+import java.util.List;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -335,6 +342,70 @@ class PlaywrightManagerJob51LoginTest {
         when(page.url()).thenReturn("https://www.51job.com/");
         mgr.check51jobLoginStatus(page);
         assertTrue(mgr.isLoggedIn("51job"), "重新登录获得新 51job 凭证后应恢复在线");
+    }
+
+    @Test
+    void pollingLoginBeforeRedirectDoesNotRejectFreshCookie() {
+        PlaywrightManager manager = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        manager.setContextForTest(ctx);
+        Page page = mockLoginPage();
+        manager.setJob51PageForTest(page);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(ctx.cookies()).thenReturn(List.of(new Cookie("ps", "new-session").setDomain(".51job.com").setPath("/")));
+        when(page.url()).thenReturn("https://login.51job.com/login.php");
+        manager.check51jobLoginStatus(page);
+        assertFalse(manager.isLoggedIn("51job"));
+        when(page.url()).thenReturn("https://www.51job.com/");
+        Locator username = visibleLocator("测试用户");
+        when(page.locator(".user-info, .username")).thenReturn(username);
+        manager.check51jobLoginStatus(page);
+        assertTrue(manager.isLoggedIn("51job"));
+        verify(ctx, never()).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+
+        Locator login = visibleLocator("登录 / 注册");
+        when(page.locator("a.uname.e_icon.at")).thenReturn(login);
+        manager.check51jobLoginStatus(page);
+        assertFalse(manager.isLoggedIn("51job"));
+        when(page.locator(anyString())).thenReturn(empty);
+        assertFalse(manager.checkIf51jobLoggedIn(), "业务页已明确掉线，不能凭失效的旧会话恢复在线");
+    }
+
+    @Test
+    void loginListenersOnlyStoreCategorizedErrorsAndShortCodes() {
+        PlaywrightManager manager = new PlaywrightManager();
+        BrowserDiagnosticsService diagnostics = new BrowserDiagnosticsService();
+        ReflectionTestUtils.setField(manager, "diagnosticsService", diagnostics);
+        Page page = mockLoginPage();
+        when(page.url()).thenReturn("https://login.51job.com/private-marker?phone=13800138000");
+        ReflectionTestUtils.invokeMethod(manager, "attachDiagnosticResponseListener", "51job", page);
+        ArgumentCaptor<Consumer<String>> script = ArgumentCaptor.captor();
+        ArgumentCaptor<Consumer<Response>> api = ArgumentCaptor.captor();
+        verify(page).onPageError(script.capture());
+        verify(page).onResponse(api.capture());
+        script.getValue().accept("短信验证码 631924 已失效 private-marker");
+        Request request = mock(Request.class);
+        when(request.resourceType()).thenReturn("fetch");
+        when(request.method()).thenReturn("POST");
+        Response response = mock(Response.class);
+        when(response.request()).thenReturn(request);
+        when(response.url()).thenReturn("https://login.51job.com/private-marker?xyz=private-marker");
+        when(response.status()).thenReturn(200);
+        when(response.headers()).thenReturn(Map.of("content-type", "application/json"));
+        when(response.text()).thenReturn("""
+                {"result":"private-marker","status":"private-marker","code":"631924","message":"网络异常","private-marker":true}
+                """, """
+                {"status":false,"code":429,"msg":"发送过于频繁"}
+                """);
+        api.getValue().accept(response);
+        api.getValue().accept(response);
+        var events = diagnostics.getRecentEvents(5);
+        assertEquals(3, events.size());
+        String all = events.toString();
+        assertTrue(all.contains("NETWORK_ERR") && all.contains("FREQ_LIMIT") && all.contains("JOB51_PAGE_ERROR"));
+        assertEquals("429", events.getFirst().meta().get("apiCode"));
+        assertFalse(all.contains("631924") || all.contains("private-marker") || all.contains("13800138000"));
     }
 
     @Test

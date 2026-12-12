@@ -1622,9 +1622,7 @@ public class PlaywrightManager {
                 setLoginStatus("51job", true);
                 syncAuthCookiesIfRotated("51job", "51job init sync", false);
             } else {
-                if (initialState == Job51LoginState.SIGNED_OUT) {
-                    recordStale51jobAuthIfNeeded(false);
-                }
+                recordStale51jobAuthIfNeeded(initialObs, false);
                 setLoginStatus("51job", false);
                 record51jobLoginPageSnapshot(job51Page, "SETUP_DIRECT_LOGIN");
             }
@@ -1642,7 +1640,9 @@ public class PlaywrightManager {
         Job51LoginObservation initialObs = observe51jobLoginDetailed(job51Page);
         Job51LoginState initialState = initialObs.state();
         long settleDeadline = System.currentTimeMillis() + 3000L;
-        while (initialState == Job51LoginState.UNKNOWN && System.currentTimeMillis() < settleDeadline) {
+        // 网络空闲时，页头仍可能没挂载。给“仅有缓存凭证”与无信号页面同样的观察窗口。
+        while ((initialState == Job51LoginState.UNKNOWN || "AUTH_COOKIE".equals(initialObs.reason()))
+                && System.currentTimeMillis() < settleDeadline) {
             try {
                 job51Page.waitForTimeout(300);
             } catch (Exception ignored) {
@@ -1658,9 +1658,7 @@ public class PlaywrightManager {
             setLoginStatus("51job", true);
             syncAuthCookiesIfRotated("51job", "51job init sync", false);
         } else {
-            if (initialState == Job51LoginState.SIGNED_OUT) {
-                recordStale51jobAuthIfNeeded(false);
-            }
+            recordStale51jobAuthIfNeeded(initialObs, false);
             setLoginStatus("51job", false);
             if (is51jobLoginPageUrl(initialObs.pagePath())) {
                 record51jobLoginPageSnapshot(job51Page, "SETUP_REDIRECT_LOGIN");
@@ -1737,12 +1735,12 @@ public class PlaywrightManager {
                 return new Job51LoginObservation(Job51LoginState.UNKNOWN, "URL_NULL", "");
             }
             String cleanPath = DiagnosticLogSanitizer.stripUrlQuery(currentUrl);
+            if (!isHostMatchingDomain(currentUrl, JOB51_DOMAIN)) {
+                return new Job51LoginObservation(currentUrl.startsWith("about:")
+                        ? Job51LoginState.SIGNED_OUT : Job51LoginState.UNKNOWN, "EXTERNAL_HOST", cleanPath);
+            }
             if (is51jobLoginUrl(currentUrl)) {
                 return new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "LOGIN_URL", cleanPath);
-            }
-            // 非 51job 业务域（如微信扫码授权页 open.weixin.qq.com）保持 UNKNOWN，避免抖动误判
-            if (!isHostMatchingDomain(currentUrl, JOB51_DOMAIN)) {
-                return new Job51LoginObservation(Job51LoginState.UNKNOWN, "EXTERNAL_HOST", cleanPath);
             }
 
             // 明确未登录特征：顶部「登录/注册」按钮或登录入口可见（跳过隐藏的 IE 兼容占位节点）
@@ -1760,23 +1758,17 @@ public class PlaywrightManager {
                 return new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "NEEDS_FRESH_AUTH", cleanPath);
             }
 
-            // 明确已登录特征：进入个人中心/简历中心域、存在有效 auth Cookie，或顶部显示可见的用户名入口
-            String lowerUrl = currentUrl.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
-            if (lowerUrl.contains("i.51job.com") || lowerUrl.contains("/pc/my/") || lowerUrl.contains("/resume/center")) {
-                return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "USER_CENTER_URL", cleanPath);
-            }
-            if (hasAuthCookie) {
-                return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "AUTH_COOKIE", cleanPath);
-            }
+            // 明确的登录入口优先于缓存凭证，空的用户名占位符不作为登录证据。
             try {
                 Locator userAnchor = findFirstVisibleMatch(page.locator("a.uname.e_icon.at"), 4);
                 if (userAnchor != null) {
                     String txt = userAnchor.textContent(
                             new Locator.TextContentOptions().setTimeout(BOSS_LOGIN_PROBE_TIMEOUT));
-                    if (txt == null || !txt.contains("登录")) {
-                        return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "UNAME_ANCHOR", cleanPath);
+                    if (txt != null && !txt.isBlank()) {
+                        return txt.contains("登录")
+                                ? new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "UNAME_LOGIN_TEXT", cleanPath)
+                                : new Job51LoginObservation(Job51LoginState.SIGNED_IN, "UNAME_ANCHOR", cleanPath);
                     }
-                    return new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "UNAME_LOGIN_TEXT", cleanPath);
                 }
             } catch (Exception ignored) {}
             if (context == null) {
@@ -1793,12 +1785,20 @@ public class PlaywrightManager {
                 if (userInfo != null) {
                     String txt = userInfo.textContent(
                             new Locator.TextContentOptions().setTimeout(BOSS_LOGIN_PROBE_TIMEOUT));
-                    if (txt != null && !txt.isBlank() && !txt.contains("登录")) {
-                        return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "USER_INFO_VISIBLE", cleanPath);
+                    if (txt != null && !txt.isBlank()) {
+                        return txt.contains("登录")
+                                ? new Job51LoginObservation(Job51LoginState.SIGNED_OUT, "UNAME_LOGIN_TEXT", cleanPath)
+                                : new Job51LoginObservation(Job51LoginState.SIGNED_IN, "USER_INFO_VISIBLE", cleanPath);
                     }
                 }
             } catch (Exception ignored) {}
-
+            String lowerUrl = cleanPath.toLowerCase(Locale.ROOT);
+            if (isHostMatchingDomain(currentUrl, "i.51job.com") || lowerUrl.contains("/pc/my/") || lowerUrl.contains("/resume/center")) {
+                return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "USER_CENTER_URL", cleanPath);
+            }
+            if (hasAuthCookie) {
+                return new Job51LoginObservation(Job51LoginState.SIGNED_IN, "AUTH_COOKIE", cleanPath);
+            }
             return new Job51LoginObservation(Job51LoginState.UNKNOWN, "NO_SIGNAL", cleanPath);
         } catch (Exception e) {
             log.debug("51job 登录态探测异常: {}", e.getMessage());
@@ -1837,12 +1837,11 @@ public class PlaywrightManager {
         log.info("51job平台登录状态监控已启用");
     }
 
-    /**
-     * 当 51job 页面明确处于未登录态且刚从在线掉线或 Profile 仍残留旧鉴权 Cookie 时，
-     * 登记失效会话以便后续：1) 防止旧 Cookie 反复触发假在线抖动；2) 主动点击登录时清掉 51job.com 过期/WAF Cookie 并干净重载登录页。
-     */
-    private void recordStale51jobAuthIfNeeded(boolean wasLoggedIn) {
-        if (context == null || browserClosed) {
+    // 登录成功写入 Cookie 和跳转首页之间可能隔着一次轮询。登录页只能说明还没跳转，
+    // 只有业务页明确显示未登录，才允许把这次会话登记为失效。
+    private void recordStale51jobAuthIfNeeded(Job51LoginObservation observation, boolean wasLoggedIn) {
+        if (context == null || browserClosed || !Set.of("LOGIN_BTN_VISIBLE", "UNAME_LOGIN_TEXT").contains(observation.reason())
+                || loginWindowUntilMs.getOrDefault("51job", 0L) > System.currentTimeMillis()) {
             return;
         }
         if (wasLoggedIn || hasActivePlatformAuthCookie("51job")) {
@@ -1861,11 +1860,15 @@ public class PlaywrightManager {
         Job51LoginState observed = obs.state();
         boolean wasLoggedIn = isLoggedIn("51job");
         if (observed == Job51LoginState.SIGNED_OUT) {
+            // 验证码和二维码通常异步渲染。仅在登录页节流复查可见状态，不读取输入内容。
+            if ("LOGIN_URL".equals(obs.reason())) {
+                record51jobLoginPageSnapshot(page, "LOGIN_CHECK");
+            }
             boolean hadAuthCookie = context != null && !browserClosed && hasActivePlatformAuthCookie("51job");
             if (wasLoggedIn || hadAuthCookie) {
                 record51jobAuthObservation(obs, wasLoggedIn, "CHECK_SIGNED_OUT");
             }
-            recordStale51jobAuthIfNeeded(wasLoggedIn);
+            recordStale51jobAuthIfNeeded(obs, wasLoggedIn);
             setLoginStatus("51job", false);
         } else if (observed == Job51LoginState.SIGNED_IN) {
             if (!wasLoggedIn) {
@@ -4378,7 +4381,8 @@ public class PlaywrightManager {
             meta.put("to", toState);
             meta.put("reason", effectiveCode);
             if (currentUrl != null && !currentUrl.isBlank()) {
-                meta.put("url", DiagnosticLogSanitizer.stripUrlQuery(currentUrl));
+                if ("51job".equals(key)) meta.put("site", diagnosticSite(currentUrl));
+                else meta.put("url", DiagnosticLogSanitizer.stripUrlQuery(currentUrl));
             }
             boolean unexpectedDrop = Boolean.TRUE.equals(previousStatus) && !isLoggedIn
                     && !"MANUAL_LOGOUT".equals(effectiveCode)
@@ -4555,7 +4559,8 @@ public class PlaywrightManager {
                                 && !"fetch".equalsIgnoreCase(request.resourceType()) && !"script".equalsIgnoreCase(request.resourceType())) {
                             return;
                         }
-                        String cleanPath = DiagnosticLogSanitizer.stripUrlQuery(url);
+                        String cleanPath = diagnosticSite(url);
+                        if (failure == null || !failure.matches("net::ERR_[A-Z_]{1,48}")) failure = "OTHER";
                         String throttleKey = key + "|REQFAIL|" + cleanPath + "|" + (failure == null ? "" : failure);
                         long now = System.currentTimeMillis();
                         Long last = lastApiAnomalyThrottleMs.get(throttleKey);
@@ -4565,73 +4570,25 @@ public class PlaywrightManager {
                         lastApiAnomalyThrottleMs.put(throttleKey, now);
                         Map<String, Object> meta = new java.util.LinkedHashMap<>();
                         meta.put("path", cleanPath);
-                        meta.put("method", request.method());
+                        meta.put("method", diagnosticHttpMethod(request.method()));
                         meta.put("resourceType", request.resourceType());
-                        meta.put("failure", failure != null ? failure : "UNKNOWN");
-                        meta.put("pagePath", DiagnosticLogSanitizer.stripUrlQuery(safePageUrl(page)));
+                        meta.put("failure", failure);
+                        meta.put("site", diagnosticSite(safePageUrl(page)));
                         recordDiagnostic(key, BrowserDiagnosticsService.CAT_LOGIN_DIAG, "WARN", "REQUEST_FAILED",
-                                key + " 请求失败（" + (failure != null ? failure : "UNKNOWN") + " · " + request.resourceType() + "）", meta);
+                                key + " 请求失败（" + failure + " · " + request.resourceType() + "）", meta);
                     } catch (Exception ignored) {
                     }
                 });
             }
             if ("51job".equals(key)) {
-                page.onPageError(errText -> {
-                    if (diagnosticsService == null || errText == null || errText.isBlank()) {
-                        return;
-                    }
-                    try {
-                        String pagePath = DiagnosticLogSanitizer.stripUrlQuery(safePageUrl(page));
-                        String firstLine = errText.split("\\R", 2)[0].trim();
-                        if (firstLine.length() > 140) {
-                            firstLine = firstLine.substring(0, 140);
-                        }
-                        String throttleKey = "51job|PAGEERR|" + pagePath + "|" + firstLine;
-                        long now = System.currentTimeMillis();
-                        Long last = lastApiAnomalyThrottleMs.get(throttleKey);
-                        if (last != null && (now - last) < 10_000L) {
-                            return;
-                        }
-                        lastApiAnomalyThrottleMs.put(throttleKey, now);
-                        Map<String, Object> meta = new java.util.LinkedHashMap<>();
-                        meta.put("pagePath", pagePath);
-                        meta.put("error", firstLine);
-                        recordDiagnostic("51job", BrowserDiagnosticsService.CAT_LOGIN_DIAG, "WARN", "JOB51_PAGE_ERROR",
-                                "51job 页面脚本异常: " + firstLine, meta);
-                    } catch (Exception ignored) {
-                    }
+                // 部分内核不转发页面脚本报错，保留登录页加载后的控件可见性以便排查。
+                page.onLoad(loaded -> {
+                    if (is51jobLoginPageUrl(safePageUrl(loaded))) record51jobLoginPageSnapshot(loaded, "LOGIN_LOADED");
                 });
+                page.onPageError(error -> record51jobScriptError(page, "JOB51_PAGE_ERROR", error));
                 page.onConsoleMessage(msg -> {
-                    if (diagnosticsService == null || msg == null || !"error".equalsIgnoreCase(msg.type())) {
-                        return;
-                    }
-                    try {
-                        String currentUrl = safePageUrl(page);
-                        if (!is51jobLoginPageUrl(currentUrl) && !isOAuthOrThirdPartyLoginUrl(currentUrl)) {
-                            return;
-                        }
-                        String raw = msg.text();
-                        if (raw == null || raw.isBlank()) {
-                            return;
-                        }
-                        String firstLine = raw.split("\\R", 2)[0].trim();
-                        if (firstLine.length() > 140) {
-                            firstLine = firstLine.substring(0, 140);
-                        }
-                        String pagePath = DiagnosticLogSanitizer.stripUrlQuery(currentUrl);
-                        String throttleKey = "51job|CONSOLEERR|" + pagePath + "|" + firstLine;
-                        long now = System.currentTimeMillis();
-                        Long last = lastApiAnomalyThrottleMs.get(throttleKey);
-                        if (last != null && (now - last) < 10_000L) {
-                            return;
-                        }
-                        lastApiAnomalyThrottleMs.put(throttleKey, now);
-                        Map<String, Object> meta = new java.util.LinkedHashMap<>();
-                        meta.put("pagePath", pagePath);
-                        meta.put("consoleError", firstLine);
-                        recordDiagnostic("51job", BrowserDiagnosticsService.CAT_LOGIN_DIAG, "WARN", "JOB51_CONSOLE_ERROR",
-                                "51job 登录页控制台报错: " + firstLine, meta);
-                    } catch (Exception ignored) {
+                    if (msg != null && "error".equalsIgnoreCase(msg.type())) {
+                        record51jobScriptError(page, "JOB51_CONSOLE_ERROR", msg.text());
                     }
                 });
             }
@@ -4639,28 +4596,60 @@ public class PlaywrightManager {
         }
     }
 
+    private void record51jobScriptError(Page page, String code, String text) {
+        if (diagnosticsService == null || text == null || text.isBlank()) return;
+        try {
+            String url = safePageUrl(page);
+            if (!is51jobLoginPageUrl(url) && !isOAuthOrThirdPartyLoginUrl(url)) return;
+            String site = diagnosticSite(url);
+            String bucket = classify51jobLoginMsgBucket(text);
+            String key = code + "|" + site + "|" + bucket;
+            long now = System.currentTimeMillis();
+            Long last = lastApiAnomalyThrottleMs.get(key);
+            if (last != null && now - last < 10_000L) return;
+            lastApiAnomalyThrottleMs.put(key, now);
+            recordDiagnostic("51job", BrowserDiagnosticsService.CAT_LOGIN_DIAG, "WARN", code,
+                    "51job 登录页脚本异常（" + bucket + "）", Map.of("site", site, "msgBucket", bucket));
+        } catch (Exception ignored) {}
+    }
+
+    private static String diagnosticHttpMethod(String method) {
+        return method != null && Set.of("GET", "POST", "HEAD", "PUT", "OPTIONS", "PATCH", "DELETE").contains(method)
+                ? method : "OTHER";
+    }
+
+    private static final List<String> DIAGNOSTIC_SITES = List.of("login.51job.com", "passport.51job.com",
+            "vapi.51job.com", "51job.com", "weixin.qq.com", "alicdn.com", "aliyuncs.com",
+            "zhaopin.com", "gtimg.com", "qcloud.com");
+
+    private static String diagnosticSite(String url) {
+        if (url == null) return "OTHER";
+        try {
+            String host = URI.create(url).getHost();
+            if (host == null) return "OTHER";
+            host = host.toLowerCase(Locale.ROOT);
+            for (String domain : DIAGNOSTIC_SITES) {
+                if (matchesDomain(host, domain)) return domain;
+            }
+        } catch (IllegalArgumentException ignored) {}
+        return "OTHER";
+    }
+
     private void handle51jobDiagnosticResponse(String url, int status, com.microsoft.playwright.Response response) {
         if (url == null || url.isBlank()) {
             return;
         }
-        String lower = url.toLowerCase(Locale.ROOT);
-        boolean is51jobHost = lower.contains("51job.com");
-        boolean isLoginOrAuthHost = lower.contains("login.51job.com")
-                || lower.contains("passport.51job.com")
-                || lower.contains("vapi.51job.com")
-                || lower.contains("open.weixin.qq.com");
-        boolean isTrackedHost = is51jobHost || isLoginOrAuthHost
-                || lower.contains("alicdn.com") || lower.contains("aliyuncs.com");
-        if (!isTrackedHost) {
-            return;
-        }
+        String site = diagnosticSite(url);
+        boolean is51jobHost = site.endsWith("51job.com");
+        boolean isLoginOrAuthHost = Set.of("login.51job.com", "passport.51job.com", "vapi.51job.com", "weixin.qq.com").contains(site);
+        if (!is51jobHost && !isLoginOrAuthHost && !site.equals("alicdn.com") && !site.equals("aliyuncs.com")) return;
         String resourceType = "";
         String method = "";
         try {
             com.microsoft.playwright.Request req = response.request();
             if (req != null) {
                 resourceType = req.resourceType() != null ? req.resourceType().toLowerCase(Locale.ROOT) : "";
-                method = req.method() != null ? req.method() : "";
+                method = diagnosticHttpMethod(req.method());
             }
         } catch (Exception ignored) {
         }
@@ -4679,7 +4668,7 @@ public class PlaywrightManager {
 
         if (status == 405 || status == 403 || status == 429 || status >= 500
                 || ((status == 302 || status == 400 || status == 401) && isApiLike)) {
-            String cleanPath = DiagnosticLogSanitizer.stripUrlQuery(url);
+            String cleanPath = site;
             String throttleKey = "51job|RESP|" + cleanPath + "|" + status;
             long now = System.currentTimeMillis();
             Long last = lastApiAnomalyThrottleMs.get(throttleKey);
@@ -4693,12 +4682,10 @@ public class PlaywrightManager {
             meta.put("method", method);
             meta.put("resourceType", resourceType);
             if (!contentType.isBlank()) {
-                meta.put("contentType", contentType.length() > 60 ? contentType.substring(0, 60) : contentType);
+                meta.put("contentType", ctLower.contains("json") ? "JSON" : ctLower.contains("html") ? "HTML" : "OTHER");
             }
             String location = headers.getOrDefault("location", headers.getOrDefault("Location", ""));
-            if (!location.isBlank()) {
-                meta.put("locationPath", DiagnosticLogSanitizer.stripUrlQuery(location));
-            }
+            if (!location.isBlank()) meta.put("locationSite", diagnosticSite(location));
             String category = (status == 405 || status == 403 || status == 429)
                     ? BrowserDiagnosticsService.CAT_RISK_VERIFY_HIT
                     : BrowserDiagnosticsService.CAT_PLATFORM_API_ANOMALY;
@@ -4709,7 +4696,7 @@ public class PlaywrightManager {
 
         // XHR / fetch 返回 HTTP 200 但响应是 HTML，高度疑似阿里云 WAF 挑战页
         if (status == 200 && isXhrOrFetch && is51jobHost && ctLower.contains("text/html")) {
-            String cleanPath = DiagnosticLogSanitizer.stripUrlQuery(url);
+            String cleanPath = site;
             String throttleKey = "51job|XHRHTML|" + cleanPath;
             long now = System.currentTimeMillis();
             Long last = lastApiAnomalyThrottleMs.get(throttleKey);
@@ -4722,7 +4709,7 @@ public class PlaywrightManager {
             meta.put("httpStatus", 200);
             meta.put("method", method);
             meta.put("resourceType", resourceType);
-            meta.put("contentType", contentType);
+            meta.put("contentType", "HTML");
             recordDiagnostic("51job", BrowserDiagnosticsService.CAT_RISK_VERIFY_HIT, "WARN", "JOB51_XHR_HTML_WAF",
                     "51job 接口返回 HTML 页面而非 JSON（疑似 WAF/滑块拦截）", meta);
             return;
@@ -4743,15 +4730,15 @@ public class PlaywrightManager {
                 if (root == null || !root.isObject()) {
                     return;
                 }
-                String apiStatus = readShortJsonScalar(root, "status", "result", "success");
-                String apiCode = readShortJsonScalar(root, "code", "errno", "errcode", "retCode", "errorCode");
+                String apiStatus = DiagnosticLogSanitizer.safeStatusCode(readShortJsonScalar(root, "status", "success"));
+                String apiCode = DiagnosticLogSanitizer.safeStatusCode(readShortJsonScalar(root, "code", "errno", "errcode", "retCode", "errorCode"));
                 String rawMsg = readShortJsonScalar(root, "message", "msg", "errmsg", "errMsg", "desc");
                 boolean looksOk = ("1".equals(apiStatus) || "true".equalsIgnoreCase(apiStatus) || "0".equals(apiCode) || "200".equals(apiCode))
                         && (rawMsg == null || rawMsg.isBlank() || rawMsg.contains("成功") || "ok".equalsIgnoreCase(rawMsg));
                 if (looksOk) {
                     return;
                 }
-                String cleanPath = DiagnosticLogSanitizer.stripUrlQuery(url);
+                String cleanPath = site;
                 String msgBucket = classify51jobLoginMsgBucket(rawMsg);
                 String throttleKey = "51job|LOGINAPI|" + cleanPath + "|" + apiStatus + "|" + apiCode + "|" + msgBucket;
                 long now = System.currentTimeMillis();
@@ -4767,11 +4754,6 @@ public class PlaywrightManager {
                 if (!apiStatus.isEmpty()) meta.put("apiStatus", apiStatus);
                 if (!apiCode.isEmpty()) meta.put("apiCode", apiCode);
                 meta.put("msgBucket", msgBucket);
-                List<String> keys = new ArrayList<>();
-                root.fieldNames().forEachRemaining(k -> {
-                    if (keys.size() < 12) keys.add(k);
-                });
-                meta.put("jsonKeys", String.join(",", keys));
                 recordDiagnostic("51job", BrowserDiagnosticsService.CAT_LOGIN_DIAG, "WARN", "JOB51_LOGIN_API_ERR",
                         "51job 登录接口返回业务异常（status=" + apiStatus + ", code=" + apiCode + ", bucket=" + msgBucket + "）", meta);
             } catch (Exception ignored) {
@@ -4808,16 +4790,10 @@ public class PlaywrightManager {
         if (url == null || url.isBlank()) {
             return false;
         }
-        String lower = url.toLowerCase(Locale.ROOT);
+        String site = diagnosticSite(url);
         return switch (key) {
-            case "51job" -> lower.contains("51job.com")
-                    || lower.contains("weixin.qq.com")
-                    || lower.contains("alicdn.com")
-                    || lower.contains("aliyuncs.com");
-            case "zhilian" -> lower.contains("zhaopin.com")
-                    || lower.contains("captcha")
-                    || lower.contains("gtimg.com")
-                    || lower.contains("qcloud.com");
+            case "51job" -> site.endsWith("51job.com") || Set.of("weixin.qq.com", "alicdn.com", "aliyuncs.com").contains(site);
+            case "zhilian" -> Set.of("zhaopin.com", "gtimg.com", "qcloud.com").contains(site);
             default -> false;
         };
     }
@@ -4839,13 +4815,12 @@ public class PlaywrightManager {
             meta.put("state", obs.state().name());
             meta.put("prevOnline", prevOnline);
             meta.put("reason", obs.reason());
-            meta.put("pagePath", obs.pagePath());
+            meta.put("site", diagnosticSite(obs.pagePath()));
             meta.put("needsFreshAuth", needsFreshPlatformAuth("51job"));
             if (context != null && !browserClosed && onPlaywrightThread()) {
                 try {
                     List<Cookie> cookies = readPlatformCookies("51job");
                     meta.put("cookieCount", cookies.size());
-                    meta.put("cookieNames", summarizeCookieNameList(cookies));
                 } catch (Exception ignored) {
                 }
             }
@@ -4871,7 +4846,7 @@ public class PlaywrightManager {
 
             Map<String, Object> meta = new java.util.LinkedHashMap<>();
             meta.put("trigger", trigger);
-            meta.put("pagePath", DiagnosticLogSanitizer.stripUrlQuery(safePageUrl(targetPage)));
+            meta.put("site", diagnosticSite(safePageUrl(targetPage)));
             ResolvedBrowser active = activeBrowserSession != null ? activeBrowserSession.browser() : null;
             if (active != null) {
                 meta.put("browserSource", active.source().name());
@@ -4880,7 +4855,6 @@ public class PlaywrightManager {
                 try {
                     List<Cookie> cookies = readPlatformCookies("51job");
                     meta.put("cookieCount", cookies.size());
-                    meta.put("cookieNames", summarizeCookieNameList(cookies));
                 } catch (Exception ignored) {
                 }
             }
@@ -4902,24 +4876,22 @@ public class PlaywrightManager {
                       const hasWafScript = Boolean(document.querySelector("script[name^='aliyunwaf_'], script[src*='aliyun'], script[src*='awsc'], script[src*='nc.js']"));
                       const hasWafTitle = vis(document.querySelector('p.waf-nc-title'));
                       const hasSlider = Array.from(document.querySelectorAll("#nc_1_n1z, .nc_wrapper, [class*='captcha'], iframe[src*='captcha']")).some(vis);
-                      const btns = Array.from(document.querySelectorAll('button, a, span, div')).filter(el => {
+                      const btns = Array.from(document.querySelectorAll("button, a, [role='button'], span, div")).filter(el => {
                         const t = (el.textContent || '').trim();
-                        return t.length > 0 && t.length <= 12 && /(发送验证码|获取验证码|重新发送|短信登录|扫码登录)/.test(t);
-                      }).slice(0, 8);
-                      const smsEl = btns.find(el => /(发送验证码|获取验证码|重新发送)/.test((el.textContent || '').trim()));
+                        return t.length > 0 && t.length <= 12 && /(发送验证码|获取验证码|重新发送)/.test(t);
+                      });
+                      const smsEl = btns.find(el => vis(el) && el.matches("button, a, [role='button']"))
+                        || btns.find(vis) || btns[0];
                       let smsState = 'NOT_FOUND';
                       if (smsEl) {
                         const st = window.getComputedStyle(smsEl);
-                        const dis = Boolean(smsEl.disabled) || smsEl.getAttribute('disabled') !== null || /disable|gray/i.test(smsEl.className || '');
-                        smsState = (vis(smsEl) ? 'VIS' : 'HID') + (dis ? ':DIS' : ':EN') + ':' + (st ? st.pointerEvents : '') + ':' + (smsEl.tagName || '') + '.' + String(smsEl.className || '').trim().replace(/\\s+/g, '.').slice(0, 40);
+                        const dis = Boolean(smsEl.disabled) || smsEl.getAttribute('disabled') !== null || smsEl.getAttribute('aria-disabled') === 'true' || /disable|gray/i.test(smsEl.className || '');
+                        smsState = (vis(smsEl) ? 'VIS' : 'HID') + (dis ? ':DIS' : ':EN') + (st.pointerEvents === 'none' ? ':BLOCKED' : '');
                       }
                       const qrImgs = Array.from(document.querySelectorAll("img[src*='qr'], img[src*='code'], canvas, [class*='qr'] img, [class*='code'] img")).filter(vis);
                       const qrLoaded = qrImgs.some(el => el.tagName === 'CANVAS' ? el.width > 20 : (el.complete && el.naturalWidth > 20));
                       const bodyHead = (document.body?.innerText || '').slice(0, 800);
                       const hasNetErr = /(网络异常|网络错误|请求异常|请求失败|系统繁忙|加载失败)/.test(bodyHead);
-                      const uaBrands = navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)
-                        ? navigator.userAgentData.brands.map(b => b.brand + ':' + b.version).join(',')
-                        : '';
                       return {
                         titleBucket,
                         hasWafScript,
@@ -4929,8 +4901,7 @@ public class PlaywrightManager {
                         qrCount: qrImgs.length,
                         qrLoaded,
                         hasNetErr,
-                        webdriver: String(navigator.webdriver),
-                        uaBrands
+                        webdriver: Boolean(navigator.webdriver)
                       };
                     }
                     """);
@@ -4949,19 +4920,6 @@ public class PlaywrightManager {
                     meta);
         } catch (Exception ignored) {
         }
-    }
-
-    private static String summarizeCookieNameList(List<Cookie> cookies) {
-        if (cookies == null || cookies.isEmpty()) {
-            return "";
-        }
-        return cookies.stream()
-                .map(c -> c != null && c.name != null ? c.name.trim() : "")
-                .filter(n -> !n.isEmpty())
-                .distinct()
-                .sorted()
-                .limit(24)
-                .collect(java.util.stream.Collectors.joining(","));
     }
 
     private static boolean isMonitoredApiPath(String key, String url) {

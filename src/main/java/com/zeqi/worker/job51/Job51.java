@@ -1219,7 +1219,8 @@ public class Job51 {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("httpStatus", httpStatus);
             if (contentType != null && !contentType.isBlank()) {
-                meta.put("contentType", contentType.length() > 60 ? contentType.substring(0, 60) : contentType);
+                String type = contentType.toLowerCase(Locale.ROOT);
+                meta.put("contentType", type.contains("json") ? "JSON" : type.contains("html") ? "HTML" : "OTHER");
             }
             if (schemaNote != null && !schemaNote.isBlank()) {
                 meta.put("schema", schemaNote);
@@ -1234,21 +1235,10 @@ public class Job51 {
         try {
             JsonNode root = OBJECT_MAPPER.readTree(text.trim());
             if (root == null || !root.isObject()) return "non-object";
-            List<String> keys = new ArrayList<>();
-            root.fieldNames().forEachRemaining(k -> {
-                if (keys.size() < 10) keys.add(k);
-            });
-            String status = root.path("status").asText("");
-            String code = root.path("code").asText("");
+            String status = DiagnosticLogSanitizer.safeStatusCode(root.path("status").asText(""));
+            String code = DiagnosticLogSanitizer.safeStatusCode(root.path("code").asText(""));
             JsonNode rb = root.path("resultbody");
-            List<String> rbKeys = new ArrayList<>();
-            if (rb.isObject()) {
-                rb.fieldNames().forEachRemaining(k -> {
-                    if (rbKeys.size() < 8) rbKeys.add(k);
-                });
-            }
-            return "status=" + status + ",code=" + code + ",keys=[" + String.join(",", keys)
-                    + "],rbKeys=[" + String.join(",", rbKeys) + "]";
+            return "status=" + status + ",code=" + code + ",resultType=" + rb.getNodeType();
         } catch (Exception e) {
             return "parse-error";
         }
@@ -1291,11 +1281,11 @@ public class Job51 {
                           };
                           const btns = Array.from(document.querySelectorAll('.tHeader .op a, .tHeader .op button, .tHeader .op div[class*="apply"], .apply-btn-new, .apply-btn, a#app_ck'))
                             .slice(0, 8)
-                            .map(el => (el.tagName || '') + '.' + String(el.className || '').trim().replace(/\\s+/g, '.').slice(0, 32)
+                            .map(el => el.tagName
                               + (vis(el) ? '[V]' : '[H]') + '=' + bucket(el.textContent));
                           const dialogs = Array.from(document.querySelectorAll('.el-dialog, .el-message-box, .el-message, [role="dialog"], .apply-component-resume-dialog, .success-popup'))
                             .filter(vis).slice(0, 5)
-                            .map(el => (el.tagName || '') + '.' + String(el.className || '').trim().replace(/\\s+/g, '.').slice(0, 32));
+                            .map(el => el.matches('.success-popup') ? 'success' : 'dialog');
                           return { btns: btns.join(' | '), dialogs: dialogs.join(' | ') };
                         }
                         """);

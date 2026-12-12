@@ -125,6 +125,15 @@ public class DiagnosticLogSanitizer {
         this(null);
     }
 
+    /** 外部接口字段不保证只包含状态码。仅允许布尔值和短数字，排除验证码及任意文本。 */
+    public static String safeStatusCode(String raw) {
+        if (raw == null) return "";
+        String value = raw.trim();
+        if ("true".equalsIgnoreCase(value)) return "true";
+        if ("false".equalsIgnoreCase(value)) return "false";
+        return value.matches("-?[0-9]{1,3}") ? value : "";
+    }
+
     public String sanitizeText(String raw) {
         return sanitizeWithReport(raw).sanitizedText();
     }

@@ -38,6 +38,15 @@ class ZhilianApplyReceiptTest {
         return loc;
     }
 
+    private static ElementHandle bindAction(Page page, Locator button) {
+        when(page.locator(ZhiLian.DETAIL_ACTION_SELECTOR)).thenReturn(button);
+        ElementHandle handle = mock(ElementHandle.class);
+        when(button.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(handle);
+        when(handle.textContent()).thenAnswer(inv -> button.textContent());
+        when(handle.evaluate(anyString(), eq(ZhiLian.DETAIL_ACTION_SELECTOR))).thenReturn(true);
+        return handle;
+    }
+
     private static Locator visibleLocator(String text, String cssClass) {
         Locator loc = mock(Locator.class);
         when(loc.first()).thenReturn(loc);
@@ -229,15 +238,16 @@ class ZhilianApplyReceiptTest {
         AtomicBoolean receiptVisible = new AtomicBoolean(visibleBeforeClick);
         Locator receipt = mock(Locator.class);
         when(page.getByText(eq("已向对方发送简历和打招呼语"), any(Page.GetByTextOptions.class))).thenReturn(receipt);
+        when(receipt.and(any(Locator.class))).thenReturn(receipt);
         when(receipt.filter(any(Locator.FilterOptions.class))).thenReturn(receipt);
         when(receipt.count()).thenAnswer(inv -> receiptVisible.get() ? 1 : 0);
 
         Locator applyBtn = visibleLocator("申请职位", "summary-plane__action");
-        when(page.locator("button.summary-plane__action")).thenReturn(applyBtn);
+        ElementHandle handle = bindAction(page, applyBtn);
         doAnswer(inv -> {
             receiptVisible.set(true);
             return null;
-        }).when(applyBtn).click(any(Locator.ClickOptions.class));
+        }).when(handle).click(any(ElementHandle.ClickOptions.class));
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -248,7 +258,7 @@ class ZhilianApplyReceiptTest {
             assertEquals(visibleBeforeClick ? "待核对" : "已投递", result.deliveryStatus());
             assertFalse(result.alreadyApplied());
         }
-        verify(applyBtn).click(any(Locator.ClickOptions.class));
+        verify(handle).click(any(ElementHandle.ClickOptions.class));
         verify(svc).recordDeliverAttempt();
         verify(svc, times(visibleBeforeClick ? 0 : 1)).markDeliveredById(job.getId());
         verify(svc, never()).syncAlreadyDeliveredById(anyLong());
@@ -268,7 +278,7 @@ class ZhilianApplyReceiptTest {
             Locator applied = visibleLocator("已申请", "job-detail-summary__apply");
             when(page.url()).thenReturn(job.getJobLink());
             when(page.locator(anyString())).thenReturn(empty);
-            when(page.locator(contains("button.job-detail-summary__apply:has-text('已申请')"))).thenReturn(applied);
+            when(page.locator(ZhiLian.APPLIED_SELECTOR)).thenReturn(applied);
         }
 
         ZhiLian worker = new ZhiLian(svc);
@@ -289,7 +299,7 @@ class ZhilianApplyReceiptTest {
     private static ZhilianJobDataEntity applicationJob() {
         ZhilianJobDataEntity job = new ZhilianJobDataEntity();
         job.setId(99L);
-        job.setJobId("CC126");
+        job.setJobId(null);
         job.setJobTitle("Java开发");
         job.setCompanyName("测试科技");
         job.setJobLink("https://jobs.zhaopin.com/CC126.htm");
@@ -310,12 +320,12 @@ class ZhilianApplyReceiptTest {
 
         AtomicBoolean stop = new AtomicBoolean(false);
         Locator applyBtn = visibleLocator("申请职位", "summary-plane__action");
+        ElementHandle handle = bindAction(page, applyBtn);
         doAnswer(inv -> {
             // 模拟在 scrollIntoViewIfNeeded() 执行期间收到用户停止信号
             stop.set(true);
             return null;
-        }).when(applyBtn).scrollIntoViewIfNeeded();
-        when(page.locator("button.summary-plane__action")).thenReturn(applyBtn);
+        }).when(handle).scrollIntoViewIfNeeded(any(ElementHandle.ScrollIntoViewIfNeededOptions.class));
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -326,9 +336,8 @@ class ZhilianApplyReceiptTest {
 
         ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
         assertFalse(res.success());
-        verify(applyBtn, times(1)).scrollIntoViewIfNeeded();
-        verify(applyBtn, never()).click(any());
-        verify(applyBtn, never()).click();
+        verify(handle).scrollIntoViewIfNeeded(any(ElementHandle.ScrollIntoViewIfNeededOptions.class));
+        verify(handle, never()).click(any(ElementHandle.ClickOptions.class));
         verify(svc, never()).markDeliveredById(anyLong());
     }
 
@@ -350,14 +359,11 @@ class ZhilianApplyReceiptTest {
         AtomicBoolean applied = new AtomicBoolean(false);
         Locator actionBtn = visibleLocator("立即投递", "a-button a--filled");
         when(actionBtn.textContent()).thenAnswer(inv -> applied.get() ? "继续沟通" : "立即投递");
-        ElementHandle actionHandle = mock(ElementHandle.class);
-        when(actionBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(actionHandle);
-        when(actionHandle.textContent()).thenAnswer(inv -> applied.get() ? "继续沟通" : "立即投递");
+        ElementHandle actionHandle = bindAction(page, actionBtn);
         doAnswer(inv -> {
             applied.set(true);
             return null;
-        }).when(actionBtn).click(any(Locator.ClickOptions.class));
-        when(page.locator(".summary-planes__action button")).thenReturn(actionBtn);
+        }).when(actionHandle).click(any(ElementHandle.ClickOptions.class));
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -371,19 +377,19 @@ class ZhilianApplyReceiptTest {
             assertFalse(res.alreadyApplied());
             assertEquals("已投递", res.deliveryStatus());
         }
-        verify(actionBtn).click(any(Locator.ClickOptions.class));
+        verify(actionHandle).click(any(ElementHandle.ClickOptions.class));
         verify(actionHandle).dispose();
         verify(svc).recordDeliverAttempt();
         verify(svc).markDeliveredById(job.getId());
         verify(svc, never()).syncAlreadyDeliveredById(anyLong());
 
-        // 2. 主操作区 .summary-planes__action button 已是「继续沟通」-> 识别为历史已投并跳过点击
+        // 主操作区的“继续沟通”也可能属于其他岗位，不能据此补记历史。
         ZhilianService svc2 = mock(ZhilianService.class);
         Page page2 = mock(Page.class);
         when(page2.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC650993730J40894185202.htm");
         when(page2.locator(anyString())).thenReturn(empty);
         Locator alreadyAction = visibleLocator("继续沟通", "a-button a--filled");
-        when(page2.locator(contains(".summary-planes__action button:has-text('继续沟通')"))).thenReturn(alreadyAction);
+        when(page2.locator(ZhiLian.CONTINUE_CHAT_SELECTOR)).thenReturn(alreadyAction);
 
         ZhiLian worker2 = new ZhiLian(svc2);
         worker2.setPage(page2);
@@ -394,11 +400,12 @@ class ZhilianApplyReceiptTest {
 
         try (var delays = mockStatic(PlaywrightUtil.class)) {
             ZhiLian.SingleDeliverResult res2 = worker2.deliverSingleJob(job2);
-            assertTrue(res2.success());
-            assertTrue(res2.alreadyApplied());
-            assertEquals("已投递", res2.deliveryStatus());
+            assertFalse(res2.success());
+            assertFalse(res2.alreadyApplied());
+            assertTrue(res2.skipped());
+            assertEquals("未投递", res2.deliveryStatus());
         }
-        verify(svc2).syncAlreadyDeliveredById(100L);
+        verify(svc2, never()).syncAlreadyDeliveredById(anyLong());
         verify(svc2, never()).recordDeliverAttempt();
         verify(svc2, never()).markDeliveredById(anyLong());
     }
@@ -436,12 +443,12 @@ class ZhilianApplyReceiptTest {
         BrowserContext ctx = mock(BrowserContext.class);
         Locator empty = emptyLocator();
         when(page.context()).thenReturn(ctx);
-        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC888.htm");
+        when(page.url()).thenReturn(applicationJob().getJobLink());
         when(page.locator(anyString())).thenReturn(empty);
 
         AtomicBoolean stop = new AtomicBoolean(false);
         Locator applyBtn = visibleLocator("立即投递", "a-button");
-        when(page.locator(".summary-planes__action button")).thenReturn(applyBtn);
+        bindAction(page, applyBtn);
 
         Locator panel = visibleLocator("选择投递简历", "a-job-apply-resume-selection-panel");
         when(panel.locator(anyString())).thenReturn(empty);
@@ -451,7 +458,7 @@ class ZhilianApplyReceiptTest {
             return true;
         });
         when(panel.locator(contains(".a-job-apply-resume-selection-panel__actions"))).thenReturn(submitBtn);
-        when(page.locator(".a-job-apply-resume-selection-panel")).thenReturn(panel);
+        when(page.locator(startsWith(".a-job-apply-resume-selection-panel:"))).thenReturn(panel);
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -470,15 +477,13 @@ class ZhilianApplyReceiptTest {
         ZhilianService svc2 = mock(ZhilianService.class);
         Page page2 = mock(Page.class);
         when(page2.context()).thenReturn(ctx);
-        when(page2.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC889.htm");
+        when(page2.url()).thenReturn(applicationJob().getJobLink());
         when(page2.locator(anyString())).thenReturn(empty);
 
         AtomicBoolean confirmClicked = new AtomicBoolean(false);
         Locator applyBtn2 = visibleLocator("立即投递", "a-button");
-        ElementHandle handle2 = mock(ElementHandle.class);
-        when(applyBtn2.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(handle2);
+        ElementHandle handle2 = bindAction(page2, applyBtn2);
         when(handle2.textContent()).thenAnswer(inv -> confirmClicked.get() ? "继续沟通" : "立即投递");
-        when(page2.locator(".summary-planes__action button")).thenReturn(applyBtn2);
 
         Locator panel2 = visibleLocator("选择投递简历", "a-job-apply-resume-selection-panel");
         when(panel2.locator(anyString())).thenReturn(empty);
@@ -488,7 +493,7 @@ class ZhilianApplyReceiptTest {
             throw new com.microsoft.playwright.TimeoutError("click wait timeout after send");
         }).when(submitBtn2).click(any(Locator.ClickOptions.class));
         when(panel2.locator(contains(".a-job-apply-resume-selection-panel__actions"))).thenReturn(submitBtn2);
-        when(page2.locator(".a-job-apply-resume-selection-panel")).thenReturn(panel2);
+        when(page2.locator(startsWith(".a-job-apply-resume-selection-panel:"))).thenReturn(panel2);
 
         ZhiLian worker2 = new ZhiLian(svc2);
         worker2.setPage(page2);
@@ -504,7 +509,7 @@ class ZhilianApplyReceiptTest {
     }
 
     @Test
-    void lateHydratedContinueChatButtonBeforeClickSyncsHistoricalDeliveryWithoutClicking() {
+    void lateHydratedContinueChatSkipsWithoutClaimingDelivery() {
         ZhilianService svc = mock(ZhilianService.class);
         Page page = mock(Page.class);
         BrowserContext ctx = mock(BrowserContext.class);
@@ -516,12 +521,11 @@ class ZhilianApplyReceiptTest {
         AtomicBoolean hydratedAlreadyApplied = new AtomicBoolean(false);
         Locator actionBtn = visibleLocator("立即投递", "a-button");
         when(actionBtn.textContent()).thenAnswer(inv -> hydratedAlreadyApplied.get() ? "继续沟通" : "立即投递");
+        ElementHandle handle = bindAction(page, actionBtn);
         doAnswer(inv -> {
-            // 模拟在滚动定位期间官网 SPA 晚水合出历史已投状态「继续沟通」
             hydratedAlreadyApplied.set(true);
             return null;
-        }).when(actionBtn).scrollIntoViewIfNeeded();
-        when(page.locator(".summary-planes__action button")).thenReturn(actionBtn);
+        }).when(handle).scrollIntoViewIfNeeded(any(ElementHandle.ScrollIntoViewIfNeededOptions.class));
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -532,19 +536,19 @@ class ZhilianApplyReceiptTest {
 
         try (var delays = mockStatic(PlaywrightUtil.class)) {
             ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
-            assertTrue(res.success());
-            assertTrue(res.alreadyApplied(), "晚水合出的「继续沟通」必须走历史已投同步分支");
-            assertEquals("已投递", res.deliveryStatus());
+            assertFalse(res.success());
+            assertFalse(res.alreadyApplied());
+            assertTrue(res.skipped());
+            assertEquals("未投递", res.deliveryStatus());
         }
-        verify(actionBtn, never()).click(any(Locator.ClickOptions.class));
+        verify(handle, never()).click(any(ElementHandle.ClickOptions.class));
         verify(svc, never()).recordDeliverAttempt();
         verify(svc, never()).markDeliveredById(anyLong());
-        verify(svc).syncAlreadyDeliveredById(777L);
+        verify(svc, never()).syncAlreadyDeliveredById(anyLong());
     }
 
     @Test
-    void hiddenStickyHeaderDoesNotHideVisibleContinueChatAndLegacyContinueChatVariantsSyncAsAlreadyApplied() {
-        // 1. DOM 第 1 个匹配节点为未滚动前隐藏的吸顶栏按钮，第 2 个才是可见的主按钮「继续沟通」-> 仍须识别为已投递跳过
+    void hiddenStickyHeaderDoesNotHideExplicitDeliveryReceipt() {
         ZhilianService svc = mock(ZhilianService.class);
         Page page = mock(Page.class);
         Locator empty = emptyLocator();
@@ -553,14 +557,12 @@ class ZhilianApplyReceiptTest {
 
         Locator hiddenSticky = mock(Locator.class);
         when(hiddenSticky.isVisible()).thenReturn(false);
-        Locator visibleMain = visibleLocator("继续沟通", "a-button a--filled");
+        Locator visibleMain = visibleLocator("已申请", "a-button a--filled");
         Locator multiApplied = mock(Locator.class);
         when(multiApplied.count()).thenReturn(2);
         when(multiApplied.first()).thenReturn(hiddenSticky);
         when(multiApplied.nth(1)).thenReturn(visibleMain);
-        when(page.locator(argThat(s -> s != null && s.contains("button.summary-plane__action:has-text('继续沟通')")
-                && s.contains("a.a-job-apply-button:has-text('继续沟通')")
-                && s.contains(".summary-planes__action a:has-text('继续沟通')")))).thenReturn(multiApplied);
+        when(page.locator(ZhiLian.APPLIED_SELECTOR)).thenReturn(multiApplied);
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -593,8 +595,7 @@ class ZhilianApplyReceiptTest {
 
         Locator continueChat = visibleLocator("继续沟通", "summary-planes__prechat");
         when(continueChat.locator(anyString())).thenReturn(empty);
-        when(page.locator(argThat(s -> s != null && s.contains(".summary-planes button:has-text('继续沟通')")
-                && !s.contains("已投递")))).thenReturn(continueChat);
+        when(page.locator(ZhiLian.CONTINUE_CHAT_SELECTOR)).thenReturn(continueChat);
 
         ZhiLian worker = new ZhiLian(svc);
         worker.setPage(page);
@@ -620,8 +621,7 @@ class ZhilianApplyReceiptTest {
         when(closedPage.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC603.htm");
         when(closedPage.locator(anyString())).thenReturn(empty);
         when(closedPage.evaluate(anyString())).thenReturn("抱歉，该职位已下线或停止招聘");
-        when(closedPage.locator(argThat(s -> s != null && s.contains(".summary-planes button:has-text('继续沟通')")
-                && !s.contains("已投递")))).thenReturn(continueChat);
+        when(closedPage.locator(ZhiLian.CONTINUE_CHAT_SELECTOR)).thenReturn(continueChat);
 
         ZhiLian worker2 = new ZhiLian(svc2);
         worker2.setPage(closedPage);
@@ -657,8 +657,7 @@ class ZhilianApplyReceiptTest {
         });
         Locator continueChat = visibleLocator("继续沟通", "summary-planes__prechat");
         when(continueChat.locator(anyString())).thenReturn(empty);
-        when(page.locator(argThat(s -> s != null && s.contains(".summary-planes button:has-text('继续沟通')")
-                && !s.contains("已投递")))).thenReturn(continueChat);
+        when(page.locator(ZhiLian.CONTINUE_CHAT_SELECTOR)).thenReturn(continueChat);
 
         var diag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService();
         ZhiLian worker = new ZhiLian(svc);
