@@ -27,6 +27,8 @@ type Props = {
   platformSyncedMetaByTrackId?: Record<number, SyncedDirectionMeta>
   /** 当前可见视角下的「平台收藏」在招数量 */
   favoriteCount?: number
+  /** 「全部方向」应显示的岗位总数：由外部按当前平台实际列表总数传入（跨平台方向求和会偏大） */
+  totalOverride?: number | null
   /** 当前是否处于「我的收藏」快捷筛选态 */
   favoriteActive?: boolean
   /** 点击顶部「我的收藏」快捷胶囊的回调 */
@@ -58,6 +60,7 @@ export default function TrackFilterBar({
   boundTrackIds,
   platformSyncedMetaByTrackId,
   favoriteCount,
+  totalOverride,
   favoriteActive = false,
   onToggleFavorite,
   onOpenCollectionConfig,
@@ -128,7 +131,7 @@ export default function TrackFilterBar({
                 : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
             }`}
           >
-            {visibleTracks.length}
+            {totalOverride ?? Math.max(totalCount, visibleTracks.length)}
           </span>
         </button>
       ) : onOpenCollectionConfig && (

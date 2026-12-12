@@ -29,6 +29,7 @@ import BatchDeliverModal, {
   type BatchDeliverSnapshot,
 } from "@/app/components/workbench/BatchDeliverModal"
 import { COLLECTION_LIMIT_BOUNDS, UNRESTRICTED_LIMIT_MAX, clampInt } from "@/lib/collection-limits"
+import { buildSoeSubCounts, soeSubOf, type SoeSubCount } from "@/app/soe/components/soeSubCategory"
 import {
   BiRefresh,
   BiDownload,
@@ -410,6 +411,9 @@ const AnalysisContent = memo(function AnalysisContent({
   const [soeMajorDraft, setSoeMajorDraft] = useState("")
   const [soeMajorFilter, setSoeMajorFilter] = useState("")
   const [soeUnexpiredOnly, setSoeUnexpiredOnly] = useState(false)
+  // 央国企二级细分："" = 全部细分；key 形如 A1/B3
+  const [soeSubCategory, setSoeSubCategory] = useState("")
+  const [soeSubCounts, setSoeSubCounts] = useState<SoeSubCount[]>([])
   const [selectedGrades, setSelectedGrades] = useState<string[]>(externalGradesIntent?.grades ?? [])
   const appliedIntentSeqRef = useRef<number>(externalGradesIntent?.seq ?? 0)
   const [observationFilter, setObservationFilter] = useState<"DEFAULT" | "ACTIVE_ONLY" | "UNSEEN_ONLY" | "IGNORED_ONLY" | "ALL">(externalGradesIntent?.observationFilter ?? "DEFAULT")
@@ -462,6 +466,11 @@ const AnalysisContent = memo(function AnalysisContent({
   useLayoutEffect(() => {
     detailRequestRef.current += 1
   }, [platform, selectedTrackId])
+
+  // 切换求职方向时清空二级细分，避免沿用上一方向的细分口径
+  useEffect(() => {
+    setSoeSubCategory("")
+  }, [selectedTrackId])
 
   const fetchJobDetailById = useCallback(
     async (
@@ -678,6 +687,7 @@ const AnalysisContent = memo(function AnalysisContent({
     soeEntryType,
     soeMajorFilter,
     soeUnexpiredOnly,
+    soeSubCategory,
   })
   latestViewRef.current = {
     platform,
@@ -699,6 +709,7 @@ const AnalysisContent = memo(function AnalysisContent({
     soeEntryType,
     soeMajorFilter,
     soeUnexpiredOnly,
+    soeSubCategory,
   }
 
   const statusOptions = ["未投递", "已投递", "已过滤", "投递失败"]
@@ -807,6 +818,8 @@ const AnalysisContent = memo(function AnalysisContent({
       if (view.soeEntryType) params.set("entryType", view.soeEntryType)
       if (view.soeMajorFilter.trim()) params.set("major", view.soeMajorFilter.trim())
       if (view.soeUnexpiredOnly) params.set("unexpiredOnly", "true")
+      // 央国企岗位量级小（百级），一次取全量在本地做细分计数与分页，口径与后端分页一致
+      params.set("exportAll", "true")
     }
 
     try {
@@ -819,14 +832,30 @@ const AnalysisContent = memo(function AnalysisContent({
         const hp = (it.hrPosition || "").toLowerCase()
         return !(hp.includes("猎头") || hp.includes("獵頭"))
       })
-      const resolvedPage = data.page || toPage
-      setItems(filteredItems)
+      let resolvedPage = data.page || toPage
+      let finalItems = filteredItems
+      let finalTotal = data.total || 0
+      if (platform === "soe") {
+        const allItems = filteredItems
+        const counts = buildSoeSubCounts(allItems)
+        setSoeSubCounts(counts)
+        const subKey = view.soeSubCategory
+        const subFiltered = subKey ? allItems.filter((it) => soeSubOf(it.jobName) === subKey) : allItems
+        const sz = Math.max(1, toSize)
+        const p = Math.min(Math.max(1, toPage), Math.max(1, Math.ceil(subFiltered.length / sz)))
+        finalItems = subFiltered.slice((p - 1) * sz, p * sz)
+        finalTotal = subFiltered.length
+        resolvedPage = p
+        setSize(sz)
+        setInputSize(sz)
+      }
+      setItems(finalItems)
       setHasDistanceResults(data.hasDistanceResults ?? null)
       setResolvedDistanceOrigin(data.distanceOrigin ?? null)
-      setTotal(data.total || 0)
+      setTotal(finalTotal)
       setPage(resolvedPage)
       setInputPage(resolvedPage)
-      setSize(data.size || toSize)
+      if (platform !== "soe") setSize(data.size || toSize)
       if (data.gradeCounts) setGradeCounts(data.gradeCounts)
       setUnseenCount(data.unseenCount || 0)
       setIgnoredCount(data.ignoredCount || 0)
@@ -843,7 +872,7 @@ const AnalysisContent = memo(function AnalysisContent({
         setSourceCounts(data.sourceCounts)
       }
       // 仅保留仍在当前页中的勾选 ID，避免翻页/筛选后残留看不见的选中项
-      const pageIdSet = new Set(filteredItems.map((j) => j.id))
+      const pageIdSet = new Set(finalItems.map((j) => j.id))
       setSelectedIds((prev) => prev.filter((id) => pageIdSet.has(id)))
     } catch (e) {
       if (reqId === listReqSeqRef.current) {
@@ -1857,6 +1886,45 @@ const AnalysisContent = memo(function AnalysisContent({
       {/* 一体化双层控台卡：顶层方向胶囊条（可选注入） + 底层极简检索/口径/筛选/AI 工具栏 */}
       <div className="rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-white dark:bg-[#171d29] shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_rgba(15,23,42,0.03)] dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)] overflow-hidden">
         {directionBarSlot}
+        {platform === "soe" && selectedTrackId != null && soeSubCounts.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5 px-3 xl:px-3.5 py-1.5 border-b border-slate-100 dark:border-white/[0.07] bg-slate-50/40 dark:bg-white/[0.015]">
+            <span className="text-[11px] font-semibold text-muted-foreground shrink-0 mr-0.5">细分</span>
+            <button
+              type="button"
+              onClick={() => setSoeSubCategory("")}
+              aria-pressed={!soeSubCategory}
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] border transition-colors cursor-pointer ${
+                !soeSubCategory
+                  ? "border-teal-600 bg-teal-600 text-white"
+                  : "border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/75 hover:border-teal-400"
+              }`}
+            >
+              全部细分
+              <span className={`tabular-nums ${!soeSubCategory ? "text-white/80" : "text-muted-foreground"}`}>
+                {soeSubCounts.reduce((sum, c) => sum + c.count, 0)}
+              </span>
+            </button>
+            {soeSubCounts.map((c) => {
+              const active = soeSubCategory === c.key
+              return (
+                <button
+                  key={c.key}
+                  type="button"
+                  onClick={() => setSoeSubCategory(active ? "" : c.key)}
+                  aria-pressed={active}
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] border transition-colors cursor-pointer ${
+                    active
+                      ? "border-teal-600 bg-teal-50 text-teal-700 dark:bg-teal-500/15 dark:text-teal-200"
+                      : "border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-foreground/75 hover:border-teal-400"
+                  }`}
+                >
+                  {c.label}
+                  <span className="tabular-nums text-muted-foreground">{c.count}</span>
+                </button>
+              )
+            })}
+          </div>
+        )}
         <div className="px-3.5 py-2 space-y-2">
           <div
             className="flex flex-wrap items-center gap-1.5"
@@ -3200,7 +3268,7 @@ const AnalysisContent = memo(function AnalysisContent({
             <div className="overflow-x-auto rounded-xl border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection">
               <table className={`w-full border-collapse text-left ${hasExtraCols ? "table-auto" : "min-w-[880px] table-fixed"}`}>
                 <thead>
-                  <tr className="bg-slate-50/95 dark:bg-white/5 border-b border-slate-200 dark:border-white/15 divide-x divide-slate-200/60 dark:divide-white/10 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  <tr className="bg-slate-50/95 dark:bg-white/5 border-b border-slate-200 dark:border-white/15 text-xs font-semibold text-slate-600 dark:text-slate-300">
                     <th className="sticky left-0 z-20 w-9 min-w-[36px] bg-slate-50 dark:bg-neutral-900 px-2 py-3 text-center align-middle">
                       <input
                         ref={selectAllCheckboxRef}
