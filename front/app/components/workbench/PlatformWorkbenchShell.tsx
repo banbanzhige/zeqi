@@ -157,6 +157,8 @@ export default function PlatformWorkbenchShell({
   const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(null)
   const [monitorRefreshSeq, setMonitorRefreshSeq] = useState(0)
   const [dataRefreshSeq, setDataRefreshSeq] = useState(0)
+  // 央国企「全部方向」显示的真实岗位总数（跨平台方向求和会偏大，改为按当前平台列表总数）
+  const [platformJobTotal, setPlatformJobTotal] = useState<number | null>(null)
   const [historyToggleSignal, setHistoryToggleSignal] = useState(0)
   const [openMonitorSectionSignal, setOpenMonitorSectionSignal] = useState(0)
   const [missionMeta, setMissionMeta] = useState<{ recentRunCount: number; liveLogCount: number }>({
@@ -212,6 +214,26 @@ export default function PlatformWorkbenchShell({
   const lastRunFinishedBeforeLaunchRef = useRef<string | null>(null)
   const launchVerifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [preferFreshSavedConfig, setPreferFreshSavedConfig] = useState(false)
+
+  useEffect(() => {
+    if (platform !== "soe") {
+      setPlatformJobTotal(null)
+      return
+    }
+    let cancelled = false
+    const qs = new URLSearchParams({ platform: "soe", page: "1", size: "1" })
+    fetch(`${API_BASE}/api/scoring/soe/recommendations?${qs.toString()}`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!cancelled) setPlatformJobTotal(typeof d?.total === "number" ? d.total : null)
+      })
+      .catch(() => {
+        if (!cancelled) setPlatformJobTotal(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [platform, dataRefreshSeq])
 
   const triggerMonitorRefresh = useCallback(() => setMonitorRefreshSeq((n) => n + 1), [])
   const triggerDataRefresh = useCallback(() => setDataRefreshSeq((n) => n + 1), [])
@@ -1459,6 +1481,7 @@ export default function PlatformWorkbenchShell({
           activeScanningTrackId: monitorStatus?.activeTrackId ?? null,
           boundTrackIds: boundTracks.filter((t) => t.enabled).map((t) => t.id),
           alwaysShow: true,
+          totalOverride: platform === "soe" ? platformJobTotal : null,
           emptyLabel: !desc.requiresLogin
             ? '全城浏览（未限定方向，按默认简历打分；也可点右侧关联方向）'
             : undefined,

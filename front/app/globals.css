@@ -1078,3 +1078,30 @@ dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
 }
+
+/* 表格观感：列与列之间不留竖线，行与行之间保留横线（表格外框保留） */
+table thead th,
+table tbody td {
+  border-left-width: 0 !important;
+  border-right-width: 0 !important;
+}
+
+table tbody td {
+  border-bottom: 1px solid rgba(203, 213, 225, 0.85) !important;
+}
+
+.dark table tbody td {
+  border-bottom-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+table tbody tr:last-child td {
+  border-bottom-width: 0 !important;
+}
+
+/* 固定列(sticky)自带的左右投影，在浅色底上看着就是一条竖线，一并去掉 */
+table thead th[class*="sticky"],
+table tbody td[class*="sticky"],
+table thead th.sticky,
+table tbody td.sticky {
+  box-shadow: none !important;
+}
