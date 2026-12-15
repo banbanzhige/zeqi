@@ -14,12 +14,12 @@
 
 | 能力模块 | 首版支持状态 | 说明 |
 | :--- | :---: | :--- |
-| **免登录央国企招聘（`soe`）采集** | ✅ 开箱即用 | 纯 HTTP 采集、零账号风控，支持规则筛选与定时拉取 |
-| **10 维规则评分 & 市场行情大盘** | ✅ 开箱即用 | 0-Key 独立可用，完整支持行情图表、商圈分布与红线排雷 |
-| **简历中心 & PDF / MD 转图片简历** | ✅ 开箱即用 | 镜像内置 `fonts-noto-cjk` 中文字体，渲染无方框乱码 |
-| **AI 参谋 & 多通道定时推送** | ✅ 开箱即用 | 配合 Webhook / 邮件实现 NAS 低功耗后台盯盘与每日简报 |
-| **商业平台浏览器扫码抓岗**（Boss / 智联 / 猎聘 / 51job / 外聘网） | 🚧 二期跟进 | 依赖图形浏览器环境，将在二期 `Xvfb + noVNC` 可视抓岗镜像中提供 |
-| **Web 登录密码锁** | 🚧 独立任务 | 另立任务跟进，首版请通过局域网隔离或反代鉴权保护 |
+| **免登录央国企招聘（`soe`）采集** | 开箱即用 | 纯 HTTP 采集、零账号风控，支持规则筛选与定时拉取 |
+| **10 维规则评分 & 市场行情大盘** | 开箱即用 | 0-Key 独立可用，完整支持行情图表、商圈分布与红线排雷 |
+| **简历中心 & PDF / MD 转图片简历** | 开箱即用 | 镜像内置 `fonts-noto-cjk` 与 `fonts-wqy-zenhei` 中文字体，Markdown 与 PDF 渲染均无方框乱码 |
+| **AI 参谋 & 多通道定时推送** | 开箱即用 | 配合 Webhook / 邮件实现 NAS 低功耗后台盯盘与每日简报 |
+| **商业平台浏览器扫码抓岗**（Boss / 智联 / 猎聘 / 51job / 外聘网） | 二期跟进 | 依赖图形浏览器环境，将在二期 `Xvfb + noVNC` 可视抓岗镜像中提供 |
+| **Web 登录密码锁** | 独立任务 | 另立任务跟进，首版请通过局域网隔离或反代鉴权保护 |
 
 ---
 
@@ -28,7 +28,7 @@
 ### 1. 环境要求
 
 - Docker 24+ 与 Docker Compose v2+（`docker compose version`）
-- 架构支持：`linux/amd64`、`linux/arm64`
+- 架构支持：`linux/amd64` 已实测，`linux/arm64` 理论支持待实机验证
 - 建议可用内存 ≥ 1 GB（低配 NAS 可通过 `JAVA_OPTS="-Xmx512m"` 限制堆内存）
 
 ### 2. 构建并启动
@@ -40,10 +40,17 @@ docker compose build
 docker compose up -d
 ```
 
-> **国内网络 / 离线构建提示**：构建阶段默认从官方 GitHub Releases 拉取 `update-manifest.json` 及 `.sig` 签名，强制校验 **Ed25519 签名 + 文件大小 + SHA-256** 后提取 `app/template/zeqi.db`，再经 `scripts/BuildCleanTemplateDb.java` 二次校验脱敏。如遇 GitHub 访问较慢，可通过构建参数指定自定义镜像地址（支持 `.zip` 更新包或 `.db` 模板文件）：
+> **国内网络 / 镜像源加速提示**：构建阶段默认从官方 GitHub Releases 拉取 `update-manifest.json` 及 `.sig` 签名，强制校验 **Ed25519 签名 + 文件大小 + SHA-256** 后提取 `app/template/zeqi.db`，再经 `scripts/BuildCleanTemplateDb.java` 二次脱敏断言。如遇 GitHub 访问较慢，**推荐**通过 `ZEQI_RELEASE_MIRROR_PREFIX` 指定镜像前缀（仍完整保留官方 Ed25519 与 SHA-256 验签）：
 > ```bash
-> docker compose build --build-arg ZEQI_TEMPLATE_URL="https://your-mirror/zeqi-update-v1.2.0.zip"
+> docker compose build --build-arg ZEQI_RELEASE_MIRROR_PREFIX="https://your-gh-mirror/"
 > ```
+> 如需使用自定义直链模板库，也可通过 `ZEQI_TEMPLATE_URL`（支持 `.zip` 更新包或 `.db` 文件）与可选 `ZEQI_TEMPLATE_SHA256` 指定：
+> ```bash
+> docker compose build \
+>   --build-arg ZEQI_TEMPLATE_URL="https://your-mirror/zeqi-update-v<版本号>.zip" \
+>   --build-arg ZEQI_TEMPLATE_SHA256="<64位sha256>"
+> ```
+> 注意：使用 `ZEQI_TEMPLATE_URL` 会跳过官方 Ed25519 签名校验（`BuildCleanTemplateDb` 仅清空非字典表数据，不会清理恶意 trigger/view 或校验字典表内容），请确保来源完全可信。
 
 ### 3. 验证服务健康
 
@@ -58,7 +65,9 @@ docker compose logs -f zeqi
 curl -fsS http://127.0.0.1:9527/api/health
 ```
 
-看到 `status` 为 `UP` 或 `HEALTHY` 后，浏览器访问 `http://<NAS或宿主机IP>:9527` 即可进入择栖工作台。
+看到 `status` 为 `UP` 后：
+- **本机访问**：浏览器直接打开 `http://127.0.0.1:9527` 即可进入择栖工作台；
+- **NAS / 局域网其他设备访问**：`docker-compose.yml` 默认仅绑定 `127.0.0.1:9527:9527`，需先按文件内注释将 `ports` 改为 `9527:9527`（或指定内网网卡 IP）并执行 `docker compose up -d` 后，再通过 `http://<NAS内网IP>:9527` 访问（切勿无鉴权暴露公网）。
 
 ---
 
@@ -69,7 +78,7 @@ curl -fsS http://127.0.0.1:9527/api/health
 ```text
 /data
 ├── db/
-│   └── zeqi.db           # SQLite 主数据库（开启 WAL 模式，可能伴随 -wal / -shm）
+│   └── zeqi.db           # SQLite 主数据库（0600 权限，开启 WAL 模式，可能伴随 -wal / -shm）
 ├── logs/
 │   └── zeqi.log          # 应用运行日志（按 10MB 滚动，保留 30 天）
 ├── resumes/              # 用户上传的简历母版档案
@@ -80,7 +89,7 @@ curl -fsS http://127.0.0.1:9527/api/health
 
 ### 首次启动自动初始化机制
 
-- **空卷首次启动**：入口脚本 `docker/entrypoint.sh` 检测到 `/data/db/zeqi.db` 不存在（或为空文件）时，自动从镜像内置的脱敏纯净模板库 `/app/template/zeqi.db` 原子复制初始化；
+- **空卷首次启动**：入口脚本 `docker/entrypoint.sh` 检测到 `/data/db/zeqi.db` 不存在（或为 0 字节空文件）时，自动从镜像内置的脱敏纯净模板库 `/app/template/zeqi.db` 原子复制初始化并收紧为 `0600` 权限；
 - **已有数据重启/重建**：只要 `/data/db/zeqi.db` 已存在且非空，入口脚本会**跳过初始化，绝不覆盖既有数据**。
 
 ---
@@ -100,7 +109,7 @@ curl -fsS http://127.0.0.1:9527/api/health
    - Unraid：`PUID=99`、`PGID=100`
    - 常规 Linux / 飞牛 fnOS：`PUID=1000`、`PGID=1000`
 
-   入口脚本会在启动前自动将 `/data` 归属权对齐到 `PUID:PGID`，随后通过 `gosu` 降权启动服务。
+   入口脚本会在启动前精确对齐 `/data` 下归属不一致的目录与文件（包括新建子目录与迁移旧库场景），随后通过 `gosu` 降权启动服务。
 
 2. **直接指定容器运行用户（适合严格禁止 root 入口的场景）**
    先在宿主机确保数据目录对目标 UID/GID 可写，再在 `docker-compose.yml` 中增加：
@@ -148,7 +157,7 @@ docker compose up -d
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `ZEQI_HOST_PORT` | `9527` | 宿主机对外映射端口（`docker-compose.yml` 使用） |
+| `ZEQI_HOST_PORT` | `9527` | 宿主机对外映射端口（`docker-compose.yml` 使用，默认仅绑定 `127.0.0.1`） |
 | `ZEQI_HOST_DATA_DIR` | `./zeqi-data` | 宿主机持久化目录路径（挂载到容器 `/data`） |
 | `ZEQI_RUN_MODE` | `server` | 固定为 `server`，禁用本地浏览器弹窗 |
 | `SERVER_ADDRESS` | `0.0.0.0` | 容器内监听地址 |

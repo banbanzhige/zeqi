@@ -14,12 +14,17 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      # 可选：国内构建加速或离线构建时，可取消注释并指定自定义模板库地址（支持 .zip 或 .db）
+      # 可选：国内构建加速推荐配置 ZEQI_RELEASE_MIRROR_PREFIX（保留完整 Ed25519 + SHA-256 验签）：
       # args:
-      #   ZEQI_TEMPLATE_URL: "https://your-mirror/zeqi-update-v1.1.9.zip"
+      #   ZEQI_RELEASE_MIRROR_PREFIX: "https://ghproxy.net/"
+      #   # 如需指定自定义模板库直链（注意会跳过官方 Ed25519 验签，建议同时配置 ZEQI_TEMPLATE_SHA256）：
+      #   # ZEQI_TEMPLATE_URL: "https://your-mirror/zeqi-update-v<版本号>.zip"
+      #   # ZEQI_TEMPLATE_SHA256: "<64位sha256>"
     image: zeqi:local
     container_name: zeqi
     restart: unless-stopped
+    # 给 Spring Boot 优雅停机与 SQLite WAL 落盘留足余量
+    stop_grace_period: 30s
     ports:
       # 安全护栏：默认仅绑定本机 127.0.0.1；在 NAS / 局域网内访问时可改为 "${ZEQI_HOST_PORT:-9527}:9527"
       # （切勿在无反向代理鉴权的情况下映射至公网 IP！）
@@ -50,13 +55,4 @@ services:
     volumes:
       # 单卷持久化：首次启动空目录时自动从内置脱敏模板库初始化，重建容器零数据丢失
       - "${ZEQI_HOST_DATA_DIR:-./zeqi-data}:/data"
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "curl -fsS --max-time 3 http://127.0.0.1:9527/api/health | grep -Eq '\"status\"[[:space:]]*:[[:space:]]*\"(UP|DEGRADED|HEALTHY)\"'",
-        ]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 45s
+    # 健康检查直接继承 Dockerfile 中的 HEALTHCHECK 定义（自适应 SERVER_PORT）

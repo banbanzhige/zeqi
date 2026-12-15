@@ -8,24 +8,36 @@
 *.ipr
 .DS_Store
 
-# Personal data & secrets — NEVER send into Docker build context
+# Personal data, databases & secrets — NEVER send into Docker build context
 db/
-*.db
-*.db-wal
-*.db-shm
-*.db-journal
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
 cookies/
-cookie.json
+**/cookie.json
 browser-data/
 browser-data-*/
 browser-ui-data/
 data/
 zeqi-data/
-.env
-.env.*
+data.json
+src/main/java/boss/data.json
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
 config.yaml
 src/main/resources/resume*
 plans/
+
+# Playwright & release staging artifacts
+.playwright/
+ms-playwright/
+playwright-*
+release-assets-*/
+ZeQi-Portable-*.zip
+SHA256SUMS-*.txt
 
 # Local build outputs & caches
 build/
@@ -42,6 +54,6 @@ front/.next/
 front/out/
 src/main/resources/dist/
 
-# Misc docs / screenshots not needed for runtime image
+# Misc docs / screenshots / logs not needed for runtime image
 doc/
-*.log
+**/*.log
