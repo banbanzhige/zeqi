@@ -1,0 +1,62 @@
+# ==============================================================================
+# 择栖（ZeQi）NAS / Linux 单卷 Docker Compose 部署模板
+# ------------------------------------------------------------------------------
+# 【重要安全提醒】
+# 1. 本镜像首版暂未内置 Web 登录密码锁，切勿在无鉴权情况下直接暴露到公网！
+# 2. 推荐仅在局域网（LAN）内使用，或通过 Tailscale / WireGuard / Nginx Basic Auth
+#    / Authelia 等反向代理鉴权后远程访问。
+# 3. 本模板默认仅绑定宿主机回环地址 127.0.0.1:9527；如需在 NAS / 局域网内访问，
+#    请将下方 ports 改为 "${ZEQI_HOST_PORT:-9527}:9527"（或指定内网网卡 IP），切勿裸奔公网。
+# ==============================================================================
+
+services:
+  zeqi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # 可选：国内构建加速或离线构建时，可取消注释并指定自定义模板库地址（支持 .zip 或 .db）
+      # args:
+      #   ZEQI_TEMPLATE_URL: "https://your-mirror/zeqi-update-v1.1.9.zip"
+    image: zeqi:local
+    container_name: zeqi
+    restart: unless-stopped
+    ports:
+      # 安全护栏：默认仅绑定本机 127.0.0.1；在 NAS / 局域网内访问时可改为 "${ZEQI_HOST_PORT:-9527}:9527"
+      # （切勿在无反向代理鉴权的情况下映射至公网 IP！）
+      - "127.0.0.1:${ZEQI_HOST_PORT:-9527}:9527"
+    environment:
+      # 运行模式：server（无头常驻服务，不弹本地浏览器窗口）
+      ZEQI_RUN_MODE: "server"
+      # 容器内监听地址与端口（容器内部需绑定 0.0.0.0 以便宿主机端口转发）
+      SERVER_ADDRESS: "0.0.0.0"
+      SERVER_PORT: "9527"
+      # 禁用本地自动打开界面与独立应用窗
+      ZEQI_AUTO_OPEN_UI: "false"
+      ZEQI_UI_APP_WINDOW: "false"
+      # 单卷统一数据目录（数据库、简历档案、图片简历、日志全部落盘于此）
+      ZEQI_DATA_DIR: "/data"
+      ZEQI_DB_URL: "jdbc:sqlite:/data/db/zeqi.db?busy_timeout=5000&journal_mode=WAL"
+      ZEQI_LOG_FILE: "/data/logs/zeqi.log"
+      # 容器内关闭面向桌面便携版的应用内差量自更新（升级请通过重新构建/拉取镜像完成）
+      ZEQI_UPDATE_ENABLED: "false"
+      ZEQI_UPDATER_PROTOCOL: "0"
+      # 时区配置（保证定时采集与每日简报按北京时间触发）
+      TZ: "Asia/Shanghai"
+      # NAS 宿主机文件权限映射（默认 1000:1000；群晖/飞牛/Unraid 可按实际用户调整，如 1026/100 或 99/100）
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      # JVM 内存与容器参数（低配 NAS 可按需调小，如 -Xmx512m）
+      JAVA_OPTS: "${JAVA_OPTS:--XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0}"
+    volumes:
+      # 单卷持久化：首次启动空目录时自动从内置脱敏模板库初始化，重建容器零数据丢失
+      - "${ZEQI_HOST_DATA_DIR:-./zeqi-data}:/data"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS --max-time 3 http://127.0.0.1:9527/api/health | grep -Eq '\"status\"[[:space:]]*:[[:space:]]*\"(UP|DEGRADED|HEALTHY)\"'",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s

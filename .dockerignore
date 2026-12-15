@@ -1,0 +1,47 @@
+# Git & IDE metadata
+.git
+.github
+.idea
+.vscode
+*.iml
+*.iws
+*.ipr
+.DS_Store
+
+# Personal data & secrets — NEVER send into Docker build context
+db/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+cookies/
+cookie.json
+browser-data/
+browser-data-*/
+browser-ui-data/
+data/
+zeqi-data/
+.env
+.env.*
+config.yaml
+src/main/resources/resume*
+plans/
+
+# Local build outputs & caches
+build/
+target/
+.gradle/
+.updater/
+runtime/
+dist/
+dist-desktop/
+dist.zip
+desktop/
+front/node_modules/
+front/.next/
+front/out/
+src/main/resources/dist/
+
+# Misc docs / screenshots not needed for runtime image
+doc/
+*.log

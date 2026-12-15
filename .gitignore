@@ -86,3 +86,7 @@ plans/
 
 # 允许入库的跨平台脚本
 !scripts/start-local.sh
+!docker/entrypoint.sh
+
+# 本地 Docker Compose 默认挂载数据目录（含个人数据库、简历与日志，绝不入库）
+zeqi-data/
