@@ -143,7 +143,7 @@ public class DiagnosticsController {
             @Autowired(required = false) ZeQiRuntimeProperties runtimeProperties,
             @Autowired(required = false) PlatformMonitorCoordinator monitorCoordinator,
             @Autowired(required = false) ObjectProvider<BuildProperties> buildPropertiesProvider,
-            @Value("${spring.info.app.version:1.2.2}") String fallbackVersion
+            @Value("${spring.info.app.version:1.2.3}") String fallbackVersion
     ) {
         this.diagnosticsService = diagnosticsService;
         this.sanitizer = sanitizer;

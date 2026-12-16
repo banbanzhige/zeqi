@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.2',
+  version: process.env.APP_VERSION || '1.2.3',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,23 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.3',
+    date: '2026-12-17',
+    title: '修复 51job 在线简历同步和求职意向漏读',
+    summary: '改进 51job 新版简历中心的读取方式，减少简历被误判为空、求职方向需要手动补录的情况。',
+    highlight: true,
+    items: [
+      {
+        category: 'fix',
+        text: '51job 在线简历同步：解决已填写在线简历却提示读不到正文的问题。即使还没有工作经历，也能根据已填写的个人优势和求职意向同步简历',
+      },
+      {
+        category: 'fix',
+        text: '51job 求职意向识别：修复设置多个求职意向后，择栖可能漏掉采集方向的问题。即使「我的 51job」不再显示「添加求职意向」，也会尝试从简历中心读取',
+      },
+    ],
+  },
   {
     version: '1.2.2',
     date: '2026-12-16',
