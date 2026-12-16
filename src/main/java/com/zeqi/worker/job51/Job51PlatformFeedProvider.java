@@ -50,8 +50,8 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
     private static final Pattern JOB51_QUERY_ID_PATTERN = Pattern.compile("[?&](?:jobId|jobid|cjobid)=(\\d+)");
 
     public static final String JOB51_MYJOB_URL = "https://we.51job.com/pc/my/myjob";
-    public static final String JOB51_MODERN_RESUME_URL = "https://we.51job.com/pc/my/resume";
-    public static final String JOB51_RESUME_URL = "https://i.51job.com/resume/standard_resume.php?lang=c";
+    public static final String JOB51_MODERN_RESUME_URL = Job51PlatformResumeProvider.JOB51_MODERN_RESUME_URL;
+    public static final String JOB51_RESUME_URL = Job51PlatformResumeProvider.JOB51_RESUME_URL;
     public static final String JOB51_COLLECTION_URL = "https://www.51job.com/userset/my_collection?lang=c";
     public static final String JOB51_LEGACY_COLLECTION_URL = "https://i.51job.com/userset/my_collection.php?lang=c";
 
@@ -128,38 +128,24 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
             } catch (Exception ignored) {}
         });
 
-        // 优先访问「我的51Job」首页（2026 真实自选求职意向标签页，如「网店店长(南宁)」「国内电商运营(南宁)」）
-        page.navigate(JOB51_MYJOB_URL, new Page.NavigateOptions()
-                .setTimeout(25_000)
-                .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-        PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                || !extractMyJobExpectationTabsFromDom(page).isEmpty()
-                || isJob51Verify(page) || isJob51Login(page), 8_500);
-
-        if (isJob51Verify(page)) {
-            recordRisk();
-            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_RISK_PAUSED,
-                    "探测 51job 自选意向时触发安全验证，已暂停保护账号");
-        }
-        if (isJob51Login(page)) {
-            if (playwrightManager != null) playwrightManager.markLoginExpired("51job");
-            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
-                    "51job 登录态已失效，请重新登录");
-        }
-
-        ExpectationSnapshot parsed = readExpectationSnapshot(capturedPayloads);
-        if ((parsed == null || parsed.isEmpty()) && !PlatformWebReadUtils.isPageNotFound(page)) {
-            List<DetectedExpectation> fromTabs = extractMyJobExpectationTabsFromDom(page);
-            if (!fromTabs.isEmpty()) parsed = new ExpectationSnapshot(fromTabs, false);
-        }
-        if (parsed == null || parsed.isEmpty()) {
-            logMyJobExpectationDiagnostics(page, capturedPayloads);
-            // 二级入口：现代 SPA 简历页
-            page.navigate(JOB51_MODERN_RESUME_URL, new Page.NavigateOptions()
-                    .setTimeout(25_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                    || isJob51Verify(page) || isJob51Login(page), 7_500);
+        // 同步首页标签失败时，再到简历中心读取。每页独立计数，避免首页无关响应耗尽简历的捕获上限。
+        ExpectationSnapshot parsed = null;
+        int responseCount = 0;
+        Deque<String> pages = new ArrayDeque<>(List.of(JOB51_MYJOB_URL, JOB51_MODERN_RESUME_URL, JOB51_RESUME_URL));
+        while (!pages.isEmpty()) {
+            String url = pages.removeFirst();
+            boolean home = JOB51_MYJOB_URL.equals(url);
+            capturedPayloads.clear();
+            boolean opened = false;
+            try {
+                page.navigate(url, new Page.NavigateOptions().setTimeout(25_000).setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                opened = true;
+                PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
+                        || (home && !extractMyJobExpectationTabsFromDom(page).isEmpty())
+                        || isJob51Verify(page) || isJob51Login(page), home ? 8_500 : 7_500);
+            } catch (com.microsoft.playwright.PlaywrightException ignored) {
+                // 登录和验证先行检查，普通导航失败仍可走下一个入口。
+            }
             if (isJob51Verify(page)) {
                 recordRisk();
                 return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_RISK_PAUSED,
@@ -170,72 +156,37 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                 return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
                         "51job 登录态已失效，请重新登录");
             }
-            ExpectationSnapshot fromResumeJson = readExpectationSnapshot(capturedPayloads);
-            if (fromResumeJson != null && (!fromResumeJson.isEmpty() || parsed == null)) parsed = fromResumeJson;
-        }
-        if ((parsed == null || parsed.isEmpty()) && !PlatformWebReadUtils.isPageNotFound(page)) {
-            List<DetectedExpectation> fromDom = extractExpectationsFromDom(page);
-            if (!fromDom.isEmpty()) parsed = new ExpectationSnapshot(fromDom, false);
-        }
-        if (parsed == null || parsed.isEmpty()) {
-            // 若落地在 51job 简历中心，尝试发现并进入在线简历编辑/详情页读取求职意向
-            String discoveredResume = PlatformWebReadUtils.discoverNavUrl(
-                    page, List.of("在线简历", "standard", "resume/edit", "resume/detail"), List.of("51job.com"));
-            if (discoveredResume != null && !discoveredResume.equalsIgnoreCase(PlatformWebReadUtils.safePageUrl(page))) {
-                try {
-                    page.navigate(discoveredResume, new Page.NavigateOptions()
-                            .setTimeout(20_000)
-                            .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                    PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                            || isJob51Verify(page) || isJob51Login(page), 6_000);
-                    if (isJob51Verify(page)) {
-                        recordRisk();
-                        return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_RISK_PAUSED,
-                                "探测 51job 自选意向时触发安全验证，已暂停保护账号");
-                    }
-                    if (!isJob51Login(page)) {
-                        ExpectationSnapshot inner = readExpectationSnapshot(capturedPayloads);
-                        if (inner != null && (!inner.isEmpty() || parsed == null)) parsed = inner;
-                        if ((parsed == null || parsed.isEmpty()) && !PlatformWebReadUtils.isPageNotFound(page)) {
-                            List<DetectedExpectation> innerDom = extractExpectationsFromDom(page);
-                            if (!innerDom.isEmpty()) parsed = new ExpectationSnapshot(innerDom, false);
-                        }
-                    }
-                } catch (Exception ignored) {}
+            responseCount += capturedPayloads.size();
+            if (!opened || !PlatformWebReadUtils.isAllowedHost(PlatformWebReadUtils.safePageUrl(page), List.of(DOMAIN))) continue;
+
+            ExpectationSnapshot snapshot = readExpectationSnapshot(capturedPayloads);
+            if (snapshot != null && (!snapshot.isEmpty() || parsed == null)) parsed = snapshot;
+            if (parsed != null && !parsed.isEmpty()) break;
+            if (home && PlatformWebReadUtils.isPageNotFound(page)) continue;
+            List<DetectedExpectation> fromPage = home ? extractMyJobExpectationTabsFromDom(page) : extractExpectationsFromDom(page);
+            if (!fromPage.isEmpty()) {
+                parsed = new ExpectationSnapshot(fromPage, false);
+                break;
+            }
+            if (home) logMyJobExpectationDiagnostics(page, capturedPayloads);
+            if (JOB51_MODERN_RESUME_URL.equals(url)) {
+                String detail = PlatformWebReadUtils.discoverNavUrl(page,
+                        List.of("在线简历", "standard", "resume/edit", "resume/detail"), List.of(DOMAIN));
+                if (detail != null && !detail.equalsIgnoreCase(url) && !detail.equalsIgnoreCase(JOB51_RESUME_URL)
+                        && !detail.equalsIgnoreCase(JOB51_MYJOB_URL)
+                        && !detail.equalsIgnoreCase(PlatformWebReadUtils.safePageUrl(page))) pages.addFirst(detail);
             }
         }
-        if (parsed == null || parsed.isEmpty()) {
-            try {
-                page.navigate(JOB51_RESUME_URL, new Page.NavigateOptions()
-                        .setTimeout(20_000)
-                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                PlatformWebReadUtils.waitUntil(page, () -> hasNonEmptyExpectation(capturedPayloads)
-                        || isJob51Verify(page) || isJob51Login(page), 6_000);
-                if (isJob51Verify(page)) {
-                    recordRisk();
-                    return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_RISK_PAUSED,
-                            "探测 51job 自选意向时触发安全验证，已暂停保护账号");
-                }
-                if (isJob51Login(page)) {
-                    if (playwrightManager != null) playwrightManager.markLoginExpired("51job");
-                    return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_NOT_LOGGED_IN,
-                            "51job 登录态已失效，请重新登录");
-                }
-                ExpectationSnapshot legacy = readExpectationSnapshot(capturedPayloads);
-                if (legacy != null && (!legacy.isEmpty() || parsed == null)) parsed = legacy;
-                if ((parsed == null || parsed.isEmpty()) && !PlatformWebReadUtils.isPageNotFound(page)) {
-                    List<DetectedExpectation> fromLegacyDom = extractExpectationsFromDom(page);
-                    if (!fromLegacyDom.isEmpty()) parsed = new ExpectationSnapshot(fromLegacyDom, false);
-                }
-            } catch (Exception ignored) {}
-        }
 
+        if (diagnosticsService != null && diagnosticsService.isDetailedEnabled()) {
+            diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_COLLECT_DIAG, "INFO",
+                    "JOB51_EXPECTATION_RESULT", "求职意向读取结果", Map.of("responseCount", responseCount,
+                            "itemCount", parsed == null ? 0 : parsed.items().size()));
+        }
         if (parsed == null || (parsed.isEmpty() && !parsed.authoritativeComplete())) {
-            log.info("51job 自选求职意向未确认（落地页={}，捕获接口={}）",
-                    PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)),
-                    PlatformWebReadUtils.summarizeApiPaths(capturedPayloads));
+            log.info("51job 自选求职意向未确认");
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_JOB51, STATUS_ERROR,
-                    "未能确认 51job 求职意向，请确认 51job 简历已填写求职意向后重试");
+                    "暂时没能读取 51job 求职意向，请打开「我的51job」确认页面加载完整后重试，或在择栖手动添加方向");
         }
         if (parsed.isEmpty()) {
             return ExpectationDetectionResult.success(ScoringModels.PLATFORM_JOB51,
@@ -365,17 +316,28 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
         try {
             JsonNode root = MAPPER.readTree(json);
             if (!validJob51Response(root)) return null;
-            JsonNode data = unwrapJob51Body(root);
+            JsonNode data = Job51ResumeFields.unwrapJob51Body(root);
             if (data.isObject() && !PlatformWebReadUtils.validBusinessEnvelope(
                     data, Set.of("0", "1", "200"), "status", Set.of("1", "200", "ok"), false)) return null;
             List<JsonNode> arrays = new ArrayList<>();
             collectExpectArrays(data, arrays, 0);
+            // 新版 /pc/open/resumes/new 把意向放在 resultbody.items[i].intentions。
+            // 只在简历响应中进入 items，不能把推荐岗位或外层简历数当成完整意向清单。
+            if (arrays.isEmpty() && (url == null || PlatformWebReadUtils.isResumeApiUrl(url, DOMAIN))) {
+                JsonNode sections = Job51PlatformResumeProvider.selectedResumeSections(root, data);
+                if (sections != null) {
+                    collectExpectArrays(sections, arrays, 0);
+                    var nested = PlatformFeedSnapshots.parseExpectationLists(root, sections, url, arrays,
+                            false, Job51ResumeFields::parseIntention);
+                    if (nested != null) return new ExpectationSnapshot(nested.items(), false);
+                }
+            }
             ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(root, data, url, arrays,
-                    dedicatedEndpoint, Job51PlatformFeedProvider::parseSingleExpectNode);
+                    dedicatedEndpoint, Job51ResumeFields::parseIntention);
             if (snapshot != null && (!snapshot.isEmpty() || snapshot.authoritativeComplete())) return snapshot;
             JsonNode single = findNestedObject(data,
                     List.of("jobIntention", "intention", "expectInfo", "careerObjective", "jobintent", "expect"), 0);
-            DetectedExpectation item = parseSingleExpectNode(single);
+            DetectedExpectation item = Job51ResumeFields.parseIntention(single);
             return item == null ? snapshot : new ExpectationSnapshot(List.of(item), false);
         } catch (Exception e) {
             return null;
@@ -413,59 +375,6 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
         }
     }
 
-    private static DetectedExpectation parseSingleExpectNode(JsonNode node) {
-        if (node == null || !node.isObject()) return null;
-        String positionName = PlatformWebReadUtils.firstText(node,
-                "positionName", "position_name", "jobTitle", "job_title", "expectPosition", "expect_position",
-                "funtypeName", "funtype_name", "expectJob", "expect_job",
-                "jobName", "job_name", "expectJobName", "expect_job_name", "position", "funtype", "title");
-        if (positionName == null || positionName.isBlank()) {
-            JsonNode arr = PlatformWebReadUtils.firstArray(node, "funtypeList", "positionList", "expectJobs", "positions");
-            List<String> names = PlatformWebReadUtils.extractStringList(arr, "name", "label", "funtypeName", "value");
-            if (!names.isEmpty()) positionName = names.getFirst();
-        }
-        if (positionName == null || positionName.isBlank()) return null;
-
-        String cityName = PlatformWebReadUtils.firstText(node,
-                "jobAreaName", "job_area_name", "cityName", "city_name", "workCity", "work_city",
-                "jobArea", "job_area", "city", "areaName", "area_name", "location", "expectArea", "expect_area");
-        String cityCode = PlatformWebReadUtils.firstText(node,
-                "jobAreaCode", "job_area_code", "cityCode", "city_code", "areaCode", "area_code");
-        String salaryDesc = PlatformWebReadUtils.firstText(node,
-                "salaryDesc", "salary_desc", "expectSalary", "expect_salary",
-                "salaryName", "salary_name", "salary", "expectSalaryText", "providesalary");
-        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "minSalary", "min_salary", "salaryMin", "lowSalary");
-        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "maxSalary", "max_salary", "salaryMax", "highSalary");
-        if (minK != null && minK >= 1000) minK = Math.round(minK / 1000f);
-        if (maxK != null && maxK >= 1000) maxK = Math.round(maxK / 1000f);
-        if ((minK == null || maxK == null) && salaryDesc != null) {
-            int[] range = PlatformWebReadUtils.parseSalaryKRange(salaryDesc);
-            if (range != null) {
-                if (minK == null) minK = range[0];
-                if (maxK == null) maxK = range[1];
-            }
-        }
-        if ((salaryDesc == null || salaryDesc.isBlank()) && minK != null && maxK != null) {
-            salaryDesc = minK + "-" + maxK + "K";
-        }
-        String expectId = PlatformWebReadUtils.firstText(node, "intentionId", "intention_id", "expectId", "expect_id", "id");
-        if (expectId == null || expectId.isBlank()) {
-            expectId = "job51:" + positionName.trim() + "@" + (cityName != null ? cityName.trim() : "all");
-        }
-        String label = PlatformWebReadUtils.buildExpectLabel(positionName, cityName, salaryDesc);
-        return new DetectedExpectation(
-                expectId.trim(),
-                label,
-                positionName.trim(),
-                PlatformWebReadUtils.firstText(node, "funtypeCode", "funtype_code", "positionCode", "position_code"),
-                cityName != null && !cityName.matches("\\d+") ? cityName.trim() : null,
-                cityCode != null && cityCode.matches("\\d+") ? cityCode : null,
-                salaryDesc,
-                minK,
-                maxK
-        );
-    }
-
     public static FavoriteApiPage parseFavoriteResponse(CapturedJson payload) {
         return PlatformFeedSnapshots.isFavoriteListUrl(payload.url(), DOMAIN) ? parseFavoriteApiPage(payload.body()) : null;
     }
@@ -480,7 +389,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
         try {
             JsonNode root = MAPPER.readTree(json);
             if (root == null || !validJob51Response(root)) return null;
-            JsonNode data = unwrapJob51Body(root);
+            JsonNode data = Job51ResumeFields.unwrapJob51Body(root);
             if (data.isObject() && !PlatformWebReadUtils.validBusinessEnvelope(
                     data, Set.of("0", "1", "200"), "status", Set.of("1", "200", "ok"), false)) return null;
             JsonNode arr = null;
@@ -571,15 +480,15 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                       const norm = (s) => (s || '').replace(/[^\\u4e00-\\u9fa5A-Za-z0-9]/g, '');
                       const bodyText = document.body?.innerText || '';
                       const allEls = Array.from(document.querySelectorAll('a, button, span, div, li, p, label, em, i, b, h2, h3, h4'));
-                      const addHits = [];
+                      const actionHits = [];
                       const bracketHits = [];
                       for (const el of allEls) {
                         const r = el.getBoundingClientRect();
                         if (!r || r.width <= 0 || r.height <= 0) continue;
                         const raw = (el.innerText || el.textContent || '').replace(/[\\uE000-\\uF8FF]/g, '').replace(/\\s+/g, ' ').trim();
                         if (!raw || raw.length > 50) continue;
-                        if (norm(raw) === '添加求职意向' && addHits.length < 5) {
-                          addHits.push(el.tagName.toLowerCase() + '@' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) + ':len=' + raw.length);
+                        if (norm(raw).endsWith('求职意向') && actionHits.length < 5) {
+                          actionHits.push(el.tagName.toLowerCase() + '@' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) + ':len=' + raw.length);
                         }
                         if (r.top < 460 && r.height <= 80 && r.width <= 380 && /[（(][^（）()]{2,12}[)）]/.test(raw) && bracketHits.length < 10) {
                           bracketHits.push(el.tagName.toLowerCase() + '@' + Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) + ':ch=' + (el.children ? el.children.length : 0) + ':len=' + raw.length);
@@ -589,7 +498,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                         vw: window.innerWidth,
                         vh: window.innerHeight,
                         hasIntentionPhrase: bodyText.includes('添加求职意向') || bodyText.includes('求职意向'),
-                        addHits,
+                        actionHits,
                         bracketHits
                       };
                     }
@@ -601,6 +510,9 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
     }
 
     private List<DetectedExpectation> extractMyJobExpectationTabsFromDom(Page page) {
+        if (!PlatformWebReadUtils.platformPath(PlatformWebReadUtils.safePageUrl(page), DOMAIN).matches("/pc/my/myjob/?")) {
+            return List.of();
+        }
         try {
             Object raw = page.evaluate("""
                     () => {
@@ -614,35 +526,37 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                         .replace(/\\s*([（(])\\s*/g, '$1')
                         .replace(/\\s*([)）])\\s*/g, '$1');
                       const tabRe = /^.+?[（(][^（）()]{2,12}[)）]$/;
-                      // 按「添加求职意向」按钮所在同一水平行（垂直中心 ±32px 且位于按钮左侧）定位自选意向标签，
+                      // 有操作入口时沿用同行限制，意向已满时入口可能显示为「更新求职意向」。
                       // 去除图标字形后匹配，兼容任意标签/外层容器，同时严格避开下方推荐岗位卡片与右侧个人卡片
                       const allEls = Array.from(document.querySelectorAll('a, button, span, div, li, p, label, em, i, b, h2, h3, h4'));
                       const addCandidates = allEls.filter(el => {
                         const rawText = el.innerText || el.textContent || '';
-                        if (norm(rawText) !== '添加求职意向') return false;
+                        if (!/^(?:添加|新增|更新|更换|刷新|编辑|修改|管理|切换|调整|设置)求职意向$/.test(norm(rawText))) return false;
                         const r = el.getBoundingClientRect();
                         return r && r.width > 0 && r.height > 0 && r.height <= 80;
                       });
-                      if (addCandidates.length === 0) return [];
+                      // 无按钮时只接受明确的意向区域或页签组，不全页搜索带括号的职位。
+                      const groupSelector = '[role="tablist"],[class*="intention" i],[class*="expect" i],[id*="intention" i]';
                       addCandidates.sort((a, b) => {
                         const ra = a.getBoundingClientRect();
                         const rb = b.getBoundingClientRect();
                         return (ra.width * ra.height) - (rb.width * rb.height);
                       });
                       const addBtn = addCandidates[0];
-                      const addRect = addBtn.getBoundingClientRect();
-                      const addMidY = addRect.top + addRect.height / 2;
+                      const addRect = addBtn?.getBoundingClientRect();
                       const matchedEls = [];
                       for (const el of allEls) {
-                        if (el === addBtn || el.contains(addBtn) || addBtn.contains(el)) continue;
+                        if (el.closest('aside,footer,nav,[class*="joblist" i],[class*="job-card" i],a[href*="jobdetail"],a[href*="jobs.51job.com/"]')) continue;
+                        if (addBtn && (el === addBtn || el.contains(addBtn) || addBtn.contains(el))) continue;
                         const r = el.getBoundingClientRect();
                         if (!r || r.width <= 0 || r.height <= 0 || r.height > 80 || r.width > 360) continue;
-                        const midY = r.top + r.height / 2;
-                        if (Math.abs(midY - addMidY) > 32) continue;
-                        if (r.right > addRect.left + 24) continue;
+                        if (addRect) {
+                          if (Math.abs(r.top + r.height / 2 - addRect.top - addRect.height / 2) > 32) continue;
+                          if (r.right > addRect.left + 24) continue;
+                        } else if (!el.closest(groupSelector) || r.top > 460) continue;
                         const t = cleanLabel(el.innerText || el.textContent || '');
                         if (!t || t.length < 4 || t.length > 36) continue;
-                        if (/添加求职意向|搜索职位|升级VIP|编辑简历|我的申请|我的收藏/.test(t)) continue;
+                        if (/求职意向|搜索职位|升级VIP|编辑简历|我的申请|我的收藏/.test(t)) continue;
                         if (tabRe.test(t)) {
                           matchedEls.push({ el, left: r.left, text: t });
                         }
@@ -692,6 +606,9 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
     }
 
     private List<DetectedExpectation> extractExpectationsFromDom(Page page) {
+        if (!Job51ResumePage.isResumePage(page) || PlatformWebReadUtils.isPageNotFound(page)) return List.of();
+        var cards = Job51ResumePage.readIntentions(page);
+        if (!cards.isEmpty()) return cards;
         try {
             Object raw = page.evaluate("""
                     () => {
@@ -730,7 +647,7 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
                 if (pos == null || pos.length() < 2 || pos.length() > 35) continue;
                 String city = str(m.get("city"));
                 String salText = str(m.get("salary"));
-                int[] sal = PlatformWebReadUtils.parseSalaryKRange(salText);
+                int[] sal = Job51ResumeFields.salaryRange(salText);
                 String salDesc = sal != null ? sal[0] + "-" + sal[1] + "K" : salText;
                 out.add(new DetectedExpectation(
                         "job51:" + pos + "@" + (city != null ? city : "all"),
@@ -828,17 +745,6 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
         } catch (Exception e) {
             return false;
         }
-    }
-
-    static JsonNode unwrapJob51Body(JsonNode root) {
-        if (root == null || !root.isObject()) return root;
-        JsonNode rb = PlatformWebReadUtils.getFieldIgnoreCase(root, "resultbody");
-        if (rb != null && (rb.isObject() || rb.isArray())) return rb;
-        JsonNode data = PlatformWebReadUtils.getFieldIgnoreCase(root, "data");
-        if (data != null && (data.isObject() || data.isArray())) return data;
-        JsonNode result = PlatformWebReadUtils.getFieldIgnoreCase(root, "result");
-        if (result != null && (result.isObject() || result.isArray())) return result;
-        return root;
     }
 
     static boolean validJob51Response(JsonNode root) {
