@@ -7,7 +7,7 @@ spring:
     app:
       name: 择栖 (ZeQi)
       slogan: 良禽择善木而栖
-      version: 1.2.1
+      version: 1.2.2
       description: 择栖 ZeQi · AI 求职决策工作台
   banner:
     charset: UTF-8

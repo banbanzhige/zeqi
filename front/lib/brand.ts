@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.1',
+  version: process.env.APP_VERSION || '1.2.2',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,32 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.2',
+    date: '2026-12-16',
+    title: '可选同行在线状态、全平台新版本提醒与在线同步加固',
+    summary:
+      '新增可选「同行在线状态」指示器，让你随时看到此刻正和你一起用择栖努力找工作的小伙伴人数（纯内存随机编号、随时一键关闭）；上线全平台新版本提醒浮卡与侧栏更新提示，并开放 macOS 预览版版本检查与下载指引；同步优化本地一键启动的前端产物同步，并全面加固在线状态并发切换、24 小时编号轮换去重与全链路超时退避。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '可选「同行在线状态」指示器：在首次使用引导、老用户单次轻确认卡、侧栏左上角徽章及「设置 → 外观与隐私 / 关于与更新」均可一键开启或关闭，实时同步此刻正在一起使用择栖的小伙伴人数；开启后按 15 分钟周期仅发送纯内存随机编号、版本号与系统类型（绝不上传简历、岗位或任何个人求职数据），每 24 小时自动轮换随机编号',
+      },
+      {
+        category: 'feat',
+        text: '全平台新版本提醒浮卡与 macOS 更新指引：启动发现新版本时自动在右下角弹出轻提醒浮卡并在侧栏展示更新提示条，支持直达查看更新亮点、一键热更新或跳转 Releases 下载页，同步向 macOS 预览版开放版本检查与 .dmg 下载指引',
+      },
+      {
+        category: 'improve',
+        text: '本地一键启动前端产物自动同步：源码启动脚本（start-local.ps1 / start-zeqi.bat）自动校验前端构建产物新鲜度并按需同步，减少本地预览与内置静态页不一致的问题',
+      },
+      {
+        category: 'fix',
+        text: '在线状态并发切换、轮换去重与全链路超时加固：修复快速切换在线/离线或 24 小时随机编号轮换时旧会话心跳覆盖与短暂重复计数问题（轮换前先摘除旧编号），补齐休眠唤醒补偿、全链路超时退避及侧栏与设置页跨组件实时联动',
+      },
+    ],
+  },
   {
     version: '1.2.1',
     date: '2026-12-15',

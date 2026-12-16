@@ -343,7 +343,7 @@ export default function AnonymousPresenceRow({
               </summary>
               <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[10.5px] leading-4 text-foreground/80">
                 {status?.previewPayloadJson ||
-                  '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.1","os":"win","arch":"x64","dist":"desktop"}'}
+                  '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.2","os":"win","arch":"x64","dist":"desktop"}'}
               </pre>
             </details>
           </div>

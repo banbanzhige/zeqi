@@ -204,7 +204,7 @@ function DisclaimerModal({
   const [presenceEnabled, setPresenceEnabled] = useState(true)
   const [showPresenceJson, setShowPresenceJson] = useState(false)
   const [presencePreviewJson, setPresencePreviewJson] = useState<string>(
-    '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.1","os":"win","arch":"x64","dist":"desktop"}'
+    '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.2","os":"win","arch":"x64","dist":"desktop"}'
   )
   const [submitting, setSubmitting] = useState(false)
   const [declinedNotice, setDeclinedNotice] = useState(false)
