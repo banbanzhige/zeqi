@@ -7,29 +7,24 @@
 <h3>让每一个普通人，都能用 AI 选好下一份工作</h3>
 
 <p>
-  <b>多平台一站聚合</b>：聚合 Boss 直聘、智联、猎聘、51job、免登录央国企与出海外聘网，跨平台去重看真实行情、统一蹲岗，告别来回切 App；<br/>
-  <b>AI 全程辅助决策</b>：零代码、零提示词，不做无脑海投——本地先打分排雷，看中再请 AI 联网查底细、据实改简历、备面试、算时薪选 Offer。
+  聚合 Boss / 智联 / 猎聘 / 51job / 央国企 / 外聘网 <b>6 大平台</b>，一处看清真实行情、告别来回刷屏；<br/>
+  不做无脑海投 —— 本地免费筛岗排雷，按需请 <b>AI 联网背调、据实改简历、算时薪选 Offer</b>。
 </p>
 
 <p align="center">
-  <a href="#quick-start"><img src="https://img.shields.io/badge/%E6%A1%8C%E9%9D%A2%E7%AB%AF-Windows%20%E5%BC%80%E7%AE%B1%E5%8D%B3%E7%94%A8%20%7C%20macOS%20%E9%A2%84%E8%A7%88%E7%89%88-196B67?style=flat&labelColor=2C3E3B" alt="桌面端 · Windows 开箱即用 | macOS 预览版" /></a>
-  <a href="#value-4"><img src="https://img.shields.io/badge/AI_%E5%85%A8%E6%B5%81%E7%A8%8B%E5%8F%82%E8%B0%8B-%E9%9B%B6%E6%8F%90%E7%A4%BA%E8%AF%8D%E9%97%A8%E6%A7%9B-C84B37?style=flat&labelColor=2C3E3B" alt="AI 全流程参谋 · 零提示词门槛" /></a>
-  <a href="#platforms"><img src="https://img.shields.io/badge/%E6%94%AF%E6%8C%81%E5%B9%B3%E5%8F%B0-Boss%20%7C%20%E6%99%BA%E8%81%94%20%7C%20%E7%8C%8E%E8%81%98%20%7C%2051job%20%7C%20%E5%A4%AE%E5%9B%BD%E4%BC%81%20%7C%20%E5%A4%96%E8%81%98%E7%BD%91-0F766E?style=flat&labelColor=2C3E3B" alt="支持平台" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-2A6F68?style=flat&labelColor=2C3E3B" alt="License: PolyForm Noncommercial 1.0.0" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/%E6%A1%8C%E9%9D%A2%E7%AB%AF-Windows%20%C2%B7%20macOS%20%E9%A2%84%E8%A7%88-1F6460?style=flat&labelColor=EAF4F1" alt="桌面端 · Windows · macOS 预览" /></a>
+  <a href="#platforms"><img src="https://img.shields.io/badge/%E8%81%9A%E5%90%88%E5%B9%B3%E5%8F%B0-6%20%E5%A4%A7%E6%8B%9B%E8%81%98%E6%BA%90-1F6460?style=flat&labelColor=EAF4F1" alt="聚合平台 · 6 大招聘源" /></a>
+  <a href="#value-4"><img src="https://img.shields.io/badge/AI%20%E5%8F%82%E8%B0%8B-%E5%85%A8%E6%B5%81%E7%A8%8B%E8%BE%85%E5%8A%A9%E5%86%B3%E7%AD%96-B94735?style=flat&labelColor=EAF4F1" alt="AI 参谋 · 全流程辅助决策" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE-%E4%B8%AA%E4%BA%BA%E6%B0%B8%E4%B9%85%E5%85%8D%E8%B4%B9-1F6460?style=flat&labelColor=EAF4F1" alt="开源协议 · 个人永久免费" /></a>
 </p>
 
 <p align="center">
-  <a href="https://www.bilibili.com/video/BV1L3CVzsEFK/"><b>B 站项目介绍视频</b></a> &nbsp;·&nbsp;
-  <a href="#who">适用人群</a> &nbsp;·&nbsp;
-  <a href="#compare">为什么需要择栖</a> &nbsp;·&nbsp;
+  <a href="https://www.bilibili.com/video/BV1L3CVzsEFK/"><b>B 站视频演示</b></a> &nbsp;·&nbsp;
   <a href="#values">五大核心能力</a> &nbsp;·&nbsp;
   <a href="#quick-start">90 秒上手</a> &nbsp;·&nbsp;
   <a href="#faq">常见问题</a> &nbsp;·&nbsp;
-  <a href="#dev-guide">开发者与共建</a> &nbsp;·&nbsp;
-  <a href="#acknowledgements">社区致谢</a> &nbsp;·&nbsp;
-  <a href=".github/SECURITY.md">安全政策</a> &nbsp;·&nbsp;
-  <a href="#license">免责与许可</a> &nbsp;·&nbsp;
-  <a href="doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md">更新日志</a>
+  <a href="doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md">更新日志</a> &nbsp;·&nbsp;
+  <a href="#dev-guide">参与共建</a>
 </p>
 
 <img src="doc/screenshots/01-overview.png" alt="择栖总览工作台" width="100%" /><br/>
