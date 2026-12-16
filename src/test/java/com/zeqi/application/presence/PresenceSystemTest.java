@@ -175,6 +175,7 @@ class PresenceSystemTest {
     @Test
     void onlineHeartbeatMatchesPreviewBytesAndLeaveClearsSidWith24hRotation() throws Exception {
         List<String> paths = new CopyOnWriteArrayList<>();
+        List<String> leaveBodies = new CopyOnWriteArrayList<>();
         AtomicReference<String> lastHeartbeatBody = new AtomicReference<>();
         AtomicReference<String> lastUserAgent = new AtomicReference<>();
         AtomicReference<String> lastLeaveBody = new AtomicReference<>();
@@ -193,7 +194,9 @@ class PresenceSystemTest {
         });
         server.createContext("/v1/leave", ex -> {
             paths.add("/v1/leave");
-            lastLeaveBody.set(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            leaveBodies.add(body);
+            lastLeaveBody.set(body);
             ex.sendResponseHeaders(204, -1);
             ex.close();
         });
@@ -234,11 +237,14 @@ class PresenceSystemTest {
                 assertFalse(String.valueOf(item.getConfigValue()).contains(firstSid));
             }
 
-            // 持续运行 24 小时后自动轮换 sid
+            // 持续运行 24 小时后自动轮换 sid，且在发送新心跳前先同步摘除旧 sid 避免服务端短暂双计数
+            int pathsBeforeRotation = paths.size();
             clock.advance(Duration.ofHours(24).plusMinutes(1));
             service.executeHeartbeatNow();
             String rotatedSid = MAPPER.readTree(lastHeartbeatBody.get()).get("sid").asText();
             assertNotEquals(firstSid, rotatedSid);
+            assertEquals(List.of("/v1/leave", "/v1/heartbeat"), paths.subList(pathsBeforeRotation, paths.size()));
+            assertEquals(List.of("{\"sid\":\"" + firstSid + "\"}"), leaveBodies);
 
             // 切回离线时触发 leave 并立即销毁内存 sid
             PresenceStatusDto afterOffline = service.updateMode("OFFLINE");
@@ -248,6 +254,7 @@ class PresenceSystemTest {
             assertNull(service.getCurrentInMemorySidForTest());
             assertTrue(paths.contains("/v1/leave"));
             assertEquals("{\"sid\":\"" + rotatedSid + "\"}", lastLeaveBody.get());
+            assertEquals(2, leaveBodies.size());
 
             // 再次开启必生成全新 sid
             service.updateMode("ONLINE");
@@ -313,10 +320,10 @@ class PresenceSystemTest {
                 assertNull(st.onlineCount());
             }
 
-            // 校验指数退避：10m -> 20m -> 40m -> 60m 封顶
-            assertEquals(10 * 60_000L, service.computeBackoffDelayMs(1));
-            assertEquals(20 * 60_000L, service.computeBackoffDelayMs(2));
-            assertEquals(40 * 60_000L, service.computeBackoffDelayMs(3));
+            // 校验指数退避：15m -> 30m -> 60m 封顶
+            assertEquals(15 * 60_000L, service.computeBackoffDelayMs(1));
+            assertEquals(30 * 60_000L, service.computeBackoffDelayMs(2));
+            assertEquals(60 * 60_000L, service.computeBackoffDelayMs(3));
             assertEquals(60 * 60_000L, service.computeBackoffDelayMs(4));
             assertEquals(60 * 60_000L, service.computeBackoffDelayMs(8));
         } finally {

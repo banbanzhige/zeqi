@@ -149,7 +149,7 @@ public class ZeQiRuntimeProperties {
         private String endpoint = "https://zeqi-presence.88888115.xyz";
 
         /** 心跳基准间隔（分钟，实际发送带 ±30s 随机抖动） */
-        private int heartbeatIntervalMinutes = 10;
+        private int heartbeatIntervalMinutes = 15;
 
         /** TCP+TLS 建连超时（毫秒） */
         private int connectTimeoutMillis = 2000;

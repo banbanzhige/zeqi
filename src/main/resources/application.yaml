@@ -64,7 +64,7 @@ zeqi:
   presence:
     enabled: ${ZEQI_PRESENCE_ENABLED:true}
     endpoint: ${ZEQI_PRESENCE_ENDPOINT:https://zeqi-presence.88888115.xyz}
-    heartbeat-interval-minutes: ${ZEQI_PRESENCE_HEARTBEAT_MINUTES:10}
+    heartbeat-interval-minutes: ${ZEQI_PRESENCE_HEARTBEAT_MINUTES:15}
     connect-timeout-millis: ${ZEQI_PRESENCE_CONNECT_TIMEOUT_MS:2000}
     timeout-millis: ${ZEQI_PRESENCE_TIMEOUT_MS:3000}
     leave-timeout-millis: ${ZEQI_PRESENCE_LEAVE_TIMEOUT_MS:600}

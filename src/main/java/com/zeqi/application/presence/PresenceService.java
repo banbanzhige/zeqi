@@ -285,7 +285,11 @@ public class PresenceService {
                     this.consecutiveFailures = 0;
                     this.nextDueMs = 0L;
                     if (endpointRes.canSend()) {
-                        ensureActiveSidLocked(clock.millis());
+                        long nowMs = clock.millis();
+                        if (prev == PresenceMode.ONLINE && this.activeSid != null && isSidExpiredLocked(nowMs)) {
+                            sidToLeave = this.activeSid;
+                        }
+                        ensureActiveSidLocked(nowMs);
                         this.syncState = SyncState.PENDING;
                         triggerHeartbeat = true;
                     } else {
@@ -380,6 +384,7 @@ public class PresenceService {
         EndpointResolution endpointRes = resolveEffectiveEndpoint();
         PresencePayload payload;
         long attemptGeneration;
+        String rotatedOutSid = null;
 
         synchronized (stateLock) {
             if (mode != PresenceMode.ONLINE) {
@@ -390,8 +395,18 @@ public class PresenceService {
                 this.onlineCount = null;
                 return;
             }
+            if (activeSid != null && isSidExpiredLocked(now)) {
+                rotatedOutSid = activeSid;
+            }
             payload = buildPayloadLocked(now, true);
             attemptGeneration = ++this.heartbeatGeneration;
+        }
+
+        if (rotatedOutSid != null && !Objects.equals(rotatedOutSid, payload.sid())) {
+            transport.sendLeave(endpointRes.endpoint(), rotatedOutSid);
+            if (shuttingDown) {
+                return;
+            }
         }
 
         HeartbeatTransportResult result = transport.sendHeartbeat(endpointRes.endpoint(), payload);
