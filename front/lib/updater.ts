@@ -33,6 +33,8 @@ export interface UpdateStatusDto {
   state: UpdateStateKey
   autoApplySupported: boolean
   runMode: string
+  platformOs?: 'win' | 'mac' | 'linux' | 'other' | string
+  platformArch?: 'x64' | 'arm64' | 'other' | string
   currentVersion: string
   shellVersion: string
   latestVersion: string | null
@@ -43,6 +45,8 @@ export interface UpdateStatusDto {
   publishedAt: string | null
   releasePageUrl: string | null
   fullPackageUrl: string | null
+  recommendedDownloadUrl?: string | null
+  recommendedDownloadLabel?: string | null
   highlights: string[]
   changedComponents: ComponentDiffItem[]
   totalDownloadBytes: number
@@ -57,6 +61,42 @@ export interface UpdateStatusDto {
   revision?: number
   serverStartedAt?: number
   lastOutcome: LastUpdateOutcome | null
+}
+
+export const UPDATE_STATUS_CHANGED_EVENT = 'zeqi-update-status-changed'
+export const OPEN_UPDATE_MODAL_EVENT = 'zeqi-open-update-modal'
+export const SKIPPED_UPDATE_VERSION_KEY = 'zeqi_skipped_update_version_v1'
+
+export function notifyUpdateStatusChanged(status: UpdateStatusDto) {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<UpdateStatusDto>(UPDATE_STATUS_CHANGED_EVENT, { detail: status }))
+}
+
+export function requestOpenUpdateModal() {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(OPEN_UPDATE_MODAL_EVENT))
+}
+
+export function readSkippedUpdateVersion(): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    return window.localStorage.getItem(SKIPPED_UPDATE_VERSION_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function writeSkippedUpdateVersion(version: string | null) {
+  if (typeof window === 'undefined') return
+  try {
+    if (version) {
+      window.localStorage.setItem(SKIPPED_UPDATE_VERSION_KEY, version)
+    } else {
+      window.localStorage.removeItem(SKIPPED_UPDATE_VERSION_KEY)
+    }
+  } catch {
+    // 忽略无痕模式存储异常
+  }
 }
 
 export function latestUpdateStatus(current: UpdateStatusDto | null, incoming: UpdateStatusDto | null) {

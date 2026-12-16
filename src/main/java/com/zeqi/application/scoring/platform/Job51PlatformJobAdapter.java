@@ -13,6 +13,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -73,6 +74,44 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
     @Override
     public boolean updateObservationStatus(Long id, String status) {
         return SqlPlatformTableHelper.updateObservationStatus(dataSource, "job51_data", "job_id", id, status);
+    }
+
+    @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatus(dataSource, "job51_data", "job_id", ids, status);
+    }
+
+    @Override
+    public SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(dataSource, "job51_data", "job_id", ids, status);
+    }
+
+    @Override
+    public List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        return SqlPlatformTableHelper.restoreObservationStates(dataSource, "job51_data", "job_id", states);
+    }
+
+    @Override
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        String sql = "SELECT CAST(job_id AS TEXT), first_seen_at, create_time FROM job51_data "
+                + "WHERE job_id IS NOT NULL AND (is_platform_favorite = 1 OR (is_platform_favorite IS NULL AND source_type = 'PLATFORM_FAVORITE'))";
+        return SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
+    }
+
+    @Override
+    public boolean markObjectivePlatformClosed(Long id) {
+        return SqlPlatformTableHelper.markObjectivePlatformClosed(dataSource, "job51_data", "job_id", id);
+    }
+
+    @Override
+    public boolean recordVerifiedActiveObservation(
+            Long id, String salary, String experience, String degree,
+            String hrActiveStatus, String jobDescription, java.time.LocalDateTime observedAt
+    ) {
+        return SqlPlatformTableHelper.recordVerifiedActiveObservation(
+                dataSource, "job51_data", "job_id", "job_salary_text", "job_exp_req", "job_edu_req",
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
     }
 
     @Override
@@ -151,6 +190,7 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
                 .userArchived(e.getUserArchived())
                 .isBaseline(e.getIsBaseline())
                 .lastDetailFetchedAt(e.getLastDetailFetchedAt())
+                .lastVerifiedActiveAt(e.getLastVerifiedActiveAt())
                 .closedAt(e.getClosedAt())
                 .searchKeywords(e.getSearchKeywords())
                 .trackIdsJson(e.getTrackIdsJson())

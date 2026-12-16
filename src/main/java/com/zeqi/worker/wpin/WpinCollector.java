@@ -39,6 +39,10 @@ import java.util.regex.Pattern;
 /**
  * M6：外聘网（https://www.wpinjobs.com）登录后受控浏览器采集器。
  * <p>
+ * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 卡 + 多页 .qspage + 3 跨地区详情页交叉核验：
+ * 列表容器 J_allListBox > J_jobsList、分页 /jobs/jobs_list/page/2.htm、月薪与小数年薪格式、
+ * 投递接口 /ajax_personal/resume_apply.htm 均 100% 对齐）。
+ * <p>
  * 严格遵循反风控与合规边界：
  * 1. 基于已登录受控浏览器会话采集，严禁介入站内聊天、自动投递或期望同步；
  * 2. 列表页分页提取主列表容器（`J_allListBox > J_jobsList`，严格屏蔽右侧“紧急招聘/推荐职位”侧栏污染），老岗已有完整 JD 时仅做列表层观测刷新（0 详情请求，不改 updated_at）；

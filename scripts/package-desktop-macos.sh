@@ -419,11 +419,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
-  <!-- 关闭桌面壳自更新：官方更新资产是 Windows 便携结构，套到 .app 上会把安装体改坏 -->
-  <key>LSEnvironment</key>
-  <dict>
-    <key>ZEQI_UPDATE_ENABLED</key><string>false</string>
-  </dict>
+  <!-- macOS 允许静默检查新版本与弹窗提醒（仅写用户数据目录 .updater/）；桌面壳会保持 ZEQI_UPDATER_PROTOCOL=0，严禁修改 .app 包内任何文件 -->
 </dict>
 </plist>
 PLIST

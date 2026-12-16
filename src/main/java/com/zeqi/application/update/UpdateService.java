@@ -128,6 +128,8 @@ public class UpdateService {
     private final IntConsumer exitTrigger;
     private final Supplier<String> busyReasonSupplierOverride;
     private final Path workDirOverride;
+    private String platformOsOverride;
+    private String platformArchOverride;
 
     private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "zeqi-updater-download");
@@ -173,7 +175,7 @@ public class UpdateService {
             ObjectProvider<Job51JobService> job51JobServiceProvider,
             ConfigurableApplicationContext applicationContext,
             DataSource dataSource,
-            @Value("${spring.info.app.version:1.2.0}") String fallbackVersion
+            @Value("${spring.info.app.version:1.2.1}") String fallbackVersion
     ) {
         this.runtimeProperties = runtimeProperties;
         this.buildPropertiesProvider = buildPropertiesProvider;
@@ -219,9 +221,24 @@ public class UpdateService {
             Supplier<String> busyReasonSupplierOverride,
             DataSource dataSource
     ) {
+        this(runtimeProperties, workDirOverride, currentVersion, trustPublicKey, downloader,
+                exitTrigger, busyReasonSupplierOverride, dataSource, null);
+    }
+
+    UpdateService(
+            ZeQiRuntimeProperties runtimeProperties,
+            Path workDirOverride,
+            String currentVersion,
+            PublicKey trustPublicKey,
+            UpdateMirrorDownloader downloader,
+            IntConsumer exitTrigger,
+            Supplier<String> busyReasonSupplierOverride,
+            DataSource dataSource,
+            ObjectProvider<ConfigService> configServiceProvider
+    ) {
         this.runtimeProperties = runtimeProperties;
         this.buildPropertiesProvider = null;
-        this.configServiceProvider = null;
+        this.configServiceProvider = configServiceProvider;
         this.monitorCoordinatorProvider = null;
         this.aiQueueServiceProvider = null;
         this.bossJobServiceProvider = null;
@@ -251,7 +268,7 @@ public class UpdateService {
             } catch (Exception e) {
                 log.debug("启动静默检查更新跳过: {}", e.getMessage());
             }
-        }, 15, TimeUnit.SECONDS);
+        }, 5, TimeUnit.SECONDS);
     }
 
     @PreDestroy
@@ -1011,6 +1028,7 @@ public class UpdateService {
                 }
                 UpdateManifest manifest = MAPPER.readValue(bytes, UpdateManifest.class);
                 validateManifest(manifest);
+                syncPresenceOverridesFromVerifiedManifest(manifest);
                 return new VerifiedManifest(bytes, signature, manifest);
             } catch (IOException e) {
                 if (Thread.currentThread().isInterrupted()) throw e;
@@ -1019,6 +1037,22 @@ public class UpdateService {
             }
         }
         throw new IOException("各更新源均未返回有效的签名清单", failure);
+    }
+
+    private void syncPresenceOverridesFromVerifiedManifest(UpdateManifest manifest) {
+        if (manifest == null) return;
+        if ((manifest.getPresenceEndpoint() == null || manifest.getPresenceEndpoint().isBlank())
+                && manifest.getPresenceEnabled() == null) {
+            return;
+        }
+        try {
+            ConfigService configService = configServiceProvider != null ? configServiceProvider.getIfAvailable() : null;
+            if (configService != null) {
+                configService.applyVerifiedPresenceManifest(manifest.getPresenceEndpoint(), manifest.getPresenceEnabled());
+            }
+        } catch (Exception e) {
+            log.debug("回写签名清单中的在线状态配置失败（忽略并保持现有配置）: {}", e.getMessage());
+        }
     }
 
     private List<String> buildAssetCandidateUrls(UpdateManifest manifest, ManifestComponent comp) {
@@ -1176,6 +1210,58 @@ public class UpdateService {
         }
     }
 
+    void overridePlatformForTest(String os, String arch) {
+        this.platformOsOverride = os;
+        this.platformArchOverride = arch;
+    }
+
+    String resolvePlatformOs() {
+        if (platformOsOverride != null && !platformOsOverride.isBlank()) {
+            return platformOsOverride;
+        }
+        String raw = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (raw.contains("win")) return "win";
+        if (raw.contains("mac") || raw.contains("darwin")) return "mac";
+        if (raw.contains("nux") || raw.contains("nix")) return "linux";
+        return "other";
+    }
+
+    String resolvePlatformArch() {
+        if (platformArchOverride != null && !platformArchOverride.isBlank()) {
+            return platformArchOverride;
+        }
+        String raw = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        if (raw.contains("aarch64") || raw.contains("arm64")) return "arm64";
+        if (raw.contains("64") || raw.contains("amd64") || raw.contains("x86_64")) return "x64";
+        return "other";
+    }
+
+    private record RecommendedDownload(String url, String label) {}
+
+    private RecommendedDownload resolveRecommendedDownload(UpdateManifest manifest, String os, String arch) {
+        if (manifest == null) {
+            return new RecommendedDownload(null, null);
+        }
+        String releasePage = (manifest.getReleasePageUrl() != null && !manifest.getReleasePageUrl().isBlank())
+                ? manifest.getReleasePageUrl().trim()
+                : "https://github.com/banbanzhige/zeqi/releases";
+        if ("mac".equals(os)) {
+            if ("arm64".equals(arch) && UpdateModels.isValidVersion(manifest.getVersion())) {
+                String tag = UpdateModels.formatTag(manifest.getVersion());
+                String dmgUrl = "https://github.com/banbanzhige/zeqi/releases/download/" + tag + "/ZeQi-" + tag + "-mac-arm64.dmg";
+                return new RecommendedDownload(dmgUrl, "下载新版安装包（Apple 芯片 .dmg）");
+            }
+            return new RecommendedDownload(releasePage, "前往发布页下载 macOS 安装包");
+        }
+        if ("win".equals(os)) {
+            String winUrl = (manifest.getFullPackageUrl() != null && !manifest.getFullPackageUrl().isBlank())
+                    ? manifest.getFullPackageUrl().trim()
+                    : releasePage;
+            return new RecommendedDownload(winUrl, "下载 Windows 完整便携包");
+        }
+        return new RecommendedDownload(releasePage, "前往发布页查看更新");
+    }
+
     public boolean isAutoApplySupported() {
         return runtimeProperties.getUpdate().isEnabled()
                 && isPortableLayout()
@@ -1184,7 +1270,8 @@ public class UpdateService {
     }
 
     private boolean isPortableLayout() {
-        return runtimeProperties.getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.DESKTOP
+        return !"mac".equals(resolvePlatformOs())
+                && runtimeProperties.getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.DESKTOP
                 && Files.isRegularFile(resolveEffectiveWorkDir().resolve("app").resolve("zeqi.jar"));
     }
 
@@ -1240,6 +1327,9 @@ public class UpdateService {
     private UpdateStatusDto buildStatusDtoLocked() {
         String curVer = resolveCurrentVersion();
         String shellVer = resolveShellVersion(curVer);
+        String platformOs = resolvePlatformOs();
+        String platformArch = resolvePlatformArch();
+        RecommendedDownload recommended = resolveRecommendedDownload(latestManifest, platformOs, platformArch);
         boolean available = latestManifest != null
                 && UpdateModels.compareVersions(latestManifest.getVersion(), curVer) > 0;
         int pct = 0;
@@ -1253,6 +1343,8 @@ public class UpdateService {
                 .state(state.name())
                 .autoApplySupported(isAutoApplySupported())
                 .runMode(runtimeProperties.getResolvedRunMode().name())
+                .platformOs(platformOs)
+                .platformArch(platformArch)
                 .currentVersion(curVer)
                 .shellVersion(shellVer)
                 .latestVersion(latestManifest != null ? latestManifest.getVersion() : null)
@@ -1263,6 +1355,8 @@ public class UpdateService {
                 .publishedAt(latestManifest != null ? latestManifest.getPublishedAt() : null)
                 .releasePageUrl(latestManifest != null ? latestManifest.getReleasePageUrl() : null)
                 .fullPackageUrl(latestManifest != null ? latestManifest.getFullPackageUrl() : null)
+                .recommendedDownloadUrl(recommended.url())
+                .recommendedDownloadLabel(recommended.label())
                 .highlights(latestManifest != null && latestManifest.getHighlights() != null
                         ? new ArrayList<>(latestManifest.getHighlights())
                         : new ArrayList<>())

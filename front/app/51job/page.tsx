@@ -340,7 +340,9 @@ export default function Job51Page() {
   const resolvedJob51FallbackCity = (() => {
     const raw = (savedConfig.jobArea || '').trim()
     if (!raw) return ''
+    if (raw === '0' || raw === '不限' || raw === '全国') return '全国'
     const matched = areaOptions.find((o) => o.code === raw || o.name === raw)
+    if (matched?.name === '不限') return '全国'
     return matched?.name || raw
   })()
 

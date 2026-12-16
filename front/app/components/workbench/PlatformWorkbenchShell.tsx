@@ -1506,14 +1506,10 @@ export default function PlatformWorkbenchShell({
                 focusJobId={jobsFocusJobId}
                 onFocusJobConsumed={() => setJobsFocusJobId(null)}
                 onTriggerScanNow={!desc.requiresLogin ? () => void handleScanNow() : undefined}
-                onOpenConfig={
-                  !desc.requiresLogin
-                    ? () => {
-                        setActiveView('config')
-                        if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
-                      }
-                    : undefined
-                }
+                onOpenConfig={() => {
+                  setActiveView('config')
+                  if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
                 emptyLocationSummary={!desc.requiresLogin ? headerLocation.label : undefined}
               />
             )}

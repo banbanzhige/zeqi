@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
+  Activity,
   Check,
   ExternalLink,
   FileText,
@@ -12,14 +13,18 @@ import {
   X,
 } from 'lucide-react'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
+import type { DrawerTab } from '@/app/boss/analysis/BossJobDetailDrawer'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
+import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import {
   notifyStarsChanged,
+  type StarredJobChangeItem,
   type StarredJobItemDto,
 } from '@/lib/explore-search'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
@@ -41,6 +46,36 @@ function gradeBadgeClass(grade?: string | null) {
   }
 }
 
+function changeChipClass(changeType?: string | null) {
+  switch (changeType) {
+    case 'SALARY_UP':
+      return 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+    case 'SALARY_DOWN':
+    case 'CLOSED':
+      return 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+    case 'REQ_RELAXED':
+    case 'REOPENED':
+      return 'border-teal-500/30 bg-teal-500/12 text-teal-700 dark:text-teal-300'
+    case 'JD_UPDATED':
+      return 'border-violet-500/30 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+    case 'HR_WARMED':
+      return 'border-amber-500/30 bg-amber-500/12 text-amber-800 dark:text-amber-300'
+    default:
+      return 'border-slate-300/70 bg-slate-100 text-slate-700 dark:border-white/15 dark:bg-white/10 dark:text-slate-300'
+  }
+}
+
+function dedupeRecentChanges(list?: StarredJobChangeItem[]): StarredJobChangeItem[] {
+  if (!list || list.length === 0) return []
+  const seen = new Map<string, StarredJobChangeItem>()
+  for (const ch of list) {
+    if (!seen.has(ch.changeType)) {
+      seen.set(ch.changeType, ch)
+    }
+  }
+  return Array.from(seen.values()).slice(0, 3)
+}
+
 export default function StarredJobsTab({
   refreshTick,
   onOpenJobDetail,
@@ -49,17 +84,19 @@ export default function StarredJobsTab({
   onNotice,
 }: {
   refreshTick: number
-  onOpenJobDetail: (platform: PlatformId, rowId: number, trackId?: number | null) => void
+  onOpenJobDetail: (platform: PlatformId, rowId: number, trackId?: number | null, initialTab?: DrawerTab) => void
   onCountChange?: (count: number) => void
   onJobUnstarred?: (platform: PlatformId, jobKey: string, sourceRowId?: number | null) => void
   onNotice?: (n: { success: boolean; text: string }) => void
 }) {
+  const { privacyMode } = usePrivacy()
   const [items, setItems] = useState<StarredJobItemDto[]>([])
   const [loading, setLoading] = useState(true)
   const [platformFilter, setPlatformFilter] = useState<string>('all')
   const [sortBy, setSortBy] = useState<string>('latest')
   const [keyword, setKeyword] = useState<string>('')
   const [hideClosed, setHideClosed] = useState<boolean>(false)
+  const [onlyChanged, setOnlyChanged] = useState<boolean>(false)
 
   const [editingKey, setEditingKey] = useState<string | null>(null)
   const [noteDraft, setNoteDraft] = useState<string>('')
@@ -162,64 +199,90 @@ export default function StarredJobsTab({
     () => items.filter((it) => it.platformClosed).length,
     [items]
   )
-
-  const visibleItems = useMemo(
-    () => (hideClosed ? items.filter((it) => !it.platformClosed) : items),
-    [items, hideClosed]
+  const changedCount = useMemo(
+    () => items.filter((it) => Boolean(it.hasRecentChanges && (it.recentChanges?.length ?? 0) > 0)).length,
+    [items]
   )
+
+  const visibleItems = useMemo(() => {
+    let list = items
+    if (hideClosed) list = list.filter((it) => !it.platformClosed)
+    if (onlyChanged) list = list.filter((it) => Boolean(it.hasRecentChanges && (it.recentChanges?.length ?? 0) > 0))
+    return list
+  }, [items, hideClosed, onlyChanged])
 
   return (
     <div className="space-y-3.5">
       {/* 筛选栏 */}
       <Card className="border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#171d29] shadow-xs">
-        <CardContent className="p-3.5 flex flex-wrap items-center gap-2.5">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
-            <Input
-              value={keyword}
-              onChange={(e) => setKeyword(e.target.value)}
-              placeholder="筛选公司、岗位、城市或个人备注..."
-              className="h-9 pl-8 text-xs privacy-mask"
-            />
-          </div>
-          <Select
-            value={platformFilter}
-            onChange={(e) => setPlatformFilter(e.target.value)}
-            className="h-9 w-36 text-xs"
-          >
-            <option value="all">全部 6 平台</option>
-            <option value="boss">Boss直聘</option>
-            <option value="zhilian">智联招聘</option>
-            <option value="liepin">猎聘</option>
-            <option value="job51">51job</option>
-            <option value="soe">央国企招聘</option>
-            <option value="wpin">外聘网</option>
-          </Select>
-          <Select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value)}
-            className="h-9 w-36 text-xs"
-          >
-            <option value="latest">按关注时间</option>
-            <option value="score">按匹配评分</option>
-            <option value="salary">按薪资中位</option>
-          </Select>
-          {closedCount > 0 && (
-            <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={hideClosed}
-                onChange={(e) => setHideClosed(e.target.checked)}
-                className="h-3.5 w-3.5 rounded border-slate-300 text-primary focus:ring-primary"
+        <CardContent className="p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative flex-1 min-w-[200px]">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+              <Input
+                value={keyword}
+                onChange={(e) => setKeyword(e.target.value)}
+                placeholder="筛选公司、岗位、城市或个人备注..."
+                className="h-9 pl-8 text-xs privacy-mask"
               />
-              <span>隐藏已停招 ({closedCount})</span>
-            </label>
-          )}
-          <span className="text-xs text-muted-foreground tabular-nums ml-auto">
-            {hideClosed && visibleItems.length !== items.length
-              ? `显示 ${visibleItems.length} / ${items.length} 个`
-              : `共 ${items.length} 个关注岗位`}
-          </span>
+            </div>
+            <Select
+              value={platformFilter}
+              onChange={(e) => setPlatformFilter(e.target.value)}
+              className="h-9 w-36 text-xs"
+            >
+              <option value="all">全部 6 平台</option>
+              <option value="boss">Boss直聘</option>
+              <option value="zhilian">智联招聘</option>
+              <option value="liepin">猎聘</option>
+              <option value="job51">51job</option>
+              <option value="soe">央国企招聘</option>
+              <option value="wpin">外聘网</option>
+            </Select>
+            <Select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value)}
+              className="h-9 w-36 text-xs"
+            >
+              <option value="latest">按关注时间</option>
+              <option value="changes">近期异动优先</option>
+              <option value="score">按匹配评分</option>
+              <option value="salary">按薪资中位</option>
+            </Select>
+            {changedCount > 0 && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-violet-700 dark:text-violet-300 font-medium cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={onlyChanged}
+                  onChange={(e) => setOnlyChanged(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 accent-violet-600"
+                />
+                <span>仅看有异动 ({changedCount})</span>
+              </label>
+            )}
+            {closedCount > 0 && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={hideClosed}
+                  onChange={(e) => setHideClosed(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-slate-300 text-primary focus:ring-primary"
+                />
+                <span>隐藏已停招 ({closedCount})</span>
+              </label>
+            )}
+            <span className="text-xs text-muted-foreground tabular-nums ml-auto">
+              {(hideClosed || onlyChanged) && visibleItems.length !== items.length
+                ? `显示 ${visibleItems.length} / ${items.length} 个`
+                : `共 ${items.length} 个关注岗位`}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <Activity className="h-3 w-3 text-violet-500 shrink-0" />
+            <span>
+              已关注岗位在定时扫描冷却期满后会自动优先盯防（仍在每日详情配额内），捕获涨薪、门槛变化、JD 改写或停招/重开后将在此高亮提示。
+            </span>
+          </div>
         </CardContent>
       </Card>
 
@@ -234,14 +297,21 @@ export default function StarredJobsTab({
           <CardContent className="py-14 text-center space-y-2">
             <Star className="h-8 w-8 mx-auto text-amber-400/70" />
             <div className="text-sm font-medium text-foreground">
-              {items.length > 0 && hideClosed ? '当前已隐藏全部已停招岗位' : '还没有星标关注的岗位'}
+              {items.length > 0 && (hideClosed || onlyChanged)
+                ? onlyChanged
+                  ? '当前筛选下暂无近期异动岗位'
+                  : '当前已隐藏全部已停招岗位'
+                : '还没有星标关注的岗位'}
             </div>
             <p className="text-xs text-muted-foreground max-w-md mx-auto">
-              {items.length > 0 && hideClosed ? (
+              {items.length > 0 && (hideClosed || onlyChanged) ? (
                 <button
                   type="button"
-                  onClick={() => setHideClosed(false)}
-                  className="text-primary underline underline-offset-2"
+                  onClick={() => {
+                    setHideClosed(false)
+                    setOnlyChanged(false)
+                  }}
+                  className="text-primary underline underline-offset-2 cursor-pointer"
                 >
                   显示全部 {items.length} 个关注岗位
                 </button>
@@ -319,10 +389,48 @@ export default function StarredJobsTab({
                           </span>
                         )}
                         {item.platformClosed && (
-                          <span className="rounded bg-slate-200 dark:bg-white/10 text-slate-600 dark:text-slate-300 px-1.5 py-0.2 text-[10px]">
-                            已停招
+                          <span
+                            className={`rounded px-1.5 py-0.2 text-[10px] ${
+                              item.staleArchived
+                                ? 'bg-amber-100/90 text-amber-800 dark:bg-amber-900/35 dark:text-amber-300'
+                                : item.userArchived
+                                ? 'bg-slate-200 dark:bg-white/10 text-slate-600 dark:text-slate-300'
+                                : 'bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300'
+                            }`}
+                          >
+                            {item.staleArchived
+                              ? '久未见已收起'
+                              : item.userArchived
+                              ? '已归档停招'
+                              : '平台已停招'}
                           </span>
                         )}
+                        {dedupeRecentChanges(item.recentChanges).map((ch, idx) => (
+                          <Tooltip
+                            key={ch.id ?? `${ch.changeType}-${idx}`}
+                            content={
+                              privacyMode
+                                ? ch.changeLabel || '岗位条件变动（隐私模式已隐藏明细）'
+                                : ch.summary || ch.changeLabel || ch.changeType
+                            }
+                          >
+                            <button
+                              type="button"
+                              disabled={!item.localRowExists || !item.sourceRowId}
+                              onClick={() => {
+                                if (item.sourceRowId) {
+                                  onOpenJobDetail(item.platform, item.sourceRowId, item.trackId, 'company')
+                                }
+                              }}
+                              className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-0.2 text-[10px] font-semibold transition-opacity hover:opacity-85 cursor-pointer disabled:cursor-default ${changeChipClass(
+                                ch.changeType
+                              )}`}
+                            >
+                              <Activity className="h-2.5 w-2.5" />
+                              <span>{ch.changeLabel || ch.changeType}</span>
+                            </button>
+                          </Tooltip>
+                        ))}
                         {!item.hasFullJd && item.platform !== 'soe' && !item.platformClosed && (
                           <span className="rounded bg-amber-500/12 text-amber-800 dark:text-amber-300 px-1.5 py-0.2 text-[10px]">
                             待补拉 JD
@@ -343,6 +451,28 @@ export default function StarredJobsTab({
                           </span>
                         )}
                       </div>
+
+                      {item.hasRecentChanges && item.recentChanges && item.recentChanges.length > 0 && (() => {
+                        const totalChanges = item.recentChangeCount ?? item.recentChanges.length
+                        return (
+                          <button
+                            type="button"
+                            disabled={!item.localRowExists || !item.sourceRowId}
+                            onClick={() => {
+                              if (item.sourceRowId) {
+                                onOpenJobDetail(item.platform, item.sourceRowId, item.trackId, 'company')
+                              }
+                            }}
+                            className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-violet-500/20 bg-violet-500/[0.06] px-2 py-0.5 text-[11px] text-violet-900 dark:text-violet-200 hover:bg-violet-500/12 transition-colors cursor-pointer text-left"
+                          >
+                            <Activity className="h-3 w-3 shrink-0 text-violet-600 dark:text-violet-400" />
+                            <span className="truncate privacy-mask">
+                              最新变动：{item.recentChanges[0].summary || item.recentChanges[0].changeLabel}
+                              {totalChanges > 1 ? `（近30天共 ${totalChanges} 条）` : ''}
+                            </span>
+                          </button>
+                        )
+                      })()}
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">

@@ -397,10 +397,49 @@ public class BossRecommendationService {
             boolean unexpiredOnly,
             GeoLocationService.GeoPoint distanceOrigin
     ) {
+        return listPlatformRecommendations(
+                platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
+                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly, false,
+                sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
+                recruitmentType, entryType, majorFilter, unexpiredOnly, distanceOrigin
+        );
+    }
+
+    public RecommendationPagedResult listPlatformRecommendations(
+            String platform,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            List<String> grades,
+            String observationFilter,
+            boolean hideVetoed,
+            boolean activeHrOnly,
+            boolean changedOnly,
+            boolean freshOnly,
+            boolean aiAnalyzedOnly,
+            String sortBy,
+            int page,
+            int size,
+            String industry,
+            String sourceKeyword,
+            String trackerFilter,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String majorFilter,
+            boolean unexpiredOnly,
+            GeoLocationService.GeoPoint distanceOrigin
+    ) {
         return listPlatformRecommendationsInternal(
                 platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
                 filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly,
-                sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
+                aiAnalyzedOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
                 recruitmentType, entryType, majorFilter, unexpiredOnly, distanceOrigin,
                 null, null, null, null, true
         );
@@ -420,7 +459,7 @@ public class BossRecommendationService {
     ) {
         return listPlatformRecommendationsInternal(
                 platform, List.of("未投递"), null, null, null, null, null, null,
-                false, null, "DEFAULT", true, false, false, false,
+                false, null, "DEFAULT", true, false, false, false, false,
                 "score", 1, Integer.MAX_VALUE, null, null, null, trackId, null,
                 null, null, null, false, null,
                 preloadedCanonicalJobs, preloadedTracks, preloadedTrackKeywords, preloadedProfile, false
@@ -443,6 +482,7 @@ public class BossRecommendationService {
             boolean activeHrOnly,
             boolean changedOnly,
             boolean freshOnly,
+            boolean aiAnalyzedOnly,
             String sortBy,
             int page,
             int size,
@@ -647,14 +687,16 @@ public class BossRecommendationService {
                 preSummary = null;
             }
 
-            // 动态推导有效观测状态：平台关闭最高优先，用户忽略独立保存，新鲜度按当前窗口实时生效
+            // 动态推导有效观测状态：客观停招最高优先，久未见软收起独立标识，用户忽略独立保存，新鲜度按当前窗口实时生效
             boolean platformClosed = BossService.isPlatformClosed(job);
             boolean userIgnored = BossService.isUserIgnored(job);
             String obsStatus = BossService.resolveEffectiveObservationStatus(job, warnDays, now);
-            boolean demotedByUnseen = isDemotedByUnseen(obsStatus, job.getLastSeenAt(), demoteDays, now);
+            boolean demotedByUnseen = isDemotedByUnseen(obsStatus, BossService.effectiveLatestObservationAt(job), demoteDays, now);
 
-            // 红线过滤（基于叠加了实时黑名单兜底的 preSummary）
-            if (hideVetoed && preSummary != null && preSummary.isVetoTriggered()) {
+            // 红线过滤（基于叠加了实时黑名单兜底的 preSummary 与 AI 复评红线）
+            boolean effectiveVetoed = (preSummary != null && preSummary.isVetoTriggered())
+                    || (ai != null && Boolean.TRUE.equals(ai.getVetoTriggered()));
+            if (hideVetoed && effectiveVetoed) {
                 continue;
             }
 
@@ -735,15 +777,26 @@ public class BossRecommendationService {
                 continue;
             }
 
-            // 等级计数放在所有前置筛选（含仅活跃HR、隐藏红线、观测视角）之后，与列表总数 100% 实时联动
-            if (preSummary != null && preSummary.getGrade() != null && gradeCounts.containsKey(preSummary.getGrade())) {
-                gradeCounts.put(preSummary.getGrade(), gradeCounts.get(preSummary.getGrade()) + 1);
+            // 仅看已做过 AI 深度研判的岗位（置于 aiDeepCount 之后、gradeCounts 之前，保持两项计数均准确）
+            if (aiAnalyzedOnly && ai == null) {
+                continue;
+            }
+
+            // 生效等级口径：已有 AI 深度复评时优先以 AI 复评等级为准，否则取规则初筛等级（与列表单主分展示严格一致）
+            String effectiveGrade = (ai != null && ai.getGrade() != null && !ai.getGrade().isBlank())
+                    ? ai.getGrade().trim().toUpperCase(Locale.ROOT)
+                    : (preSummary != null && preSummary.getGrade() != null
+                            ? preSummary.getGrade().trim().toUpperCase(Locale.ROOT)
+                            : "");
+
+            // 等级计数放在所有前置筛选（含仅活跃HR、隐藏红线、已AI研判、观测视角）之后，与列表总数 100% 实时联动
+            if (gradeCounts.containsKey(effectiveGrade)) {
+                gradeCounts.put(effectiveGrade, gradeCounts.get(effectiveGrade) + 1);
             }
 
             // 推荐等级过滤
             if (!gradeSet.isEmpty()) {
-                String g = preSummary != null && preSummary.getGrade() != null ? preSummary.getGrade().toUpperCase(Locale.ROOT) : "";
-                if (!gradeSet.contains(g)) continue;
+                if (!gradeSet.contains(effectiveGrade)) continue;
             }
 
             // AI 深度视图时仅展示已跑过 AI 分析的岗位
@@ -815,6 +868,7 @@ public class BossRecommendationService {
                     .platformClosed(platformClosed)
                     .userIgnored(userIgnored)
                     .userArchived(BossService.isManuallyArchived(job))
+                    .staleArchived(BossService.isStaleArchived(job))
                     .baseline(BossService.isBaselineJob(job))
                     .observedDays(observedDays)
                     .demotedByUnseen(demotedByUnseen)
@@ -1011,7 +1065,7 @@ public class BossRecommendationService {
         boolean platformClosed = BossService.isPlatformClosed(job);
         boolean userIgnored = BossService.isUserIgnored(job);
         String obsStatus = BossService.resolveEffectiveObservationStatus(job, warnDays, now);
-        boolean demotedByUnseen = isDemotedByUnseen(obsStatus, job.getLastSeenAt(), demoteDays, now);
+        boolean demotedByUnseen = isDemotedByUnseen(obsStatus, BossService.effectiveLatestObservationAt(job), demoteDays, now);
 
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
         PreScreenScoringService.CompanyPeerStats peer = job.getCompanyName() != null
@@ -1081,6 +1135,7 @@ public class BossRecommendationService {
                 .platformClosed(platformClosed)
                 .userIgnored(userIgnored)
                 .userArchived(BossService.isManuallyArchived(job))
+                .staleArchived(BossService.isStaleArchived(job))
                 .baseline(BossService.isBaselineJob(job))
                 .observedDays(observedDays)
                 .demotedByUnseen(demotedByUnseen)
@@ -1424,9 +1479,10 @@ public class BossRecommendationService {
                 Comparator.nullsLast(Comparator.reverseOrder())
         );
         Comparator<RecommendationItemDto> byRuleScore = Comparator.comparing(RecommendationItemDto::isDemotedByUnseen)
-                .thenComparing(it -> it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
+                .thenComparing(it -> (it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
+                        || (it.getAiDeep() != null && it.getAiDeep().isVetoTriggered()))
                 .thenComparing(
-                        it -> it.getPreScreen() != null ? it.getPreScreen().getTotalScore() : null,
+                        BossRecommendationService::effectiveTotalScore,
                         Comparator.nullsLast(Comparator.reverseOrder())
                 )
                 .thenComparing(byCreatedDesc);
@@ -1466,6 +1522,14 @@ public class BossRecommendationService {
             }
             default -> byRuleScore;
         };
+    }
+
+    private static Double effectiveTotalScore(RecommendationItemDto it) {
+        if (it == null) return null;
+        if (it.getAiDeep() != null && it.getAiDeep().getTotalScore() != null) {
+            return it.getAiDeep().getTotalScore();
+        }
+        return it.getPreScreen() != null ? it.getPreScreen().getTotalScore() : null;
     }
 
     private static Double extractDimensionScore(RecommendationItemDto it, String dimKey) {
@@ -1628,10 +1692,13 @@ public class BossRecommendationService {
             case "ALL" -> true;
             case "ACTIVE_ONLY" -> BossService.OBS_ACTIVE.equals(obsStatus);
             case "UNSEEN_ONLY" -> BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus);
-            case "IGNORED_ONLY" -> BossService.OBS_IGNORED.equals(obsStatus) || BossService.OBS_CLOSED_CONFIRMED.equals(obsStatus);
-            default -> // DEFAULT: 排除已忽略、已确认关闭及超过 demoteDays 沉降的未见岗
+            case "IGNORED_ONLY" -> BossService.OBS_IGNORED.equals(obsStatus)
+                    || BossService.OBS_CLOSED_CONFIRMED.equals(obsStatus)
+                    || BossService.OBS_STALE_ARCHIVED.equals(obsStatus);
+            default -> // DEFAULT: 排除已忽略、已确认关闭、久未见已收起及超过 demoteDays 沉降的未见岗
                     !BossService.OBS_IGNORED.equals(obsStatus)
                             && !BossService.OBS_CLOSED_CONFIRMED.equals(obsStatus)
+                            && !BossService.OBS_STALE_ARCHIVED.equals(obsStatus)
                             && !demotedByUnseen;
         };
     }
@@ -1917,6 +1984,9 @@ public class BossRecommendationService {
      */
     public static VacancyStage evaluateVacancyStage(BossJobDataEntity job, Long observedDays, LocalDateTime now) {
         if (job == null) return new VacancyStage("STEADY", "常规在招");
+        if (BossService.isStaleArchived(job) && !BossService.isObjectivePlatformClosed(job)) {
+            return new VacancyStage("STALE_ARCHIVED", "久未见已收起");
+        }
         if (BossService.isPlatformClosed(job)) {
             return new VacancyStage("CLOSED", "已停招");
         }

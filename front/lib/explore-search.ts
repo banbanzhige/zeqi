@@ -179,6 +179,17 @@ export interface TargetedSearchResponse {
   generatedAt?: string | null
 }
 
+export interface StarredJobChangeItem {
+  id?: number
+  changeType: string
+  changeLabel?: string
+  fieldName?: string
+  oldValue?: string
+  newValue?: string
+  summary?: string
+  detectedAt?: string
+}
+
 export interface StarredJobItemDto {
   starId: number
   platform: PlatformId
@@ -197,7 +208,12 @@ export interface StarredJobItemDto {
   observationStatus?: string | null
   platformClosed: boolean
   userIgnored: boolean
+  userArchived?: boolean
+  staleArchived?: boolean
   hasFullJd: boolean
+  hasRecentChanges?: boolean
+  recentChangeCount?: number
+  recentChanges?: StarredJobChangeItem[]
   score?: number | null
   grade?: string | null
   aiScore?: number | null

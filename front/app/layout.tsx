@@ -5,7 +5,10 @@ import Sidebar from "./components/Sidebar";
 import ContentArea from "./components/ContentArea";
 import DesktopThemeSync from "./components/DesktopThemeSync";
 import DesktopCloseGuard from "./components/DesktopCloseGuard";
+import { AuthLockProvider } from "./components/AuthLockProvider";
 import { DisclaimerProvider } from "./components/DisclaimerGate";
+import PresenceUpgradeNoticeCard from "./components/PresenceUpgradeNoticeCard";
+import UpdateAvailableToast from "./components/UpdateAvailableToast";
 import { WhaleEasterEggLayer } from "./components/WhaleThemeArt";
 import { PrivacyProvider } from "./components/PrivacyProvider";
 import FeedbackReasonToast from "./components/FeedbackReasonToast";
@@ -58,17 +61,21 @@ export default function RootLayout({
           <DesktopCloseGuard />
           <WhaleEasterEggLayer />
           <MotionConfig reducedMotion="user">
-            <DisclaimerProvider>
-              <PrivacyProvider>
-                <div className="flex min-h-screen">
-                  <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebar} />
-                  <ContentArea sidebarCollapsed={sidebarCollapsed}>
-                    {children}
-                  </ContentArea>
-                </div>
-                <FeedbackReasonToast />
-              </PrivacyProvider>
-            </DisclaimerProvider>
+            <PrivacyProvider>
+              <AuthLockProvider>
+                <DisclaimerProvider>
+                  <div className="flex min-h-screen">
+                    <Sidebar collapsed={sidebarCollapsed} onToggleCollapse={toggleSidebar} />
+                    <ContentArea sidebarCollapsed={sidebarCollapsed}>
+                      {children}
+                    </ContentArea>
+                  </div>
+                  <PresenceUpgradeNoticeCard />
+                  <UpdateAvailableToast />
+                  <FeedbackReasonToast />
+                </DisclaimerProvider>
+              </AuthLockProvider>
+            </PrivacyProvider>
           </MotionConfig>
         </ThemeProvider>
       </body>

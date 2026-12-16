@@ -110,6 +110,9 @@ public class ZhilianJobDataEntity {
     @TableField("last_detail_fetched_at")
     private LocalDateTime lastDetailFetchedAt;
 
+    @TableField("last_verified_active_at")
+    private LocalDateTime lastVerifiedActiveAt;
+
     @TableField("closed_at")
     private LocalDateTime closedAt;
 

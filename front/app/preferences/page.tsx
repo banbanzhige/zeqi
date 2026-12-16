@@ -2307,7 +2307,12 @@ export default function PreferencesPage() {
                   hasError={missingFieldKeys.includes('homeCity')}
                   size="md"
                   onChange={(city) => {
-                    setProfile({ ...profile, homeCity: city })
+                    const nationwide = city.trim() === '全国' || city.trim() === '不限'
+                    setProfile({
+                      ...profile,
+                      homeCity: city,
+                      preferredDistricts: nationwide ? [] : profile.preferredDistricts,
+                    })
                     if (city.trim()) setMissingFieldKeys((prev) => prev.filter((k) => k !== 'homeCity'))
                   }}
                 />

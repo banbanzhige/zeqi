@@ -35,6 +35,6 @@ module.exports = {
     name: '择栖',
     englishName: 'ZeQi',
     slogan: '良禽择善木而栖',
-    version: '1.2.0',
+    version: '1.2.1',
   }
 }

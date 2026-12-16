@@ -39,7 +39,8 @@ public class Locators {
     public static final String ERROR_CONTENT = "//div[@class='error-content']";
     public static final String JOB_DETAIL_SALARY = "//div[@class='info-primary']//span[@class='salary']";
     public static final String RECRUITER_INFO = "//div[@class='boss-info-attr']";
-    public static final String HR_ACTIVE_TIME = "//span[@class='boss-active-time']";
+    // 2026-12-15 实测基线：在线 HR 在 /web/geek/jobs 右栏渲染 span.boss-online-tag（「在线」），离线/近活跃渲染 span.boss-active-time
+    public static final String HR_ACTIVE_TIME = "//span[@class='boss-active-time' or @class='boss-online-tag']";
     public static final String JOB_DESCRIPTION = "//div[@class='job-sec-text']";
 
     // 聊天相关元素

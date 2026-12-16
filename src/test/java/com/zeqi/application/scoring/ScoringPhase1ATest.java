@@ -1539,6 +1539,55 @@ class ScoringPhase1ATest {
         assertTrue(briefReasons.stream().anyMatch(r -> r.contains("岗位描述过于简略")));
     }
 
+    @Test
+    void nationwideHomeCityScoresDomesticJobsNeutrallyWithoutCrossCityPenaltyOrStaleDistrictBonus() {
+        PreScreenScoringService svc = new PreScreenScoringService(mock(BossService.class), mock(JobEvaluationMapper.class));
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运营"))
+                .homeCity("全国")
+                .preferredDistricts(List.of("浦东新区"))
+                .remotePreference("PREFER_REMOTE")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+
+        LocalDateTime now = LocalDateTime.of(2026, 6, 1, 10, 0);
+        BossJobDataEntity shanghaiJob = new BossJobDataEntity();
+        shanghaiJob.setId(701L);
+        shanghaiJob.setEncryptId("nat_sh");
+        shanghaiJob.setEncryptUserId("u701");
+        shanghaiJob.setCompanyName("示例科技");
+        shanghaiJob.setJobName("内容运营");
+        shanghaiJob.setSalary("12-18K");
+        shanghaiJob.setLocation("上海·浦东新区·张江");
+        shanghaiJob.setJobDescription("负责内容运营与增长活动策划，双休，五险一金，团队氛围好，成长空间大。");
+
+        JobEvaluationEntity evalSh = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_BOSS, shanghaiJob, profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        DimensionScore locSh = PreScreenScoringService.parseDimensions(evalSh.getDimensionScoresJson())
+                .get(ScoringModels.DIM_LOCATION_FIT);
+        assertNotNull(locSh);
+        assertEquals(74.0, locSh.getScore(), "全国模式下国内城市应按不限城市中性给分（74），不应判跨城 26 分也不应叠加旧商圈加分");
+        assertTrue(locSh.getReason().contains("全国不限城市"), "地点理由应明确标注全国不限城市: " + locSh.getReason());
+
+        BossJobDataEntity remoteJob = new BossJobDataEntity();
+        remoteJob.setId(702L);
+        remoteJob.setEncryptId("nat_rm");
+        remoteJob.setEncryptUserId("u702");
+        remoteJob.setCompanyName("远程科技");
+        remoteJob.setJobName("内容运营");
+        remoteJob.setSalary("12-18K");
+        remoteJob.setLocation("杭州·余杭区");
+        remoteJob.setJobDescription("支持全远程办公，在家办公即可，负责内容运营与数据分析。");
+
+        JobEvaluationEntity evalRm = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_BOSS, remoteJob, profile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        DimensionScore locRm = PreScreenScoringService.parseDimensions(evalRm.getDimensionScoresJson())
+                .get(ScoringModels.DIM_LOCATION_FIT);
+        assertNotNull(locRm);
+        assertEquals(88.0, locRm.getScore(), "全国模式下叠加远程偏好仍应正常加分（74 + 14 = 88）");
+    }
+
     private JobEvaluationMapper createInMemoryEvaluationMapper(
             Map<String, JobEvaluationEntity> store,
             AtomicLong idGen

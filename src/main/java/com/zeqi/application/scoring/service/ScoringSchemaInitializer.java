@@ -149,6 +149,10 @@ public class ScoringSchemaInitializer {
             }
             log.info("已为 boss_data 补充 last_detail_fetched_at 列");
         }
+        if (!cols.contains("last_verified_active_at")) {
+            stmt.executeUpdate("ALTER TABLE boss_data ADD COLUMN last_verified_active_at TEXT");
+            log.info("已为 boss_data 补充 last_verified_active_at 列（独立记录实测确认仍在招时间）");
+        }
         if (!cols.contains("closed_at")) {
             stmt.executeUpdate("ALTER TABLE boss_data ADD COLUMN closed_at TEXT");
             log.info("已为 boss_data 补充 closed_at 列");
@@ -325,6 +329,7 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, cols, table, "user_archived", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(stmt, cols, table, "is_baseline", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(stmt, cols, table, "last_detail_fetched_at", "TEXT");
+        addColumnIfMissing(stmt, cols, table, "last_verified_active_at", "TEXT");
         addColumnIfMissing(stmt, cols, table, "closed_at", "TEXT");
         addColumnIfMissing(stmt, cols, table, "search_keywords", "TEXT");
         addColumnIfMissing(stmt, cols, table, "track_ids_json", "TEXT");
@@ -1521,6 +1526,7 @@ public class ScoringSchemaInitializer {
                     is_baseline INTEGER DEFAULT 0,
                     closed_at TEXT,
                     last_detail_fetched_at TEXT,
+                    last_verified_active_at TEXT,
                     search_keywords TEXT,
                     track_ids_json TEXT,
                     source_type TEXT DEFAULT 'KEYWORD',
@@ -1541,6 +1547,7 @@ public class ScoringSchemaInitializer {
             stmt.executeUpdate("UPDATE wpin_data SET hr_status_observed_at = " + fallbackTsExpr
                     + " WHERE TRIM(COALESCE(hr_active_status, '')) <> '' AND hr_status_observed_at IS NULL");
         }
+        addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "last_verified_active_at", "TEXT");
         addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "is_platform_favorite", "INTEGER DEFAULT 0");
         addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "source_expect_id", "TEXT");
         addColumnIfMissing(stmt, wpinDataCols, "wpin_data", "source_expect_label", "TEXT");

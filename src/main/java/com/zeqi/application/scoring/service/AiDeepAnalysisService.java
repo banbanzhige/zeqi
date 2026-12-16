@@ -1790,9 +1790,15 @@ public class AiDeepAnalysisService {
             sb.append("- 期望薪资：").append(profile.getExpectedSalaryMinK() != null ? profile.getExpectedSalaryMinK() + "K" : "不限")
                     .append(" ~ ").append(profile.getExpectedSalaryMaxK() != null ? profile.getExpectedSalaryMaxK() + "K" : "不限")
                     .append("（硬底线：").append(profile.getHardFloorSalaryK() != null ? profile.getHardFloorSalaryK() + "K" : "未设").append("）\n");
-            sb.append("- 目标城市与商圈：").append(safe(profile.getHomeCity()))
-                    .append(" | 意向商圈：").append(joinList(profile.getPreferredDistricts()))
-                    .append(" | 远程偏好：").append(safe(profile.getRemotePreference())).append("\n");
+            String cityLabel = safe(profile.getHomeCity());
+            if (PreferenceProfileService.isNationwideCity(cityLabel)) {
+                sb.append("- 目标城市与商圈：全国（全国不限城市，国内任意城市均视为地点符合，勿作异地扣分）")
+                        .append(" | 远程偏好：").append(safe(profile.getRemotePreference())).append("\n");
+            } else {
+                sb.append("- 目标城市与商圈：").append(cityLabel)
+                        .append(" | 意向商圈：").append(joinList(profile.getPreferredDistricts()))
+                        .append(" | 远程偏好：").append(safe(profile.getRemotePreference())).append("\n");
+            }
             if (profile.getExcludeKeywords() != null && !profile.getExcludeKeywords().isEmpty()) {
                 sb.append("- 个人排雷词：").append(joinList(profile.getExcludeKeywords())).append("\n");
             }

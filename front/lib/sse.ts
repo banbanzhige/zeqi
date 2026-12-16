@@ -159,7 +159,7 @@ function connectChannel(ch: SharedSSEChannel) {
   if (ch.es) return;
 
   try {
-    const es = new EventSource(ch.url);
+    const es = new EventSource(ch.url, { withCredentials: true });
     ch.es = es;
     ch.boundEventNames.clear();
     // 登录流只剩常驻侧栏订阅时，也要保留平台同步、向导任务与 AI 队列摘要状态。
@@ -344,4 +344,11 @@ export function createSSEWithBackoff(url: string, options: SSEBackoffOptions): S
       destroyChannelIfEmpty(ch);
     },
   };
+}
+
+/** 主动关闭当前标签页的全部共享 SSE 连接（用于一键锁屏或登录态失效时立即释放长连接） */
+export function closeAllSSEChannels(): void {
+  Array.from(sharedChannels.values()).forEach((ch) => {
+    closeUnderlying(ch);
+  });
 }

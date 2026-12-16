@@ -171,12 +171,16 @@ export default function SoePage() {
     } catch {}
   }, [])
 
+  const isNationwideToken = (c: string) => {
+    const t = c.trim()
+    return t === '全国' || t === '不限'
+  }
   const parsedCitiesList = useMemo(() => parseCityTokens(citiesInput), [citiesInput])
   const isInheritingCities = parsedCitiesList.length === 0 && inheritedCities.length > 0
   const quickCityOptions = useMemo(() => {
     const out = [...QUICK_CITIES]
     for (const c of [...inheritedCities, ...parsedCitiesList]) {
-      if (c && !out.includes(c)) out.unshift(c)
+      if (c && !isNationwideToken(c) && !out.includes(c)) out.unshift(c)
     }
     return out
   }, [inheritedCities, parsedCitiesList])
@@ -188,19 +192,21 @@ export default function SoePage() {
 
   const toggleQuickCity = (city: string) => {
     if (isInheritingCities) {
-      // 当前沿用意向城市：点击新城市时在继承城市基础上追加；点击已继承城市时转为可编辑的专属列表
-      if (inheritedCities.includes(city)) {
-        const next = inheritedCities.length > 1
-          ? inheritedCities.filter((c) => c !== city)
+      // 当前沿用意向城市：若沿用项含「全国/不限」，点击具体城市时自动剥离「全国」转为聚焦具体城
+      const concreteInherited = inheritedCities.filter((c) => !isNationwideToken(c))
+      if (concreteInherited.includes(city)) {
+        const next = concreteInherited.length > 1
+          ? concreteInherited.filter((c) => c !== city)
           : [city]
         setCitiesInput(next.join('、'))
       } else {
-        setCitiesInput([...inheritedCities, city].join('、'))
+        setCitiesInput([...concreteInherited, city].join('、'))
       }
       return
     }
-    const exists = parsedCitiesList.includes(city)
-    const next = exists ? parsedCitiesList.filter((c) => c !== city) : [...parsedCitiesList, city]
+    const base = parsedCitiesList.filter((c) => !isNationwideToken(c))
+    const exists = base.includes(city)
+    const next = exists ? base.filter((c) => c !== city) : [...base, city]
     setCitiesInput(next.join('、'))
   }
 

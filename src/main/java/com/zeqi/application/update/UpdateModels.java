@@ -46,6 +46,10 @@ public final class UpdateModels {
         private String minShellVersion;
         private String releasePageUrl;
         private String fullPackageUrl;
+        /** 可选：经 Ed25519 验签的在线状态远端采集端点热覆写（仅接受 https://） */
+        private String presenceEndpoint;
+        /** 可选：经 Ed25519 验签的在线状态紧急熔断开关（false 时静默停发） */
+        private Boolean presenceEnabled;
         @Builder.Default
         private List<String> highlights = new ArrayList<>();
         @Builder.Default
@@ -177,6 +181,10 @@ public final class UpdateModels {
         /** 当前运行模式是否支持一键自动热更（仅 PORTABLE DESKTOP 支持） */
         private boolean autoApplySupported;
         private String runMode;
+        /** 当前运行系统大类（win / mac / linux / other） */
+        private String platformOs;
+        /** 当前 CPU 架构（x64 / arm64 / other） */
+        private String platformArch;
         private String currentVersion;
         private String shellVersion;
         private String latestVersion;
@@ -187,6 +195,14 @@ public final class UpdateModels {
         private String publishedAt;
         private String releasePageUrl;
         private String fullPackageUrl;
+        /** 按当前平台推荐的手工/引导下载直链（如 Apple 芯片 Mac 直链 .dmg） */
+        private String recommendedDownloadUrl;
+        /** 配套按钮文案 */
+        private String recommendedDownloadLabel;
+        /** 可选：经 Ed25519 验签的在线状态远端采集端点热覆写（仅接受 https://） */
+        private String presenceEndpoint;
+        /** 可选：经 Ed25519 验签的在线状态紧急熔断开关（false 时静默停发） */
+        private Boolean presenceEnabled;
         @Builder.Default
         private List<String> highlights = new ArrayList<>();
         @Builder.Default

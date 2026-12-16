@@ -59,7 +59,13 @@ public class BossService {
     public static final String OBS_ACTIVE = "ACTIVE";
     public static final String OBS_UNSEEN_RECENTLY = "UNSEEN_RECENTLY";
     public static final String OBS_CLOSED_CONFIRMED = "CLOSED_CONFIRMED";
+    public static final String OBS_STALE_ARCHIVED = "STALE_ARCHIVED";
     public static final String OBS_IGNORED = "IGNORED";
+
+    /** user_archived 语义：0=正常在招，1=用户手动确认停招（锁定不自动复活），2=久未见本地软收起（复现自动恢复在招） */
+    public static final int ARCHIVE_NONE = 0;
+    public static final int ARCHIVE_MANUAL_CLOSED = 1;
+    public static final int ARCHIVE_STALE_FOLDED = 2;
 
     private final BossOptionMapper bossOptionMapper;
     private final BossIndustryMapper bossIndustryMapper;
@@ -244,7 +250,11 @@ public class BossService {
      */
     public String getCodeByTypeAndName(String type, String name) {
         BossOptionEntity entity = findOptionByTypeAndName(type, name);
-        return entity != null ? entity.getCode() : "0";
+        if (entity != null) return entity.getCode();
+        if ("city".equals(type) && "全国".equals(name != null ? name.trim() : "")) {
+            return NATIONWIDE_CITY_CODE;
+        }
+        return "0";
     }
 
     // ==================== City相关方法 ====================
@@ -258,7 +268,11 @@ public class BossService {
         wrapper.eq("type", "city");
         wrapper.eq("name", name);
         BossOptionEntity entity = bossOptionMapper.selectOne(wrapper);
-        return entity != null ? entity.getCode() : "0";
+        if (entity != null) return entity.getCode();
+        if ("全国".equals(name != null ? name.trim() : "")) {
+            return NATIONWIDE_CITY_CODE;
+        }
+        return "0";
     }
 
     // ==================== Industry相关方法 ====================
@@ -941,7 +955,21 @@ public class BossService {
     }
 
     public static boolean isManuallyArchived(BossJobDataEntity job) {
-        return job != null && Integer.valueOf(1).equals(job.getUserArchived());
+        return job != null && job.getUserArchived() != null && job.getUserArchived() > ARCHIVE_NONE;
+    }
+
+    public static boolean isHardManualArchived(BossJobDataEntity job) {
+        return job != null && Integer.valueOf(ARCHIVE_MANUAL_CLOSED).equals(job.getUserArchived());
+    }
+
+    public static boolean isStaleArchived(BossJobDataEntity job) {
+        return job != null && Integer.valueOf(ARCHIVE_STALE_FOLDED).equals(job.getUserArchived());
+    }
+
+    public static boolean isObjectivePlatformClosed(BossJobDataEntity job) {
+        if (job == null) return false;
+        return OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
+                || isClosedRecruitmentStatus(job.getRecruitmentStatus());
     }
 
     public static String recentHrStatus(BossJobDataEntity job, LocalDateTime now) {
@@ -991,8 +1019,7 @@ public class BossService {
 
     public static boolean isPlatformClosed(BossJobDataEntity job) {
         if (job == null) return false;
-        return isManuallyArchived(job) || OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
-                || isClosedRecruitmentStatus(job.getRecruitmentStatus());
+        return isManuallyArchived(job) || isObjectivePlatformClosed(job);
     }
 
     public static boolean isUserIgnored(BossJobDataEntity job) {
@@ -1012,23 +1039,44 @@ public class BossService {
     }
 
     /**
-     * 综合客观平台关闭、用户手动忽略、以及基于当前 unseenWarnDays 与 last_seen_at 的新鲜度，
+     * 返回单个岗位自身最近一次确认在招的观测时间：取列表扫描时间（last_seen_at）与实测确认在招时间（last_verified_active_at）的较新者。
+     * 注意：绝不使用含失败尝试的 last_detail_fetched_at，且此值仅用于判断该岗位自身新鲜度，绝不可当作平台/关键词列表复扫时间使用。
+     */
+    public static LocalDateTime effectiveLatestObservationAt(BossJobDataEntity job) {
+        if (job == null) return null;
+        LocalDateTime listSeen = job.getLastSeenAt();
+        LocalDateTime verifiedActive = job.getLastVerifiedActiveAt();
+        if (listSeen != null && verifiedActive != null) {
+            return verifiedActive.isAfter(listSeen) ? verifiedActive : listSeen;
+        }
+        if (listSeen != null) return listSeen;
+        return verifiedActive;
+    }
+
+    /**
+     * 综合客观平台关闭、用户手动归档、久未见本地软收起、用户手动忽略，
+     * 以及基于当前 unseenWarnDays 与自身最新观测时间（max(last_seen_at, last_detail_fetched_at)）的新鲜度，
      * 动态推导岗位的有效观测状态：
-     * 1. 平台确认关闭优先级最高，绝不因忽略/恢复而复活；
-     * 2. 用户手动忽略独立保留；
-     * 3. 其余按 last_seen_at 与当前窗口实时推导 ACTIVE / UNSEEN_RECENTLY（调长或调短窗口均即时生效）。
+     * 1. 客观停招与手动确认停招（user_archived=1）优先级最高，返回 CLOSED_CONFIRMED；
+     * 2. 久未见本地软收起（user_archived=2）独立返回 STALE_ARCHIVED（不冒充已停招，支持后续勾选实测核验）；
+     * 3. 用户手动忽略独立保留；
+     * 4. 其余按最新观测时间与当前窗口实时推导 ACTIVE / UNSEEN_RECENTLY（调长或调短窗口均即时生效）。
      */
     public static String resolveEffectiveObservationStatus(BossJobDataEntity job, int unseenWarnDays, LocalDateTime now) {
         if (job == null) return OBS_ACTIVE;
-        if (isPlatformClosed(job)) {
+        if (isObjectivePlatformClosed(job) || isHardManualArchived(job)) {
             return OBS_CLOSED_CONFIRMED;
+        }
+        if (isStaleArchived(job)) {
+            return OBS_STALE_ARCHIVED;
         }
         if (isUserIgnored(job)) {
             return OBS_IGNORED;
         }
-        if (job.getLastSeenAt() != null && now != null) {
+        LocalDateTime latestObserved = effectiveLatestObservationAt(job);
+        if (latestObserved != null && now != null) {
             LocalDateTime cutoff = now.minusDays(Math.max(1, unseenWarnDays));
-            return job.getLastSeenAt().isBefore(cutoff) ? OBS_UNSEEN_RECENTLY : OBS_ACTIVE;
+            return latestObserved.isBefore(cutoff) ? OBS_UNSEEN_RECENTLY : OBS_ACTIVE;
         }
         return OBS_ACTIVE;
     }
@@ -1084,6 +1132,9 @@ public class BossService {
                 "user_ignored = CASE " +
                 "  WHEN observation_status = '" + OBS_IGNORED + "' THEN 1 " +
                 "  ELSE COALESCE(user_ignored, 0) END, " +
+                "user_archived = CASE " +
+                "  WHEN COALESCE(user_archived, 0) = " + ARCHIVE_STALE_FOLDED + " THEN " + ARCHIVE_NONE + " " +
+                "  ELSE COALESCE(user_archived, 0) END, " +
                 "hr_status_observed_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN ? ELSE hr_status_observed_at END, " +
                 "hr_active_status = COALESCE(NULLIF(?, ''), hr_active_status), " +
                 "recruitment_status = COALESCE(NULLIF(?, ''), recruitment_status), " +
@@ -1473,13 +1524,27 @@ public class BossService {
      * 并通过 JobChangeLogService 记录实质变化（涨薪/降薪/门槛放宽/JD改写/HR升降温/停招/重启）。
      * 严守红线：绝不修改 updated_at 与 delivery_status！
      */
-    /** 给已核验的本地岗位补正文，不刷新投递时间，也不覆盖已补齐的正文。 */
+    /** 给已核验的本地岗位补正文，不刷新列表扫描与投递时间，同步刷新在招核验时间，也不覆盖已补齐的正文。 */
     public void fillMissingJobDescription(Long rowId, String description) {
         if (dataSource == null || rowId == null || description == null || description.isBlank()) return;
-        new JdbcTemplate(dataSource).update("""
-                UPDATE boss_data SET job_description = ?, last_detail_fetched_at = ?
-                WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
-                """, description.trim(), LocalDateTime.now().toString(), rowId);
+        String nowIso = LocalDateTime.now().toString();
+        boolean hasVerifiedCol = com.zeqi.application.scoring.platform.SqlPlatformTableHelper
+                .hasColumn(dataSource, "boss_data", "last_verified_active_at");
+        if (hasVerifiedCol) {
+            new JdbcTemplate(dataSource).update("""
+                    UPDATE boss_data SET
+                        job_description = ?,
+                        last_detail_fetched_at = ?,
+                        last_verified_active_at = ?,
+                        observation_status = CASE WHEN observation_status = 'UNSEEN_RECENTLY' THEN 'ACTIVE' ELSE observation_status END
+                    WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
+                    """, description.trim(), nowIso, nowIso, rowId);
+        } else {
+            new JdbcTemplate(dataSource).update("""
+                    UPDATE boss_data SET job_description = ?, last_detail_fetched_at = ?
+                    WHERE id = ? AND (job_description IS NULL OR TRIM(job_description) = '')
+                    """, description.trim(), nowIso, rowId);
+        }
     }
 
     /** 标记或取消平台收藏/感兴趣状态（绝不修改 updated_at 与投递状态，也绝不覆盖首次发现的 source_type）。 */
@@ -1498,6 +1563,7 @@ public class BossService {
                 UPDATE boss_data SET
                     observation_status = ?,
                     recruitment_status = '已关闭',
+                    user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END,
                     closed_at = COALESCE(closed_at, ?)
                 WHERE id = ?
                 """, OBS_CLOSED_CONFIRMED, LocalDateTime.now(), rowId) > 0;
@@ -1543,6 +1609,54 @@ public class BossService {
         LocalDateTime now = LocalDateTime.now();
         String jd = detail.jobDescription() != null ? detail.jobDescription().trim() : "";
         String hrActive = detail.hrActiveStatus() != null ? detail.hrActiveStatus().trim() : "";
+        boolean hasVerifiedCol = com.zeqi.application.scoring.platform.SqlPlatformTableHelper
+                .hasColumn(dataSource, "boss_data", "last_verified_active_at");
+        if (hasVerifiedCol) {
+            new JdbcTemplate(dataSource).update("""
+                    UPDATE boss_data SET
+                        job_description = COALESCE(NULLIF(TRIM(job_description), ''), NULLIF(?, '')),
+                        salary = COALESCE(NULLIF(TRIM(salary), ''), NULLIF(?, '')),
+                        location = COALESCE(NULLIF(TRIM(location), ''), NULLIF(?, '')),
+                        experience = COALESCE(NULLIF(TRIM(experience), ''), NULLIF(?, '')),
+                        degree = COALESCE(NULLIF(TRIM(degree), ''), NULLIF(?, '')),
+                        industry = COALESCE(NULLIF(TRIM(industry), ''), NULLIF(?, '')),
+                        company_scale = COALESCE(NULLIF(TRIM(company_scale), ''), NULLIF(?, '')),
+                        financing_stage = COALESCE(NULLIF(TRIM(financing_stage), ''), NULLIF(?, '')),
+                        company_address = COALESCE(NULLIF(TRIM(company_address), ''), NULLIF(?, '')),
+                        hr_name = COALESCE(NULLIF(TRIM(hr_name), ''), NULLIF(?, '')),
+                        hr_position = COALESCE(NULLIF(TRIM(hr_position), ''), NULLIF(?, '')),
+                        hr_active_status = COALESCE(NULLIF(TRIM(hr_active_status), ''), NULLIF(?, '')),
+                        hr_status_observed_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN COALESCE(hr_status_observed_at, ?) ELSE hr_status_observed_at END,
+                        job_labels = COALESCE(NULLIF(TRIM(job_labels), ''), NULLIF(?, '')),
+                        last_detail_fetched_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN ? ELSE last_detail_fetched_at END,
+                        last_verified_active_at = CASE WHEN NULLIF(?, '') IS NOT NULL THEN ? ELSE last_verified_active_at END,
+                        observation_status = CASE WHEN NULLIF(?, '') IS NOT NULL AND observation_status = 'UNSEEN_RECENTLY' THEN 'ACTIVE' ELSE observation_status END
+                    WHERE id = ?
+                    """,
+                    jd,
+                    trimOrEmpty(detail.salary()),
+                    trimOrEmpty(detail.location()),
+                    trimOrEmpty(detail.experience()),
+                    trimOrEmpty(detail.degree()),
+                    trimOrEmpty(detail.industry()),
+                    trimOrEmpty(detail.companyScale()),
+                    trimOrEmpty(detail.financingStage()),
+                    trimOrEmpty(detail.companyAddress()),
+                    trimOrEmpty(detail.hrName()),
+                    trimOrEmpty(detail.hrPosition()),
+                    hrActive,
+                    hrActive,
+                    now.toString(),
+                    trimOrEmpty(detail.jobLabels()),
+                    jd,
+                    now.toString(),
+                    jd,
+                    now.toString(),
+                    jd,
+                    rowId
+            );
+            return;
+        }
         new JdbcTemplate(dataSource).update("""
                 UPDATE boss_data SET
                     job_description = COALESCE(NULLIF(TRIM(job_description), ''), NULLIF(?, '')),
@@ -1630,6 +1744,9 @@ public class BossService {
                         "  WHEN observation_status = '" + OBS_IGNORED + "' THEN '" + OBS_IGNORED + "' " +
                         "  WHEN ? = 0 AND observation_status = '" + OBS_CLOSED_CONFIRMED + "' THEN '" + OBS_CLOSED_CONFIRMED + "' " +
                         "  ELSE '" + OBS_ACTIVE + "' END, " +
+                        "user_archived = CASE " +
+                        "  WHEN COALESCE(user_archived, 0) = " + ARCHIVE_STALE_FOLDED + " THEN " + ARCHIVE_NONE + " " +
+                        "  ELSE COALESCE(user_archived, 0) END, " +
                         "closed_at = CASE " +
                         "  WHEN ? = 1 THEN COALESCE(closed_at, ?) " +
                         "  WHEN ? = 1 AND observation_status = '" + OBS_CLOSED_CONFIRMED + "' THEN NULL " +
@@ -1788,16 +1905,24 @@ public class BossService {
         int days = Math.max(1, unseenWarnDays);
         LocalDateTime ref = now != null ? now : LocalDateTime.now();
         String cutoff = ref.minusDays(days).toString();
+        boolean hasVerifiedCol = com.zeqi.application.scoring.platform.SqlPlatformTableHelper
+                .hasColumn(dataSource, "boss_data", "last_verified_active_at");
+        String effectiveFreshExpr = hasVerifiedCol
+                ? "CASE "
+                        + "WHEN last_verified_active_at IS NOT NULL AND TRIM(last_verified_active_at) <> '' "
+                        + "  AND (last_seen_at IS NULL OR TRIM(last_seen_at) = '' OR last_verified_active_at > last_seen_at) "
+                        + "THEN last_verified_active_at ELSE last_seen_at END"
+                : "last_seen_at";
         String markUnseenSql = "UPDATE boss_data SET observation_status = '" + OBS_UNSEEN_RECENTLY + "' " +
                 "WHERE observation_status = '" + OBS_ACTIVE + "' " +
-                "AND COALESCE(user_ignored, 0) = 0 " +
-                "AND last_seen_at IS NOT NULL AND TRIM(last_seen_at) <> '' " +
-                "AND last_seen_at < ?";
+                "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
+                "AND (" + effectiveFreshExpr + ") IS NOT NULL AND TRIM(" + effectiveFreshExpr + ") <> '' " +
+                "AND (" + effectiveFreshExpr + ") < ?";
         String restoreActiveSql = "UPDATE boss_data SET observation_status = '" + OBS_ACTIVE + "' " +
                 "WHERE observation_status = '" + OBS_UNSEEN_RECENTLY + "' " +
-                "AND COALESCE(user_ignored, 0) = 0 " +
-                "AND last_seen_at IS NOT NULL AND TRIM(last_seen_at) <> '' " +
-                "AND last_seen_at >= ?";
+                "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
+                "AND (" + effectiveFreshExpr + ") IS NOT NULL AND TRIM(" + effectiveFreshExpr + ") <> '' " +
+                "AND (" + effectiveFreshExpr + ") >= ?";
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         return jdbc.update(markUnseenSql, cutoff) + jdbc.update(restoreActiveSql, cutoff);
     }
@@ -1809,7 +1934,8 @@ public class BossService {
     public boolean updateObservationStatus(Long id, String status) {
         if (dataSource == null || id == null || status == null) return false;
         if (!OBS_ACTIVE.equals(status) && !OBS_UNSEEN_RECENTLY.equals(status)
-                && !OBS_CLOSED_CONFIRMED.equals(status) && !OBS_IGNORED.equals(status)) {
+                && !OBS_CLOSED_CONFIRMED.equals(status) && !OBS_STALE_ARCHIVED.equals(status)
+                && !OBS_IGNORED.equals(status)) {
             return false;
         }
         try (Connection conn = dataSource.getConnection()) {
@@ -1851,6 +1977,14 @@ public class BossService {
                     return ps.executeUpdate() > 0;
                 }
             }
+            if (OBS_STALE_ARCHIVED.equals(status)) {
+                if (platformClosed) return false;
+                try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE boss_data SET user_archived = 2 WHERE id = ?")) {
+                    ps.setLong(1, id);
+                    return ps.executeUpdate() > 0;
+                }
+            }
             try (java.sql.PreparedStatement ps = conn.prepareStatement(
                     "UPDATE boss_data SET observation_status = ? WHERE id = ?")) {
                 ps.setString(1, status);
@@ -1861,6 +1995,63 @@ public class BossService {
             log.warn("更新岗位观测状态失败 (id={}, status={}): {}", id, status, e.getMessage());
             return false;
         }
+    }
+
+    /**
+     * 批量更新 Boss 岗位观测/忽略/手动归档状态（单事务执行，绝不修改 updated_at）。
+     */
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.batchUpdateObservationStatus(
+                dataSource, "boss_data", "id", ids, status
+        );
+    }
+
+    public com.zeqi.application.scoring.platform.SqlPlatformTableHelper.BatchObservationResult
+    batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(
+                dataSource, "boss_data", "id", ids, status
+        );
+    }
+
+    public List<Long> restoreObservationStates(
+            List<com.zeqi.application.scoring.platform.SqlPlatformTableHelper.PriorObservationState> states
+    ) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.restoreObservationStates(
+                dataSource, "boss_data", "id", states
+        );
+    }
+
+    /**
+     * 轻量查询 Boss 平台原生收藏岗位的 jobKey -> 首次发现时间（绝不读取大字段 JD）。
+     */
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        if (dataSource == null) return Collections.emptyMap();
+        String sql = "SELECT CASE "
+                + "WHEN TRIM(COALESCE(encrypt_id, '')) <> '' AND TRIM(COALESCE(encrypt_user_id, '')) <> '' "
+                + "  THEN TRIM(encrypt_id) || ':' || TRIM(encrypt_user_id) "
+                + "WHEN TRIM(COALESCE(encrypt_id, '')) <> '' THEN TRIM(encrypt_id) "
+                + "ELSE 'row:' || id END AS job_key, first_seen_at, created_at "
+                + "FROM boss_data "
+                + "WHERE is_platform_favorite = 1 OR (is_platform_favorite IS NULL AND source_type = 'PLATFORM_FAVORITE')";
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
+    }
+
+    /**
+     * 实测原岗详情页确认「仍在招」后刷新观测时间与最新详情字段（绝不修改 updated_at 与投递状态）。
+     */
+    public boolean recordVerifiedActiveObservation(
+            Long id,
+            String salary,
+            String experience,
+            String degree,
+            String hrActiveStatus,
+            String jobDescription,
+            LocalDateTime observedAt
+    ) {
+        return com.zeqi.application.scoring.platform.SqlPlatformTableHelper.recordVerifiedActiveObservation(
+                dataSource, "boss_data", "id", "salary", "experience", "degree",
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
     }
 
     /**

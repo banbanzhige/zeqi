@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Switch } from '@/components/ui/switch'
 import BrandLogo from '@/app/components/BrandLogo'
 import { API_BASE } from '@/lib/api'
 import { BRAND } from '@/lib/brand'
@@ -27,6 +28,12 @@ import {
   DISCLAIMER_STORAGE_KEY,
   DISCLAIMER_VERSION,
 } from '@/lib/disclaimer'
+import {
+  type PresenceUserMode,
+  describePresencePayload,
+  fetchPresenceStatus,
+  updatePresenceMode,
+} from '@/lib/presence'
 
 type DisclaimerContextValue = {
   /** 是否已完成当前版本免责声明确认 */
@@ -194,12 +201,30 @@ function DisclaimerModal({
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const [checked, setChecked] = useState(false)
   const [showFullTerms, setShowFullTerms] = useState(false)
+  const [presenceEnabled, setPresenceEnabled] = useState(true)
+  const [showPresenceJson, setShowPresenceJson] = useState(false)
+  const [presencePreviewJson, setPresencePreviewJson] = useState<string>(
+    '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.1","os":"win","arch":"x64","dist":"desktop"}'
+  )
   const [submitting, setSubmitting] = useState(false)
   const [declinedNotice, setDeclinedNotice] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   const isGate = mode === 'gate'
   const formattedAcceptedAt = formatAcceptedAt(acceptedAt)
+
+  useEffect(() => {
+    if (!isGate) return
+    let active = true
+    void fetchPresenceStatus().then((snap) => {
+      if (!active || !snap) return
+      if (snap.previewPayloadJson) setPresencePreviewJson(snap.previewPayloadJson)
+      if (snap.mode === 'OFFLINE') setPresenceEnabled(false)
+    })
+    return () => {
+      active = false
+    }
+  }, [isGate])
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow
@@ -272,6 +297,12 @@ function DisclaimerModal({
             ? data.data.acceptedVersion.trim()
             : requiredVersion
         const savedAt = typeof data?.data?.acceptedAt === 'string' ? data.data.acceptedAt : null
+        const targetPresenceMode: PresenceUserMode = presenceEnabled ? 'ONLINE' : 'OFFLINE'
+        try {
+          await updatePresenceMode(targetPresenceMode)
+        } catch {
+          // 在线状态保存偶发失败不阻断用户进入工作台
+        }
         onAccepted(savedVer, savedAt)
         return
       }
@@ -445,6 +476,67 @@ function DisclaimerModal({
         <div className="shrink-0 border-t border-border/70 bg-[#fafbfd] dark:bg-[#0e131d] px-6 py-4">
           {isGate ? (
             <div className="space-y-3">
+              {/* 可选：在线状态默认开启，Switch 开关一键可关、大白话说明（确认前严格不发请求） */}
+              {(() => {
+                const info = describePresencePayload(presencePreviewJson)
+                return (
+                  <div className="rounded-xl border border-border/75 bg-white/80 dark:bg-white/[0.03] px-3.5 py-2.5 space-y-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-xs font-semibold text-foreground leading-snug">
+                          开启在线状态，和小伙伴一起努力
+                        </div>
+                        <p className="text-[11px] leading-[1.55] text-muted-foreground">
+                          {presenceEnabled
+                            ? '开启后可同步看到正在一起用择栖找工作的小伙伴人数，随时可关闭；仅向公益服务器发送版本号、系统类型与临时随机编号，不含简历或任何个人求职信息。'
+                            : '已关闭，不连接公益统计服务器；进入后随时可在左上角重新开启。'}
+                        </p>
+                      </div>
+                      <Switch
+                        size="sm"
+                        checked={presenceEnabled}
+                        disabled={submitting}
+                        onCheckedChange={setPresenceEnabled}
+                        aria-label="开启在线状态"
+                        className="mt-0.5"
+                      />
+                    </div>
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPresenceJson((v) => !v)}
+                        aria-expanded={showPresenceJson}
+                        className="inline-flex items-center gap-0.5 text-[11px] font-medium text-muted-foreground hover:text-primary transition-colors cursor-pointer"
+                      >
+                        <span>{showPresenceJson ? '收起发送内容说明' : '会发送哪些信息？'}</span>
+                        <ChevronDown
+                          className={`h-3 w-3 transition-transform ${showPresenceJson ? 'rotate-180' : ''}`}
+                        />
+                      </button>
+                      {showPresenceJson && (
+                        <ul className="mt-1.5 rounded-lg bg-muted/50 dark:bg-white/[0.04] px-3 py-2 space-y-1 text-[11px] leading-4 text-muted-foreground">
+                          <li>
+                            <span className="font-medium text-foreground/90">临时随机编号：</span>
+                            每次打开随机生成，关闭即失效，不绑定账号或设备
+                          </li>
+                          <li>
+                            <span className="font-medium text-foreground/90">择栖版本：</span>
+                            {info.versionLabel}
+                          </li>
+                          <li>
+                            <span className="font-medium text-foreground/90">系统类型：</span>
+                            {info.systemLabel}
+                          </li>
+                          <li className="pt-0.5 text-[10.5px] text-primary/90">
+                            仅用于公益服务器统计在线人数，绝不上传简历、岗位、薪资等个人数据。
+                          </li>
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                )
+              })()}
+
               <label className="flex items-start gap-2 text-xs leading-5 text-foreground/90 cursor-pointer select-none">
                 <input
                   type="checkbox"

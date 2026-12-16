@@ -19,6 +19,8 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import AccessLockSettingsCard from './AccessLockSettingsCard'
+import AnonymousPresenceRow from './AnonymousPresenceRow'
 import BrowserEngineSettingsCard from './BrowserEngineSettingsCard'
 import { API_BASE } from '@/lib/api'
 import {
@@ -479,15 +481,20 @@ export default function AppearancePrivacyPanel() {
             <div className="rounded-xl border border-primary/20 bg-primary/[0.04] p-3.5 flex items-start gap-2.5">
               <Database className="h-4 w-4 text-primary shrink-0 mt-0.5" />
               <div className="space-y-0.5">
-                <div className="font-semibold text-foreground">100% 本地存储 · 零云端上报</div>
+                <div className="font-semibold text-foreground">100% 业务数据本地存储 · 个人隐私零上报</div>
                 <p className="text-[11.5px]">
-                  全部岗位记录、AI 报告、简历档案与密钥均保存在本机 SQLite（<code className="font-mono text-[11px]">db/zeqi.db</code>）与本地数据目录，仅监听 <code className="font-mono text-[11px]">127.0.0.1</code>。
+                  全部岗位记录、AI 报告、简历档案与密钥均保存在本机 SQLite（<code className="font-mono text-[11px]">db/zeqi.db</code>）与本地数据目录，默认仅监听 <code className="font-mono text-[11px]">127.0.0.1</code>；外部联网仅限你主动启用的自备大模型、检查更新与可选在线状态。
                 </p>
               </div>
             </div>
           </div>
+
+          <AnonymousPresenceRow variant="privacy" />
         </CardContent>
       </Card>
+
+      {/* 2.5 全端访问密码锁 */}
+      <AccessLockSettingsCard />
 
       {/* 3. 桌面窗口关闭行为 */}
       <Card>

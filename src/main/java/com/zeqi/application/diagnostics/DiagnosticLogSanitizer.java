@@ -45,16 +45,16 @@ public class DiagnosticLogSanitizer {
             "(?i)\\b(Bearer\\s+)[A-Za-z0-9._~+/=-]{8,}"
     );
     private static final Pattern KNOWN_API_KEYS = Pattern.compile(
-            "(?i)\\b(?:sk-[A-Za-z0-9_\\-]{10,}|AIza[A-Za-z0-9_\\-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\\-]{10,})"
+            "(?i)\\b(?:sk-[A-Za-z0-9_\\-]{10,}|AIza[A-Za-z0-9_\\-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\\-]{10,}|ZEQI-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})"
     );
     private static final Pattern PLATFORM_COOKIE_TOKEN = Pattern.compile(
-            "(?i)(?<![A-Za-z0-9_])(wt2|bst|zp_at|geek_zp_token|__zp_stoken__|lt_auth|UniqueKey|PHPSESSID)(\\s*[:=]\\s*\"?)[^\\s;,\"'&}\\]]+"
+            "(?i)(?<![A-Za-z0-9_])(wt2|bst|zp_at|geek_zp_token|__zp_stoken__|lt_auth|UniqueKey|PHPSESSID|ZEQI_SESSION)(\\s*[:=]\\s*\"?)[^\\s;,\"'&}\\]]+"
     );
     private static final Pattern SHORT_AUTH_COOKIE_TOKEN = Pattern.compile(
             "(?i)(^|[;,\\s{\"&'])(at|rt|userid|cusername)(\\s*[:=]\\s*\"?)[^\\s;,\"'&}\\]]{4,}"
     );
     private static final Pattern GENERIC_SECRET_KV = Pattern.compile(
-            "(?i)\\b(api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|secret[_-]?key|shutdown[_-]?token|password|passwd|smtp[_-]?pass(?:word)?|amap[_-]?key|bark[_-]?key|pushplus[_-]?token|webhook[_-]?url)(\\s*[:=]\\s*\"?)[^\\s,\"'}\\]]+"
+            "(?i)\\b(api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|secret[_-]?key|shutdown[_-]?token|setup[_-]?token|zeqi[_-]?access[_-]?password|access[_-]?password|password|passwd|smtp[_-]?pass(?:word)?|amap[_-]?key|bark[_-]?key|pushplus[_-]?token|webhook[_-]?url)(\\s*[:=]\\s*)(?:\"(?:[^\"\\r\\n\\\\]|\\\\.)*\"?|'(?:[^'\\r\\n\\\\]|\\\\.)*'?|[^\\s,\"'}\\]]+)"
     );
     private static final Pattern WEBHOOK_URL = Pattern.compile(
             "(?i)https?://(?:qyapi\\.weixin\\.qq\\.com|oapi\\.dingtalk\\.com|open\\.feishu\\.cn|api\\.day\\.app|sctapi\\.ftqq\\.com|www\\.pushplus\\.plus|api\\.telegram\\.org|hooks\\.slack\\.com)/[^\\s\"'<>]+"
@@ -82,7 +82,7 @@ public class DiagnosticLogSanitizer {
             "(?m)((?:黑名单公司|屏蔽公司|公司名|公司名称|企业名称|岗位名称|岗位名|职位名称|职位名|打招呼内容|打招呼|招呼语|求职者姓名|联系人|招聘者|HR姓名|公司|岗位|职位)\\s*[:：=]\\s*)(?!\\[已脱敏|\\[REDACTED)[^\\r\\n,;；|]+"
     );
     private static final Pattern BUSINESS_JSON_PRIVACY = Pattern.compile(
-            "(?i)(\"(?:companyName|jobName|bossName|hrName|greeting|sayHi|cookieValue|apiKey|password|secret|token|webhookUrl)\"\\s*:\\s*\")[^\"]*(\")"
+            "(?i)(\"(?:companyName|jobName|bossName|hrName|greeting|sayHi|cookieValue|apiKey|password|newPassword|currentPassword|setupToken|secret|token|webhookUrl)\"\\s*:\\s*\")(?:[^\"\\r\\n\\\\]|\\\\.)*(\")"
     );
     private static final Pattern BUSINESS_ENGLISH_PRIVACY = Pattern.compile(
             "(?im)\\b((?:" + ENGLISH_PRIVATE_FIELDS + ")\\h*=\\h*)"

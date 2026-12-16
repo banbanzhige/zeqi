@@ -7,7 +7,7 @@ spring:
     app:
       name: 择栖 (ZeQi)
       slogan: 良禽择善木而栖
-      version: 1.2.0
+      version: 1.2.1
       description: 择栖 ZeQi · AI 求职决策工作台
   banner:
     charset: UTF-8
@@ -55,6 +55,20 @@ zeqi:
     manifest-sig-url: ${ZEQI_UPDATE_MANIFEST_SIG_URL:https://github.com/banbanzhige/zeqi/releases/latest/download/update-manifest.json.sig}
     shell-version: ${ZEQI_SHELL_VERSION:}
     updater-protocol: ${ZEQI_UPDATER_PROTOCOL:0}
+  auth:
+    mode: ${ZEQI_AUTH_MODE:}
+    access-password: ${ZEQI_ACCESS_PASSWORD:}
+    reset-password: ${ZEQI_RESET_PASSWORD:false}
+    trust-proxy: ${ZEQI_TRUST_PROXY:false}
+    session-ttl-days: ${ZEQI_AUTH_SESSION_TTL_DAYS:7}
+  presence:
+    enabled: ${ZEQI_PRESENCE_ENABLED:true}
+    endpoint: ${ZEQI_PRESENCE_ENDPOINT:https://zeqi-presence.88888115.xyz}
+    heartbeat-interval-minutes: ${ZEQI_PRESENCE_HEARTBEAT_MINUTES:10}
+    connect-timeout-millis: ${ZEQI_PRESENCE_CONNECT_TIMEOUT_MS:2000}
+    timeout-millis: ${ZEQI_PRESENCE_TIMEOUT_MS:3000}
+    leave-timeout-millis: ${ZEQI_PRESENCE_LEAVE_TIMEOUT_MS:600}
+    allow-in-dev-mode: ${ZEQI_PRESENCE_ALLOW_IN_DEV:false}
 
 # 日志配置
 logging:

@@ -791,7 +791,7 @@ class CrossPlatformOverviewP5CTest {
         // 1. 未手动设点时，不传 originLng/originLat 也可静默按「求职意向」意向区（青秀区）排序
         RecommendationPagedResult fallbackPage = controller.listPlatformRecommendations(
                 "boss", null, null, null, null, null, null, null, null, null, false,
-                null, "DEFAULT", false, false, false, false, null, "distance",
+                null, "DEFAULT", false, false, false, false, false, null, "distance",
                 1, 10, false, null, null, null, null, null, false, null, null
         );
         assertEquals("distance", fallbackPage.getSortBy());
@@ -823,7 +823,7 @@ class CrossPlatformOverviewP5CTest {
 
         RecommendationPagedResult manualPage = controller.listPlatformRecommendations(
                 "boss", null, null, null, null, null, null, null, null, null, false,
-                null, "DEFAULT", false, false, false, false, null, "distance",
+                null, "DEFAULT", false, false, false, false, false, null, "distance",
                 1, 10, false, null, null, null, null, null, false, null, null
         );
         assertEquals("distance", manualPage.getSortBy());
@@ -836,7 +836,7 @@ class CrossPlatformOverviewP5CTest {
         // 3. exportAll=true 时即使带前后空格的 " distance " 也不触发距离排序（防止导出依赖或泄漏个人常驻点）
         RecommendationPagedResult exported = controller.listPlatformRecommendations(
                 "boss", null, null, null, null, null, null, null, null, null, false,
-                null, "DEFAULT", false, false, false, false, null, " distance ",
+                null, "DEFAULT", false, false, false, false, false, null, " distance ",
                 1, 10, true, null, null, null, null, null, false, null, null
         );
         assertEquals("score", exported.getSortBy());

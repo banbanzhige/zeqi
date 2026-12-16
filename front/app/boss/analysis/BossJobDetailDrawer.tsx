@@ -22,6 +22,7 @@ import {
   Loader2,
   MapPin,
   MessageSquarePlus,
+  MoreHorizontal,
   Search,
   ShieldAlert,
   Sparkles,
@@ -147,6 +148,7 @@ export type BossJob = {
   platformClosed?: boolean
   userIgnored?: boolean
   userArchived?: boolean
+  staleArchived?: boolean
   baseline?: boolean
   observedDays?: number | null
   demotedByUnseen?: boolean
@@ -419,6 +421,10 @@ export default function BossJobDetailDrawer({
   const [intelRefreshTick, setIntelRefreshTick] = useState(0)
   const [localStarOverride, setLocalStarOverride] = useState<{ key: string; starred: boolean } | null>(null)
   const [togglingStar, setTogglingStar] = useState(false)
+  const [showFooterMoreMenu, setShowFooterMoreMenu] = useState(false)
+  const [showDeliverSplitMenu, setShowDeliverSplitMenu] = useState(false)
+  const footerMoreRef = useRef<HTMLDivElement | null>(null)
+  const deliverSplitRef = useRef<HTMLDivElement | null>(null)
   const trackViewSeqRef = useRef(0)
 
   const currentStarKey = job ? `${platform}:${job.id}` : ""
@@ -474,7 +480,24 @@ export default function BossJobDetailDrawer({
     setViewTrackId(initialTrackId)
     setTrackOverrideJob(null)
     setLoadingTrackView(false)
+    setShowFooterMoreMenu(false)
+    setShowDeliverSplitMenu(false)
   }, [platform, job?.id, initialTrackId])
+
+  useEffect(() => {
+    if (!showFooterMoreMenu && !showDeliverSplitMenu) return
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (showFooterMoreMenu && !footerMoreRef.current?.contains(target)) {
+        setShowFooterMoreMenu(false)
+      }
+      if (showDeliverSplitMenu && !deliverSplitRef.current?.contains(target)) {
+        setShowDeliverSplitMenu(false)
+      }
+    }
+    document.addEventListener("mousedown", handleOutside)
+    return () => document.removeEventListener("mousedown", handleOutside)
+  }, [showFooterMoreMenu, showDeliverSplitMenu])
 
   const handleSwitchDrawerTrack = async (nextTrackId: number) => {
     if (!job || nextTrackId === viewTrackId) return
@@ -510,6 +533,11 @@ export default function BossJobDetailDrawer({
         (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)
       if (e.key === "Escape") {
         e.preventDefault()
+        if (showFooterMoreMenu || showDeliverSplitMenu) {
+          setShowFooterMoreMenu(false)
+          setShowDeliverSplitMenu(false)
+          return
+        }
         onClose()
       } else if (!inInput && e.key === "ArrowUp") {
         e.preventDefault()
@@ -521,7 +549,7 @@ export default function BossJobDetailDrawer({
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [job, onClose, onPrev, onNext])
+  }, [job, onClose, onPrev, onNext, showFooterMoreMenu, showDeliverSplitMenu])
 
   const jdRendered = useMemo(() => {
     if (!job?.jobDescription) return null
@@ -634,6 +662,20 @@ export default function BossJobDetailDrawer({
                 <span>找同岗</span>
               </Link>
             </Tooltip>
+            {originalJobUrl && (
+              <Tooltip content={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}>
+                <a
+                  href={originalJobUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 text-xs text-muted-foreground hover:border-blue-400 hover:text-blue-600 transition-colors"
+                >
+                  <span>原页</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </Tooltip>
+            )}
             <Tooltip content="关闭抽屉（Esc）">
               <button
                 type="button"
@@ -683,9 +725,44 @@ export default function BossJobDetailDrawer({
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className={`inline-flex h-6 min-w-6 items-center justify-center rounded-md px-1.5 text-xs font-bold shrink-0 ${gradeBadgeClass(grade)}`}>
-                  {grade} {pre?.totalScore != null ? pre.totalScore.toFixed(1) : ""}
-                </span>
+                {(() => {
+                  const hasAiHeaderScore = activeJob.aiDeep?.totalScore != null
+                  const headerGrade = hasAiHeaderScore
+                    ? activeJob.aiDeep?.grade ||
+                      (activeJob.aiDeep!.totalScore! >= 85
+                        ? "S"
+                        : activeJob.aiDeep!.totalScore! >= 72
+                        ? "A"
+                        : activeJob.aiDeep!.totalScore! >= 58
+                        ? "B"
+                        : activeJob.aiDeep!.totalScore! >= 45
+                        ? "C"
+                        : "D")
+                    : grade
+                  const headerScore = hasAiHeaderScore ? activeJob.aiDeep!.totalScore! : pre?.totalScore
+                  return (
+                    <Tooltip
+                      content={
+                        hasAiHeaderScore
+                          ? `AI 深度复评：${headerGrade} 级 · ${headerScore!.toFixed(1)} 分${
+                              pre?.totalScore != null ? `（对照规则初筛 ${grade} 级 · ${pre.totalScore.toFixed(1)} 分）` : ""
+                            }`
+                          : `规则初筛：${grade} 级 · ${pre?.totalScore != null ? `${pre.totalScore.toFixed(1)} 分` : "待评分"}（已核对 ${
+                              pre?.scoredCount ?? 0
+                            }/${pre?.totalDimensionCount ?? 10} 项条件）`
+                      }
+                    >
+                      <span
+                        className={`inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-bold shrink-0 tabular-nums ${gradeBadgeClass(headerGrade)}`}
+                      >
+                        {hasAiHeaderScore && <Sparkles className="h-3 w-3 shrink-0" />}
+                        <span>
+                          {headerGrade} {headerScore != null ? headerScore.toFixed(1) : ""}
+                        </span>
+                      </span>
+                    </Tooltip>
+                  )
+                })()}
                 <h2 className="text-lg font-bold text-foreground leading-snug break-words mr-0.5">
                   {job.jobName || "未命名岗位"}
                 </h2>
@@ -708,7 +785,11 @@ export default function BossJobDetailDrawer({
                 )}
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[11px] shrink-0">
                   <Clock className="h-3 w-3" />
-                  {isClosed
+                  {job.staleArchived && !(job.platformClosed && !job.userArchived)
+                    ? "久未见已收起"
+                    : job.userArchived
+                    ? "已归档停招"
+                    : isClosed
                     ? "平台已关闭"
                     : isIgnored
                     ? "已忽略"
@@ -939,14 +1020,18 @@ export default function BossJobDetailDrawer({
           <div className="flex flex-wrap items-center gap-1 pt-1">
             {([
               { key: "jd", label: "招聘 JD", icon: FileText },
-              { key: "score", label: `初筛分 (${pre?.scoredCount ?? 0}/${pre?.totalDimensionCount ?? 10})`, icon: Star },
+              {
+                key: "score",
+                label: pre?.totalScore != null ? `规则初筛 (${pre.totalScore.toFixed(0)})` : "规则初筛",
+                icon: Star,
+              },
               { key: "company", label: job.hasRecentChanges ? "公司与异动" : "公司与观测", icon: Building2 },
               {
                 key: "ai",
                 label:
-                  job.aiDeep?.totalScore != null
-                    ? `AI 深度 (${job.aiDeep.totalScore.toFixed(0)})`
-                    : "AI 深度报告",
+                  activeJob.aiDeep?.totalScore != null
+                    ? `AI 复评 (${activeJob.aiDeep.totalScore.toFixed(0)})`
+                    : "AI 深度复评",
                 icon: Sparkles,
               },
               { key: "intel", label: "情报与谈薪", icon: MessageSquarePlus },
@@ -966,14 +1051,14 @@ export default function BossJobDetailDrawer({
                       ? t.key === "ai"
                         ? "bg-violet-600 text-white shadow-sm"
                         : "bg-blue-600 text-white shadow-sm"
-                      : t.key === "ai" && job.aiDeep?.totalScore != null
+                      : t.key === "ai" && activeJob.aiDeep?.totalScore != null
                       ? "bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20"
                       : "text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground"
                   }`}
                 >
                   {aiBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Icon className="h-3.5 w-3.5" />}
                   {t.label}
-                  {t.key === "ai" && job.aiDeep?.stale && (
+                  {t.key === "ai" && activeJob.aiDeep?.stale && (
                     <Tooltip content="偏好、简历或背调已更新，建议重评">
                       <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
                     </Tooltip>
@@ -1233,7 +1318,13 @@ export default function BossJobDetailDrawer({
                         className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-rose-600 hover:border-rose-400/50 transition-colors disabled:opacity-45"
                       >
                         <Archive className="h-3 w-3" />
-                        {updatingObsId === job.id ? "更新中..." : job.userArchived ? "取消手动归档" : "标记已停招"}
+                        {updatingObsId === job.id
+                          ? "更新中..."
+                          : job.staleArchived
+                          ? "恢复到推荐池"
+                          : job.userArchived
+                          ? "取消手动归档"
+                          : "标记已停招"}
                       </button>
                     </Tooltip>
                   )}
@@ -1315,6 +1406,24 @@ export default function BossJobDetailDrawer({
                         <div className="text-foreground/90 leading-5">
                           {ch.summary || `${ch.oldValue || "-"} → ${ch.newValue || "-"}`}
                         </div>
+                        {ch.changeType === "JD_UPDATED" &&
+                          ((ch.newValue && ch.newValue.startsWith("新增：")) ||
+                            (ch.oldValue && ch.oldValue.startsWith("移除："))) && (
+                            <div className="mt-1.5 space-y-1 text-[11px] leading-4">
+                              {ch.newValue && ch.newValue.startsWith("新增：") && (
+                                <div className="rounded-md border border-emerald-500/25 bg-emerald-500/[0.08] px-2 py-1 text-emerald-800 dark:text-emerald-300">
+                                  <span className="font-semibold mr-1">+</span>
+                                  {ch.newValue}
+                                </div>
+                              )}
+                              {ch.oldValue && ch.oldValue.startsWith("移除：") && (
+                                <div className="rounded-md border border-rose-500/25 bg-rose-500/[0.08] px-2 py-1 text-rose-700 dark:text-rose-300">
+                                  <span className="font-semibold mr-1">-</span>
+                                  {ch.oldValue}
+                                </div>
+                              )}
+                            </div>
+                          )}
                       </div>
                     ))}
                   </div>
@@ -1400,174 +1509,248 @@ export default function BossJobDetailDrawer({
           )}
         </div>
 
-        {/* 底部吸顶操作栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/85 dark:border-white/10 bg-slate-50/90 dark:bg-neutral-900 px-5 py-3">
-          <div className="flex items-center gap-2">
-            {platform === "soe" ? (
-              <>
-                {job.jobUrl && (
-                  <Button asChild size="sm" className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground">
-                    <a
-                      href={job.jobUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, "soe")}
-                    >
-                      前往官网网申 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
-                    </a>
-                  </Button>
-                )}
-                {(onDeliver || onMarkDelivered) && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
-                    onClick={() =>
-                      onDeliver
-                        ? onDeliver(activeJob, undefined, effectiveTrackId)
-                        : onMarkDelivered?.(activeJob)
-                    }
-                    className={`h-8 px-3 text-xs ${
-                      isDelivered ? "text-emerald-700 dark:text-emerald-300 border-emerald-500/40" : ""
-                    }`}
-                  >
-                    {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已网申" : "标记已网申"}
-                  </Button>
-                )}
-              </>
-            ) : onDeliver ? (
-              <>
-                {platformDesc.supportsSingleDeliver && !isDelivered && !isClosed && onMarkDelivered && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={loadingTrackView || deliveringId != null}
-                    onClick={() => onMarkDelivered(activeJob)}
-                    title={`已在${platformDesc.shortLabel}原页手动投递？点此同步为已投递并加入投后追踪`}
-                    className="h-8 px-3 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
-                  >
-                    {deliveringId === job.id ? "标记中..." : "标记已投递"}
-                  </Button>
-                )}
+        {/* 底部吸顶操作栏（单行左右分区：左低频负向操作，右主决策动作，永不折行） */}
+        {(() => {
+          const hasAiReport = activeJob.aiDeep?.totalScore != null
+          const isAiRunning = Boolean(
+            aiTask && (aiTask.status === "QUEUED" || aiTask.status === "COLLECTING" || aiTask.status === "ANALYZING")
+          )
+          const showSplitDeliver = Boolean(
+            onDeliver && platform !== "soe" && platformDesc.supportsSingleDeliver && !isDelivered && !isClosed && onMarkDelivered
+          )
+          return (
+            <div className="flex items-center justify-between gap-2 border-t border-slate-200/85 dark:border-white/10 bg-slate-50/90 dark:bg-neutral-900 px-5 py-3 shrink-0">
+              {/* 左侧：忽略 + ⋯ 更多低频/危险操作 */}
+              <div className="flex items-center gap-1.5 shrink-0">
                 <Button
                   type="button"
                   size="sm"
-                  disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
-                  onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
-                  className={`h-8 px-3.5 text-xs ${
-                    isDelivered
-                      ? "bg-slate-200 dark:bg-white/15 text-muted-foreground"
-                      : "bg-primary hover:bg-primary/90 text-primary-foreground"
-                  }`}
+                  variant="outline"
+                  disabled={updatingObsId != null || isClosed || (!isIgnored && Boolean(ignoreDisabledReason))}
+                  onClick={() => onToggleIgnore(job)}
+                  title={!isIgnored ? ignoreDisabledReason : undefined}
+                  className="h-8 px-2.5 text-xs disabled:pointer-events-auto"
                 >
-                  {deliveringId === job.id
-                    ? `${platformDesc.deliverActionLabel}中...`
-                    : isDelivered
-                    ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
-                    : platformDesc.supportsSingleDeliver
-                    ? `一键${platformDesc.deliverActionLabel}`
-                    : platformDesc.externalLinkFallbackLabel}
+                  {isClosed ? "已关闭" : updatingObsId === job.id ? "..." : isIgnored ? "恢复" : "忽略"}
                 </Button>
-              </>
-            ) : onMarkDelivered || originalJobUrl ? (
-              <>
-                {onMarkDelivered && !isClosed && (
+                <div ref={footerMoreRef} className="relative">
+                  <button
+                    type="button"
+                    aria-label="更多岗位操作"
+                    aria-expanded={showFooterMoreMenu}
+                    aria-haspopup="menu"
+                    onClick={() => {
+                      setShowDeliverSplitMenu(false)
+                      setShowFooterMoreMenu((v) => !v)
+                    }}
+                    className={`inline-flex h-8 w-8 items-center justify-center rounded-md border text-xs transition-colors cursor-pointer ${
+                      showFooterMoreMenu
+                        ? "border-primary/50 bg-primary/10 text-primary"
+                        : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground hover:border-slate-300"
+                    }`}
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                  </button>
+                  {showFooterMoreMenu && (
+                    <div
+                      role="menu"
+                      className="absolute bottom-full left-0 mb-1.5 z-30 w-44 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!job.companyName || blacklistingCompany != null}
+                        onClick={() => {
+                          setShowFooterMoreMenu(false)
+                          onBlacklistCompany(job.companyName)
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 disabled:opacity-45 cursor-pointer"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>拉黑该公司</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* 右侧：AI 辅助（按需） + 主投递动作 */}
+              <div className="flex items-center gap-2 min-w-0">
+                {!hasAiReport && !(isAiRunning && activeTab === "ai") && (
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={loadingTrackView || deliveringId != null || isDelivered}
-                    onClick={() => onMarkDelivered(activeJob)}
-                    title={`已在${platformDesc.shortLabel}原页手动投递？点此同步为已投递并加入投后追踪`}
-                    className="h-8 px-3 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                    disabled={loadingTrackView}
+                    onClick={() => {
+                      onTabChange("ai")
+                      if (!isAiRunning) {
+                        onQueueAiDeep([activeJob], false, effectiveTrackId)
+                      }
+                    }}
+                    className="h-8 px-2.5 text-xs border-primary/35 text-primary hover:bg-primary/10 shrink-0"
                   >
-                    {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已投递" : "标记已投递"}
+                    {isAiRunning ? (
+                      <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="mr-1 h-3.5 w-3.5" />
+                    )}
+                    {isAiRunning ? "AI 分析中…" : "AI 深度分析"}
                   </Button>
                 )}
-                {originalJobUrl && (
-                  <Button asChild size="sm" className="h-8 px-3 text-xs">
-                    <a
-                      href={originalJobUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
-                      title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
+
+                <Link
+                  href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
+                  className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs font-medium text-foreground/85 hover:border-primary/40 hover:text-primary transition-colors shrink-0"
+                  title="在简历中心基于你的简历原版生成该岗位的 AI 简历优化方案"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  AI 简历优化
+                </Link>
+
+                {platform === "soe" ? (
+                  <>
+                    {(onDeliver || onMarkDelivered) && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
+                        onClick={() =>
+                          onDeliver
+                            ? onDeliver(activeJob, undefined, effectiveTrackId)
+                            : onMarkDelivered?.(activeJob)
+                        }
+                        className={`h-8 px-2.5 text-xs shrink-0 ${
+                          isDelivered ? "text-emerald-700 dark:text-emerald-300 border-emerald-500/40" : ""
+                        }`}
+                      >
+                        {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已网申" : "标记已网申"}
+                      </Button>
+                    )}
+                    {job.jobUrl && (
+                      <Button asChild size="sm" className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0">
+                        <a
+                          href={job.jobUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, "soe")}
+                        >
+                          前往官网网申 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                        </a>
+                      </Button>
+                    )}
+                  </>
+                ) : showSplitDeliver ? (
+                  <div ref={deliverSplitRef} className="relative inline-flex h-8 items-center rounded-md bg-primary text-primary-foreground shadow-sm shrink-0">
+                    <button
+                      type="button"
+                      disabled={loadingTrackView || deliveringId != null}
+                      onClick={() => {
+                        setShowDeliverSplitMenu(false)
+                        onDeliver?.(activeJob, undefined, effectiveTrackId)
+                      }}
+                      className="inline-flex h-full items-center rounded-l-md px-3 text-xs font-medium hover:bg-primary/90 disabled:opacity-50 transition-colors cursor-pointer"
                     >
-                      去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
-                    </a>
+                      {deliveringId === job.id
+                        ? `${platformDesc.deliverActionLabel}中...`
+                        : `一键${platformDesc.deliverActionLabel}`}
+                    </button>
+                    <span className="h-4 w-px bg-primary-foreground/25" aria-hidden="true" />
+                    <button
+                      type="button"
+                      aria-label="更多投递方式"
+                      aria-expanded={showDeliverSplitMenu}
+                      aria-haspopup="menu"
+                      disabled={loadingTrackView || deliveringId != null}
+                      onClick={() => {
+                        setShowFooterMoreMenu(false)
+                        setShowDeliverSplitMenu((v) => !v)
+                      }}
+                      className="inline-flex h-full items-center justify-center rounded-r-md px-1.5 hover:bg-primary/90 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showDeliverSplitMenu ? "rotate-180" : ""}`} />
+                    </button>
+                    {showDeliverSplitMenu && (
+                      <div
+                        role="menu"
+                        className="absolute bottom-full right-0 mb-1.5 z-30 w-52 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 text-foreground shadow-2xl p-1.5 text-xs animate-in fade-in zoom-in-95 duration-150"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={loadingTrackView || deliveringId != null}
+                          onClick={() => {
+                            setShowDeliverSplitMenu(false)
+                            onMarkDelivered?.(activeJob)
+                          }}
+                          className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          <span className="min-w-0">
+                            <span className="block font-medium text-foreground">标记已投递</span>
+                            <span className="block text-[11px] text-muted-foreground">
+                              已在{platformDesc.shortLabel}原页手投？同步状态并跟进
+                            </span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : onDeliver ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
+                    onClick={() => onDeliver(activeJob, undefined, effectiveTrackId)}
+                    className={`h-8 px-3.5 text-xs shrink-0 ${
+                      isDelivered
+                        ? "bg-slate-200 dark:bg-white/15 text-muted-foreground"
+                        : "bg-primary hover:bg-primary/90 text-primary-foreground"
+                    }`}
+                  >
+                    {deliveringId === job.id
+                      ? `${platformDesc.deliverActionLabel}中...`
+                      : isDelivered
+                      ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
+                      : platformDesc.supportsSingleDeliver
+                      ? `一键${platformDesc.deliverActionLabel}`
+                      : platformDesc.externalLinkFallbackLabel}
                   </Button>
-                )}
-              </>
-            ) : null}
-
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={loadingTrackView}
-              onClick={() => {
-                if (activeJob.aiDeep?.totalScore != null || (aiTask && (aiTask.status === "QUEUED" || aiTask.status === "COLLECTING" || aiTask.status === "ANALYZING"))) {
-                  onTabChange("ai")
-                } else {
-                  onTabChange("ai")
-                  onQueueAiDeep([activeJob], false, effectiveTrackId)
-                }
-              }}
-              className="h-8 px-3 text-xs border-primary/35 text-primary hover:bg-primary/10"
-            >
-              <Sparkles className="mr-1 h-3.5 w-3.5" />
-              {activeJob.aiDeep?.totalScore != null ? "查看 AI 报告" : "AI 深度分析"}
-            </Button>
-
-            <Link
-              href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
-              className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs font-medium text-foreground/85 hover:border-primary/40 hover:text-primary transition-colors"
-              title="在简历中心基于你的简历原版生成该岗位的 AI 简历优化方案"
-            >
-              <FileText className="h-3.5 w-3.5" />
-              AI 简历优化
-            </Link>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            {onDeliver && job.jobUrl && (
-              <a
-                href={job.jobUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, platform)}
-                title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
-                className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs text-foreground/80 hover:text-blue-600 hover:border-blue-400 transition-colors"
-              >
-                {platformDesc.shortLabel} 原页 <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={updatingObsId != null || isClosed || (!isIgnored && Boolean(ignoreDisabledReason))}
-              onClick={() => onToggleIgnore(job)}
-              title={!isIgnored ? ignoreDisabledReason : undefined}
-              className="h-8 px-2.5 text-xs disabled:pointer-events-auto"
-            >
-              {isClosed ? "已关闭" : updatingObsId === job.id ? "..." : isIgnored ? "恢复" : "忽略"}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={!job.companyName || blacklistingCompany != null}
-              onClick={() => onBlacklistCompany(job.companyName)}
-              className="h-8 px-2.5 text-xs border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
-            >
-              <AlertTriangle className="mr-1 h-3 w-3" />
-              拉黑公司
-            </Button>
-          </div>
-        </div>
+                ) : onMarkDelivered || originalJobUrl ? (
+                  <>
+                    {onMarkDelivered && !isClosed && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={loadingTrackView || deliveringId != null || isDelivered}
+                        onClick={() => onMarkDelivered(activeJob)}
+                        title={`已在${platformDesc.shortLabel}原页手动投递？点此同步为已投递并加入投后追踪`}
+                        className="h-8 px-2.5 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 shrink-0"
+                      >
+                        {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已投递" : "标记已投递"}
+                      </Button>
+                    )}
+                    {originalJobUrl && (
+                      <Button asChild size="sm" className="h-8 px-3 text-xs shrink-0">
+                        <a
+                          href={originalJobUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
+                          title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
+                        >
+                          去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                        </a>
+                      </Button>
+                    )}
+                  </>
+                ) : null}
+              </div>
+            </div>
+          )
+        })()}
       </div>
     </div>,
     document.body

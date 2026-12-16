@@ -159,7 +159,7 @@ public class SoeService {
         String cutoff = (now != null ? now : LocalDateTime.now()).toString();
         String sql = "UPDATE soe_data SET observation_status = ?, recruitment_status = '" + RECRUITMENT_EXPIRED + "', " +
                 "closed_at = COALESCE(closed_at, deadline_at) " +
-                "WHERE COALESCE(observation_status, ?) = ? " +
+                "WHERE COALESCE(observation_status, ?) IN (?, ?) " +
                 "AND COALESCE(user_ignored, 0) = 0 AND COALESCE(user_archived, 0) = 0 " +
                 "AND deadline_at IS NOT NULL AND TRIM(deadline_at) <> '' AND deadline_at < ?";
         return ScoringWriteLock.executeInWriteTransaction(transactionManager, null, () -> {
@@ -168,7 +168,8 @@ public class SoeService {
                 ps.setString(1, BossService.OBS_CLOSED_CONFIRMED);
                 ps.setString(2, BossService.OBS_ACTIVE);
                 ps.setString(3, BossService.OBS_ACTIVE);
-                ps.setString(4, cutoff);
+                ps.setString(4, BossService.OBS_UNSEEN_RECENTLY);
+                ps.setString(5, cutoff);
                 return ps.executeUpdate();
             } catch (Exception e) {
                 log.warn("央国企过期岗位沉降失败: {}", e.getMessage());

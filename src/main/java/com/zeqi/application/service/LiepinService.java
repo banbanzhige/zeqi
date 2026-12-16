@@ -383,10 +383,14 @@ public class LiepinService {
             update.setSourceExpectLabel(incoming.getSourceExpectLabel().trim());
         }
         String curObs = existing.getObservationStatus() != null ? existing.getObservationStatus().trim() : "";
+        boolean staleFolded = Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived());
         if (!Integer.valueOf(1).equals(existing.getUserIgnored())
-                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(existing.getUserArchived())
                 && !"CLOSED_CONFIRMED".equalsIgnoreCase(curObs)) {
             update.setObservationStatus("ACTIVE");
+            if (staleFolded) {
+                update.setUserArchived(BossService.ARCHIVE_NONE);
+            }
         }
 
         if (nonBlank(incoming.getJobTitle())) update.setJobTitle(incoming.getJobTitle().trim());
@@ -468,26 +472,49 @@ public class LiepinService {
         LiepinEntity existing = liepinMapper.selectById(jobId);
         LiepinEntity upd = new LiepinEntity();
         upd.setJobId(jobId);
-        if (nonBlank(jobDescription)) upd.setJobDescription(jobDescription.trim());
-        if (nonBlank(companyAddress)) upd.setCompanyAddress(companyAddress.trim());
-        if (nonBlank(introduce)) upd.setIntroduce(introduce.trim());
+        boolean hasDetailPayload = false;
+        if (nonBlank(jobDescription)) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
+        if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
+        if (nonBlank(introduce)) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
         if (nonBlank(jobLabels)) {
             String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
-            if (nonBlank(merged)) upd.setJobLabels(merged);
+            if (nonBlank(merged)) { upd.setJobLabels(merged); hasDetailPayload = true; }
         }
         if (nonBlank(compIndustry) && (existing == null || !nonBlank(existing.getCompIndustry()))) {
             upd.setCompIndustry(compIndustry.trim());
+            hasDetailPayload = true;
         }
         if (nonBlank(compScale) && (existing == null || !nonBlank(existing.getCompScale()))) {
             upd.setCompScale(compScale.trim());
+            hasDetailPayload = true;
         }
         if (nonBlank(financingStage) && (existing == null || !nonBlank(existing.getFinancingStage())
                 || "融资未公开".equals(existing.getFinancingStage().trim()))) {
             upd.setFinancingStage(financingStage.trim());
+            hasDetailPayload = true;
         }
         upd.setLastDetailFetchedAt(now);
+        if (hasDetailPayload) {
+            upd.setLastVerifiedActiveAt(now);
+            if (existing != null && BossService.OBS_UNSEEN_RECENTLY.equalsIgnoreCase(existing.getObservationStatus())) {
+                upd.setObservationStatus(BossService.OBS_ACTIVE);
+            }
+        }
         // 详情补抓仅更新内容与观测时间，不修改 update_time
         liepinMapper.updateById(upd);
+
+        if (jobChangeLogService != null && existing != null && nonBlank(existing.getJobDescription()) && nonBlank(jobDescription)) {
+            try {
+                LiepinEntity after = liepinMapper.selectById(jobId);
+                if (after != null) {
+                    var beforeView = LiepinPlatformJobAdapter.toCanonical(existing).toScoringView();
+                    var afterView = LiepinPlatformJobAdapter.toCanonical(after).toScoringView();
+                    jobChangeLogService.detectAndRecordChanges(ScoringModels.PLATFORM_LIEPIN, beforeView, afterView, now);
+                }
+            } catch (Exception ex) {
+                log.debug("记录猎聘详情复扫 JD 异动失败: {}", ex.getMessage());
+            }
+        }
     }
 
     public void touchDetailAttempted(Long jobId) {
@@ -537,14 +564,39 @@ public class LiepinService {
                 .set("is_platform_favorite", favorite ? 1 : 0));
     }
 
-    /** 标记猎聘收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态）。 */
+    /** 标记猎聘收藏/同步岗位已在平台关闭停招（绝不修改 update_time 与投递状态，首次转闭同步记 CLOSED 异动）。 */
     public boolean markLiepinJobClosedWithoutTouchingUpdatedAt(Long jobId) {
         if (liepinMapper == null || jobId == null) return false;
-        return liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
+        LiepinEntity existing = liepinMapper.selectById(jobId);
+        boolean wasOpen = existing != null
+                && !BossService.OBS_CLOSED_CONFIRMED.equals(existing.getObservationStatus())
+                && !BossService.isClosedRecruitmentStatus(existing.getRecruitmentStatus());
+        boolean updated = liepinMapper.update(null, new UpdateWrapper<LiepinEntity>()
                 .eq("job_id", jobId)
                 .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                 .set("recruitment_status", "已关闭")
+                .setSql("user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END")
                 .setSql("closed_at = COALESCE(closed_at, {0})", LocalDateTime.now().toString())) > 0;
+        if (updated && wasOpen && jobChangeLogService != null) {
+            try {
+                var canonical = LiepinPlatformJobAdapter.toCanonical(existing);
+                if (canonical != null) {
+                    String oldRec = (existing.getRecruitmentStatus() != null && !existing.getRecruitmentStatus().isBlank())
+                            ? existing.getRecruitmentStatus().trim() : "招聘中";
+                    jobChangeLogService.recordManualLifecycleChange(
+                            ScoringModels.PLATFORM_LIEPIN,
+                            canonical.toScoringView(),
+                            JobChangeLogService.TYPE_CLOSED,
+                            oldRec,
+                            "已关闭",
+                            "详情核验确认该猎聘岗位已暂停或停止招聘"
+                    );
+                }
+            } catch (Exception e) {
+                log.debug("记录猎聘停招异动失败（忽略）(jobId={}): {}", jobId, e.getMessage());
+            }
+        }
+        return updated;
     }
 
     public void reopenLiepinJobWithoutTouchingUpdatedAt(Long jobId) {

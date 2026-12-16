@@ -125,14 +125,18 @@ export default function PersonalBaselineCard({
   ].filter(Boolean) as string[]
 
   const handleSubmit = async () => {
-    const parsedDistricts = districtsDraft
-      .replace(/，/g, ',')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
+    const trimmedCity = homeCity.trim()
+    const isNationwide = trimmedCity === '全国' || trimmedCity === '不限'
+    const parsedDistricts = isNationwide
+      ? []
+      : districtsDraft
+          .replace(/，/g, ',')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
     const ok = await onSaveBaseline({
       userDegree,
-      homeCity: homeCity.trim(),
+      homeCity: trimmedCity,
       preferredDistricts: Array.from(new Set(parsedDistricts)),
       remotePreference,
       applyCityToAllTracks,
@@ -272,10 +276,15 @@ export default function PersonalBaselineCard({
                     <Label className="text-[11px] text-muted-foreground">意向商圈 / 行政区（逗号分隔）</Label>
                     <Input
                       autoComplete="off"
-                      value={districtsDraft}
+                      disabled={homeCity.trim() === '全国' || homeCity.trim() === '不限'}
+                      value={homeCity.trim() === '全国' || homeCity.trim() === '不限' ? '' : districtsDraft}
                       onChange={(e) => setDistrictsDraft(e.target.value)}
-                      placeholder="如：青秀区, 高新区"
-                      className="h-8 text-xs bg-white dark:bg-white/5 privacy-mask"
+                      placeholder={
+                        homeCity.trim() === '全国' || homeCity.trim() === '不限'
+                          ? '全国不限城市，无需限定商圈'
+                          : '如：青秀区, 高新区'
+                      }
+                      className="h-8 text-xs bg-white dark:bg-white/5 privacy-mask disabled:opacity-65 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>

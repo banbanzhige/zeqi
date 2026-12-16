@@ -2,8 +2,13 @@ package com.zeqi.application.scoring.platform;
 
 import com.zeqi.application.service.BossService;
 
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -39,6 +44,88 @@ public interface PlatformJobAdapter {
 
     /** 更新岗位观测/忽略/手动归档状态 */
     boolean updateObservationStatus(Long id, String status);
+
+    /**
+     * 批量更新岗位观测/忽略/手动归档状态，返回本次实际发生状态变更的岗位主键 ID 列表（绝不修改 updated_at）。
+     */
+    default List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        if (ids == null || ids.isEmpty() || status == null) return List.of();
+        List<Long> updated = new ArrayList<>();
+        Set<Long> seen = new LinkedHashSet<>();
+        for (Long id : ids) {
+            if (id == null || !seen.add(id)) continue;
+            if (updateObservationStatus(id, status)) {
+                updated.add(id);
+            }
+        }
+        return updated;
+    }
+
+    /**
+     * 批量更新岗位观测状态并返回每条更新记录的变更前快照，供「撤销」精确回滚。
+     */
+    default SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        List<Long> updated = batchUpdateObservationStatus(ids, status);
+        return new SqlPlatformTableHelper.BatchObservationResult(updated, List.of());
+    }
+
+    /**
+     * 按变更前快照原样恢复岗位观测/忽略/归档状态（绝不修改 updated_at）。
+     */
+    default List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        if (states == null || states.isEmpty()) return List.of();
+        List<Long> restored = new ArrayList<>();
+        for (SqlPlatformTableHelper.PriorObservationState st : states) {
+            if (st == null || st.id() == null) continue;
+            String targetStatus = st.userArchived() == BossService.ARCHIVE_MANUAL_CLOSED
+                    ? BossService.OBS_CLOSED_CONFIRMED
+                    : (st.userArchived() == BossService.ARCHIVE_STALE_FOLDED
+                            ? BossService.OBS_STALE_ARCHIVED
+                            : (st.userIgnored() == 1 ? BossService.OBS_IGNORED : BossService.OBS_ACTIVE));
+            if (updateObservationStatus(st.id(), targetStatus)) {
+                restored.add(st.id());
+            }
+        }
+        return restored;
+    }
+
+    /**
+     * 轻量读取该平台原生收藏（is_platform_favorite=1 或 source_type=PLATFORM_FAVORITE）的 jobKey -> 首次发现时间，
+     * 避免高频页面每次全表加载完整 JD。
+     */
+    default Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        List<CanonicalJob> jobs = listAllJobs();
+        if (jobs == null || jobs.isEmpty()) return Map.of();
+        Map<String, LocalDateTime> out = new LinkedHashMap<>();
+        for (CanonicalJob job : jobs) {
+            if (job == null || job.getJobKey() == null || job.getJobKey().isBlank()) continue;
+            if (!CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), job.getSourceType())) continue;
+            out.putIfAbsent(job.getJobKey().trim(), job.getFirstSeenAt() != null ? job.getFirstSeenAt() : job.getCreatedAt());
+        }
+        return out;
+    }
+
+    /**
+     * 实测原岗详情页确认「已下线/停止招聘」后写入客观停招状态（绝不修改 updated_at / update_time）。
+     */
+    default boolean markObjectivePlatformClosed(Long id) {
+        return false;
+    }
+
+    /**
+     * 实测原岗详情页确认「仍在招」后刷新观测时间与最新字段（绝不修改 updated_at / update_time）。
+     */
+    default boolean recordVerifiedActiveObservation(
+            Long id,
+            String salary,
+            String experience,
+            String degree,
+            String hrActiveStatus,
+            String jobDescription,
+            LocalDateTime observedAt
+    ) {
+        return false;
+    }
 
     /** 将超过 warnDays 天未在增量扫描中命中的活跃岗位标记为 UNSEEN_RECENTLY */
     int refreshObservationStaleness(int warnDays);
@@ -89,7 +176,8 @@ public interface PlatformJobAdapter {
                 CanonicalJob::getId);
         int count = 0;
         for (CanonicalJob job : latest) {
-            if (Integer.valueOf(1).equals(job.getUserIgnored()) || Integer.valueOf(1).equals(job.getUserArchived())) {
+            if (Integer.valueOf(1).equals(job.getUserIgnored())
+                    || (job.getUserArchived() != null && job.getUserArchived() > BossService.ARCHIVE_NONE)) {
                 continue;
             }
             if (CanonicalJob.SOURCE_TARGETED_SEARCH.equals(CanonicalJob.normalizeSourceType(job.getSourceType()))) {

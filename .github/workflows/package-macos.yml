@@ -3,10 +3,15 @@ name: Package macOS Desktop (.app & .dmg)
 on:
   workflow_dispatch:
     inputs:
+      attach_draft_tag:
+        description: '（可选）将验签冒烟通过的 .dmg 与校验文件云端直传至指定 Draft 草稿 Release（如 v1.2.2）并补全正文；留空仅上传 Actions 制品'
+        required: false
+        default: ''
+        type: string
       template_release_version:
-        description: '无本地 db/zeqi.db 时，用于提取基础字典模板库的已签发官方版本（强制 Ed25519 验签）'
-        required: true
-        default: '1.1.9'
+        description: '（可选）无本地 db/zeqi.db 时提取纯净模板库的已签发官方版本号（如 1.2.1，强制 Ed25519 验签）；留空自动取 latest 正式版'
+        required: false
+        default: ''
         type: string
       build_intel:
         description: '是否同时在 Intel (x64) 节点打包 .dmg'
@@ -24,6 +29,8 @@ concurrency:
 jobs:
   package-macos:
     name: Build & Smoke Test macOS (${{ matrix.arch }})
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +41,44 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Validate Inputs & Resolve Verified Template Version
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_ATTACH_TAG: ${{ inputs.attach_draft_tag }}
+          INPUT_TPL_VER: ${{ inputs.template_release_version }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VER="$(grep -oE '^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"' build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "$EXPECTED_VER" ]; then
+            echo "无法从 build.gradle.kts 解析版本号" >&2
+            exit 1
+          fi
+          echo "app_version=$EXPECTED_VER" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_ATTACH_TAG" ]; then
+            if ! printf '%s\n' "$INPUT_ATTACH_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "attach_draft_tag 格式无效: $INPUT_ATTACH_TAG" >&2
+              exit 1
+            fi
+            if [ "$INPUT_ATTACH_TAG" != "v${EXPECTED_VER}" ]; then
+              echo "attach_draft_tag (${INPUT_ATTACH_TAG}) 与当前代码版本 (v${EXPECTED_VER}) 不一致，已中止" >&2
+              exit 1
+            fi
+          fi
+
+          TPL_VER="${INPUT_TPL_VER#v}"
+          if [ -z "$TPL_VER" ]; then
+            LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+            TPL_VER="${LATEST_TAG#v}"
+          fi
+          if ! printf '%s\n' "$TPL_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "无法解析有效的模板库来源版本号: $TPL_VER" >&2
+            exit 1
+          fi
+          echo "template_release_version=$TPL_VER" >> "$GITHUB_OUTPUT"
+          echo "目标版本: v${EXPECTED_VER} · 模板库来源（强制 Ed25519 验签）: v${TPL_VER}"
 
       - name: Setup JDK 21
         uses: actions/setup-java@v6
@@ -77,7 +122,7 @@ jobs:
       - name: Package ZeQi.app & .dmg
         env:
           ZEQI_JDK_HOME: ${{ env.JAVA_HOME }}
-          ZEQI_TEMPLATE_RELEASE_VERSION: ${{ inputs.template_release_version }}
+          ZEQI_TEMPLATE_RELEASE_VERSION: ${{ steps.meta.outputs.template_release_version }}
         run: ./scripts/package-desktop-macos.sh
 
       - name: Automated Bundle & DMG Smoke Verification
@@ -120,7 +165,7 @@ jobs:
           "$NODE_BIN" -v
           "$NODE_BIN" "$DRIVER_CLI" --version
 
-          # 4. 按桌面壳 APP_BUNDLE 约定参数启动内置 JRE + JAR，验证健康检查、版本与就绪态、前端、自更新禁用、模板库初始化与优雅停机
+          # 4. 按桌面壳 APP_BUNDLE 约定参数启动内置 JRE + JAR，验证健康检查、版本与就绪态、前端、只提醒不原地热更、模板库初始化与优雅停机
           EXPECTED_VER="$(grep -oE '^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"' build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
           [ -n "$EXPECTED_VER" ]
           SMOKE_PORT=19528
@@ -130,7 +175,6 @@ jobs:
             cd "$RES"
             exec env -u ZEQI_DB_URL -u ZEQI_LOG_FILE -u SPRING_DATASOURCE_URL -u LOGGING_FILE_NAME \
               ZEQI_RUN_MODE=desktop \
-              ZEQI_UPDATE_ENABLED=false \
               ZEQI_UPDATER_PROTOCOL=0 \
               ZEQI_RUNTIME_DIR="$RES/runtime" \
               ZEQI_DATA_DIR="$SMOKE_DATA" \
@@ -167,7 +211,8 @@ jobs:
           UPDATE_JSON="$(curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/api/system/update/status")"
           echo "update status: $UPDATE_JSON"
           printf '%s' "$UPDATE_JSON" | grep -q '"autoApplySupported":false'
-          printf '%s' "$UPDATE_JSON" | grep -q '"autoCheckEnabled":false'
+          printf '%s' "$UPDATE_JSON" | grep -q '"autoCheckEnabled":true'
+          printf '%s' "$UPDATE_JSON" | grep -q '"platformOs":"mac"'
 
           [ -f "$SMOKE_DATA/db/zeqi.db" ] || { echo "未在用户目录生成 zeqi.db: $SMOKE_DATA/db/zeqi.db" >&2; exit 1; }
           TABLE_CNT="$(sqlite3 "$SMOKE_DATA/db/zeqi.db" "SELECT COUNT(*) FROM sqlite_master WHERE type='table';")"
@@ -225,3 +270,159 @@ jobs:
             build/macos-dist/ZeQi-v*-mac-*.dmg
             build/macos-dist/SHA256SUMS-mac-${{ matrix.arch }}.txt
           retention-days: 14
+
+  attach-draft-release:
+    name: Attach macOS DMG to Draft Release
+    needs: package-macos
+    if: ${{ inputs.attach_draft_tag != '' && success() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download Verified macOS Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: zeqi-macos-*
+          merge-multiple: true
+          path: dist-macos
+
+      - name: Verify Draft Guard, Upload Assets & Update Draft Notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTACH_TAG: ${{ inputs.attach_draft_tag }}
+          BUILD_INTEL: ${{ inputs.build_intel }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # 1. 校验标签格式、代码版本与远端标签提交一致性
+          if ! printf '%s\n' "$ATTACH_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "非法草稿标签格式: $ATTACH_TAG" >&2
+            exit 1
+          fi
+          EXPECTED_VER="$(grep -oE '^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"' build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ "$ATTACH_TAG" != "v${EXPECTED_VER}" ]; then
+            echo "草稿标签 (${ATTACH_TAG}) 与 build.gradle.kts (v${EXPECTED_VER}) 不一致，拒绝上传" >&2
+            exit 1
+          fi
+
+          TAG_COMMIT="$(git ls-remote origin "refs/tags/${ATTACH_TAG}^{}" | awk '{print $1}')"
+          if [ -z "$TAG_COMMIT" ]; then
+            TAG_COMMIT="$(git ls-remote origin "refs/tags/${ATTACH_TAG}" | awk '{print $1}')"
+          fi
+          if [ -z "$TAG_COMMIT" ] || [ "$TAG_COMMIT" != "$EXPECTED_SHA" ]; then
+            echo "远端标签 ${ATTACH_TAG} 指向 (${TAG_COMMIT:-缺失})，与本次构建提交 (${EXPECTED_SHA}) 不一致，拒绝上传" >&2
+            exit 1
+          fi
+
+          # 2. 校验产物 SHA-256 完整
+          (
+            shopt -s nullglob
+            cd dist-macos
+            sum_files=(SHA256SUMS-mac-*.txt)
+            if [ "${#sum_files[@]}" -eq 0 ]; then
+              echo "未找到任何 SHA256SUMS-mac-*.txt 校验文件" >&2
+              exit 1
+            fi
+            for sum_file in "${sum_files[@]}"; do
+              sha256sum -c "$sum_file"
+            done
+          )
+
+          UPLOAD_FILES=()
+          for arch in arm64 x64; do
+            dmg="dist-macos/ZeQi-${ATTACH_TAG}-mac-${arch}.dmg"
+            sum="dist-macos/SHA256SUMS-mac-${arch}.txt"
+            if [ -f "$dmg" ] && [ -f "$sum" ]; then
+              UPLOAD_FILES+=("$dmg" "$sum")
+            elif [ "$arch" = "arm64" ] || [ "$BUILD_INTEL" = "true" ]; then
+              echo "缺少预期的 macOS (${arch}) 产物或校验文件: $dmg" >&2
+              exit 1
+            fi
+          done
+
+          # 3. 严格仅允许写入已存在的 Draft 草稿 Release（绝不修改正式发布，绝不自动 Publish）
+          RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          IS_DRAFT="$(python3 -c '
+          import json, os, sys
+          releases = json.loads(sys.stdin.read())
+          tag = os.environ["ATTACH_TAG"]
+          matched = [r for r in releases if r.get("tag_name") == tag]
+          if not matched:
+              print("MISSING")
+              sys.exit(0)
+          print("DRAFT" if matched[0].get("draft") is True else "PUBLISHED")
+          ' <<< "$RELEASE_JSON")"
+
+          if [ "$IS_DRAFT" != "DRAFT" ]; then
+            echo "目标 Release ${ATTACH_TAG} 状态为 ${IS_DRAFT}（仅允许写入已存在的 Draft 草稿），已拒绝操作" >&2
+            exit 1
+          fi
+
+          # 4. 云端内网直传 macOS 资产至 Draft 草稿
+          echo "正在将 ${#UPLOAD_FILES[@]} 个 macOS 资产直传至 Draft Release ${ATTACH_TAG}..."
+          gh release upload "$ATTACH_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${UPLOAD_FILES[@]}"
+
+          # 5. 幂等补全草稿 Release Notes 中的 macOS 下载链接与首次打开说明
+          CURRENT_BODY="$(gh release view "$ATTACH_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
+          export CURRENT_BODY
+          python3 - <<'PYEOF' > updated-release-notes.md
+          import os, re, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["ATTACH_TAG"]
+          body = os.environ["CURRENT_BODY"]
+
+          entries = []
+          for arch, label in (("arm64", "Apple Silicon"), ("x64", "Intel")):
+              dmg = f"dist-macos/ZeQi-{tag}-mac-{arch}.dmg"
+              if os.path.isfile(dmg):
+                  size_mb = os.path.getsize(dmg) / (1024 * 1024)
+                  name = os.path.basename(dmg)
+                  entries.append((arch, label, name, f"{size_mb:.1f}"))
+
+          if not entries:
+              sys.exit("未找到已上传的 macOS DMG 文件")
+
+          links = [
+              f"**[下载 macOS {label} 预览版：{name}（约 {mb} MB）](https://github.com/{repo}/releases/download/{tag}/{name})**"
+              for _, label, name, mb in entries
+          ]
+          arches_desc = "M 系列与 Intel Mac" if len(entries) > 1 else "M 系列 Mac"
+          mac_block = (
+              "<!-- macos-release-block:start -->\n"
+              + "\n\n".join(links)
+              + "\n\n"
+              + f"适用于 {arches_desc}（ad-hoc 签名、复用本机 Chrome / Edge）；拖入「应用程序」后首次打开若遇系统拦截，请在终端执行 `xattr -dr com.apple.quarantine /Applications/ZeQi.app` 或在访达右键「打开」。当前免登录央国企采集可用，四商业平台真机登录采集尚待实机验证，且暂不参与应用内自动热更新。\n"
+              + "<!-- macos-release-block:end -->"
+          )
+
+          # 若已有标记块则原地替换；否则清理无标记旧段后插在「## 更新内容」前
+          marker_re = re.compile(r"<!-- macos-release-block:start -->.*?<!-- macos-release-block:end -->", re.S)
+          if marker_re.search(body):
+              updated = marker_re.sub(mac_block, body, count=1)
+          elif "## 更新内容" in body:
+              updated = body.replace("## 更新内容", mac_block + "\n\n## 更新内容", 1)
+          else:
+              updated = mac_block + "\n\n" + body
+
+          sum_hint = "SHA256SUMS-mac-*.txt" if len(entries) > 1 else "SHA256SUMS-mac-arm64.txt"
+          new_footer = (
+              f"> 其余附件中，`zeqi-update-{tag}.zip` 与 `update-manifest.json(.sig)` 供 Windows 应用内一键在线更新使用，"
+              f"`{sum_hint}` 为 macOS 预览版校验文件，普通用户无需手动下载。"
+          )
+          footer_re = re.compile(r"(?m)^> 其余[^\r\n]*普通用户无需手动下载。$")
+          if footer_re.search(updated):
+              updated = footer_re.sub(new_footer, updated, count=1)
+
+          sys.stdout.write(updated.strip() + "\n")
+          PYEOF
+
+          gh release edit "$ATTACH_TAG" --repo "$GITHUB_REPOSITORY" --draft --notes-file updated-release-notes.md
+          echo "✓ 已完成 macOS 产物直传与 Draft Release ${ATTACH_TAG} 正文补全（仍保持 Draft 状态待人工确认 Publish）"
+        shell: bash

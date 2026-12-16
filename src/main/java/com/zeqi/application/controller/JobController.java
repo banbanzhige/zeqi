@@ -452,14 +452,19 @@ public class JobController {
             String matchedCityName = "";
             String matchedCityCode = "";
             if (!homeCity.isEmpty()) {
-                List<Job51OptionEntity> areaOptions = job51Service.getOptionsByType("jobArea");
-                String trimmed = homeCity.endsWith("市") && homeCity.length() > 1
-                        ? homeCity.substring(0, homeCity.length() - 1) : homeCity;
-                for (Job51OptionEntity opt : areaOptions) {
-                    if (homeCity.equals(opt.getName()) || trimmed.equals(opt.getName())) {
-                        matchedCityName = opt.getName();
-                        matchedCityCode = opt.getCode();
-                        break;
+                if (PreferenceProfileService.isNationwideCity(homeCity)) {
+                    matchedCityName = "不限";
+                    matchedCityCode = "0";
+                } else {
+                    List<Job51OptionEntity> areaOptions = job51Service.getOptionsByType("jobArea");
+                    String trimmed = homeCity.endsWith("市") && homeCity.length() > 1
+                            ? homeCity.substring(0, homeCity.length() - 1) : homeCity;
+                    for (Job51OptionEntity opt : areaOptions) {
+                        if (homeCity.equals(opt.getName()) || trimmed.equals(opt.getName())) {
+                            matchedCityName = opt.getName();
+                            matchedCityCode = opt.getCode();
+                            break;
+                        }
                     }
                 }
             }

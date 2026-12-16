@@ -1912,6 +1912,10 @@ export default function BossPage() {
                 externalRefreshSignal={dataRefreshSeq}
                 focusJobId={jobsFocusJobId}
                 onFocusJobConsumed={() => setJobsFocusJobId(null)}
+                onOpenConfig={() => {
+                  setActiveView('config')
+                  if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' })
+                }}
               />
             )}
           </>
@@ -2416,7 +2420,7 @@ export default function BossPage() {
                           <Label className="text-xs font-medium">冷却到期后允许抽检详情的老岗评级</Label>
                           <InfoTip
                             maxWidth={340}
-                            content="决定哪些评级的未投递老岗在冷却到期后会被抽检详情以追踪 JD 改写与 HR 活跃变化。默认仅 S/A；全不选则关闭周期抽检（纯新岗、薪资/经验/学历变动岗与停招重开岗仍不受影响）。"
+                            content="决定哪些评级的未投递老岗在冷却到期后会被抽检详情以追踪 JD 改写与 HR 活跃变化。默认仅 S/A；全不选则关闭评级周期抽检（纯新岗、薪资/经验/学历变动岗、停招重开岗以及你主动星标/收藏的岗位仍会优先盯防，且严格受每日详情配额保护）。"
                           />
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">

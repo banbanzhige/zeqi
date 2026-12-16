@@ -455,18 +455,59 @@ public class PreScreenScoringService {
         return rescoreCompanyJobs(platform, companyName, profile, resolveDefaultTrackId());
     }
 
+    /**
+     * 跨所有已配置求职方向重评同一公司的在招与同司薪资分位（避免仅更新默认方向导致其他方向分数过期）。
+     */
+    public int rescoreCompanyJobsAllTracks(String platform, String companyName, PreferenceProfileDto activeProfile) {
+        if (companyName == null || companyName.isBlank()) return 0;
+        return rescoreCompaniesJobsAllTracks(platform, List.of(companyName), activeProfile);
+    }
+
+    /**
+     * 批量跨方向重评多家公司的在招与同司薪资分位：每个求职方向仅加载一次平台轻量视图与预筛快照，
+     * 将 N 家公司 × T 个方向的 N×T 次全量加载收敛为 T 次，显著缩短写锁持有时间。
+     */
+    public int rescoreCompaniesJobsAllTracks(String platform, Collection<String> companyNames, PreferenceProfileDto activeProfile) {
+        if (companyNames == null || companyNames.isEmpty()) return 0;
+        Set<String> companyKeys = new LinkedHashSet<>();
+        for (String name : companyNames) {
+            String key = normalizeCompanyKey(name);
+            if (!key.isEmpty()) companyKeys.add(key);
+        }
+        if (companyKeys.isEmpty()) return 0;
+        String p = ScoringModels.normalizePlatform(platform);
+        if (jobTrackService == null) {
+            return rescoreCompaniesJobs(p, companyKeys, activeProfile, resolveDefaultTrackId());
+        }
+        int updated = 0;
+        for (var track : jobTrackService.listTrackEntities()) {
+            PreferenceProfileDto trackProfile = jobTrackService.getProfileForTrack(track.getId());
+            if (trackProfile != null) {
+                updated += rescoreCompaniesJobs(p, companyKeys, trackProfile, track.getId());
+            }
+        }
+        return updated;
+    }
+
     public int rescoreCompanyJobs(String platform, String companyName, PreferenceProfileDto profile, long trackId) {
         if (profile == null || companyName == null || companyName.isBlank()) return 0;
+        String companyKey = normalizeCompanyKey(companyName);
+        if (companyKey.isEmpty()) return 0;
+        return rescoreCompaniesJobs(platform, Set.of(companyKey), profile, trackId);
+    }
+
+    private int rescoreCompaniesJobs(String platform, Set<String> companyKeys, PreferenceProfileDto profile, long trackId) {
+        if (profile == null || companyKeys == null || companyKeys.isEmpty()) return 0;
         long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
         String p = ScoringModels.normalizePlatform(platform);
-        String companyKey = normalizeCompanyKey(companyName);
         return runInWriteLockTransaction(() -> {
             if (!isCurrentProfile(profile)) return 0;
             List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
             if (hasIncompatibleSnapshots(jobs, loadPreScreenMap(p, effectiveTrackId), profile)) return 0;
             List<BossJobDataEntity> peers = jobs.stream()
-                    .filter(job -> companyKey.equals(normalizeCompanyKey(job.getCompanyName())))
+                    .filter(job -> companyKeys.contains(normalizeCompanyKey(job.getCompanyName())))
                     .toList();
+            if (peers.isEmpty()) return 0;
             return executePlatformRescoreBatch(p, jobs, peers, profile, effectiveTrackId);
         });
     }
@@ -804,7 +845,8 @@ public class PreScreenScoringService {
         for (BossJobDataEntity j : jobs) {
             if (j.getCompanyName() == null || j.getCompanyName().isBlank()) continue;
             if (BossService.isPlatformClosed(j) || BossService.isUserIgnored(j)) continue;
-            LocalDateTime recencyRef = j.getLastSeenAt() != null ? j.getLastSeenAt() : j.getCreatedAt();
+            LocalDateTime recencyRef = BossService.effectiveLatestObservationAt(j);
+            if (recencyRef == null) recencyRef = j.getCreatedAt();
             if (cutoff != null && recencyRef != null && recencyRef.isBefore(cutoff)) continue;
             grouped.computeIfAbsent(normalizeCompanyKey(j.getCompanyName()), k -> new ArrayList<>()).add(j);
         }
@@ -1370,10 +1412,15 @@ public class PreScreenScoringService {
 
         double score;
         List<String> notes = new ArrayList<>();
+        boolean nationwide = PreferenceProfileService.isNationwideCity(homeCity);
 
         if (homeCity.isBlank()) {
             score = 72.0;
             if (!fullLoc.isBlank()) notes.add("地点：" + (loc.isBlank() ? addr : loc));
+        } else if (nationwide) {
+            score = 74.0;
+            String displayLoc = loc.isBlank() ? addr : loc;
+            notes.add(displayLoc.isBlank() ? "全国不限城市" : "全国不限城市(" + displayLoc + ")");
         } else if (fullLoc.contains(homeCity.toLowerCase(Locale.ROOT))) {
             score = 74.0;
             notes.add("同城(" + homeCity + ")");
@@ -1389,10 +1436,12 @@ public class PreScreenScoringService {
         }
 
         String matchedDistrict = null;
-        for (String d : districts) {
-            if (!d.isBlank() && fullLoc.contains(d.toLowerCase(Locale.ROOT))) {
-                matchedDistrict = d;
-                break;
+        if (!nationwide) {
+            for (String d : districts) {
+                if (!d.isBlank() && fullLoc.contains(d.toLowerCase(Locale.ROOT))) {
+                    matchedDistrict = d;
+                    break;
+                }
             }
         }
         if (matchedDistrict != null) {
@@ -1496,8 +1545,11 @@ public class PreScreenScoringService {
             LocalDateTime now,
             List<String> topReasons
     ) {
-        if (BossService.isPlatformClosed(job)) {
+        if (BossService.isObjectivePlatformClosed(job) || BossService.isHardManualArchived(job)) {
             return scoredDimension(ScoringModels.DIM_JOB_FRESHNESS, 10.0, "HIGH", "岗位已停止招聘 / 招满归档");
+        }
+        if (BossService.isStaleArchived(job)) {
+            return scoredDimension(ScoringModels.DIM_JOB_FRESHNESS, 35.0, "MEDIUM", "久未扫描命中已本地软收起（尚未实测停招）");
         }
         LocalDateTime refNow = now != null ? now : LocalDateTime.now();
         String hrActive = BossService.recentHrStatus(job, refNow);

@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTheme } from 'next-themes'
 import {
+  ArrowUpCircle,
   Bell,
   Check,
   ChevronDown,
@@ -16,6 +17,7 @@ import {
   Globe,
   LayoutDashboard,
   Loader2,
+  Lock,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -29,7 +31,9 @@ import {
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
+import PresenceStatusBadge from '@/app/components/PresenceStatusBadge'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { useAuthLock } from '@/app/components/AuthLockProvider'
 import { ApronWhaleIcon } from '@/app/components/WhaleThemeArt'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
@@ -47,7 +51,14 @@ import {
   normalizePlatformId,
   notifyPlatformVisibilityChanged,
 } from '@/lib/platforms'
-import { fetchUpdateStatus, latestUpdateStatus, type UpdateStatusDto } from '@/lib/updater'
+import {
+  OPEN_UPDATE_MODAL_EVENT,
+  UPDATE_STATUS_CHANGED_EVENT,
+  fetchUpdateStatus,
+  latestUpdateStatus,
+  notifyUpdateStatusChanged,
+  type UpdateStatusDto,
+} from '@/lib/updater'
 
 type LoginInfo = { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }
 type ActiveAiInfo = {
@@ -100,6 +111,7 @@ export default function Sidebar({
   const pathname = usePathname()
   const { theme, setTheme } = useTheme()
   const { privacyMode, togglePrivacyMode } = usePrivacy()
+  const { status: authStatus, lockNow } = useAuthLock()
   const [mounted, setMounted] = useState(false)
 
   // 服务健康状态：up / degraded / down / unknown
@@ -109,8 +121,16 @@ export default function Sidebar({
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [hasUnreadRelease, setHasUnreadRelease] = useState(false)
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null)
-  const syncUpdateStatus = useCallback((next: UpdateStatusDto | null) => {
-    setUpdateStatus((current) => latestUpdateStatus(current, next))
+  const updateStatusRef = useRef<UpdateStatusDto | null>(null)
+  const syncUpdateStatus = useCallback((next: UpdateStatusDto | null, broadcast = true) => {
+    const merged = latestUpdateStatus(updateStatusRef.current, next)
+    if (merged !== updateStatusRef.current) {
+      updateStatusRef.current = merged
+      setUpdateStatus(merged)
+      if (broadcast && merged) {
+        notifyUpdateStatusChanged(merged)
+      }
+    }
   }, [])
   const [themeMenuOpen, setThemeMenuOpen] = useState(false)
   const themeMenuRef = useRef<HTMLDivElement | null>(null)
@@ -244,13 +264,29 @@ export default function Sidebar({
     } catch {}
   }, [])
 
-  const openChangelog = () => {
+  const openChangelog = useCallback(() => {
     setChangelogOpen(true)
     setHasUnreadRelease(false)
     try {
       window.localStorage.setItem(SEEN_CHANGELOG_VERSION_KEY, BRAND.version)
     } catch {}
-  }
+  }, [])
+
+  useEffect(() => {
+    const onOpenModal = () => openChangelog()
+    const onStatusChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<UpdateStatusDto | null>
+      if (custom.detail) {
+        syncUpdateStatus(custom.detail, false)
+      }
+    }
+    window.addEventListener(OPEN_UPDATE_MODAL_EVENT, onOpenModal)
+    window.addEventListener(UPDATE_STATUS_CHANGED_EVENT, onStatusChanged)
+    return () => {
+      window.removeEventListener(OPEN_UPDATE_MODAL_EVENT, onOpenModal)
+      window.removeEventListener(UPDATE_STATUS_CHANGED_EVENT, onStatusChanged)
+    }
+  }, [openChangelog, syncUpdateStatus])
 
   useEffect(() => {
     if (!themeMenuOpen) return
@@ -318,9 +354,21 @@ export default function Sidebar({
     const startupTimer = window.setTimeout(() => {
       void check()
     }, 600)
+    // 后端启动 5 秒后执行静默更新检查，前端在第 8 秒补拉一次更新状态，避免干等 30 秒轮询
+    const fastUpdateTimer = window.setTimeout(async () => {
+      try {
+        const upd = await fetchUpdateStatus(AbortSignal.timeout(3000))
+        if (upd) {
+          syncUpdateStatus(upd)
+        }
+      } catch {
+        // 静默忽略
+      }
+    }, 8000)
     const interval = setInterval(check, 30000)
     return () => {
       window.clearTimeout(startupTimer)
+      window.clearTimeout(fastUpdateTimer)
       clearInterval(interval)
     }
   }, [syncUpdateStatus, fetchOffersBadge])
@@ -523,60 +571,90 @@ export default function Sidebar({
         collapsed ? 'w-[72px]' : 'w-60'
       }`}
     >
-      {/* 1. 极简品牌头 + 一键折叠 */}
+      {/* 1. 极简品牌头 + 在线状态胶囊 + 一键折叠 */}
       <div
         className={`shrink-0 flex items-center border-b border-slate-200/75 dark:border-white/10 ${
-          collapsed ? 'flex-col gap-2 px-2 py-3.5' : 'justify-between gap-2 px-4 py-4'
+          collapsed ? 'flex-col gap-2 px-2 py-3.5' : 'justify-between gap-1.5 px-3.5 py-4'
         }`}
       >
-        <Tooltip content={collapsed ? `${BRAND.name} ${BRAND.englishName} · ${BRAND.slogan}` : undefined} side="right">
-          <Link
-            href="/"
-            prefetch={false}
-            aria-label={collapsed ? `${BRAND.name}主页` : undefined}
-            className="group flex items-center gap-2.5 min-w-0"
-          >
-            {collapsed ? (
-              <BrandLogo
-                size={36}
-                className="rounded-xl shadow-sm transition-transform duration-150 group-hover:scale-105"
-              />
-            ) : (
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="celadon-serif truncate text-[19px] font-bold tracking-[0.2em] text-slate-900 dark:text-white leading-none">
-                    {BRAND.name}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="celadon-only-flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[3px] bg-[#c84b37] text-[10px] font-bold text-[#fff8f6] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] leading-none"
-                    style={{ fontFamily: '"Songti SC", "Noto Serif SC", "STSong", Georgia, serif' }}
-                  >
-                    栖
-                  </span>
-                  <span className="celadon-hide inline-flex items-center rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-teal-700 dark:text-teal-300 leading-none">
-                    {BRAND.englishName}
-                  </span>
+        <div className={collapsed ? 'flex flex-col items-center gap-1.5' : 'flex items-center gap-2 min-w-0'}>
+          <Tooltip content={collapsed ? `${BRAND.name} ${BRAND.englishName} · ${BRAND.slogan}` : undefined} side="right">
+            <Link
+              href="/"
+              prefetch={false}
+              aria-label={collapsed ? `${BRAND.name}主页` : undefined}
+              className="group flex items-center gap-2.5 min-w-0"
+            >
+              {collapsed ? (
+                <BrandLogo
+                  size={36}
+                  className="rounded-xl shadow-sm transition-transform duration-150 group-hover:scale-105"
+                />
+              ) : (
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="celadon-serif truncate text-[19px] font-bold tracking-[0.2em] text-slate-900 dark:text-white leading-none">
+                      {BRAND.name}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="celadon-only-flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[3px] bg-[#c84b37] text-[10px] font-bold text-[#fff8f6] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] leading-none"
+                      style={{ fontFamily: '"Songti SC", "Noto Serif SC", "STSong", Georgia, serif' }}
+                    >
+                      栖
+                    </span>
+                    <span className="celadon-hide inline-flex items-center rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-teal-700 dark:text-teal-300 leading-none">
+                      {BRAND.englishName}
+                    </span>
+                  </div>
+                  <div className="truncate text-[11px] tracking-wide text-slate-500 dark:text-slate-400 mt-1">
+                    {BRAND.slogan}
+                  </div>
                 </div>
-                <div className="truncate text-[11px] tracking-wide text-slate-500 dark:text-slate-400 mt-1">
-                  {BRAND.slogan}
-                </div>
-              </div>
-            )}
-          </Link>
-        </Tooltip>
+              )}
+            </Link>
+          </Tooltip>
+          <PresenceStatusBadge collapsed={collapsed} />
+        </div>
 
-        {onToggleCollapse && (
-          <Tooltip content={collapsed ? '展开导航栏' : '折叠导航栏（扩大表格/地图视野）'} side="right">
+        {!collapsed && authStatus?.lockEnabled && authStatus?.authenticated && !onToggleCollapse && (
+          <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">
             <button
               type="button"
-              onClick={onToggleCollapse}
-              aria-label={collapsed ? '展开导航栏' : '折叠导航栏'}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+              onClick={() => void lockNow()}
+              aria-label="立即锁定工作台"
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
             >
-              {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              <Lock className="h-3.5 w-3.5" />
             </button>
           </Tooltip>
+        )}
+
+        {onToggleCollapse && (
+          <div className={collapsed ? 'flex flex-col items-center gap-1 shrink-0' : 'flex items-center gap-0.5 shrink-0'}>
+            {!collapsed && authStatus?.lockEnabled && authStatus?.authenticated && (
+              <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">
+                <button
+                  type="button"
+                  onClick={() => void lockNow()}
+                  aria-label="立即锁定工作台"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip content={collapsed ? '展开导航栏' : '折叠导航栏（扩大表格/地图视野）'} side="right">
+              <button
+                type="button"
+                onClick={onToggleCollapse}
+                aria-label={collapsed ? '展开导航栏' : '折叠导航栏'}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+              >
+                {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+              </button>
+            </Tooltip>
+          </div>
         )}
       </div>
 
@@ -1069,6 +1147,40 @@ export default function Sidebar({
         </div>
       )}
 
+      {/* 3.5 新版本醒目提示条（发现新版本时常驻底栏上方，替代难以察觉的 6px 小圆点） */}
+      {updateStatus?.updateAvailable && updateStatus.latestVersion && (
+        <div className={collapsed ? 'shrink-0 px-2 pb-2' : 'shrink-0 px-3 pb-2.5'}>
+          <Tooltip
+            side="right"
+            asBlock
+            content={`发现新版本 ${formatVersionTag(updateStatus.latestVersion)} · 点击查看更新内容并升级`}
+          >
+            <button
+              type="button"
+              onClick={openChangelog}
+              aria-label={`发现新版本 ${formatVersionTag(updateStatus.latestVersion)}，点击查看更新`}
+              className={`group flex w-full items-center rounded-xl border border-primary/35 bg-primary/10 text-primary hover:bg-primary/15 transition-colors cursor-pointer ${
+                collapsed ? 'justify-center h-9' : 'justify-between gap-2 px-2.5 py-2'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
+                {!collapsed && (
+                  <span className="truncate text-[11.5px] font-semibold leading-tight">
+                    发现新版本 {formatVersionTag(updateStatus.latestVersion)}
+                  </span>
+                )}
+              </span>
+              {!collapsed && (
+                <span className="shrink-0 rounded-md bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold leading-none group-hover:bg-primary group-hover:text-primary-foreground transition-colors">
+                  去更新
+                </span>
+              )}
+            </button>
+          </Tooltip>
+        </div>
+      )}
+
       {/* 4. 底部紧凑状态、版本日志入口与主题工具栏 */}
       <div
         className={`shrink-0 border-t border-slate-200/75 dark:border-white/10 ${
@@ -1194,6 +1306,22 @@ export default function Sidebar({
                   {privacyMode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
               </Tooltip>
+
+              {collapsed && authStatus?.lockEnabled && authStatus?.authenticated && (
+                <Tooltip
+                  content="立即锁屏：离开工位时一键锁定工作台，再次进入需输入访问密码"
+                  side="right"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void lockNow()}
+                    aria-label="立即锁定工作台"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-white/5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                  </button>
+                </Tooltip>
+              )}
 
               <div ref={themeMenuRef} className="relative shrink-0">
                 <Tooltip

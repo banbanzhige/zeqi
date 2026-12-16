@@ -14,6 +14,7 @@ import com.zeqi.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Request;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.options.WaitForSelectorState;
@@ -43,6 +44,9 @@ import java.util.regex.Pattern;
 
 /**
  * 51job（前程无忧）采集与投递执行器（Phase 5-B3 加固版）。
+ * <p>
+ * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 张列表卡 + 3 类独立详情页交叉核验：
+ * https://we.51job.com/pc/search 与 https://jobs.51job.com/all/*.html）。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击申请按钮）：
  * - 拦截 /api/job/search-pc JSON 提取富元数据（JSON 数组标签、公司性质/融资、商圈、经纬度与 HR 信息）；
@@ -238,6 +242,9 @@ public class Job51 {
     @Autowired(required = false)
     private BrowserDiagnosticsService diagnosticsService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.StarredJobService starredJobService;
+
     void setDiagnosticsServiceForTest(BrowserDiagnosticsService diagnosticsService) {
         this.diagnosticsService = diagnosticsService;
     }
@@ -263,6 +270,8 @@ public class Job51 {
     private final Set<String> processedRequestIds = ConcurrentHashMap.newKeySet();
     private final List<Job51Entity> lastPageApiEntities = new CopyOnWriteArrayList<>();
     private final Map<Long, Job51Entity> interceptedJobsById = new ConcurrentHashMap<>();
+    private Set<String> cachedStarredWatchKeys = null;
+    private boolean starredWatchKeysLoaded = false;
 
     public void prepare() {
         currentPageNum = 0;
@@ -282,6 +291,8 @@ public class Job51 {
         processedRequestIds.clear();
         lastPageApiEntities.clear();
         interceptedJobsById.clear();
+        cachedStarredWatchKeys = null;
+        starredWatchKeysLoaded = false;
         activeSourceExpectId = null;
         activeSourceExpectLabel = null;
         long todayDelivered = 0L;
@@ -660,8 +671,66 @@ public class Job51 {
         if (jobId == null || jobId <= 0 || shouldStop()) return null;
         try (Page history = page.context().newPage()) {
             if (shouldStop()) return null;
-            Response response = history.navigate(Job51ApplicationPages.HISTORY_URL, new Page.NavigateOptions()
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(8_000));
+            AtomicReference<DeliveryBlock> observedNavBlock = new AtomicReference<>(DeliveryBlock.NONE);
+            Consumer<Request> navRequestListener = req -> {
+                if (req == null) return;
+                try {
+                    if (req.isNavigationRequest() && req.frame() == history.mainFrame()) {
+                        DeliveryBlock b = classifyHistoryUrlBlock(req.url());
+                        if (b != DeliveryBlock.NONE) {
+                            observedNavBlock.compareAndSet(DeliveryBlock.NONE, b);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            };
+            Consumer<Response> navResponseListener = resp -> {
+                if (resp == null) return;
+                try {
+                    if (resp.request() != null && resp.request().isNavigationRequest()
+                            && resp.frame() == history.mainFrame()) {
+                        DeliveryBlock b = classifyHistoryResponseBlock(resp);
+                        if (b != DeliveryBlock.NONE) {
+                            observedNavBlock.compareAndSet(DeliveryBlock.NONE, b);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            };
+            history.onRequest(navRequestListener);
+            history.onRequestFailed(navRequestListener);
+            history.onResponse(navResponseListener);
+            Response response = null;
+            try {
+                response = history.navigate(Job51ApplicationPages.HISTORY_URL, new Page.NavigateOptions()
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(8_000));
+            } catch (RuntimeException navEx) {
+                DeliveryBlock navBlock = observedNavBlock.get();
+                if (navBlock == DeliveryBlock.NONE) {
+                    navBlock = findDeliveryBlock(history);
+                }
+                if (navBlock != DeliveryBlock.NONE) {
+                    recordBlock(navBlock);
+                    record51jobApplyDiag(page, "UNCONFIRMED", navBlock, null);
+                    return new SingleDeliverResult(false, "待核对", navBlock.loginExpired()
+                            ? "查看前程无忧投递记录需要登录，请登录后核对，勿重复申请"
+                            : "查看前程无忧投递记录需要验证，请先核对，勿重复申请", navBlock);
+                }
+                throw navEx;
+            } finally {
+                try { history.offRequest(navRequestListener); } catch (Exception ignored) {}
+                try { history.offRequestFailed(navRequestListener); } catch (Exception ignored) {}
+                try { history.offResponse(navResponseListener); } catch (Exception ignored) {}
+            }
+            DeliveryBlock responseBlock = observedNavBlock.get();
+            if (responseBlock == DeliveryBlock.NONE) {
+                responseBlock = classifyHistoryResponseBlock(response);
+            }
+            if (responseBlock != DeliveryBlock.NONE) {
+                recordBlock(responseBlock);
+                record51jobApplyDiag(page, "UNCONFIRMED", responseBlock, null);
+                return new SingleDeliverResult(false, "待核对", responseBlock.loginExpired()
+                        ? "查看前程无忧投递记录需要登录，请登录后核对，勿重复申请"
+                        : "查看前程无忧投递记录需要验证，请先核对，勿重复申请", responseBlock);
+            }
             for (int poll = 0; poll < 12 && !shouldStop(); poll++) {
                 DeliveryBlock block = findDeliveryBlock(history);
                 if (block != DeliveryBlock.NONE) {
@@ -685,6 +754,48 @@ public class Job51 {
             log.debug("未能只读核对前程无忧投递记录，保留待核对状态");
         }
         return null;
+    }
+
+    private static DeliveryBlock classifyHistoryResponseBlock(Response response) {
+        if (response == null) return DeliveryBlock.NONE;
+        List<String> urlsToCheck = new ArrayList<>();
+        try {
+            if (response.url() != null) urlsToCheck.add(response.url());
+        } catch (Exception ignored) {}
+        try {
+            String loc = response.headerValue("location");
+            if (loc != null && !loc.isBlank()) urlsToCheck.add(loc);
+        } catch (Exception ignored) {}
+        try {
+            Map<String, String> headers = response.headers();
+            if (headers != null) {
+                for (Map.Entry<String, String> e : headers.entrySet()) {
+                    if ("location".equalsIgnoreCase(e.getKey()) && e.getValue() != null) {
+                        urlsToCheck.add(e.getValue());
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        for (String raw : urlsToCheck) {
+            DeliveryBlock block = classifyHistoryUrlBlock(raw);
+            if (block != DeliveryBlock.NONE) return block;
+        }
+        return DeliveryBlock.NONE;
+    }
+
+    private static DeliveryBlock classifyHistoryUrlBlock(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return DeliveryBlock.NONE;
+        String hostAndPath = stripQueryAndFragment(rawUrl).toLowerCase(Locale.ROOT);
+        if (hostAndPath.contains("captcha") || hostAndPath.contains("waf") || hostAndPath.contains("verify")) {
+            return DeliveryBlock.VERIFICATION_REQUIRED;
+        }
+        if (hostAndPath.contains("login.51job.com")
+                || hostAndPath.contains("passport.51job.com")
+                || hostAndPath.contains("/login")
+                || hostAndPath.contains("/signin")) {
+            return DeliveryBlock.LOGIN_REQUIRED;
+        }
+        return DeliveryBlock.NONE;
     }
 
     private void recordApplyPhase(String code) {
@@ -1178,7 +1289,8 @@ public class Job51 {
         try {
             String txt = btn.textContent();
             if (txt != null && (txt.contains("已申请") || txt.contains("已投递")
-                    || txt.contains("已下线") || txt.contains("已暂停"))) {
+                    || txt.contains("已下线") || txt.contains("已暂停")
+                    || txt.contains("取消") || txt.contains("撤销"))) {
                 return false;
             }
             String cls = btn.getAttribute("class");
@@ -1583,9 +1695,9 @@ public class Job51 {
                 return;
             }
 
-            // 兼容 51job 默认排序触发一次接口刷新
+            // 兼容 51job 默认排序触发一次接口刷新（2026-12-15 实测排序控件为非 div 的 .ss 元素）
             try {
-                Locator sortOptions = page.locator("div.ss");
+                Locator sortOptions = page.locator(".ss");
                 if (sortOptions.count() > 0 && isVisibleSafe(sortOptions.first())) {
                     sortOptions.first().click();
                     PlaywrightUtil.sleep(1);
@@ -1689,6 +1801,7 @@ public class Job51 {
             int cooldownHours = config.getMonitorDetailCooldownHours() != null
                     ? config.getMonitorDetailCooldownHours() : Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
             LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
+            Set<String> starredWatchKeys = loadStarredWatchKeys();
 
             List<PageJob> pageJobs = new ArrayList<>();
             List<Job51Entity> detailCandidates = new ArrayList<>();
@@ -1744,9 +1857,7 @@ public class Job51 {
                         if (res.changed()) changeDetectedCount++;
                     }
 
-                    boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                    if (missingJd && !ignoredOrClosed
-                            && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff))) {
+                    if (isEligibleForJob51Detail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
 
@@ -1786,9 +1897,7 @@ public class Job51 {
                         listRefreshedCount++;
                         if (res.changed()) changeDetectedCount++;
                     }
-                    boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                    if (missingJd && !ignoredOrClosed
-                            && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff))) {
+                    if (isEligibleForJob51Detail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
                 }
@@ -1815,13 +1924,19 @@ public class Job51 {
                     if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
-                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || !pj.cardIdVerified()) {
+                    if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver()) {
+                        continue;
+                    }
+                    if (!pj.cardIdVerified()) {
+                        log.info("51job 自动投递跳过（卡片未核验到与接口一致的 jobId）：{} - {} (jobId={})",
+                                pj.companyName(), pj.jobTitle(), pj.jobId());
                         continue;
                     }
 
                     ElementHandle card = safeElementHandle(resolveVerifiedCardForJob(pj.index(), pj.jobId()));
                     if (card == null) {
-                        log.debug("51job 自动投递前未核对到与 jobId={} 一致的卡片，安全跳过", pj.jobId());
+                        log.info("51job 自动投递跳过（投递前未核对到与 jobId={} 一致的卡片）：{} - {}",
+                                pj.jobId(), pj.companyName(), pj.jobTitle());
                         continue;
                     }
 
@@ -1840,6 +1955,12 @@ public class Job51 {
                                 job51Service.syncAlreadyDelivered(pj.jobId());
                                 continue;
                             }
+                            if (cardApplyBtn.getAttribute("disabled") != null
+                                    || "true".equalsIgnoreCase(cardApplyBtn.getAttribute("aria-disabled"))) {
+                                log.info("51job 自动投递跳过（卡片申请按钮不可用）：{} - {} (jobId={})",
+                                        pj.companyName(), pj.jobTitle(), pj.jobId());
+                                continue;
+                            }
                             clickedHandle = safeElementHandle(cardApplyBtn);
                             if (clickedHandle == null) continue;
                             clickedHandle.scrollIntoViewIfNeeded();
@@ -1848,6 +1969,11 @@ public class Job51 {
                                 return -1;
                             }
                             if (!pj.jobId().equals(extractJobIdFromCard(currentCard))) continue;
+                            if (!isCardApplyHandleStillActionable(clickedHandle, pj.jobId())) {
+                                log.info("51job 自动投递跳过（滚动后按钮文案或状态变化）：{} - {} (jobId={})",
+                                        pj.companyName(), pj.jobTitle(), pj.jobId());
+                                continue;
+                            }
                             if (!job51Service.reserveDeliverAttempt(dailyCap)) {
                                 isLimit = true;
                                 log.info("51job 自动投递尝试已达今日自定义上限 {}", dailyCap);
@@ -1864,6 +1990,7 @@ public class Job51 {
                             ElementHandle button = clickedHandle;
                             ApplyOutcome outcome = clickAndCheck(page, currentCard, button,
                                     () -> matchesTrackedCard(currentCard, pj.jobId()),
+                                    () -> isCardApplyHandleStillActionable(button, pj.jobId()),
                                     cardApiListener, cardApiOutcome,
                                     () -> {
                                         clickStarted.set(true);
@@ -1884,6 +2011,11 @@ public class Job51 {
                                 log.info("51job 批量投递未确认成功（state={}，跳过标记已投但已计入当日安全尝试上限）：{} - {}，原因：{}",
                                         outcome.state(), pj.companyName(), pj.jobTitle(), outcome.message());
                             }
+                        } else if (hasRejectedCardActionButton(currentCard)) {
+                            // 卡片已存在可见操作按钮但文案不在投递白名单内（如「取消投递 / 撤销申请」），绝不落入旧版勾选批量投递分支
+                            log.info("51job 自动投递跳过（卡片按钮为非投递操作，拒绝回退勾选投递）：{} - {} (jobId={})",
+                                    pj.companyName(), pj.jobTitle(), pj.jobId());
+                            continue;
                         } else {
                             // 卡片无独立申请按钮时：仅勾选当前已核验的单张卡片并提交单条批量投递，杜绝错标其他岗位
                             if (!applySingleVerifiedCheckboxCard(currentCard, pj, dailyCap)) {
@@ -1921,6 +2053,8 @@ public class Job51 {
         Locator checkbox = currentCard.locator("div.ick").first();
         Locator batchBtn = page.locator("div.tabs_in button.p_but").nth(1);
         if (checkbox.count() == 0 || page.locator("div.tabs_in button.p_but").count() <= 1) {
+            log.info("51job 自动投递跳过（卡片未匹配到投递按钮且页面无旧版勾选批量条）：{} - {} (jobId={})",
+                    pj.companyName(), pj.jobTitle(), pj.jobId());
             return false;
         }
         try {
@@ -2018,9 +2152,100 @@ public class Job51 {
         }
     }
 
-    private Locator findCardApplyButton(Locator card) {
+    /**
+     * 预扣额度前与真正 click 前复核已绑定的卡片按钮句柄：
+     * 防止滚动/局部刷新期间按钮原地切换为「取消投递 / 已投递 / 禁用」等非可投状态。
+     */
+    private boolean isCardApplyHandleStillActionable(ElementHandle handle, Long jobId) {
+        if (handle == null) return false;
+        try {
+            if (handle.getAttribute("disabled") != null
+                    || "true".equalsIgnoreCase(handle.getAttribute("aria-disabled"))) {
+                return false;
+            }
+            String liveText = handle.textContent();
+            if (liveText == null || liveText.isBlank()) return false;
+            if (!isAllowedCardApplyButtonText(liveText)) return false;
+            String compact = liveText.trim().replaceAll("\\s+", "");
+            if (compact.contains("已投递") || compact.contains("已申请")) {
+                if (jobId != null && job51Service != null) {
+                    job51Service.syncAlreadyDelivered(jobId);
+                }
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean hasRejectedCardActionButton(Locator card) {
+        if (card == null) return false;
+        String[] probes = {
+                "button.btn.apply",
+                "button[trace-name*='申请职位']",
+                "button.apply-btn",
+                "button:has-text('取消投递')",
+                "button:has-text('撤销申请')",
+                "button:has-text('投递')",
+                "button:has-text('申请')",
+                "a:has-text('取消投递')",
+                "a:has-text('撤销申请')"
+        };
+        for (String sel : probes) {
+            try {
+                Locator matches = card.locator(sel);
+                int count = Math.min(matches.count(), 12);
+                for (int i = 0; i < count; i++) {
+                    Locator btn = (i == 0) ? matches.first() : matches.nth(i);
+                    if (btn != null && isVisibleSafe(btn)) {
+                        String txt = safeStr(btn.textContent()).trim();
+                        if (!txt.isEmpty() && !isAllowedCardApplyButtonText(txt)) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
+    /**
+     * 卡片投递按钮文案严格白名单：
+     * 仅允许明确的投递/申请与历史已投状态文案，严禁子串误命中「取消投递 / 撤销申请 / 去聊聊 / 收藏」等未知操作。
+     */
+    static boolean isAllowedCardApplyButtonText(String rawText) {
+        if (rawText == null) return false;
+        String compact = rawText.trim().replaceAll("\\s+", "");
+        if (compact.isEmpty()) return false;
+        if (compact.contains("取消") || compact.contains("撤销")
+                || compact.contains("聊聊") || compact.contains("沟通")
+                || compact.contains("收藏") || compact.contains("分享")
+                || compact.contains("举报") || compact.contains("不感兴趣")
+                || compact.contains("删除")) {
+            return false;
+        }
+        return switch (compact) {
+            case "投递", "立即投递", "投递简历", "一键投递", "快速投递", "同意并投递",
+                 "申请", "立即申请", "申请职位",
+                 "已投递", "已申请", "已投递简历" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * 2026-12-15 实测基线：we.51job.com/pc/search 20/20 卡片投递按钮为
+     * {@code <button class="btn apply" trace-name="申请职位-职位下">投递</button>}（同卡另有 {@code .chat}「去聊聊」需排除），
+     * 同时兼容历史版本「申请职位 / 申请 / 已申请」按钮；统一采用严格文案白名单防止误点「取消投递」等操作。
+     */
+    Locator findCardApplyButton(Locator card) {
+        if (card == null) return null;
         String[] selectors = {
+                "button.btn.apply",
+                "button[trace-name*='申请职位']",
                 "button:has-text('申请职位')",
+                "button:has-text('投递')",
+                "button:has-text('已投递')",
                 "button:has-text('申请')",
                 "button:has-text('已申请')",
                 "a:has-text('申请职位')",
@@ -2028,9 +2253,16 @@ public class Job51 {
         };
         for (String sel : selectors) {
             try {
-                Locator btn = card.locator(sel).first();
-                if (btn.count() > 0 && isVisibleSafe(btn)) {
-                    return btn;
+                Locator matches = card.locator(sel);
+                int count = Math.min(matches.count(), 12);
+                for (int i = 0; i < count; i++) {
+                    Locator btn = (i == 0) ? matches.first() : matches.nth(i);
+                    if (btn != null && isVisibleSafe(btn)) {
+                        String txt = safeStr(btn.textContent()).trim();
+                        if (isAllowedCardApplyButtonText(txt)) {
+                            return btn;
+                        }
+                    }
                 }
             } catch (Exception ignored) {}
         }
@@ -2189,7 +2421,11 @@ public class Job51 {
     }
 
     /**
-     * 严格核对卡片自身的岗位属性、内部链接与子元素岗位属性：任意两处存在不一致即视为局部刷新冲突，返回 null 拒绝操作或记账。
+     * 严格核对卡片自身的岗位属性、sensorsdata 埋点 JSON、内部链接与子元素岗位属性：
+     * 任意两处存在不一致即视为局部刷新冲突，返回 null 拒绝操作或记账。
+     * <p>
+     * 2026-12-15 实测基线：we.51job.com/pc/search 20/20 登录态卡片仅在子元素
+     * {@code div.joblist-item-job.sensors_exposure[sensorsdata]} JSON 中携带 {@code jobId}。
      */
     Long extractJobIdFromCard(Locator card) {
         if (card == null) return null;
@@ -2201,11 +2437,17 @@ public class Job51 {
                 if (resolved != null && !resolved.equals(id)) return null;
                 resolved = id;
             }
+            Long cardSensorsId = parseJobIdFromSensorsData(card.getAttribute("sensorsdata"));
+            if (cardSensorsId != null) {
+                if (resolved != null && !resolved.equals(cardSensorsId)) return null;
+                resolved = cardSensorsId;
+            }
             Locator anchors = card.locator(
                     "a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href], a[href*='jobId=']"
             );
             if (anchors != null) {
-                int anchorCount = Math.min(anchors.count(), 4);
+                int anchorCount = anchors.count();
+                if (anchorCount > 200) return null;
                 for (int i = 0; i < anchorCount; i++) {
                     Locator a = (i == 0) ? anchors.first() : anchors.nth(i);
                     if (a == null) continue;
@@ -2217,7 +2459,8 @@ public class Job51 {
             }
             Locator innerIdEls = card.locator("[data-jobid], [data-analysis-jobid], [data-job-id]");
             if (innerIdEls != null) {
-                int innerCount = Math.min(innerIdEls.count(), 4);
+                int innerCount = innerIdEls.count();
+                if (innerCount > 200) return null;
                 for (int i = 0; i < innerCount; i++) {
                     Locator el = (i == 0) ? innerIdEls.first() : innerIdEls.nth(i);
                     if (el == null) continue;
@@ -2229,9 +2472,40 @@ public class Job51 {
                     }
                 }
             }
+            Locator sensorsEls = card.locator("[sensorsdata]");
+            if (sensorsEls != null) {
+                int sensorsCount = sensorsEls.count();
+                if (sensorsCount > 200) return null;
+                for (int i = 0; i < sensorsCount; i++) {
+                    Locator el = (i == 0) ? sensorsEls.first() : sensorsEls.nth(i);
+                    if (el == null) continue;
+                    Long id = parseJobIdFromSensorsData(el.getAttribute("sensorsdata"));
+                    if (id == null) continue;
+                    if (resolved != null && !resolved.equals(id)) return null;
+                    resolved = id;
+                }
+            }
             return resolved;
         } catch (Exception ignored) {}
         return null;
+    }
+
+    static Long parseJobIdFromSensorsData(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            JsonNode node = OBJECT_MAPPER.readTree(raw.trim());
+            if (node == null || !node.isObject()) return null;
+            JsonNode jobIdNode = node.get("jobId");
+            if (jobIdNode == null || jobIdNode.isNull()) jobIdNode = node.get("jobid");
+            if (jobIdNode == null || jobIdNode.isNull()) jobIdNode = node.get("job_id");
+            if (jobIdNode == null || jobIdNode.isNull()) return null;
+            String text = jobIdNode.isNumber() ? String.valueOf(jobIdNode.asLong()) : jobIdNode.asText();
+            if (text == null || !text.trim().matches("\\d+")) return null;
+            long parsed = Long.parseLong(text.trim());
+            return parsed > 0 ? parsed : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static Long parseDigitsJobId(String raw) {
@@ -2651,6 +2925,14 @@ public class Job51 {
             if (loginLink.count() > 0 && isVisibleSafe(loginLink)) {
                 return DeliveryBlock.LOGIN_REQUIRED;
             }
+            Locator loginForms = targetPage.locator(Job51ApplicationPages.LOGIN_FORM_SELECTOR);
+            int formLimit = Math.min(loginForms.count(), 6);
+            for (int i = 0; i < formLimit; i++) {
+                Locator form = (i == 0) ? loginForms.first() : loginForms.nth(i);
+                if (form != null && isVisibleSafe(form)) {
+                    return DeliveryBlock.LOGIN_REQUIRED;
+                }
+            }
         } catch (Exception ignored) {}
         return loginUrl ? DeliveryBlock.LOGIN_REQUIRED : DeliveryBlock.NONE;
     }
@@ -2843,6 +3125,52 @@ public class Job51 {
             } catch (Exception ignored) {}
         }
         return null;
+    }
+
+    private Set<String> loadStarredWatchKeys() {
+        if (starredWatchKeysLoaded) {
+            return cachedStarredWatchKeys;
+        }
+        starredWatchKeysLoaded = true;
+        if (starredJobService == null) {
+            cachedStarredWatchKeys = null;
+            return null;
+        }
+        try {
+            cachedStarredWatchKeys = new LinkedHashSet<>(
+                    starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_JOB51).keySet());
+            return cachedStarredWatchKeys;
+        } catch (Exception ignored) {
+            cachedStarredWatchKeys = null;
+            return null;
+        }
+    }
+
+    public static boolean isEligibleForJob51Detail(
+            Job51Entity saved,
+            boolean isNew,
+            boolean ignoredOrClosed,
+            LocalDateTime cooldownCutoff,
+            Set<String> starredWatchKeys
+    ) {
+        if (saved == null || ignoredOrClosed || isBlank(saved.getJobLink())) return false;
+        boolean cooldownReady = saved.getLastDetailFetchedAt() == null
+                || (cooldownCutoff != null && saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
+        boolean missingJd = isBlank(saved.getJobDescription());
+        if (missingJd) {
+            return isNew || cooldownReady;
+        }
+        boolean delivered = Integer.valueOf(1).equals(saved.getDelivered()) || "已投递".equals(saved.getDeliveryStatus());
+        if (isNew || delivered || !cooldownReady) {
+            return false;
+        }
+        if (starredWatchKeys == null) {
+            return com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                    saved.getIsPlatformFavorite(), saved.getSourceType());
+        }
+        if (starredWatchKeys.isEmpty()) return false;
+        String jk = com.zeqi.application.scoring.platform.Job51PlatformJobAdapter.buildJob51JobKey(saved);
+        return !jk.isBlank() && starredWatchKeys.contains(jk);
     }
 
     private static String formatDuration(long millis) {

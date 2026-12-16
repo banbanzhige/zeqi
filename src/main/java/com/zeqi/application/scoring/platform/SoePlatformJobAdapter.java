@@ -16,6 +16,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -82,6 +83,52 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
     @Override
     public boolean updateObservationStatus(Long id, String status) {
         return SqlPlatformTableHelper.updateObservationStatus(dataSource, "soe_data", "id", id, status);
+    }
+
+    @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatus(dataSource, "soe_data", "id", ids, status);
+    }
+
+    @Override
+    public SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(dataSource, "soe_data", "id", ids, status);
+    }
+
+    @Override
+    public List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        return SqlPlatformTableHelper.restoreObservationStates(dataSource, "soe_data", "id", states);
+    }
+
+    @Override
+    public boolean markObjectivePlatformClosed(Long id) {
+        if (dataSource == null || id == null) return false;
+        String nowStr = LocalDateTime.now().toString();
+        String sql = "UPDATE soe_data SET "
+                + "observation_status = '" + BossService.OBS_CLOSED_CONFIRMED + "', "
+                + "recruitment_status = '已过报名截止', "
+                + "user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END, "
+                + "closed_at = COALESCE(closed_at, deadline_at, ?) "
+                + "WHERE id = ?";
+        com.zeqi.application.scoring.service.ScoringWriteLock.LOCK.lock();
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, nowStr);
+            ps.setLong(2, id);
+            int updated = ps.executeUpdate();
+            if (updated > 0) com.zeqi.application.scoring.service.ScoringWriteLock.markDataMutated();
+            return updated > 0;
+        } catch (Exception e) {
+            log.warn("写入央国企客观截止状态失败 (id={}): {}", id, e.getMessage());
+            return false;
+        } finally {
+            com.zeqi.application.scoring.service.ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    @Override
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        return Map.of();
     }
 
     @Override

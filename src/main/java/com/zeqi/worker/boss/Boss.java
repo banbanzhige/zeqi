@@ -50,7 +50,12 @@ import static com.zeqi.worker.boss.Locators.*;
 
 
 /**
- * Boss直聘自动投递
+ * Boss直聘自动投递与采集执行器。
+ * <p>
+ * 现网 DOM 实测基线：2026-12-15（登录前/登录后 4 卡 + 期望 Tab + 2 独立详情页交叉核验：
+ * https://www.zhipin.com/web/geek/jobs 与 https://www.zhipin.com/job_detail/*.html；
+ * 主采集走 joblist.json / job/detail.json 不受列表 DOM 薪资 PUA 自定义字体影响，
+ * 独立详情页薪资为纯 ASCII、a.btn.btn-startchat 与 div.job-sec-text 均正常）。
  */
 @Slf4j
 @Component
@@ -1531,7 +1536,7 @@ public class Boss {
         if (existing == null) {
             return exhausted ? CardScanAction.DEFER_DETAIL : CardScanAction.FETCH_DETAIL_NEW;
         }
-        if (BossService.isManuallyArchived(existing) || BossService.isUserIgnored(existing)) {
+        if (BossService.isHardManualArchived(existing) || BossService.isUserIgnored(existing)) {
             return CardScanAction.LIST_ONLY_REFRESH;
         }
 

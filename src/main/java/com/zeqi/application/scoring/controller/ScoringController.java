@@ -101,6 +101,12 @@ public class ScoringController {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.PlatformCommSyncService platformCommSyncService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.JobLifecycleCleanupService jobLifecycleCleanupService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.JobAvailabilityVerifyService jobAvailabilityVerifyService;
+
     private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51|soe|wpin}";
 
     /**
@@ -601,6 +607,7 @@ public class ScoringController {
             @RequestParam(value = "activeHrOnly", required = false, defaultValue = "false") Boolean activeHrOnly,
             @RequestParam(value = "changedOnly", required = false, defaultValue = "false") Boolean changedOnly,
             @RequestParam(value = "freshOnly", required = false, defaultValue = "false") Boolean freshOnly,
+            @RequestParam(value = "aiAnalyzedOnly", required = false, defaultValue = "false") Boolean aiAnalyzedOnly,
             @RequestParam(value = "trackerFilter", required = false) String trackerFilter,
             @RequestParam(value = "sortBy", required = false, defaultValue = "score") String sortBy,
             @RequestParam(value = "page", required = false, defaultValue = "1") Integer page,
@@ -635,10 +642,54 @@ public class ScoringController {
                 Boolean.TRUE.equals(activeHrOnly),
                 Boolean.TRUE.equals(changedOnly),
                 Boolean.TRUE.equals(freshOnly),
+                Boolean.TRUE.equals(aiAnalyzedOnly),
                 effectiveSortBy,
                 exportAll ? 1 : page,
                 exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
                 recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly), distanceOrigin
+        );
+    }
+
+    /**
+     * 兼容既有 30 参 Java 直调签名（供单元测试沿用，默认 aiAnalyzedOnly=false）。
+     */
+    public RecommendationPagedResult listPlatformRecommendations(
+            String platform,
+            String statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            String sourceKeyword,
+            String industry,
+            Boolean filterHeadhunter,
+            String grades,
+            String observationFilter,
+            Boolean hideVetoed,
+            Boolean activeHrOnly,
+            Boolean changedOnly,
+            Boolean freshOnly,
+            String trackerFilter,
+            String sortBy,
+            Integer page,
+            Integer size,
+            boolean exportAll,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String major,
+            Boolean unexpiredOnly,
+            Double originLng,
+            Double originLat
+    ) {
+        return listPlatformRecommendations(
+                platform, statuses, location, experience, degree, minK, maxK, keyword, sourceKeyword, industry,
+                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly, false,
+                trackerFilter, sortBy, page, size, exportAll, trackId, sourceFilter, recruitmentType, entryType, major,
+                unexpiredOnly, originLng, originLat
         );
     }
 
@@ -700,6 +751,101 @@ public class ScoringController {
         resp.put("status", status);
         resp.put("message", ok ? "岗位状态已更新" : "更新失败：无效的岗位 ID 或状态值");
         return ok ? ResponseEntity.ok(resp) : ResponseEntity.badRequest().body(resp);
+    }
+
+    /**
+     * 预览某平台「清理/核验久未出现岗位」的 4 情况分布、保护跳过数、今日剩余详情配额与示例明细。
+     */
+    @GetMapping("/" + PLATFORM_REGEX + "/jobs/cleanup-preview")
+    public ResponseEntity<?> previewPlatformJobCleanup(
+            @PathVariable("platform") String platform,
+            @RequestParam(value = "olderThanDays", required = false) Integer olderThanDays,
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "excludeDelivered", required = false, defaultValue = "true") boolean excludeDelivered,
+            @RequestParam(value = "excludeTracked", required = false, defaultValue = "true") boolean excludeTracked,
+            @RequestParam(value = "excludeStarred", required = false, defaultValue = "true") boolean excludeStarred,
+            @RequestParam(value = "includeStoppedSources", required = false, defaultValue = "false") boolean includeStoppedSources
+    ) {
+        if (jobLifecycleCleanupService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "岗位清理服务未就绪"));
+        }
+        return ResponseEntity.ok(jobLifecycleCleanupService.previewStaleCleanup(
+                platform, olderThanDays, trackId, excludeDelivered, excludeTracked, excludeStarred, includeStoppedSources
+        ));
+    }
+
+    /**
+     * 批量更新岗位软归档（手动确认停招 user_archived=1 / 久未见软收起 user_archived=2）/ 忽略 / 恢复（绝不修改 updated_at）。
+     */
+    @PostMapping("/" + PLATFORM_REGEX + "/jobs/observation-status/batch")
+    public ResponseEntity<?> batchUpdatePlatformJobObservationStatus(
+            @PathVariable("platform") String platform,
+            @RequestBody(required = false) com.zeqi.application.scoring.service.JobLifecycleCleanupService.BatchObservationStatusRequest req
+    ) {
+        if (jobLifecycleCleanupService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "岗位清理服务未就绪"));
+        }
+        try {
+            return ResponseEntity.ok(jobLifecycleCleanupService.executeBatchStatusUpdate(platform, req));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(500).body(Map.of("success", false, "message", e.getMessage()));
+        }
+    }
+
+    /**
+     * 查询某平台「模式 A：实测核验原页是否下架」后台串行任务的最新进度快照。
+     */
+    @GetMapping("/" + PLATFORM_REGEX + "/jobs/verify-status")
+    public ResponseEntity<?> getPlatformJobVerifyStatus(@PathVariable("platform") String platform) {
+        if (jobAvailabilityVerifyService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "岗位在招核验服务未就绪"));
+        }
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "snapshot", jobAvailabilityVerifyService.getSnapshot(platform)
+        ));
+    }
+
+    /**
+     * 启动某平台「模式 A：受控串行实测原页是否下架」后台任务（央国企 0 浏览器瞬时校验截止日）。
+     */
+    @PostMapping("/" + PLATFORM_REGEX + "/jobs/verify-status/start")
+    public ResponseEntity<?> startPlatformJobVerifyStatus(
+            @PathVariable("platform") String platform,
+            @RequestBody(required = false) com.zeqi.application.scoring.service.JobAvailabilityVerifyService.VerifyStartRequest req
+    ) {
+        if (jobAvailabilityVerifyService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "岗位在招核验服务未就绪"));
+        }
+        try {
+            var snapshot = jobAvailabilityVerifyService.startVerification(platform, req);
+            return ResponseEntity.ok(Map.of("success", true, "snapshot", snapshot));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(org.springframework.http.HttpStatus.CONFLICT)
+                    .body(Map.of("success", false, "message", e.getMessage()));
+        }
+    }
+
+    /**
+     * 请求停止某平台正在运行的「实测核验原页」后台任务。
+     */
+    @PostMapping("/" + PLATFORM_REGEX + "/jobs/verify-status/stop")
+    public ResponseEntity<?> stopPlatformJobVerifyStatus(
+            @PathVariable("platform") String platform,
+            @RequestBody(required = false) Map<String, String> body
+    ) {
+        if (jobAvailabilityVerifyService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "岗位在招核验服务未就绪"));
+        }
+        String runId = body != null ? body.get("runId") : null;
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "snapshot", jobAvailabilityVerifyService.requestStop(platform, runId)
+        ));
     }
 
     /**

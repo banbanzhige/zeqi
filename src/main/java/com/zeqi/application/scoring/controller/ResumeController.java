@@ -1,6 +1,6 @@
 package com.zeqi.application.scoring.controller;
 
-import com.zeqi.application.controller.SystemLifecycleController;
+import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.application.scoring.dto.ResumeModels;
 import jakarta.servlet.http.HttpServletRequest;
 import com.zeqi.application.scoring.service.OnboardingTaskService;
@@ -33,7 +33,6 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartFile;
-import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.HandlerMapping;
 
 import java.nio.charset.StandardCharsets;
@@ -138,12 +137,7 @@ public class ResumeController {
     void requireLocalOnlineResumeSync(HttpServletRequest request) {
         Object pattern = request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE);
         if (pattern == null || !pattern.toString().startsWith("/api/resumes/sync-platform/")) return;
-        String host = request.getServerName();
-        boolean localHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
-                || "::1".equals(host) || "[::1]".equals(host);
-        if (!localHost || !SystemLifecycleController.isLoopbackAddress(request.getRemoteAddr())) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "在线简历同步仅支持本机访问");
-        }
+        LocalAccessGuard.requireLocalAccess(request, "在线简历同步仅支持本机或已解锁的访问会话");
     }
 
     @PostMapping("/sync-platform/{platform}")

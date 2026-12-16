@@ -2386,13 +2386,17 @@ public class MarketInsightService {
                     case "BASELINE" -> stageMap.merge("基线追踪 (首批存量·观察中)", 1, Integer::sum);
                     case "LONG_ACTIVE" -> stageMap.merge("长挂待甄别 (≥21天·HR活跃)", 1, Integer::sum);
                     case "ZOMBIE_RISK" -> stageMap.merge("疑似僵尸 (≥30天·HR偏冷)", 1, Integer::sum);
+                    case "STALE_ARCHIVED" -> stageMap.merge("久未见已收起", 1, Integer::sum);
                     case "CLOSED" -> {
                         stageMap.merge("已停招 / 招满", 1, Integer::sum);
                         closedCount++;
-                        LocalDateTime start = job.getFirstSeenAt() != null ? job.getFirstSeenAt() : job.getCreatedAt();
-                        LocalDateTime end = job.getClosedAt() != null ? job.getClosedAt() : job.getLastSeenAt();
-                        if (start != null && end != null && !end.isBefore(start)) {
-                            closedVacancyDaysList.add((double) Math.max(1L, Duration.between(start, end).toDays() + 1L));
+                        // 平均招满周期仅按平台客观确认停招的岗位统计，避免用户手动归档或按天数清理把真实招满天数拉偏
+                        if (BossService.isObjectivePlatformClosed(job)) {
+                            LocalDateTime start = job.getFirstSeenAt() != null ? job.getFirstSeenAt() : job.getCreatedAt();
+                            LocalDateTime end = job.getClosedAt() != null ? job.getClosedAt() : job.getLastSeenAt();
+                            if (start != null && end != null && !end.isBefore(start)) {
+                                closedVacancyDaysList.add((double) Math.max(1L, Duration.between(start, end).toDays() + 1L));
+                            }
                         }
                     }
                     default -> stageMap.merge("常规在招", 1, Integer::sum);

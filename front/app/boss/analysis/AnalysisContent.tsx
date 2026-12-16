@@ -43,6 +43,7 @@ import {
 } from "react-icons/bi"
 import {
   AlertTriangle,
+  Archive,
   Check,
   ChevronDown,
   ChevronUp,
@@ -51,6 +52,7 @@ import {
   EyeOff,
   Loader2,
   MoreHorizontal,
+  Radar,
   RotateCcw,
   Send,
   ShieldAlert,
@@ -59,6 +61,12 @@ import {
   Wand2,
   XCircle,
 } from "lucide-react"
+import {
+  StaleJobCleanupModal,
+  fetchVerifyAvailabilityStatus,
+  type PriorObservationState,
+  type VerifyAvailabilitySnapshot,
+} from "./StaleJobCleanupModal"
 import MarketInsightsPanel, { type InsightTrackOption, type MarketInsightsMetaSnapshot } from "./MarketInsightsPanel"
 import BossJobDetailDrawer, {
   type BossJob,
@@ -228,11 +236,25 @@ function resolveRecruitmentBadge(status?: string): { label: string; cls: string 
 }
 
 function resolveFreshness(job: BossJob): { label: string; cls: string; tip: string } {
+  if (job.staleArchived && !(job.platformClosed && !job.userArchived)) {
+    return {
+      label: "久未见已收起",
+      cls: "bg-amber-100/90 text-amber-800 dark:bg-amber-900/35 dark:text-amber-300",
+      tip: "已本地软收起出推荐池（未实测停招）；后续扫描若再次翻出将自动恢复在招并标记变动，也可随时撤销恢复",
+    }
+  }
+  if (job.userArchived) {
+    return {
+      label: "已归档停招",
+      cls: "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200",
+      tip: "你已手动标记停招归档（可随时取消归档恢复，后续扫描识别为老岗不重复打扰）",
+    }
+  }
   if (job.platformClosed || job.observationStatus === "CLOSED_CONFIRMED") {
     return {
-      label: "已关闭",
+      label: "平台已停招",
       cls: "bg-rose-100 text-rose-700 dark:bg-rose-900/40 dark:text-rose-300",
-      tip: "平台已确认该岗位停止招聘",
+      tip: "原招聘平台已确认该岗位停止招聘",
     }
   }
   if (job.userIgnored || job.observationStatus === "IGNORED") {
@@ -380,6 +402,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [sourceKeywordCounts, setSourceKeywordCounts] = useState<Array<{ name: string; count: number }>>([])
   const [sourceCounts, setSourceCounts] = useState<Record<string, number>>({})
   const [syncingFavorites, setSyncingFavorites] = useState(false)
+  const [syncingAll, setSyncingAll] = useState(false)
   const [starringJobId, setStarringJobId] = useState<number | null>(null)
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   const [windowDays, setWindowDays] = useState<number>(0)
@@ -397,7 +420,15 @@ const AnalysisContent = memo(function AnalysisContent({
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [batchProcessing, setBatchProcessing] = useState(false)
-  const [actionNotice, setActionNotice] = useState<{ success: boolean; text: string; privacyText?: string } | null>(null)
+  const [actionNotice, setActionNotice] = useState<{
+    success: boolean
+    text: string
+    privacyText?: string
+    undoIds?: number[]
+    undoStates?: PriorObservationState[]
+    undoLabel?: string
+  } | null>(null)
+  const [undoingBatch, setUndoingBatch] = useState(false)
 
   // 推荐清单专属视图筛选
   const [localJobSort, setLocalJobSort] = useState<JobListSort>("score")
@@ -420,6 +451,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const activeHrOnly = hasHrActiveStatus && activeHrFilterRequested
   const [freshOnly, setFreshOnly] = useState(false)
   const [changedOnly, setChangedOnly] = useState(false)
+  const [aiAnalyzedOnly, setAiAnalyzedOnly] = useState(false)
   const [trackerFilter, setTrackerFilter] = useState<"" | "TRACKED" | "INTERVIEW" | "OFFER">("")
   const [gradeCounts, setGradeCounts] = useState<Record<string, number>>({})
   const [unseenCount, setUnseenCount] = useState(0)
@@ -553,6 +585,26 @@ const AnalysisContent = memo(function AnalysisContent({
   const [colMenuPos, setColMenuPos] = useState<{ top: number; right: number } | null>(null)
   const colBtnRef = useRef<HTMLButtonElement | null>(null)
   const colPopoverRef = useRef<HTMLDivElement | null>(null)
+  const [showSyncMenu, setShowSyncMenu] = useState(false)
+  const [syncMenuPos, setSyncMenuPos] = useState<{ top: number; right: number } | null>(null)
+  const syncGroupRef = useRef<HTMLDivElement | null>(null)
+  const syncPopoverRef = useRef<HTMLDivElement | null>(null)
+  const [showHeaderToolsMenu, setShowHeaderToolsMenu] = useState(false)
+  const [headerToolsMenuPos, setHeaderToolsMenuPos] = useState<{ top: number; right: number } | null>(null)
+  const headerToolsBtnRef = useRef<HTMLButtonElement | null>(null)
+  const headerToolsPopoverRef = useRef<HTMLDivElement | null>(null)
+  useLayoutEffect(() => {
+    const menu = headerToolsPopoverRef.current
+    if (!showHeaderToolsMenu || !headerToolsMenuPos || !menu) return
+    const reposition = () => {
+      const height = menu.offsetHeight
+      const top = Math.max(8, Math.min(headerToolsMenuPos.top, window.innerHeight - height - 8))
+      menu.style.top = `${top}px`
+    }
+    reposition()
+    window.addEventListener("resize", reposition)
+    return () => window.removeEventListener("resize", reposition)
+  }, [showHeaderToolsMenu, headerToolsMenuPos])
   const [showMoreQuickMenu, setShowMoreQuickMenu] = useState(false)
   const [moreQuickMenuPos, setMoreQuickMenuPos] = useState<{ top: number; right: number } | null>(null)
   const moreQuickBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -612,9 +664,9 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }, [showJobs, selectedTrackId])
 
-  // 关闭行内 Portal 菜单、列设置与更多状态弹窗
+  // 关闭行内 Portal 菜单、列设置、同步菜单、更多工具与更多状态弹窗
   useEffect(() => {
-    if (!rowMenu && !showColMenu && !showMoreQuickMenu) return
+    if (!rowMenu && !showColMenu && !showSyncMenu && !showHeaderToolsMenu && !showMoreQuickMenu) return
     const handleDown = (e: MouseEvent) => {
       const target = e.target as Node
       if (rowMenu && !rowMenuRef.current?.contains(target)) {
@@ -622,6 +674,16 @@ const AnalysisContent = memo(function AnalysisContent({
       }
       if (showColMenu && !colBtnRef.current?.contains(target) && !colPopoverRef.current?.contains(target)) {
         setShowColMenu(false)
+      }
+      if (showSyncMenu && !syncGroupRef.current?.contains(target) && !syncPopoverRef.current?.contains(target)) {
+        setShowSyncMenu(false)
+      }
+      if (
+        showHeaderToolsMenu &&
+        !headerToolsBtnRef.current?.contains(target) &&
+        !headerToolsPopoverRef.current?.contains(target)
+      ) {
+        setShowHeaderToolsMenu(false)
       }
       if (
         showMoreQuickMenu &&
@@ -635,12 +697,26 @@ const AnalysisContent = memo(function AnalysisContent({
       if (e.key === "Escape") {
         setRowMenu(null)
         setShowColMenu(false)
+        setShowSyncMenu(false)
+        setShowHeaderToolsMenu(false)
         setShowMoreQuickMenu(false)
       }
     }
     const handleScroll = (event: Event) => {
-      if (event.target instanceof Node && rowMenuRef.current?.contains(event.target)) return
+      if (
+        event.target instanceof Node &&
+        (rowMenuRef.current?.contains(event.target) ||
+          colPopoverRef.current?.contains(event.target) ||
+          syncPopoverRef.current?.contains(event.target) ||
+          headerToolsPopoverRef.current?.contains(event.target) ||
+          moreQuickPopoverRef.current?.contains(event.target))
+      ) {
+        return
+      }
       setRowMenu(null)
+      setShowColMenu(false)
+      setShowSyncMenu(false)
+      setShowHeaderToolsMenu(false)
       setShowMoreQuickMenu(false)
     }
     document.addEventListener("mousedown", handleDown)
@@ -651,7 +727,7 @@ const AnalysisContent = memo(function AnalysisContent({
       document.removeEventListener("keydown", handleEsc)
       window.removeEventListener("scroll", handleScroll, true)
     }
-  }, [rowMenu, showColMenu, showMoreQuickMenu])
+  }, [rowMenu, showColMenu, showSyncMenu, showHeaderToolsMenu, showMoreQuickMenu])
 
   useEffect(() => {
     if (!externalGradesIntent || externalGradesIntent.seq === appliedIntentSeqRef.current) return
@@ -688,6 +764,7 @@ const AnalysisContent = memo(function AnalysisContent({
     activeHrOnly,
     freshOnly,
     changedOnly,
+    aiAnalyzedOnly,
     trackerFilter,
     soeRecruitmentType,
     soeEntryType,
@@ -709,6 +786,7 @@ const AnalysisContent = memo(function AnalysisContent({
     activeHrOnly,
     freshOnly,
     changedOnly,
+    aiAnalyzedOnly,
     trackerFilter,
     soeRecruitmentType,
     soeEntryType,
@@ -735,7 +813,7 @@ const AnalysisContent = memo(function AnalysisContent({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterHeadhunter, statusesKey, sourceKeyword, sourceFilter, viewMode,
-    gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, trackerFilter, selectedTrackId,
+    gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, aiAnalyzedOnly, trackerFilter, selectedTrackId,
     soeRecruitmentType, soeEntryType, soeMajorFilter, soeUnexpiredOnly])
 
   // 切换列表排序或更新常驻点时仅重拉岗位列表，不触发行情大盘图表冗余刷新
@@ -774,27 +852,45 @@ const AnalysisContent = memo(function AnalysisContent({
     return params
   }
 
-  const handleSyncFavorites = async () => {
-    if (syncingFavorites) return
+  const runFavoritesSyncRequest = async (reqPlatform: PlatformId) => {
     setSyncingFavorites(true)
-    setActionNotice(null)
     try {
-      const res = await fetch(`${API_BASE}/api/platforms/${platform}/favorites/sync`, {
+      const res = await fetch(`${API_BASE}/api/platforms/${reqPlatform}/favorites/sync`, {
         method: "POST",
       })
-      const data = await res.json()
-      setActionNotice({
-        success: Boolean(data?.success),
-        text: data?.message || (data?.success ? "已完成平台收藏同步" : "同步平台收藏失败"),
-      })
-      if (data?.success) {
-        await loadList(1, size, latestViewRef.current.filters)
-        onDataMutated?.()
+      const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data?.success)
+      return {
+        ok,
+        status: String(data?.status || ""),
+        message: String(data?.message || (ok ? "已完成平台收藏同步" : "同步平台收藏失败")),
       }
     } catch {
-      setActionNotice({ success: false, text: "同步平台收藏失败，请确认后端服务与登录状态正常" })
+      return {
+        ok: false,
+        status: "NETWORK_ERROR",
+        message: "同步平台收藏失败，请确认后端服务与登录状态正常",
+      }
     } finally {
       setSyncingFavorites(false)
+    }
+  }
+
+  const handleSyncFavorites = async () => {
+    if (syncingAll || syncingFavorites || syncingDeliveryStatus) return
+    const reqPlatform = platform
+    setActionNotice(null)
+    const favRes = await runFavoritesSyncRequest(reqPlatform)
+    if (latestViewRef.current.platform !== reqPlatform) {
+      if (favRes.ok) onDataMutated?.()
+      return
+    }
+    setActionNotice({ success: favRes.ok, text: favRes.message })
+    if (favRes.ok) {
+      const curView = latestViewRef.current
+      if (showJobs) await loadList(1, curView.size, curView.filters)
+      if (showCharts) triggerChartsRefresh(curView.filters)
+      onDataMutated?.()
     }
   }
 
@@ -815,6 +911,7 @@ const AnalysisContent = memo(function AnalysisContent({
     if (view.activeHrOnly) params.set("activeHrOnly", "true")
     if (view.freshOnly) params.set("freshOnly", "true")
     if (view.changedOnly) params.set("changedOnly", "true")
+    if (view.aiAnalyzedOnly) params.set("aiAnalyzedOnly", "true")
     if (view.trackerFilter) params.set("trackerFilter", view.trackerFilter)
     if (view.selectedTrackId != null) params.set("trackId", String(view.selectedTrackId))
     if (platform === "soe") {
@@ -1033,46 +1130,128 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
+  const executeBatchObservationStatus = async (
+    targetIds: number[],
+    targetStatus: "IGNORED" | "CLOSED_CONFIRMED" | "ACTIVE",
+    options?: { allowUndo?: boolean; undoLabel?: string }
+  ) => {
+    if (batchProcessing || targetIds.length === 0) return
+    setBatchProcessing(true)
+    setActionNotice(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/observation-status/batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "IDS",
+          status: targetStatus,
+          ids: targetIds,
+        }),
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.success) {
+        setActionNotice({ success: false, text: data?.message || "批量更新岗位状态失败，请稍后重试" })
+        return
+      }
+      const affectedIds: number[] = Array.isArray(data.affectedIds) ? data.affectedIds : []
+      const previousStates: PriorObservationState[] = Array.isArray(data.previousStates) ? data.previousStates : []
+      const affectedSet = new Set(affectedIds)
+      if (affectedIds.length > 0) {
+        setSelectedIds((ids) => ids.filter((id) => !affectedSet.has(id)))
+        if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+        if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+        if (externalDrawerJob && affectedSet.has(externalDrawerJob.id)) {
+          handleOpenJobDetailById(externalDrawerJob.id)
+        }
+        onDataMutated?.()
+      }
+      setActionNotice({
+        success: affectedIds.length > 0,
+        text: data.message || `已更新 ${affectedIds.length} 个岗位状态`,
+        undoIds: options?.allowUndo && affectedIds.length > 0 ? affectedIds : undefined,
+        undoStates: options?.allowUndo && previousStates.length > 0 ? previousStates : undefined,
+        undoLabel: options?.undoLabel,
+      })
+    } catch {
+      setActionNotice({ success: false, text: "批量更新岗位状态失败，请检查后端连接" })
+    } finally {
+      setBatchProcessing(false)
+    }
+  }
+
   const handleBatchIgnore = async () => {
     if (batchProcessing || selectedIds.length === 0) return
     const targetIds = selectedIds.filter((id) =>
       !items.some((job) => job.id === id && (job.platformClosed || job.observationStatus === "CLOSED_CONFIRMED"))
     )
     if (targetIds.length === 0) {
-      setActionNotice({ success: false, text: "所选岗位均已被平台关闭，无需忽略" })
+      setActionNotice({ success: false, text: "所选岗位均已被平台关闭或归档，无需忽略" })
       return
     }
-    setBatchProcessing(true)
-    setActionNotice(null)
-    const succeeded = new Set<number>()
+    await executeBatchObservationStatus(targetIds, "IGNORED", { allowUndo: true, undoLabel: "撤销本次忽略" })
+  }
+
+  const handleBatchMarkClosed = async () => {
+    if (batchProcessing || selectedIds.length === 0) return
+    const targetIds = selectedIds.filter((id) =>
+      !items.some(
+        (job) =>
+          job.id === id &&
+          ((job.platformClosed && !job.staleArchived) || (job.observationStatus === "CLOSED_CONFIRMED" && !job.staleArchived))
+      )
+    )
+    if (targetIds.length === 0) {
+      setActionNotice({ success: false, text: "所选岗位均已处于停招或手动归档状态" })
+      return
+    }
+    await executeBatchObservationStatus(targetIds, "CLOSED_CONFIRMED", { allowUndo: true, undoLabel: "撤销本次归档" })
+  }
+
+  const handleBatchRestore = async () => {
+    if (batchProcessing || selectedIds.length === 0) return
+    const targetIds = selectedIds.filter((id) =>
+      items.some(
+        (job) =>
+          job.id === id &&
+          (Boolean(job.userArchived) || Boolean(job.staleArchived) || Boolean(job.userIgnored) || job.observationStatus === "IGNORED")
+      )
+    )
+    if (targetIds.length === 0) {
+      setActionNotice({ success: false, text: "所选岗位中没有可恢复的手动归档、收起或忽略岗位" })
+      return
+    }
+    await executeBatchObservationStatus(targetIds, "ACTIVE")
+  }
+
+  const handleUndoBatchStatus = async (ids: number[], undoStates?: PriorObservationState[]) => {
+    if (undoingBatch || (!ids.length && (!undoStates || !undoStates.length))) return
+    setUndoingBatch(true)
     try {
-      for (const id of targetIds) {
-        try {
-          const res = await fetch(API_BASE + `/api/scoring/${platform}/jobs/` + id + "/observation-status", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: "IGNORED" }),
-          })
-          const result = await res.json()
-          if (res.ok && result.success) succeeded.add(id)
-        } catch {
-          // Keep the failed selection for retry.
-        }
-      }
-      const failedIds = targetIds.filter((id) => !succeeded.has(id))
-      const failed = failedIds.length
-      setSelectedIds((ids) => ids.filter((id) => !succeeded.has(id)))
-      setActionNotice({
-        success: failed === 0,
-        text: "成功忽略 " + succeeded.size + " 条，失败 " + failed + " 条" + (failed ? "。已保留失败项供重试。" : ""),
+      const payload =
+        undoStates && undoStates.length > 0
+          ? { mode: "RESTORE_STATES", restoreStates: undoStates }
+          : { mode: "IDS", status: "ACTIVE", ids }
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/observation-status/batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
       })
-      if (succeeded.size) {
-        await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
-        setSelectedIds((ids) => [...new Set([...ids, ...failedIds])])
-        onDataMutated?.()
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data?.success) {
+        setActionNotice({ success: false, text: data?.message || "撤销失败，请到「已忽略/关闭」手动恢复" })
+        return
       }
+      setActionNotice({
+        success: true,
+        text: data.message || `已撤销并恢复 ${data.affectedCount ?? ids.length} 个岗位`,
+      })
+      if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+      if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+      onDataMutated?.()
+    } catch {
+      setActionNotice({ success: false, text: "撤销请求失败，请检查后端连接" })
     } finally {
-      setBatchProcessing(false)
+      setUndoingBatch(false)
     }
   }
 
@@ -1231,6 +1410,7 @@ const AnalysisContent = memo(function AnalysisContent({
     setActiveHrOnly(false)
     setFreshOnly(false)
     setChangedOnly(false)
+    setAiAnalyzedOnly(false)
     setTrackerFilter("")
     setSelectedGrades([])
     setHideVetoed(false)
@@ -1260,7 +1440,7 @@ const AnalysisContent = memo(function AnalysisContent({
     Boolean(keyword.trim() || location.trim() || sourceKeyword.trim() || (sourceFilter && sourceFilter !== "ALL")) ||
     advancedFilterCount > 0 ||
     (showCharts && windowDays !== 0) ||
-    (showJobs && (activeHrOnly || freshOnly || changedOnly || Boolean(trackerFilter) || selectedGrades.length > 0 || hideVetoed || observationFilter !== "DEFAULT" ||
+    (showJobs && (activeHrOnly || freshOnly || changedOnly || aiAnalyzedOnly || Boolean(trackerFilter) || selectedGrades.length > 0 || hideVetoed || observationFilter !== "DEFAULT" ||
       Boolean(soeRecruitmentType || soeEntryType || soeMajorFilter || soeUnexpiredOnly)))
 
   const onReload = async () => {
@@ -1373,6 +1553,89 @@ const AnalysisContent = memo(function AnalysisContent({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platform, platformDesc.supportsSingleDeliver, batchRunSnapshot?.runId, batchRunSnapshot?.state])
+
+  // 模式 A（实测原页核验下架）与模式 B（本地快速收起）弹窗及后台串行进度轮询
+  const [cleanupModal, setCleanupModal] = useState<{
+    tab: "verify" | "fold" | "monitor"
+    selectedJobs?: BossJob[]
+  } | null>(null)
+  const [verifyRunSnapshot, setVerifyRunSnapshot] = useState<VerifyAvailabilitySnapshot | null>(null)
+  const [verifyStatusDelayed, setVerifyStatusDelayed] = useState(false)
+  const [dismissedVerifyRunId, setDismissedVerifyRunId] = useState<string | null>(null)
+  const prevVerifyProgressRef = useRef<{ runId: string | null; processed: number; state: string | null }>({
+    runId: null,
+    processed: 0,
+    state: null,
+  })
+
+  useEffect(() => {
+    if (!showJobs) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let consecutiveErrors = 0
+
+    const poll = async () => {
+      const timeout = createTimeoutSignal(controller.signal, 4000)
+      try {
+        const snap = await fetchVerifyAvailabilityStatus(platform, timeout.signal)
+        if (controller.signal.aborted) return
+        consecutiveErrors = 0
+        setVerifyStatusDelayed(false)
+        if (snap.state !== "IDLE") {
+          setVerifyRunSnapshot(snap)
+          const prev = prevVerifyProgressRef.current
+          const sameRun = prev.runId === snap.runId
+          const advanced = sameRun && snap.processed > prev.processed
+          const justFinished = sameRun && prev.state === "RUNNING" && snap.state !== "RUNNING"
+          prevVerifyProgressRef.current = { runId: snap.runId, processed: snap.processed, state: snap.state }
+
+          if (advanced || justFinished) {
+            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+            onDataMutated?.()
+          }
+          if (snap.state === "RUNNING") {
+            timer = setTimeout(poll, 1200)
+          }
+        } else {
+          setVerifyRunSnapshot(null)
+        }
+      } catch {
+        if (controller.signal.aborted) return
+        consecutiveErrors = Math.min(consecutiveErrors + 1, 3)
+        setVerifyStatusDelayed(true)
+        if (verifyRunSnapshot?.state === "RUNNING") {
+          timer = setTimeout(poll, 1200 * 2 ** consecutiveErrors)
+        }
+      } finally {
+        timeout.cleanup()
+      }
+    }
+
+    void poll()
+    return () => {
+      controller.abort()
+      if (timer) clearTimeout(timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [platform, showJobs, verifyRunSnapshot?.runId, verifyRunSnapshot?.state])
+
+  const handleStopVerifyStatus = async (runId: string) => {
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/verify-status/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId }),
+      })
+      const data = res.ok ? await res.json().catch(() => null) : null
+      if (data?.snapshot) {
+        const snap = data.snapshot as VerifyAvailabilitySnapshot
+        setVerifyRunSnapshot(snap.state === "IDLE" ? null : snap)
+      }
+    } catch {
+      setActionNotice({ success: false, text: "发送停止核验指令失败，请检查后端连接" })
+    }
+  }
 
   const handleStopBackgroundBatch = async (runId: string) => {
     try {
@@ -1624,13 +1887,10 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
-  // 在岗位筛选页直接触发当前平台只读进展同步，快速回写手动在原页投递的岗位状态
-  const handleSyncPlatformDeliveryStatus = async () => {
-    if (syncingDeliveryStatus || platform === "soe") return
-    const reqPlatform = platform
+  const runDeliveryStatusSyncRequest = async (reqPlatform: PlatformId) => {
+    const reqDesc = getPlatformDescriptor(reqPlatform)
+    setSyncingDeliveryStatus(true)
     try {
-      setSyncingDeliveryStatus(true)
-      setActionNotice(null)
       const res = await fetch(`${API_BASE}/api/scoring/offers/comm/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1643,36 +1903,108 @@ const AnalysisContent = memo(function AnalysisContent({
         (s) => (s?.platform || "").toLowerCase() === reqPlatform.toLowerCase()
       )
       const syncedCount = Number(data?.result?.syncedPlatformsCount ?? 0)
+      const lastStatus = String(targetState?.lastStatus || "")
+      const skippedCooldown =
+        res.ok &&
+        Boolean(data?.success) &&
+        syncedCount === 0 &&
+        (lastStatus === "SKIPPED_COOLDOWN" ||
+          String(data?.message || data?.result?.summaryMessage || "").includes("冷却"))
       const targetSynced = targetState
-        ? targetState.lastStatus === "SUCCESS" && syncedCount > 0
+        ? lastStatus === "SUCCESS" && syncedCount > 0
         : syncedCount > 0
       const ok = Boolean(res.ok && data?.success && targetSynced)
-      if (latestViewRef.current.platform !== reqPlatform) {
-        if (ok) onDataMutated?.()
-        return
-      }
-      const noticeText = ok
-        ? data?.message || data?.result?.summaryMessage || `已完成 ${platformDesc.shortLabel} 投递与沟通状态同步`
-        : data?.message || data?.result?.summaryMessage || targetState?.lastMessage || "未完成平台已投状态同步"
-      setActionNotice({
-        success: ok,
-        text: noticeText,
-      })
-      if (ok) {
-        const curView = latestViewRef.current
-        if (showJobs) await loadList(curView.page, curView.size, curView.filters)
-        if (showCharts) triggerChartsRefresh(curView.filters)
-        if (curView.drawerJobId != null) {
-          void handleOpenJobDetailById(curView.drawerJobId)
-        }
-        onDataMutated?.()
-      }
+      const message = ok
+        ? String(data?.message || data?.result?.summaryMessage || `已完成 ${reqDesc.shortLabel} 投递与沟通状态同步`)
+        : String(data?.message || data?.result?.summaryMessage || targetState?.lastMessage || "未完成平台已投状态同步")
+      const shouldAbortChained =
+        res.status === 409 ||
+        lastStatus === "NOT_LOGGED_IN" ||
+        lastStatus === "RISK_PAUSED" ||
+        message.includes("未登录") ||
+        message.includes("正在执行采集")
+      return { ok, status: lastStatus, skippedCooldown, shouldAbortChained, message }
     } catch {
-      if (latestViewRef.current.platform === reqPlatform) {
-        setActionNotice({ success: false, text: "同步平台已投状态失败，请检查后端连接" })
+      return {
+        ok: false,
+        status: "NETWORK_ERROR",
+        skippedCooldown: false,
+        shouldAbortChained: true,
+        message: "同步平台已投状态失败，请检查后端连接",
       }
     } finally {
       setSyncingDeliveryStatus(false)
+    }
+  }
+
+  const refreshAfterSync = async () => {
+    const curView = latestViewRef.current
+    if (showJobs) await loadList(curView.page, curView.size, curView.filters)
+    if (showCharts) triggerChartsRefresh(curView.filters)
+    if (curView.drawerJobId != null) {
+      void handleOpenJobDetailById(curView.drawerJobId)
+    }
+    onDataMutated?.()
+  }
+
+  // 在岗位筛选页直接触发当前平台只读进展同步，快速回写手动在原页投递的岗位状态
+  const handleSyncPlatformDeliveryStatus = async () => {
+    if (syncingAll || syncingDeliveryStatus || syncingFavorites || platform === "soe") return
+    const reqPlatform = platform
+    setActionNotice(null)
+    const commRes = await runDeliveryStatusSyncRequest(reqPlatform)
+    if (latestViewRef.current.platform !== reqPlatform) {
+      if (commRes.ok) onDataMutated?.()
+      return
+    }
+    setActionNotice({
+      success: commRes.ok,
+      text: commRes.message,
+    })
+    if (commRes.ok) {
+      await refreshAfterSync()
+    }
+  }
+
+  // 一键串行同步：先同步已投/沟通进展，再同步平台收藏（严格串行避免抢占浏览器会话）
+  const handleSyncAll = async () => {
+    if (syncingAll || syncingDeliveryStatus || syncingFavorites || platform === "soe") return
+    const reqPlatform = platform
+    const reqDesc = getPlatformDescriptor(reqPlatform)
+    setSyncingAll(true)
+    setActionNotice(null)
+    try {
+      const commRes = await runDeliveryStatusSyncRequest(reqPlatform)
+      if (latestViewRef.current.platform !== reqPlatform) {
+        if (commRes.ok) onDataMutated?.()
+        return
+      }
+      if (commRes.shouldAbortChained || !reqDesc.requiresLogin) {
+        setActionNotice({ success: commRes.ok, text: commRes.message })
+        if (commRes.ok) await refreshAfterSync()
+        return
+      }
+
+      const favRes = await runFavoritesSyncRequest(reqPlatform)
+      if (latestViewRef.current.platform !== reqPlatform) {
+        if (commRes.ok || favRes.ok) onDataMutated?.()
+        return
+      }
+
+      const commPart = commRes.skippedCooldown
+        ? "已投/沟通刚同步过（冷却跳过）"
+        : `已投/沟通：${commRes.message}`
+      const favPart = `平台收藏：${favRes.message}`
+      const overallOk = favRes.ok && (commRes.ok || commRes.skippedCooldown)
+      setActionNotice({
+        success: overallOk,
+        text: `${commPart}；${favPart}`,
+      })
+      if (commRes.ok || favRes.ok) {
+        await refreshAfterSync()
+      }
+    } finally {
+      setSyncingAll(false)
     }
   }
 
@@ -1728,6 +2060,7 @@ const AnalysisContent = memo(function AnalysisContent({
       if (view.activeHrOnly) baseParams.set("activeHrOnly", "true")
       if (view.freshOnly) baseParams.set("freshOnly", "true")
       if (view.changedOnly) baseParams.set("changedOnly", "true")
+      if (view.aiAnalyzedOnly) baseParams.set("aiAnalyzedOnly", "true")
       if (view.trackerFilter) baseParams.set("trackerFilter", view.trackerFilter)
       baseParams.set("exportAll", "true")
       if (selectedTrackId != null) baseParams.set("trackId", String(selectedTrackId))
@@ -1853,6 +2186,36 @@ const AnalysisContent = memo(function AnalysisContent({
   const eligibleSelectedCount = useMemo(
     () => selectedJobObjects.filter(isEligibleForQuickSelect).length,
     [selectedJobObjects]
+  )
+  const selectedRestorableCount = useMemo(
+    () =>
+      selectedJobObjects.filter(
+        (job) =>
+          Boolean(job.userArchived) ||
+          Boolean(job.staleArchived) ||
+          Boolean(job.userIgnored) ||
+          job.observationStatus === "IGNORED"
+      ).length,
+    [selectedJobObjects]
+  )
+  const selectedClosableCount = useMemo(
+    () =>
+      selectedJobObjects.filter(
+        (job) =>
+          !((job.platformClosed && !job.staleArchived) || (job.observationStatus === "CLOSED_CONFIRMED" && !job.staleArchived))
+      ).length,
+    [selectedJobObjects]
+  )
+  const selectedVerifiableJobs = useMemo(
+    () =>
+      selectedJobObjects.filter(
+        (job) => !(job.platformClosed && !job.userArchived) && job.observationStatus !== "CLOSED_CONFIRMED"
+      ),
+    [selectedJobObjects]
+  )
+  const activeTrackName = useMemo(
+    () => availableTracks?.find((t) => t.id === selectedTrackId)?.name ?? null,
+    [availableTracks, selectedTrackId]
   )
 
   const allOnPageSelected = items.length > 0 && selectedJobObjects.length === items.length
@@ -2436,20 +2799,33 @@ const AnalysisContent = memo(function AnalysisContent({
 
       {actionNotice && (
         <div
-          className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
             actionNotice.success
               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
               : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
           }`}
         >
           <span>{privacyMode ? actionNotice.privacyText ?? actionNotice.text : actionNotice.text}</span>
-          <button
-            type="button"
-            onClick={() => setActionNotice(null)}
-            className="text-current opacity-60 hover:opacity-100 shrink-0"
-          >
-            ×
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {actionNotice.undoIds && actionNotice.undoIds.length > 0 && (
+              <button
+                type="button"
+                disabled={undoingBatch}
+                onClick={() => void handleUndoBatchStatus(actionNotice.undoIds!, actionNotice.undoStates)}
+                className="inline-flex items-center gap-1 rounded-md border border-current/30 bg-white/70 dark:bg-black/25 px-2 py-0.5 text-[11px] font-semibold hover:bg-white dark:hover:bg-black/40 cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                {undoingBatch ? "撤销中…" : actionNotice.undoLabel || "撤销本次操作"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActionNotice(null)}
+              className="text-current opacity-60 hover:opacity-100 shrink-0"
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
       {/* Phase 2：市场与行业决策分析大盘 */}
@@ -2510,107 +2886,175 @@ const AnalysisContent = memo(function AnalysisContent({
                 </CardTitle>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                {platformDesc.requiresLogin && (
-                  <Tooltip content={`只读同步你在 ${platformDesc.displayName} 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号`}>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={syncingFavorites}
-                      onClick={() => void handleSyncFavorites()}
-                      className="h-8 text-xs px-2.5 gap-1"
-                    >
-                      {syncingFavorites ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
-                      ) : (
-                        <Star className="h-3.5 w-3.5 text-amber-500" />
-                      )}
-                      <span>{syncingFavorites ? "同步收藏中…" : "同步平台收藏"}</span>
-                    </Button>
-                  </Tooltip>
-                )}
-                {(() => {
-                  const pActive = platformAiTasks.filter(
-                    (t) => t.status === "QUEUED" || t.status === "COLLECTING" || t.status === "ANALYZING"
-                  ).length
-                  const pFailed = platformAiTasks.filter((t) => t.status === "FAILED").length
-                  const pDone = platformAiTasks.filter((t) => t.status === "DONE").length
-                  if (!(pActive === 0 && pFailed === 0 && platformAiTasks.length > 0)) return null
-                  return (
-                    <Tooltip content={`查看最近完成的 ${platformDesc.shortLabel} AI 深度分析任务记录`}>
+              {(() => {
+                const anySyncing = syncingAll || syncingDeliveryStatus || syncingFavorites
+                const headerToolsBusyLabel = rescoring
+                  ? "重算中…"
+                  : exporting
+                  ? "导出中…"
+                  : null
+                const enabledExtraColsCount = Object.values(extraCols).filter(Boolean).length
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {verifyRunSnapshot?.state === "RUNNING" && (
+                      <Tooltip content="查看后台在招状态核验进度">
+                        <button
+                          type="button"
+                          onClick={() => setCleanupModal({ tab: "monitor" })}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-teal-500/50 bg-teal-500/12 px-2.5 text-xs font-medium text-teal-800 dark:text-teal-200 transition-colors tabular-nums cursor-pointer"
+                        >
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-600 dark:text-teal-300" />
+                          <span>
+                            核验中 ({verifyRunSnapshot.processed}/{verifyRunSnapshot.total})
+                          </span>
+                        </button>
+                      </Tooltip>
+                    )}
+                    <Tooltip content="显示或隐藏补充列（自动记忆）">
                       <button
+                        ref={colBtnRef}
                         type="button"
-                        onClick={() => setAiQueueExpanded((v) => !v)}
-                        className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors tabular-nums ${
-                          aiQueueExpanded
-                            ? "border-violet-500/50 bg-violet-500/12 text-violet-700 dark:text-violet-300"
-                            : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-violet-700 dark:hover:text-violet-300 hover:border-violet-400/50"
+                        aria-expanded={showColMenu}
+                        onClick={() => {
+                          const rect = colBtnRef.current?.getBoundingClientRect()
+                          if (rect) {
+                            setColMenuPos({
+                              top: rect.bottom + 6,
+                              right: Math.max(12, window.innerWidth - rect.right),
+                            })
+                          }
+                          setShowSyncMenu(false)
+                          setShowHeaderToolsMenu(false)
+                          setShowMoreQuickMenu(false)
+                          setRowMenu(null)
+                          setShowColMenu((v) => !v)
+                        }}
+                        className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                          showColMenu || enabledExtraColsCount > 0
+                            ? "border-primary/45 bg-primary/10 text-primary"
+                            : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground hover:border-slate-300"
                         }`}
                       >
-                        <Sparkles className="h-3.5 w-3.5 text-violet-500" />
-                        <span>AI 队列 · {pDone || platformAiTasks.length}</span>
+                        <Columns3 className="h-3.5 w-3.5" />
+                        <span>列设置</span>
+                        {enabledExtraColsCount > 0 && (
+                          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary/15 px-1 text-[10px] font-semibold text-primary tabular-nums">
+                            {enabledExtraColsCount}
+                          </span>
+                        )}
                       </button>
                     </Tooltip>
-                  )
-                })()}
-                <Tooltip content="显示或隐藏补充列">
-                  <button
-                    ref={colBtnRef}
-                    type="button"
-                    onClick={() => {
-                      const rect = colBtnRef.current?.getBoundingClientRect()
-                      if (rect) {
-                        setColMenuPos({ top: rect.bottom + 6, right: Math.max(12, window.innerWidth - rect.right) })
-                      }
-                      setShowColMenu((v) => !v)
-                    }}
-                    className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs text-muted-foreground hover:text-foreground hover:border-slate-300 transition-colors"
-                  >
-                    <Columns3 className="h-3.5 w-3.5" />
-                    列设置
-                  </button>
-                </Tooltip>
-                <Link href="/preferences">
-                  <Button size="sm" variant="outline" className="h-8 text-xs px-2.5">
-                    <BiSlider className="mr-1" /> 偏好权重
-                  </Button>
-                </Link>
-                {platform !== "soe" && (
-                  <Tooltip content={`只读同步 ${platformDesc.shortLabel} 近期投递记录与面试进展，将已在原页手动投递的岗位自动回写为「已投递」`}>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleSyncPlatformDeliveryStatus()}
-                      disabled={syncingDeliveryStatus || loadingList}
-                      className="h-8 text-xs px-2.5"
+                    {platform !== "soe" && (
+                      <div
+                        ref={syncGroupRef}
+                        className={`inline-flex h-8 items-center rounded-md border bg-white dark:bg-blacksection transition-colors ${
+                          showSyncMenu || anySyncing
+                            ? "border-primary/50 bg-primary/10 text-primary"
+                            : "border-slate-200 dark:border-white/15 text-foreground/85 hover:border-slate-300"
+                        }`}
+                      >
+                        <Tooltip
+                          content={
+                            platformDesc.requiresLogin
+                              ? `一键串行同步 ${platformDesc.shortLabel} 近期投递/沟通进展与平台收藏（冷却中自动跳过；点击右侧箭头可单项同步）`
+                              : `只读同步 ${platformDesc.shortLabel} 近期投递记录与面试进展`
+                          }
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowSyncMenu(false)
+                              void (platformDesc.requiresLogin ? handleSyncAll() : handleSyncPlatformDeliveryStatus())
+                            }}
+                            disabled={anySyncing || loadingList}
+                            className={`inline-flex h-full items-center gap-1 px-2.5 text-xs font-medium transition-colors hover:bg-slate-100/80 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer ${
+                              platformDesc.requiresLogin ? "rounded-l-md" : "rounded-md"
+                            }`}
+                          >
+                            <BiRefresh className={`h-3.5 w-3.5 ${anySyncing ? "animate-spin text-primary" : ""}`} />
+                            <span>
+                              {syncingDeliveryStatus
+                                ? syncingAll
+                                  ? "同步已投中…"
+                                  : "同步中…"
+                                : syncingFavorites
+                                ? "同步收藏中…"
+                                : "同步"}
+                            </span>
+                          </button>
+                        </Tooltip>
+                        {platformDesc.requiresLogin && (
+                          <>
+                            <span className="h-4 w-px bg-slate-200 dark:bg-white/15" aria-hidden="true" />
+                            <button
+                              type="button"
+                              aria-label="展开同步单项菜单"
+                              aria-expanded={showSyncMenu}
+                              aria-haspopup="menu"
+                              disabled={anySyncing || loadingList}
+                              onClick={() => {
+                                const rect = syncGroupRef.current?.getBoundingClientRect()
+                                if (rect) {
+                                  setSyncMenuPos({
+                                    top: rect.bottom + 6,
+                                    right: Math.max(12, window.innerWidth - rect.right),
+                                  })
+                                }
+                                setShowColMenu(false)
+                                setShowHeaderToolsMenu(false)
+                                setShowMoreQuickMenu(false)
+                                setRowMenu(null)
+                                setShowSyncMenu((v) => !v)
+                              }}
+                              className="inline-flex h-full items-center justify-center rounded-r-md px-1.5 text-muted-foreground hover:bg-slate-100/80 dark:hover:bg-white/10 hover:text-foreground disabled:opacity-50 cursor-pointer"
+                            >
+                              <ChevronDown className={`h-3 w-3 transition-transform ${showSyncMenu ? "rotate-180" : ""}`} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    <button
+                      ref={headerToolsBtnRef}
+                      type="button"
+                      aria-expanded={showHeaderToolsMenu}
+                      aria-haspopup="menu"
+                      onClick={() => {
+                        const rect = headerToolsBtnRef.current?.getBoundingClientRect()
+                        if (rect) {
+                          setHeaderToolsMenuPos({
+                            top: rect.bottom + 6,
+                            right: Math.max(12, window.innerWidth - rect.right),
+                          })
+                        }
+                        setShowColMenu(false)
+                        setShowSyncMenu(false)
+                        setShowMoreQuickMenu(false)
+                        setRowMenu(null)
+                        setShowHeaderToolsMenu((v) => !v)
+                      }}
+                      className={`inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
+                        showHeaderToolsMenu || headerToolsBusyLabel
+                          ? "border-primary/50 bg-primary/10 text-primary"
+                          : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground hover:border-slate-300"
+                      }`}
                     >
-                      <BiRefresh className={`mr-1 ${syncingDeliveryStatus ? "animate-spin" : ""}`} />
-                      {syncingDeliveryStatus ? "同步中..." : "同步已投"}
-                    </Button>
-                  </Tooltip>
-                )}
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={handleRecalculatePreScreen}
-                  disabled={rescoring || loadingList}
-                  className="h-8 text-xs px-2.5"
-                >
-                  <BiRefresh className={`mr-1 ${rescoring ? "animate-spin" : ""}`} />
-                  {rescoring ? "重算中..." : "重算"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={exportCSV}
-                  disabled={exporting || loadingList}
-                  className="h-8 text-xs px-2.5 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
-                >
-                  <BiDownload className="mr-1" />
-                  {exporting ? "导出中..." : "导出CSV"}
-                </Button>
-              </div>
+                      {headerToolsBusyLabel ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>{headerToolsBusyLabel}</span>
+                        </>
+                      ) : (
+                        <>
+                          <MoreHorizontal className="h-3.5 w-3.5" />
+                          <span>更多工具</span>
+                          <ChevronDown className={`h-3 w-3 transition-transform ${showHeaderToolsMenu ? "rotate-180" : ""}`} />
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )
+              })()}
             </div>
 
             {(rescoringInProgress || pendingScoreCount > 0) && (
@@ -2618,23 +3062,39 @@ const AnalysisContent = memo(function AnalysisContent({
                 <span>
                   {rescoringInProgress
                     ? `后台正在整库一致重算评分快照（待更新 ${pendingScoreCount} 条），完成后点击刷新查看最新版本`
-                    : `有 ${pendingScoreCount} 条岗位尚未同步到最新求职意向版本，可点击右上角「重算」立即更新`}
+                    : `有 ${pendingScoreCount} 条岗位尚未同步到最新求职意向版本，可点击右侧「立即重算」同步评分`}
                 </span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => loadList(page, size, activeFilters)}
-                  disabled={loadingList}
-                  className="h-6 px-2.5 text-[11px]"
-                >
-                  刷新状态
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {!rescoringInProgress && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={handleRecalculatePreScreen}
+                      disabled={rescoring || loadingList}
+                      className="h-6 px-2.5 text-[11px]"
+                    >
+                      <BiRefresh className={`mr-1 ${rescoring ? "animate-spin" : ""}`} />
+                      {rescoring ? "重算中..." : "立即重算"}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => loadList(page, size, activeFilters)}
+                    disabled={loadingList}
+                    className="h-6 px-2.5 text-[11px]"
+                  >
+                    刷新状态
+                  </Button>
+                </div>
               </div>
             )}
 
             {/* 第二层：列表专属 2 行清爽快捷筛选栏（排序收敛为下拉，低频开关收进「更多状态」） */}
             {(() => {
               const moreQuickActiveCount =
+                (hideVetoed ? 1 : 0) +
+                (aiAnalyzedOnly ? 1 : 0) +
                 (activeHrOnly ? 1 : 0) +
                 (freshOnly ? 1 : 0) +
                 (changedOnly ? 1 : 0) +
@@ -2676,7 +3136,7 @@ const AnalysisContent = memo(function AnalysisContent({
                       onChange={(e) => setSortBy(e.target.value as JobListSort)}
                       className="h-7 w-[124px] rounded-full border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs"
                     >
-                      <option value="score">规则分 ↓</option>
+                      <option value="score">推荐分 ↓</option>
                       <option value="ai_score">{`AI 深度分${aiDeepCount > 0 ? ` (${aiDeepCount})` : ""} ↓`}</option>
                       {platform === "soe" && <option value="deadline">即将截止 ↑</option>}
                       <option value="freshness">新鲜度 ↓</option>
@@ -2781,19 +3241,7 @@ const AnalysisContent = memo(function AnalysisContent({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => setHideVetoed((v) => !v)}
-                    className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
-                      hideVetoed
-                        ? "border-rose-500 bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                        : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    {hideVetoed ? "✓ " : ""}隐藏红线(D)
-                  </button>
-
-                  {/* 低频状态开关折叠进轻量浮层 */}
+                  {/* 低频状态开关折叠进轻量浮层（含隐藏红线(D)） */}
                   <button
                     ref={moreQuickBtnRef}
                     type="button"
@@ -2806,6 +3254,10 @@ const AnalysisContent = memo(function AnalysisContent({
                           right: Math.max(12, window.innerWidth - rect.right),
                         })
                       }
+                      setShowColMenu(false)
+                      setShowSyncMenu(false)
+                      setShowHeaderToolsMenu(false)
+                      setRowMenu(null)
                       setShowMoreQuickMenu((v) => !v)
                     }}
                     className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
@@ -2944,14 +3396,14 @@ const AnalysisContent = memo(function AnalysisContent({
               )
             })()}
 
-            {/* Phase 3：AI 深度分析队列（按当前平台隔离展示，杜绝误点外平台任务打开同 ID 无关岗位） */}
+            {/* Phase 3：AI 深度分析队列（仅在有进行中/排队或失败任务时临时展示，空闲时自动隐藏；已研判岗位请通过下方筛选或顶栏「AI 参谋」查看） */}
             {(() => {
               const pRunning = platformAiTasks.filter((t) => t.status === "COLLECTING" || t.status === "ANALYZING").length
               const pQueued = platformAiTasks.filter((t) => t.status === "QUEUED").length
               const pActive = pRunning + pQueued
               const pDone = platformAiTasks.filter((t) => t.status === "DONE").length
               const pFailed = platformAiTasks.filter((t) => t.status === "FAILED").length
-              if (!((pActive > 0 || pFailed > 0 || aiQueueExpanded) && platformAiTasks.length > 0)) return null
+              if (!(pActive > 0 || pFailed > 0)) return null
               const runningTask =
                 platformAiTasks.find((t) => t.status === "COLLECTING" || t.status === "ANALYZING") ||
                 platformAiTasks.find((t) => t.status === "QUEUED")
@@ -3168,6 +3620,113 @@ const AnalysisContent = memo(function AnalysisContent({
                 </div>
               )}
 
+            {/* 「近期未见」视角顶部快捷处理横条 */}
+            {observationFilter === "UNSEEN_ONLY" && unseenCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2 text-xs text-amber-950 dark:text-amber-100">
+                <span>
+                  当前有 <strong className="tabular-nums">{unseenCount}</strong> 个岗位近期未在扫描中再次出现（可能已下架、掉出前几页或已换词）。可选择实测原页确认是否停招，或本地软收起出推荐池。
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCleanupModal({ tab: verifyRunSnapshot?.state === "RUNNING" ? "monitor" : "verify" })}
+                    className="h-7 px-2.5 text-xs border-teal-500/40 bg-white/85 dark:bg-blacksection text-teal-700 dark:text-teal-300"
+                  >
+                    <Radar className="mr-1 h-3.5 w-3.5" />
+                    实测核验是否下架
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCleanupModal({ tab: "fold" })}
+                    className="h-7 px-2.5 text-xs bg-white/85 dark:bg-blacksection"
+                  >
+                    <Archive className="mr-1 h-3.5 w-3.5" />
+                    本地快速收起
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* 后台「模式 A：实测核验原页是否下架」实时进度条 */}
+            {verifyRunSnapshot &&
+              verifyRunSnapshot.state !== "IDLE" &&
+              (verifyRunSnapshot.state === "RUNNING" || verifyRunSnapshot.runId !== dismissedVerifyRunId) && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+                    verifyRunSnapshot.state === "RUNNING"
+                      ? "border-teal-500/45 bg-teal-500/10 text-teal-950 dark:text-teal-100"
+                      : verifyRunSnapshot.state === "CIRCUIT_BROKEN"
+                      ? "border-amber-500/45 bg-amber-500/10 text-amber-950 dark:text-amber-100"
+                      : "border-emerald-500/35 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {verifyRunSnapshot.state === "RUNNING" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-teal-600 dark:text-teal-300" />
+                    ) : verifyRunSnapshot.state === "CIRCUIT_BROKEN" ? (
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    ) : (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span className="font-semibold">
+                      {verifyRunSnapshot.state === "RUNNING"
+                        ? `原页在招核验运行中（${verifyRunSnapshot.processed}/${verifyRunSnapshot.total}）`
+                        : verifyRunSnapshot.state === "CIRCUIT_BROKEN"
+                        ? "在招核验已触发熔断暂停"
+                        : verifyRunSnapshot.state === "STOPPED"
+                        ? "在招核验已停止"
+                        : "在招状态核验已完成"}
+                    </span>
+                    <span className="tabular-nums opacity-85">
+                      确认停招 {verifyRunSnapshot.closedCount} · 仍在招 {verifyRunSnapshot.activeCount}
+                      {verifyRunSnapshot.unconfirmedCount > 0 ? ` · 未确认 ${verifyRunSnapshot.unconfirmedCount}` : ""}
+                    </span>
+                    {verifyRunSnapshot.state === "RUNNING" && verifyRunSnapshot.currentJobName && (
+                      <span className="truncate max-w-[220px] opacity-80">
+                        · 正在核验：{verifyRunSnapshot.currentJobName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setCleanupModal({ tab: "monitor" })}
+                      className="h-7 px-2.5 text-xs bg-white/85 dark:bg-blacksection/70"
+                    >
+                      查看明细
+                    </Button>
+                    {verifyRunSnapshot.state === "RUNNING" ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        disabled={verifyRunSnapshot.stopRequested || !verifyRunSnapshot.runId}
+                        onClick={() => {
+                          if (verifyRunSnapshot.runId) void handleStopVerifyStatus(verifyRunSnapshot.runId)
+                        }}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        {verifyRunSnapshot.stopRequested ? "停止中…" : "立即停止"}
+                      </Button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setDismissedVerifyRunId(verifyRunSnapshot.runId)}
+                        className="rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100 underline cursor-pointer"
+                      >
+                        知道了
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
             {/* 批量操作浮条（仅勾选 ≥1 岗时浮现，手动送入 AI 深度分析的核心入口） */}
             {selectedIds.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-500/40 bg-blue-500/10 px-3.5 py-2 text-xs animate-in fade-in duration-150">
@@ -3244,6 +3803,52 @@ const AnalysisContent = memo(function AnalysisContent({
                       </Button>
                     )
                   })()}
+                  {selectedVerifiableJobs.length > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchProcessing || verifyRunSnapshot?.state === "RUNNING"}
+                      onClick={() =>
+                        setCleanupModal({
+                          tab: "verify",
+                          selectedJobs: selectedVerifiableJobs,
+                        })
+                      }
+                      className="h-7 px-2.5 text-xs border-primary/40 bg-white/85 dark:bg-blacksection/70 text-primary hover:bg-primary/10"
+                    >
+                      <Radar className="mr-1 h-3.5 w-3.5" />
+                      {platform === "soe"
+                        ? `核验截止日 (${selectedVerifiableJobs.length})`
+                        : `核验是否下架 (${selectedVerifiableJobs.length})`}
+                    </Button>
+                  )}
+                  {selectedClosableCount > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchProcessing}
+                      onClick={() => void handleBatchMarkClosed()}
+                      className="h-7 px-2.5 text-xs bg-white/80 dark:bg-blacksection/70 text-slate-700 dark:text-slate-200"
+                    >
+                      <Archive className="mr-1 h-3.5 w-3.5" />
+                      {batchProcessing ? "处理中..." : `批量标停招 (${selectedClosableCount})`}
+                    </Button>
+                  )}
+                  {selectedRestorableCount > 0 && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={batchProcessing}
+                      onClick={() => void handleBatchRestore()}
+                      className="h-7 px-2.5 text-xs border-emerald-500/40 bg-white/85 dark:bg-blacksection/70 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                    >
+                      <RotateCcw className="mr-1 h-3.5 w-3.5" />
+                      {batchProcessing ? "处理中..." : `批量恢复 (${selectedRestorableCount})`}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="sm"
@@ -3264,10 +3869,10 @@ const AnalysisContent = memo(function AnalysisContent({
           <CardContent className="px-4 sm:px-5 pt-0">
             {(() => {
               const hasExtraCols = Object.values(extraCols).some(Boolean)
-              const actionColCls = platform === "soe" ? "w-[164px] min-w-[164px]" : "w-[140px] min-w-[140px]"
+              const actionColCls = platform === "soe" ? "w-[172px] min-w-[172px]" : "w-[148px] min-w-[148px]"
               return (
             <div className="overflow-x-auto rounded-xl border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection">
-              <table className={`w-full border-collapse text-left ${hasExtraCols ? "table-auto" : "min-w-[880px] table-fixed"}`}>
+              <table className={`w-full border-collapse text-left ${hasExtraCols ? "table-auto" : "min-w-[900px] table-fixed"}`}>
                 <thead>
                   <tr className="bg-slate-50/95 dark:bg-white/5 border-b border-slate-200 dark:border-white/15 divide-x divide-slate-200/60 dark:divide-white/10 text-xs font-semibold text-slate-600 dark:text-slate-300">
                     <th className="sticky left-0 z-20 w-9 min-w-[36px] bg-slate-50 dark:bg-neutral-900 px-2 py-3 text-center align-middle">
@@ -3280,22 +3885,22 @@ const AnalysisContent = memo(function AnalysisContent({
                         className="h-3.5 w-3.5 align-middle accent-blue-600 cursor-pointer"
                       />
                     </th>
-                    <th className="sticky left-9 z-20 w-[90px] min-w-[90px] bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)]">
-                      匹配 / 等级
+                    <th className="sticky left-9 z-20 w-[104px] min-w-[104px] overflow-hidden bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)]">
+                      推荐评分
                     </th>
                     <th className={`${hasExtraCols ? "min-w-[164px] max-w-[280px]" : ""} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>岗位 & 关键标签</th>
-                    <th className="w-[104px] min-w-[96px] px-2 py-3 text-center align-middle whitespace-nowrap">薪资</th>
+                    <th className="w-[98px] min-w-[94px] px-2 py-3 text-center align-middle whitespace-nowrap">薪资</th>
                     <th className={`${hasExtraCols ? "min-w-[128px] max-w-[220px]" : "w-[138px] 2xl:w-[188px]"} px-2.5 py-3 text-center align-middle whitespace-nowrap`}>公司 & 背景</th>
                     <th className="w-[76px] min-w-[76px] px-1.5 py-3 text-center align-middle whitespace-nowrap">地点 / 商圈</th>
-                    <th className="w-[112px] min-w-[112px] px-2 py-3 text-center align-middle whitespace-nowrap">新鲜度 / HR</th>
-                    <th className="w-[70px] min-w-[70px] px-1.5 py-3 text-center align-middle whitespace-nowrap">状态 / 跟进</th>
+                    <th className="w-[110px] min-w-[110px] px-2 py-3 text-center align-middle whitespace-nowrap">新鲜度 / HR</th>
+                    <th className="w-[78px] min-w-[78px] px-1.5 py-3 text-center align-middle whitespace-nowrap">状态 / 跟进</th>
                     {extraCols.expDegree && <th className="w-[108px] min-w-[108px] px-3 py-3 text-center align-middle whitespace-nowrap">经验 / 学历</th>}
                     {extraCols.industry && <th className="w-[120px] min-w-[120px] max-w-[140px] px-3.5 py-3 text-center align-middle whitespace-nowrap">行业</th>}
                     {extraCols.hrDetail && <th className="w-[128px] min-w-[128px] max-w-[144px] px-3.5 py-3 text-center align-middle whitespace-nowrap">HR / 职位</th>}
                     {extraCols.recruitmentStatus && <th className="w-[92px] min-w-[92px] px-3 py-3 text-center align-middle whitespace-nowrap">招聘状态</th>}
                     {extraCols.firstSeen && <th className="w-[104px] min-w-[104px] px-3 py-3 text-center align-middle whitespace-nowrap">首次发现</th>}
                     {extraCols.address && <th className="w-[220px] min-w-[220px] max-w-[240px] px-3.5 py-3 text-center align-middle whitespace-nowrap">办公地址</th>}
-                    <th className={`sticky right-0 z-20 ${actionColCls} bg-slate-50 dark:bg-neutral-900 px-1.5 py-3 text-center align-middle whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)]`}>
+                    <th className={`sticky right-0 z-20 ${actionColCls} overflow-hidden bg-slate-50 dark:bg-neutral-900 px-2 py-3 text-center align-middle whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)]`}>
                       操作
                     </th>
                   </tr>
@@ -3376,16 +3981,17 @@ const AnalysisContent = memo(function AnalysisContent({
                     items.map((it) => {
                       const pre = it.preScreen
                       const grade = pre?.grade || "-"
-                      const gradeStyle =
-                        grade === "S"
+                      const resolveGradeBadgeClass = (g: string) =>
+                        g === "S"
                           ? "bg-emerald-500 text-white"
-                          : grade === "A"
+                          : g === "A"
                           ? "bg-blue-500 text-white"
-                          : grade === "B"
+                          : g === "B"
                           ? "bg-cyan-500 text-white"
-                          : grade === "C"
+                          : g === "C"
                           ? "bg-amber-500 text-white"
                           : "bg-rose-500 text-white"
+                      const gradeStyle = resolveGradeBadgeClass(grade)
 
                       const roleMeta = getDimMeta(it, "role_skill_fit", prefHint)
                       const salaryMeta = getDimMeta(it, "salary_fit", prefHint)
@@ -3460,90 +4066,163 @@ const AnalysisContent = memo(function AnalysisContent({
                             />
                           </td>
 
-                          {/* 2. 匹配分 / 等级（左侧固定，横滚看额外列时始终可见） */}
-                          <td
-                            className={`sticky left-9 z-10 w-[92px] min-w-[92px] px-1.5 py-3 align-middle shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)] transition-colors ${
-                              isActiveDrawerRow
-                                ? "bg-blue-50 dark:bg-blue-950"
-                                : isSelected
-                                ? "bg-blue-50/95 dark:bg-blue-950/90"
-                                : "bg-white dark:bg-neutral-900 group-hover:bg-slate-50 dark:group-hover:bg-neutral-800"
-                            }`}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              openDrawer(it, "score")
-                            }}
-                          >
-                            <Tooltip
-                              asBlock
-                              side="right"
-                              maxWidth={300}
-                              content={
-                                <div className="space-y-1">
-                                  <div className="flex items-center justify-between gap-3 font-semibold text-white">
-                                    <span>
-                                      {grade} 级 · {pre?.totalScore != null ? `${pre.totalScore.toFixed(1)} 分` : "待评分"}
-                                    </span>
-                                    {pre?.quadrantLabel && (
-                                      <span className="rounded bg-white/15 px-1.5 py-0.2 text-[10.5px] font-medium">
-                                        {pre.quadrantLabel}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="text-[11px] text-slate-300 tabular-nums">
-                                    主观 {pre?.subjectiveScore != null ? pre.subjectiveScore.toFixed(1) : "-"} · 客观{" "}
-                                    {pre?.objectiveScore != null ? pre.objectiveScore.toFixed(1) : "-"} · 覆盖{" "}
-                                    {pre?.scoredCount ?? 0}/{pre?.totalDimensionCount ?? 10} 维
-                                  </div>
-                                  {pre?.recommendReasons && pre.recommendReasons.length > 0 && (
-                                    <div className="border-t border-white/10 pt-1 text-[11px] text-slate-200">
-                                      {pre.recommendReasons.slice(0, 3).join(" · ")}
-                                    </div>
-                                  )}
-                                  <div className="text-[10.5px] text-slate-400">点击查看完整 10 维评分拆解</div>
-                                </div>
-                              }
-                            >
-                              <div className="rounded-lg p-1 -m-1 hover:bg-blue-500/10 transition-colors">
-                                <div className="flex items-center gap-1">
-                                  <span className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold ${gradeStyle}`}>
-                                    {grade}
-                                  </span>
-                                  <span className="font-bold tabular-nums text-[13px] text-foreground">
-                                    {pre?.totalScore != null ? pre.totalScore.toFixed(1) : "-"}
-                                  </span>
-                                  <span className="text-[10px] text-muted-foreground tabular-nums">
-                                    {pre?.scoredCount ?? 0}/{pre?.totalDimensionCount ?? 10}
-                                  </span>
-                                </div>
-                              </div>
-                            </Tooltip>
-                            {it.aiDeep?.totalScore != null && (
-                              <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {/* 2. 推荐评分（单主分：已有 AI 深度复评时直接以 AI 复评等级与分数为主，未评时展示规则初筛并支持悬停一键 AI 复评） */}
+                          {(() => {
+                            const runningAi = getActiveAiTask(it)
+                            const ai = it.aiDeep
+                            const hasAiScore = ai?.totalScore != null
+                            const isAiStale = Boolean(hasAiScore && ai?.stale)
+                            const fallbackGradeFromScore = (score?: number | null) => {
+                              if (score == null) return "-"
+                              if (score >= 85) return "S"
+                              if (score >= 72) return "A"
+                              if (score >= 58) return "B"
+                              if (score >= 45) return "C"
+                              return "D"
+                            }
+                            const primaryGrade = hasAiScore
+                              ? ai?.grade || fallbackGradeFromScore(ai?.totalScore)
+                              : grade
+                            const primaryScore = hasAiScore ? ai!.totalScore! : pre?.totalScore
+                            const primaryGradeStyle = hasAiScore ? resolveGradeBadgeClass(primaryGrade) : gradeStyle
+                            const primaryEval = hasAiScore ? ai : pre
+                            const scoreDelta =
+                              hasAiScore && pre?.totalScore != null
+                                ? ai!.totalScore! - pre.totalScore
+                                : null
+                            return (
+                              <td
+                                className={`sticky left-9 z-10 w-[104px] min-w-[104px] overflow-hidden px-1.5 py-3 align-middle shadow-[6px_0_12px_-6px_rgba(15,23,42,0.10)] transition-colors ${
+                                  isActiveDrawerRow
+                                    ? "bg-blue-50 dark:bg-blue-950"
+                                    : isSelected
+                                    ? "bg-blue-50/95 dark:bg-blue-950/90"
+                                    : "bg-white dark:bg-neutral-900 group-hover:bg-slate-50 dark:group-hover:bg-neutral-800"
+                                }`}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  openDrawer(it, hasAiScore || runningAi ? "ai" : "score")
+                                }}
+                              >
                                 <Tooltip
+                                  asBlock
+                                  side="right"
+                                  maxWidth={310}
                                   content={
-                                    it.aiDeep.stale
-                                      ? "AI 深度分（偏好或公司背调已更新，点击查看并按需重评）"
-                                      : "点击直接查看 AI 深度评估报告与定制开场白"
+                                    <div className="space-y-1">
+                                      <div className="flex items-center justify-between gap-3 font-semibold text-white">
+                                        <span>
+                                          {hasAiScore ? "AI 深度复评" : "规则初筛"} · {primaryGrade} 级 ·{" "}
+                                          {primaryScore != null ? `${primaryScore.toFixed(1)} 分` : "待评分"}
+                                        </span>
+                                        {primaryEval?.quadrantLabel && (
+                                          <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] font-medium">
+                                            {primaryEval.quadrantLabel}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-[11px] text-slate-300 tabular-nums">
+                                        主观 {primaryEval?.subjectiveScore != null ? primaryEval.subjectiveScore.toFixed(1) : "-"} · 客观{" "}
+                                        {primaryEval?.objectiveScore != null ? primaryEval.objectiveScore.toFixed(1) : "-"} · 依据完整度{" "}
+                                        {primaryEval?.scoredCount ?? 0}/{primaryEval?.totalDimensionCount ?? 10} 项
+                                      </div>
+                                      {hasAiScore && pre?.totalScore != null && (
+                                        <div className="text-[11px] text-slate-200 tabular-nums">
+                                          对照规则初筛：{grade} 级 · {pre.totalScore.toFixed(1)} 分
+                                          {scoreDelta != null && Math.abs(scoreDelta) >= 0.1
+                                            ? `（较初筛 ${scoreDelta > 0 ? "+" : ""}${scoreDelta.toFixed(1)} 分）`
+                                            : ""}
+                                        </div>
+                                      )}
+                                      {isAiStale && (
+                                        <div className="text-[11px] text-amber-300">
+                                          偏好、简历或公司背调已更新，点击查看并按需重评
+                                        </div>
+                                      )}
+                                      {primaryEval?.recommendReasons && primaryEval.recommendReasons.length > 0 && (
+                                        <div className="border-t border-white/10 pt-1 text-[11px] text-slate-200">
+                                          {primaryEval.recommendReasons.slice(0, 3).join(" · ")}
+                                        </div>
+                                      )}
+                                      <div className="text-[10.5px] text-slate-400">
+                                        {hasAiScore
+                                          ? "点击查看完整 AI 深度报告与 10 维对照"
+                                          : "点击查看 10 维初筛拆解；悬停下方可一键 AI 复评"}
+                                      </div>
+                                    </div>
                                   }
                                 >
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation()
-                                      openDrawer(it, "ai")
-                                    }}
-                                    className="inline-flex items-center gap-0.5 rounded bg-violet-500/15 hover:bg-violet-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300 transition-colors"
-                                  >
-                                    <span>AI {it.aiDeep.totalScore.toFixed(0)}</span>
-                                    {it.aiDeep.stale && (
-                                      <span className="text-amber-600 dark:text-amber-400">·待重评</span>
-                                    )}
-                                  </button>
+                                  <div className="rounded-lg p-1 -m-1 hover:bg-blue-500/10 transition-colors cursor-pointer">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold ${primaryGradeStyle}`}>
+                                        {primaryGrade}
+                                      </span>
+                                      <span className="font-bold tabular-nums text-[14px] leading-none text-foreground">
+                                        {primaryScore != null ? primaryScore.toFixed(1) : "-"}
+                                      </span>
+                                    </div>
+                                  </div>
                                 </Tooltip>
-                              </div>
-                            )}
-                          </td>
+
+                                <div className="mt-1.5 flex items-center gap-1 min-h-[20px]">
+                                  {runningAi ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        openDrawer(it, "ai")
+                                      }}
+                                      className="inline-flex max-w-full items-center gap-1 rounded-md border border-primary/45 bg-primary/12 hover:bg-primary/20 px-1.5 py-0.5 text-[10px] font-semibold text-primary transition-colors cursor-pointer"
+                                    >
+                                      <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+                                      <span className="truncate">AI 复评中</span>
+                                    </button>
+                                  ) : hasAiScore ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          openDrawer(it, "ai")
+                                        }}
+                                        className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[9.5px] leading-none font-bold transition-opacity cursor-pointer ${
+                                          isAiStale
+                                            ? "border border-amber-500/60 bg-amber-500/18 text-amber-800 dark:text-amber-200 hover:bg-amber-500/28"
+                                            : "bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-sm hover:opacity-90"
+                                        }`}
+                                      >
+                                        <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                                        <span>{isAiStale ? "重评" : "AI"}</span>
+                                      </button>
+                                      {pre?.totalScore != null && (
+                                        <span className="truncate text-[10px] text-muted-foreground tabular-nums">
+                                          初{pre.totalScore.toFixed(0)}
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="text-[10px] text-muted-foreground/75 group-hover:hidden">
+                                        规则初筛
+                                      </span>
+                                      <button
+                                        type="button"
+                                        disabled={queueSubmitting}
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          requestQueueAiDeep([it], false)
+                                        }}
+                                        className="hidden group-hover:inline-flex max-w-full items-center gap-0.5 rounded-md border border-primary/45 bg-primary/10 px-1.5 py-0.5 text-[10px] leading-none font-medium text-primary hover:bg-primary/20 disabled:opacity-50 transition-colors cursor-pointer"
+                                      >
+                                        <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                                        <span className="truncate">AI 复评</span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </td>
+                            )
+                          })()}
 
                           {/* 3. 岗位 & 关键标签 */}
                           <td className="px-2.5 py-3 align-middle overflow-hidden">
@@ -3708,7 +4387,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 4. 薪资 */}
-                          <td className="w-[104px] min-w-[96px] px-2 py-3 align-middle whitespace-nowrap overflow-hidden">
+                          <td className="w-[98px] min-w-[94px] px-2 py-3 align-middle whitespace-nowrap overflow-hidden">
                             <Tooltip content={salaryMeta.tooltip || undefined}>
                               <div
                                 className={`text-sm font-bold tabular-nums inline-flex items-center gap-0.5 ${
@@ -3798,10 +4477,11 @@ const AnalysisContent = memo(function AnalysisContent({
                               <div className="inline-flex flex-col items-center">
                                 {(() => {
                                   const jobCity = (it.location || "").split(/[·•・/|\s,，-]+/)[0]?.trim() || ""
+                                  const isNationwideHome = prefHint.homeCity === "全国" || prefHint.homeCity === "不限"
                                   const isCrossCity =
-                                    Boolean(jobCity && prefHint.homeCity && !jobCity.includes(prefHint.homeCity) && !prefHint.homeCity.includes(jobCity))
+                                    Boolean(!isNationwideHome && jobCity && prefHint.homeCity && !jobCity.includes(prefHint.homeCity) && !prefHint.homeCity.includes(jobCity))
                                   const showCitySub =
-                                    Boolean(it.location && it.location !== districtDisplay && (hasMultipleCitiesOnPage || isCrossCity))
+                                    Boolean(it.location && it.location !== districtDisplay && (hasMultipleCitiesOnPage || isNationwideHome || isCrossCity))
                                   return (
                                     <>
                                       {locationMeta.isHigh ? (
@@ -3844,7 +4524,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 7. 新鲜度 & HR 活跃（直接体现第 10 维 job_freshness 评分、阶段与复扫异动） */}
-                          <td className="w-[112px] min-w-[112px] px-2 py-3 align-middle whitespace-nowrap overflow-hidden">
+                          <td className="w-[110px] min-w-[110px] px-2 py-3 align-middle whitespace-nowrap overflow-hidden">
                             {(() => {
                               const fScore = freshnessMeta.score
                               const isSpecialObs =
@@ -4030,7 +4710,7 @@ const AnalysisContent = memo(function AnalysisContent({
                           </td>
 
                           {/* 8. 投递状态 & 投后跟进阶段 */}
-                          <td className="w-[70px] min-w-[70px] px-1.5 py-3 align-middle text-center whitespace-nowrap overflow-hidden">
+                          <td className="w-[78px] min-w-[78px] px-1.5 py-3 align-middle text-center whitespace-nowrap overflow-hidden">
                             {it.tracker ? (
                               <Tooltip
                                 content={
@@ -4131,9 +4811,9 @@ const AnalysisContent = memo(function AnalysisContent({
                             </td>
                           )}
 
-                          {/* 9. 固定右侧操作列（与表头居中对齐，央国企 4 按钮给足 164px 杜绝常驻横向滑条） */}
+                          {/* 9. 固定右侧操作列（3 按钮宽松排版，AI 深度分析统一收进「⋯」菜单与第 2 列徽章，杜绝遮挡状态列） */}
                           <td
-                            className={`sticky right-0 z-10 ${actionColCls} px-1.5 py-3 align-middle text-center whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)] transition-colors ${
+                            className={`sticky right-0 z-10 ${actionColCls} overflow-hidden px-2 py-3 align-middle text-center whitespace-nowrap shadow-[-6px_0_12px_-6px_rgba(15,23,42,0.12)] transition-colors ${
                               isActiveDrawerRow
                                 ? "bg-blue-50 dark:bg-blue-950"
                                 : isSelected
@@ -4210,45 +4890,6 @@ const AnalysisContent = memo(function AnalysisContent({
                                   {deliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
                                 </Button>
                               )}
-
-                              {(() => {
-                                const runningAi = getActiveAiTask(it)
-                                const hasAiReport = it.aiDeep?.totalScore != null
-                                return (
-                                  <Tooltip
-                                    content={
-                                      runningAi
-                                        ? "AI 深度分析进行中，点击查看进度"
-                                        : hasAiReport
-                                        ? "查看 AI 深度报告与定制开场白"
-                                        : "送入 AI 深度分析"
-                                    }
-                                  >
-                                    <button
-                                      type="button"
-                                      disabled={queueSubmitting && !hasAiReport && !runningAi}
-                                      onClick={() => {
-                                        if (hasAiReport || runningAi) {
-                                          openDrawer(it, "ai")
-                                        } else {
-                                          requestQueueAiDeep([it], false)
-                                        }
-                                      }}
-                                      className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
-                                        hasAiReport
-                                          ? "border-primary/40 bg-primary/15 text-primary hover:bg-primary/25"
-                                          : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:border-primary/40 hover:text-primary"
-                                      }`}
-                                    >
-                                      {runningAi ? (
-                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                      ) : (
-                                        <Sparkles className="h-3.5 w-3.5" />
-                                      )}
-                                    </button>
-                                  </Tooltip>
-                                )
-                              })()}
 
                               <Tooltip content={it.starred ? "已关注，点击取消星标" : "星标关注此岗位，统一汇入探索寻岗「我关注的岗位」"}>
                                 <button
@@ -4354,7 +4995,7 @@ const AnalysisContent = memo(function AnalysisContent({
           <div
             ref={colPopoverRef}
             style={{ top: `${colMenuPos.top}px`, right: `${colMenuPos.right}px` }}
-            className="fixed z-[9999] w-52 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-xl p-2.5 space-y-1 text-xs animate-in fade-in zoom-in-95 duration-150"
+            className="fixed z-[9999] w-52 max-h-[calc(100dvh-20px)] overflow-y-auto overscroll-contain origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-2.5 space-y-1 text-xs animate-in fade-in zoom-in-95 duration-150"
           >
             <div className="font-semibold text-muted-foreground px-1 pb-1.5 mb-0.5 border-b border-slate-100 dark:border-white/10">
               按需展开补充列（自动记忆）
@@ -4386,17 +5027,211 @@ const AnalysisContent = memo(function AnalysisContent({
           document.body
         )}
 
+      {/* Portal：分体「同步 ▾」下拉菜单（一键串行或单项同步） */}
+      {showSyncMenu && syncMenuPos && typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={syncPopoverRef}
+            role="menu"
+            style={{ top: `${syncMenuPos.top}px`, right: `${syncMenuPos.right}px` }}
+            className="fixed z-[9999] w-60 max-h-[calc(100dvh-20px)] overflow-y-auto overscroll-contain origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs animate-in fade-in zoom-in-95 duration-150"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              disabled={syncingAll || syncingDeliveryStatus || syncingFavorites || loadingList}
+              onClick={() => {
+                setShowSyncMenu(false)
+                void handleSyncAll()
+              }}
+              className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+            >
+              <BiRefresh className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+              <span className="min-w-0">
+                <span className="block font-medium text-foreground">一键同步（已投 + 收藏）</span>
+                <span className="block text-[11px] text-muted-foreground">
+                  串行同步 {platformDesc.shortLabel} 投递进展与收藏夹
+                </span>
+              </span>
+            </button>
+            <div className="my-1 border-t border-slate-100 dark:border-white/10" />
+            <div className="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+              单项同步
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={syncingAll || syncingDeliveryStatus || syncingFavorites || loadingList}
+              onClick={() => {
+                setShowSyncMenu(false)
+                void handleSyncPlatformDeliveryStatus()
+              }}
+              className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+            >
+              <BiRefresh className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0">
+                <span className="block font-medium text-foreground">仅同步已投 / 沟通进展</span>
+                <span className="block text-[11px] text-muted-foreground">
+                  0 详情点击，回写原页手动投递与面试动态
+                </span>
+              </span>
+            </button>
+            {platformDesc.requiresLogin && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={syncingAll || syncingDeliveryStatus || syncingFavorites || loadingList}
+                onClick={() => {
+                  setShowSyncMenu(false)
+                  void handleSyncFavorites()
+                }}
+                title={`只读同步你在 ${platformDesc.displayName} 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号`}
+                className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+              >
+                <Star className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+                <span className="min-w-0">
+                  <span className="block font-medium text-foreground">仅同步平台收藏</span>
+                  <span className="block text-[11px] text-muted-foreground">
+                    拉取收藏夹岗位入库，缺 JD 最多补抓 15 条
+                  </span>
+                </span>
+              </button>
+            )}
+          </div>,
+          document.body
+        )}
+
+      {/* Portal：推荐清单「更多工具」低频维护弹层（按使用频次收纳） */}
+      {showHeaderToolsMenu && headerToolsMenuPos && typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={headerToolsPopoverRef}
+            role="menu"
+            style={{ top: `${headerToolsMenuPos.top}px`, right: `${headerToolsMenuPos.right}px` }}
+            className="fixed z-[9999] w-60 max-h-[calc(100dvh-20px)] overflow-y-auto overscroll-contain origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs animate-in fade-in zoom-in-95 duration-150"
+          >
+            <div className="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+              维护与评分
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setShowHeaderToolsMenu(false)
+                setCleanupModal({
+                  tab: verifyRunSnapshot?.state === "RUNNING" ? "monitor" : "verify",
+                })
+              }}
+              className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+            >
+              {verifyRunSnapshot?.state === "RUNNING" ? (
+                <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-teal-600 dark:text-teal-300" />
+              ) : (
+                <Radar className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+              )}
+              <span className="min-w-0">
+                <span className="block font-medium text-foreground">
+                  {verifyRunSnapshot?.state === "RUNNING"
+                    ? `核验中 (${verifyRunSnapshot.processed}/${verifyRunSnapshot.total}) · 查看进度`
+                    : "清理 / 核验下架岗"}
+                </span>
+                <span className="block text-[11px] text-muted-foreground">
+                  查原页确认停招，或本地软收起久未见岗
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={rescoring || loadingList}
+              onClick={() => {
+                setShowHeaderToolsMenu(false)
+                void handleRecalculatePreScreen()
+              }}
+              className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+            >
+              <BiRefresh className={`mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground ${rescoring ? "animate-spin" : ""}`} />
+              <span className="min-w-0">
+                <span className="block font-medium text-foreground">
+                  {rescoring ? "重算评分中…" : "重算全部评分"}
+                </span>
+                <span className="block text-[11px] text-muted-foreground">
+                  按最新求职意向刷新列表规则分
+                </span>
+              </span>
+            </button>
+
+            <div className="my-1 border-t border-slate-100 dark:border-white/10" />
+            <div className="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+              配置与导出
+            </div>
+            <Link
+              href="/preferences"
+              role="menuitem"
+              onClick={() => setShowHeaderToolsMenu(false)}
+              className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+            >
+              <BiSlider className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0">
+                <span className="block font-medium text-foreground">偏好与权重设置</span>
+                <span className="block text-[11px] text-muted-foreground">
+                  调整薪资、通勤、技能与红线权重
+                </span>
+              </span>
+            </Link>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={exporting || loadingList}
+              onClick={() => {
+                setShowHeaderToolsMenu(false)
+                void exportCSV()
+              }}
+              className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
+            >
+              <BiDownload className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0">
+                <span className="block font-medium text-foreground">
+                  {exporting ? "导出 CSV 中…" : "导出 CSV 表格"}
+                </span>
+                <span className="block text-[11px] text-muted-foreground">
+                  保存当前筛选结果为本地表格文件
+                </span>
+              </span>
+            </button>
+          </div>,
+          document.body
+        )}
+
       {/* Portal：「更多状态」低频筛选浮层 */}
       {showMoreQuickMenu && moreQuickMenuPos && typeof document !== "undefined" &&
         createPortal(
           <div
             ref={moreQuickPopoverRef}
             style={{ top: `${moreQuickMenuPos.top}px`, right: `${moreQuickMenuPos.right}px` }}
-            className="fixed z-[9999] w-52 origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-2 text-xs space-y-1 animate-in fade-in zoom-in-95 duration-150"
+            className="fixed z-[9999] w-52 max-h-[calc(100dvh-20px)] overflow-y-auto overscroll-contain origin-top-right rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-2 text-xs space-y-1 animate-in fade-in zoom-in-95 duration-150"
           >
             <div className="px-2 py-1 text-[11px] font-semibold text-muted-foreground border-b border-slate-100 dark:border-white/10">
               更多状态筛选
             </div>
+            <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={aiAnalyzedOnly}
+                onChange={() => setAiAnalyzedOnly((v) => !v)}
+                className="h-3.5 w-3.5 accent-violet-600"
+              />
+              <span>仅看已 AI 研判{aiDeepCount > 0 ? ` (${aiDeepCount})` : ""}</span>
+            </label>
+            <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={hideVetoed}
+                onChange={() => setHideVetoed((v) => !v)}
+                className="h-3.5 w-3.5 accent-rose-600"
+              />
+              <span>隐藏红线岗位 (D)</span>
+            </label>
             {hasHrActiveStatus && (
               <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
                 <input
@@ -4510,7 +5345,11 @@ const AnalysisContent = memo(function AnalysisContent({
               }}
               className="w-full text-left rounded-lg px-2.5 py-1.5 text-violet-700 dark:text-violet-300 hover:bg-violet-500/10"
             >
-              {rowMenu.job.aiDeep?.totalScore != null ? "查看 AI 深度报告" : "运行 AI 深度分析"}
+              {getActiveAiTask(rowMenu.job)
+                ? "查看 AI 分析进度"
+                : rowMenu.job.aiDeep?.totalScore != null
+                ? "查看 AI 深度报告"
+                : "运行 AI 深度分析"}
             </button>
             {rowMenu.job.jobUrl && (
               <a
@@ -4546,7 +5385,20 @@ const AnalysisContent = memo(function AnalysisContent({
                 </button>
               )}
             <div className="my-1 border-t border-slate-100 dark:border-white/10" />
-            {!(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") && (
+            {rowMenu.job.userArchived ? (
+              <button
+                type="button"
+                disabled={updatingObsId === rowMenu.job.id}
+                onClick={() => {
+                  const target = rowMenu.job
+                  setRowMenu(null)
+                  handleMarkJobClosed(target)
+                }}
+                className="w-full text-left rounded-lg px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+              >
+                {rowMenu.job.staleArchived ? "恢复到推荐池（取消收起）" : "取消手动归档（恢复在招）"}
+              </button>
+            ) : !(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") ? (
               <>
                 <button
                   type="button"
@@ -4573,7 +5425,7 @@ const AnalysisContent = memo(function AnalysisContent({
                   标记已停招归档
                 </button>
               </>
-            )}
+            ) : null}
             {rowMenu.job.companyName && (
               <button
                 type="button"
@@ -4667,6 +5519,50 @@ const AnalysisContent = memo(function AnalysisContent({
         onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
       />
 
+      {/* 清理与核验下架岗位弹窗（模式 A 实测原页核验 + 模式 B 本地软收起，全 6 平台共享） */}
+      <StaleJobCleanupModal
+        open={cleanupModal != null}
+        platform={platform}
+        initialTab={cleanupModal?.tab ?? "verify"}
+        selectedTrackId={selectedTrackId}
+        selectedTrackName={activeTrackName}
+        currentObservationFilter={observationFilter}
+        selectedJobsForVerify={cleanupModal?.selectedJobs ?? []}
+        activeVerifySnapshot={verifyRunSnapshot}
+        verifyStatusDelayed={verifyStatusDelayed}
+        onSwitchToDefaultPool={() => setObservationFilter("DEFAULT")}
+        onOpenConfig={onOpenConfig}
+        onVerifyStarted={(snap) => {
+          prevVerifyProgressRef.current = {
+            runId: snap.runId,
+            processed: snap.processed,
+            state: snap.state,
+          }
+          setDismissedVerifyRunId(null)
+          setVerifyRunSnapshot(snap)
+          if (snap.state !== "RUNNING") {
+            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+            onDataMutated?.()
+          }
+        }}
+        onVerifyStopRequested={handleStopVerifyStatus}
+        onFoldCompleted={({ affectedCount, affectedIds, previousStates, message }) => {
+          setActionNotice({
+            success: affectedCount > 0,
+            text: message,
+            undoIds: affectedIds.length > 0 ? affectedIds : undefined,
+            undoStates: previousStates && previousStates.length > 0 ? previousStates : undefined,
+            undoLabel: "撤销本次收起",
+          })
+          if (affectedCount > 0) {
+            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+            onDataMutated?.()
+          }
+        }}
+        onClose={() => setCleanupModal(null)}
+      />
       {/* 商业 4 平台受控小批量确认投递弹窗（后端异步串行 · 每条 1-2s · 支持转入后台运行 · 自动熔断） */}
       {platformDesc.supportsSingleDeliver && (
         <BatchDeliverModal
@@ -4678,6 +5574,7 @@ const AnalysisContent = memo(function AnalysisContent({
           configuredMaxCount={manualBatchDeliverLimit}
           activeSnapshot={batchRunSnapshot}
           statusDelayed={batchStatusDelayed}
+          onOpenConfig={onOpenConfig}
           onStarted={(snap) => {
             prevBatchProgressRef.current = { runId: snap.runId, successCount: 0, state: "RUNNING" }
             setDismissedBatchRunId(null)

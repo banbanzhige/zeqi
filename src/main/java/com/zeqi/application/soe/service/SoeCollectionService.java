@@ -11,6 +11,7 @@ import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.platform.SoePlatformJobAdapter;
+import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
@@ -75,6 +76,9 @@ public class SoeCollectionService {
 
     @Autowired(required = false)
     private NotificationRhythmService notificationRhythmService;
+
+    @Autowired(required = false)
+    private JobChangeLogService jobChangeLogService;
 
     @Data
     @Builder
@@ -289,12 +293,21 @@ public class SoeCollectionService {
                 .set("last_seen_at", now)
                 .setSql("seen_count = COALESCE(seen_count, 1) + 1");
         LocalDateTime deadline = item.getDeadlineAt();
+        LocalDateTime effectiveDeadline = deadline != null ? deadline : existing.getDeadlineAt();
         boolean futureDeadline = deadline != null && deadline.isAfter(now);
+        boolean expiredDeadline = effectiveDeadline != null && !effectiveDeadline.isAfter(now);
+        boolean staleFolded = Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived());
         boolean reopen = futureDeadline && SoeService.RECRUITMENT_EXPIRED.equals(existing.getRecruitmentStatus())
-                && !Integer.valueOf(1).equals(existing.getUserArchived())
+                && !Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(existing.getUserArchived())
                 && !Integer.valueOf(1).equals(existing.getUserIgnored());
-        if (reopen || !BossService.OBS_CLOSED_CONFIRMED.equals(existing.getObservationStatus())) {
+        boolean reopenedFromStale = false;
+        // 已过报名截止日的历史公告再次导入时，绝不先错误恢复为 ACTIVE 或写 REOPENED 异动
+        if (!expiredDeadline && (reopen || !BossService.OBS_CLOSED_CONFIRMED.equals(existing.getObservationStatus()))) {
             update.set("observation_status", BossService.OBS_ACTIVE);
+            if (staleFolded && !Integer.valueOf(1).equals(existing.getUserIgnored())) {
+                update.set("user_archived", BossService.ARCHIVE_NONE);
+                reopenedFromStale = true;
+            }
         }
         if (reopen) {
             update.set("recruitment_status", "在招").set("closed_at", null);
@@ -318,6 +331,24 @@ public class SoeCollectionService {
             update.set("search_keywords", mergeStringJson(existing.getSearchKeywords(), item.getMatchedKeyword()));
         }
         soeJobMapper.update(null, update);
+        if (jobChangeLogService != null && (reopen || reopenedFromStale)) {
+            try {
+                var canonical = com.zeqi.application.scoring.platform.SoePlatformJobAdapter.toCanonical(existing);
+                if (canonical != null) {
+                    jobChangeLogService.recordManualLifecycleChange(
+                            ScoringModels.PLATFORM_SOE,
+                            canonical.toScoringView(),
+                            JobChangeLogService.TYPE_REOPENED,
+                            reopenedFromStale ? BossService.OBS_STALE_ARCHIVED : existing.getObservationStatus(),
+                            BossService.OBS_ACTIVE,
+                            reopenedFromStale
+                                    ? "久未见已收起岗位重新出现并恢复在招"
+                                    : "已截止央国企岗位更新报名截止日并恢复在招"
+                    );
+                }
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     public int checkAndDispatchDeadlineReminders(SoeConfigDto config) {

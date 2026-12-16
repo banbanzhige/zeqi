@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.0',
+  version: process.env.APP_VERSION || '1.2.1',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,36 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.1',
+    date: '2026-12-15',
+    title: '全端访问密码锁、全国求职偏好、跨平台岗位存活核验与清理弹窗升级',
+    summary:
+      '新增全端统一 Web 访问密码锁与四主题双栏锁屏页（支持本机按需开关、NAS 一次性初始化口令与 3 种本地零丢数重置）；支持「全国」求职偏好并统一规范历史「不限」城市口径；上线跨平台岗位存活性核验、星标重点看护、JD 变更可读对比与 3 层渐进式清理弹窗，并同步适配智联、51job 与猎聘最新页面投递。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '全端统一 Web 访问密码锁与四主题锁屏页：桌面端默认免密可按需开启，NAS / 服务端强制开启并生成一次性初始化口令防局域网抢先设密；支持 7 天免重复输入与滑动续期、多标签页瞬时同步锁屏、Alt + P 禁显明文密码，以及删文件 / 放重置文件 / 环境变量 3 种本地无损重置',
+      },
+      {
+        category: 'feat',
+        text: '「全国」求职城市偏好与跨平台同步：城市候选置顶「全国」并自动规范历史「不限」写法，选择全国时清理旧商圈、取消国内岗位跨城扣分并保留远程加分，同步生效于 Boss 直聘、智联、猎聘、51job、AI 研判与央国企附件提醒',
+      },
+      {
+        category: 'feat',
+        text: '跨平台岗位存活性核验、星标重点关注与 JD 变更对比：支持全平台在招核验与停招自动下线识别、星标岗位重点巡检及 JD 变更可读对比，久未出现岗位支持柔和折叠与一键核验清理',
+      },
+      {
+        category: 'ui',
+        text: '推荐列表工具栏与清理弹窗升级：收纳推荐列表工具栏、AI 复评平滑接管单主分展示、抽屉精简为单行底栏并居中弹窗视口；久未出现岗位清理弹窗重构为 3 层渐进式极简布局',
+      },
+      {
+        category: 'fix',
+        text: '智联招聘、51job 与猎聘实时投递及生命周期修复：适配三平台最新页面结构，修复 51job 302 登录跳转检测、补拉 JD 续鲜、央国企进度总数口径、三时间生命周期一致性及投递阻断问题',
+      },
+    ],
+  },
   {
     version: '1.2.0',
     date: '2026-12-15',

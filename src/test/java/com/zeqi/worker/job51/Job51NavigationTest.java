@@ -75,11 +75,17 @@ class Job51NavigationTest {
             var expired = worker.deliverSingleJob(job);
             assertTrue(expired.block().loginExpired());
             assertEquals("待核对", expired.deliveryStatus());
+            // 复现离线 302 跳转登录页且目标页被中止（落入 chrome-error://chromewebdata/）：仍须保留 LOGIN_REQUIRED 信号
+            historyTarget.set("https://login.51job.com/login-aborted.php");
+            var expiredAborted = worker.deliverSingleJob(job);
+            assertTrue(expiredAborted.block().loginExpired(),
+                    "302 指向登录页后即使跳转页加载失败落入 chrome-error，也必须识别为登录失效");
+            assertEquals("待核对", expiredAborted.deliveryStatus());
             historyTarget.set(Job51ApplicationPages.HISTORY_URL);
             history.set("<div class='captcha-modal'>请完成验证</div>" + row);
             assertTrue(worker.deliverSingleJob(job).block().riskPaused());
-            assertEquals(4, clicks.get());
-            assertEquals(4, reads.get());
+            assertEquals(5, clicks.get());
+            assertEquals(5, reads.get());
             assertEquals(1, context.pages().size());
             verify(service).syncAlreadyDelivered(job.getJobId());
             verify(service, never()).markDelivered(anyLong());

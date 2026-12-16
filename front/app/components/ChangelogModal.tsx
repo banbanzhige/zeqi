@@ -269,7 +269,11 @@ export default function ChangelogModal({
 
   const releaseUrl =
     effectiveUpdate?.releasePageUrl || `${BRAND.repoUrl}/releases`
-  const manualDownloadUrl = effectiveUpdate?.fullPackageUrl || releaseUrl
+  const isMacPlatform = effectiveUpdate?.platformOs === 'mac'
+  const manualDownloadUrl =
+    effectiveUpdate?.recommendedDownloadUrl || effectiveUpdate?.fullPackageUrl || releaseUrl
+  const manualDownloadLabel =
+    effectiveUpdate?.recommendedDownloadLabel || '前往浏览器下载最新版'
   const outcome = effectiveUpdate?.lastOutcome ?? null
   const hasUpdate = Boolean(effectiveUpdate?.updateAvailable && effectiveUpdate.latestVersion)
   const isErrorState = effectiveUpdate?.state === 'ERROR' || Boolean(actionFeedback && !actionFeedback.ok)
@@ -497,7 +501,9 @@ export default function ChangelogModal({
                   </ul>
                 )}
 
-                {effectiveUpdate.totalDownloadBytes > 0 && !effectiveUpdate.shellUpgradeRequired && (
+                {effectiveUpdate.autoApplySupported &&
+                  effectiveUpdate.totalDownloadBytes > 0 &&
+                  !effectiveUpdate.shellUpgradeRequired && (
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     更新包约{' '}
                     <span className="font-mono font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
@@ -507,7 +513,13 @@ export default function ChangelogModal({
                   </p>
                 )}
 
-                {effectiveUpdate.shellUpgradeRequired && (
+                {isMacPlatform && !effectiveUpdate.autoApplySupported && (
+                  <div className="rounded-lg border border-teal-500/20 bg-teal-500/[0.06] dark:bg-teal-500/[0.1] px-3 py-2 text-[11.5px] leading-relaxed text-slate-700 dark:text-slate-200">
+                    macOS 升级方式：下载新版安装包后双击打开，将「择栖」拖入「应用程序」并选择替换即可。你的个人简历、岗位与面试记录均保存在用户目录，升级后 100% 保留。
+                  </div>
+                )}
+
+                {effectiveUpdate.shellUpgradeRequired && !isMacPlatform && (
                   <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
                     当前桌面程序外壳需更新才能继续使用应用内热更新
                     {effectiveUpdate.minShellVersion ? `（最低 ${formatVersionTag(effectiveUpdate.minShellVersion)}）` : ''}
@@ -619,7 +631,7 @@ export default function ChangelogModal({
                       className="inline-flex items-center gap-1.5 rounded-lg bg-teal-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-700 transition-colors"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
-                      前往浏览器下载最新版
+                      {manualDownloadLabel}
                     </a>
                   )}
 

@@ -343,4 +343,114 @@ class ZhilianDeliveryDomTest {
             verify(service, times(1)).recordDeliverAttempt();
         }
     }
+
+    @Test
+    void live2026SplitPaneDomUsesViewMoreLinkAndIgnoresSidebarRecommendations() {
+        try (var driver = Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+             var browser = driver.chromium().launch(new BrowserType.LaunchOptions()
+                     .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true));
+             var context = browser.newContext();
+             var delays = mockStatic(PlaywrightUtil.class)) {
+            String listUrl = "https://www.zhaopin.com/jobs/?jl=530&kw=Java";
+            String html = """
+                    <!DOCTYPE html><body>
+                    <div class="job-list-panel">
+                      <div class="job-card" onclick="selectTarget()">
+                        <div class="job-card__title-clamp">Java后端工程师</div>
+                        <a class="job-card__company-name">某人力代招公司</a>
+                      </div>
+                    </div>
+                    <div class="job-detail-panel">
+                      <div class="job-detail-summary">
+                        <div class="job-detail-summary__title">
+                          <span class="job-detail-summary__title-text">Java后端工程师</span>
+                          <span class="job-detail-summary__salary">1.5-2.5万</span>
+                        </div>
+                        <div class="job-detail-summary__company">
+                          <span class="job-detail-summary__company-name">客户公司：真实雇主科技</span>
+                          <span class="job-detail-summary__company-meta">/20-99人 · 互联网</span>
+                        </div>
+                        <div class="job-detail-summary__actions">
+                          <button class="job-detail-summary__prechat">先聊聊</button>
+                          <button id="applyBtn" class="a-button job-detail-summary__apply a--bordered a--filled"
+                                  onclick="window.applied=true;this.innerText='继续沟通'">立即投递</button>
+                        </div>
+                      </div>
+                      <div class="job-detail-modules__body">
+                        <a id="viewMore" class="job-detail-view-more job-detail-modules__last"
+                           href="https://www.zhaopin.com/jobdetail/CC_INIT_OTHER.htm">查看更多职位信息</a>
+                      </div>
+                      <aside class="recommend">
+                        <a href="https://www.zhaopin.com/jobdetail/CC_RECOMMEND_NOISE.htm">相似推荐岗位</a>
+                      </aside>
+                    </div>
+                    <script>
+                      window.applied = false;
+                      function selectTarget() {
+                        setTimeout(() => {
+                          document.querySelector('#viewMore').setAttribute(
+                            'href', 'https://www.zhaopin.com/jobdetail/CCL20261215J99.htm?refcode=4019');
+                        }, 200);
+                      }
+                    </script>
+                    """;
+            context.route("**/*", route -> {
+                if (listUrl.equals(route.request().url())) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody(html));
+                } else route.abort();
+            });
+            var page = context.newPage();
+            page.navigate(listUrl);
+            var service = mock(ZhilianService.class);
+            when(service.reserveDeliverAttempt(anyLong())).thenReturn(true);
+            var worker = new ZhiLian(service);
+            worker.setPage(page);
+            worker.setConfig(new ZhilianConfig());
+
+            var job = new ZhilianJobDataEntity();
+            job.setId(202699L);
+            job.setJobId("CCL20261215J99");
+            job.setJobTitle("Java后端工程师");
+            job.setCompanyName("某人力代招公司");
+            job.setDeliveryStatus("未投递");
+
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(worker, "tryDeliverOnModernSplitPane", job);
+            assertEquals(Boolean.TRUE, page.evaluate("window.applied"),
+                    "2026 真实分栏 DOM（summary 外 view-more、含薪资标题、代招公司名、侧栏推荐链接）应正常完成投递");
+            verify(service, times(1)).markDeliveredById(202699L);
+
+            // 审查阻断项 #1 真实浏览器 DOM 验证：JD 含“本岗位正在招聘，招满后停止招聘。”且有正常「立即投递」时绝不可误判停招；真实停招错误页必须识别
+            String detailOpenUrl = "https://www.zhaopin.com/jobdetail/CC_OPEN_JD.htm";
+            String detailClosedUrl = "https://www.zhaopin.com/jobdetail/CC_REAL_CLOSED.htm";
+            page.route("**/*", route -> {
+                String target = route.request().url();
+                if (detailOpenUrl.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="summary-planes__action">
+                              <button class="a-button a--bordered a--filled">立即投递</button>
+                            </div>
+                            <div class="describtion-card__detail-content">
+                              本岗位正在招聘，招满后停止招聘。
+                            </div>
+                            <aside class="recommend"><div>其他职位已停止招聘</div></aside>
+                            """));
+                } else if (detailClosedUrl.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="job-detail-status">抱歉，该职位已停止招聘</div>
+                            """));
+                } else {
+                    route.abort();
+                }
+            });
+            page.navigate(detailOpenUrl);
+            assertFalse(worker.isDetailJobClosedOnPage(page),
+                    "正常在招岗位且 JD 包含「招满后停止招聘」条件描述时，绝不可误判为已停招");
+            page.navigate(detailClosedUrl);
+            assertTrue(worker.isDetailJobClosedOnPage(page),
+                    "明确停招状态容器必须被正确识别为已停招");
+        }
+    }
 }

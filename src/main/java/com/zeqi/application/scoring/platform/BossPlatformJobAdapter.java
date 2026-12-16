@@ -6,8 +6,10 @@ import com.zeqi.application.service.BossService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -62,6 +64,41 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
     @Override
     public boolean updateObservationStatus(Long id, String status) {
         return bossService.updateObservationStatus(id, status);
+    }
+
+    @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return bossService.batchUpdateObservationStatus(ids, status);
+    }
+
+    @Override
+    public SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return bossService.batchUpdateObservationStatusDetailed(ids, status);
+    }
+
+    @Override
+    public List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        return bossService.restoreObservationStates(states);
+    }
+
+    @Override
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        return bossService.listPlatformFavoriteTimes();
+    }
+
+    @Override
+    public boolean markObjectivePlatformClosed(Long id) {
+        return bossService.markBossJobClosedWithoutTouchingUpdatedAt(id);
+    }
+
+    @Override
+    public boolean recordVerifiedActiveObservation(
+            Long id, String salary, String experience, String degree,
+            String hrActiveStatus, String jobDescription, java.time.LocalDateTime observedAt
+    ) {
+        return bossService.recordVerifiedActiveObservation(
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
     }
 
     @Override

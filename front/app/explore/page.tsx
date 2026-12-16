@@ -362,7 +362,7 @@ function ExplorePageContent() {
   }, [searchParams, executeSearch, selectedTrackId])
 
   const openJobDetailById = useCallback(
-    async (platform: PlatformId, rowId: number, trackId?: number | null) => {
+    async (platform: PlatformId, rowId: number, trackId?: number | null, initialTab: DrawerTab = 'jd') => {
       const seq = ++drawerSeqRef.current
       try {
         const sp = new URLSearchParams()
@@ -379,7 +379,7 @@ function ExplorePageContent() {
           setDrawerPlatform(platform)
           setDrawerJob(loaded)
           setDrawerTrackId(trackId ?? loaded.bestTrackId ?? loaded.trackScores?.[0]?.trackId ?? null)
-          setDrawerTab('jd')
+          setDrawerTab(initialTab)
           setFetchingOriginalJd(false)
           setOriginalJdError(null)
         } else {
@@ -1010,7 +1010,7 @@ function ExplorePageContent() {
       {activeTab === 'stars' ? (
         <StarredJobsTab
           refreshTick={starsRefreshTick}
-          onOpenJobDetail={(p, rowId, trackId) => void openJobDetailById(p, rowId, trackId)}
+          onOpenJobDetail={(p, rowId, trackId, tab) => void openJobDetailById(p, rowId, trackId, tab)}
           onCountChange={setStarredCount}
           onJobUnstarred={handleJobUnstarredFromTab}
           onNotice={setNotice}

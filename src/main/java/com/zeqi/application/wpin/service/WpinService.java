@@ -56,6 +56,9 @@ public class WpinService {
     @Autowired(required = false)
     private PlatformExpectationBindingMapper expectationBindingMapper;
 
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.JobChangeLogService jobChangeLogService;
+
     @Autowired
     public WpinService(
             @Autowired(required = false) WpinJobMapper jobMapper,
@@ -364,6 +367,7 @@ public class WpinService {
                     .eq("id", id)
                     .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
                     .set("recruitment_status", "已关闭")
+                    .setSql("user_archived = CASE WHEN COALESCE(user_archived, 0) = 2 THEN 0 ELSE COALESCE(user_archived, 0) END")
                     .set("closed_at", LocalDateTime.now())) > 0;
         } finally {
             ScoringWriteLock.LOCK.unlock();
@@ -400,9 +404,12 @@ public class WpinService {
         if (jobMapper == null || id == null || d == null) return;
         ScoringWriteLock.LOCK.lock();
         try {
+            LocalDateTime now = LocalDateTime.now();
+            boolean hasJd = isNonBlank(d.jobDescription());
             UpdateWrapper<WpinJobEntity> uw = new UpdateWrapper<WpinJobEntity>()
                     .eq("id", id)
-                    .set("last_detail_fetched_at", LocalDateTime.now())
+                    .set("last_detail_fetched_at", now)
+                    .set(hasJd, "last_verified_active_at", now)
                     .set(isNonBlank(d.jobDescription()), "job_description", d.jobDescription())
                     .set(isNonBlank(d.salary()), "salary", d.salary())
                     .set(isNonBlank(d.location()), "location", d.location())
@@ -413,8 +420,11 @@ public class WpinService {
                     .set(isNonBlank(d.financingStage()), "company_nature", d.financingStage())
                     .set(isNonBlank(d.companyAddress()), "company_address", d.companyAddress())
                     .set(isNonBlank(d.hrActiveStatus()), "hr_active_status", d.hrActiveStatus())
-                    .set(isNonBlank(d.hrActiveStatus()), "hr_status_observed_at", LocalDateTime.now())
+                    .set(isNonBlank(d.hrActiveStatus()), "hr_status_observed_at", now)
                     .set(isNonBlank(d.jobLabels()), "job_labels", d.jobLabels());
+            if (hasJd) {
+                uw.setSql("observation_status = CASE WHEN observation_status = 'UNSEEN_RECENTLY' THEN 'ACTIVE' ELSE observation_status END");
+            }
             jobMapper.update(null, uw);
         } finally {
             ScoringWriteLock.LOCK.unlock();
@@ -545,11 +555,13 @@ public class WpinService {
                             || existing.getClosedAt() != null
             );
 
+            boolean staleFolded = Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived());
             UpdateWrapper<WpinJobEntity> uw = new UpdateWrapper<WpinJobEntity>()
                     .eq("id", existing.getId())
                     .set("last_seen_at", now)
                     .set("seen_count", nextSeen)
                     .set("observation_status", incomingClosed ? BossService.OBS_CLOSED_CONFIRMED : BossService.OBS_ACTIVE)
+                    .set(staleFolded, "user_archived", BossService.ARCHIVE_NONE)
                     .set(reopenFromClosed, "recruitment_status", null)
                     .set(reopenFromClosed, "closed_at", null)
                     .set("risk_flags_json", writeJson(updatedRisks))
@@ -575,6 +587,7 @@ public class WpinService {
                     .set(isNonBlank(incoming.getSourceType()) && !isNonBlank(existing.getSourceType()), "source_type", incoming.getSourceType())
                     .set(Integer.valueOf(1).equals(incoming.getIsPlatformFavorite()), "is_platform_favorite", 1)
                     .set(detailFetched, "last_detail_fetched_at", now)
+                    .set(detailFetched && !incomingClosed, "last_verified_active_at", now)
                     .set(mergedTrackIds != null, "track_ids_json", mergedTrackIds)
                     .set(mergedKeywords != null, "search_keywords", mergedKeywords);
             jobMapper.update(null, uw);
@@ -582,12 +595,31 @@ public class WpinService {
             existing.setLastSeenAt(now);
             existing.setSeenCount(nextSeen);
             existing.setObservationStatus(incomingClosed ? BossService.OBS_CLOSED_CONFIRMED : BossService.OBS_ACTIVE);
+            if (staleFolded) {
+                existing.setUserArchived(BossService.ARCHIVE_NONE);
+            }
             if (reopenFromClosed) {
                 existing.setRecruitmentStatus(null);
                 existing.setClosedAt(null);
             }
             if (isNonBlank(incoming.getJobDescription())) existing.setJobDescription(incoming.getJobDescription());
             if (detailFetched) existing.setLastDetailFetchedAt(now);
+            if (jobChangeLogService != null && !incomingClosed && (staleFolded || reopenFromClosed)) {
+                try {
+                    var canonical = com.zeqi.application.scoring.platform.WpinPlatformJobAdapter.toCanonical(existing);
+                    if (canonical != null) {
+                        jobChangeLogService.recordManualLifecycleChange(
+                                com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_WPIN,
+                                canonical.toScoringView(),
+                                com.zeqi.application.scoring.service.JobChangeLogService.TYPE_REOPENED,
+                                staleFolded ? BossService.OBS_STALE_ARCHIVED : BossService.OBS_CLOSED_CONFIRMED,
+                                BossService.OBS_ACTIVE,
+                                staleFolded ? "久未见已收起岗位重新出现并恢复在招" : "停招岗位重新开放招聘"
+                        );
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             return new UpsertOutcome(existing, false);
         } finally {
             ScoringWriteLock.LOCK.unlock();

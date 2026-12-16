@@ -42,11 +42,14 @@ import static com.zeqi.worker.liepin.Locators.*;
 /**
  * 猎聘采集与快速沟通执行器（Phase 5-B2 加固版）。
  * <p>
+ * 现网 DOM 实测基线：2026-12-15（登录前单栏 vs 登录后左右分栏 40 卡 + 3 个直招/猎头独立详情页交叉核验：
+ * https://www.liepin.com/zhaopin/、/job/*.shtml 与 /a/*.shtml）。
+ * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击「聊一聊」）：
  * - 拦截 PC 搜索接口（com.liepin.searchfront4c.pc-search-job）提取富元数据（含 JSON 数组标签、融资阶段、商圈与招聘者活跃态）；
  * - 接入观测生命周期 Upsert 与复扫异动记录，按 job_id 主键严格去重；
  * - 支持增量快扫（MONITOR_SCAN）与全量采集（FULL_DELIVERY），在独立临时标签页按预算/冷却轻量补抓详情 JD；
- * - 单岗沟通（deliverSingleJob）与批量自动沟通共用精确三态回执核验（CONFIRMED_SUCCESS / EXPLICIT_FAILURE / UNCONFIRMED）与滚动后停止守卫。
+ * - 单岗沟通（deliverSingleJob）与批量自动沟通（兼容登录态左右分栏及旧单栏悬停）共用精确三态回执核验与滚动后停止守卫。
  */
 @Slf4j
 @Component
@@ -153,8 +156,9 @@ public class Liepin {
     ) {}
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
-    private static final Pattern JOB_ID_URL_PATTERN = Pattern.compile("/job/(\\d+)");
+    private static final Pattern JOB_ID_URL_PATTERN = Pattern.compile("/(?:job|a)/(\\d+)");
     private static final Pattern JOB_ID_SCM_PATTERN = Pattern.compile("jobId=(\\d+)");
+    private static final Pattern JOB_ID_CID_PATTERN = Pattern.compile("(?:^|[&?])cid=\\d+_(\\d+)(?:&|$)");
 
     @Setter
     private LiepinConfig config;
@@ -171,6 +175,9 @@ public class Liepin {
 
     @Autowired(required = false)
     private BrowserDiagnosticsService diagnosticsService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.scoring.service.StarredJobService starredJobService;
 
     public interface ProgressCallback {
         void onProgress(String message, Integer current, Integer total);
@@ -210,6 +217,8 @@ public class Liepin {
     private final List<Long> newJobIds = new ArrayList<>();
     private final List<LiepinEntity> lastPageApiEntities = new CopyOnWriteArrayList<>();
     private final Map<Long, LiepinEntity> interceptedJobsById = new ConcurrentHashMap<>();
+    private Set<String> cachedStarredWatchKeys = null;
+    private boolean starredWatchKeysLoaded = false;
 
     public void prepare() {
         this.startDate = new Date();
@@ -227,6 +236,8 @@ public class Liepin {
         this.newJobIds.clear();
         this.lastPageApiEntities.clear();
         this.interceptedJobsById.clear();
+        this.cachedStarredWatchKeys = null;
+        this.starredWatchKeysLoaded = false;
         this.activeSourceExpectId = null;
         this.activeSourceExpectLabel = null;
         if (liepinService != null) {
@@ -1079,6 +1090,7 @@ public class Liepin {
             int cooldownHours = config.getMonitorDetailCooldownHours() != null
                     ? config.getMonitorDetailCooldownHours() : LiepinConfig.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
             LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
+            Set<String> starredWatchKeys = loadStarredWatchKeys();
 
             List<PageJob> pageJobs = new ArrayList<>();
             List<LiepinEntity> detailCandidates = new ArrayList<>();
@@ -1090,9 +1102,10 @@ public class Liepin {
 
             if (cardCount > 0) {
                 int limitCount = Math.min(cardCount, remainingBudget);
-                log.info("猎聘当前页检测到 {} 卡片（接口 {} 条），本轮处理 {} 岗", cardCount, apiSnapshot.size(), limitCount);
+                log.info("猎聘当前页检测到 {} 卡片（接口 {} 条），本轮最多处理 {} 岗", cardCount, apiSnapshot.size(), limitCount);
 
-                for (int i = 0; i < limitCount; i++) {
+                int visibleCardIndex = 0;
+                for (int i = 0; i < cardCount && processedCount < remainingBudget; i++) {
                     if (shouldStop()) {
                         stoppedByUser = true;
                         return -1;
@@ -1100,10 +1113,19 @@ public class Liepin {
 
                     Locator card = cards.nth(i);
                     Long cardJobId = extractJobIdFromCard(card);
-                    LiepinEntity incoming = cardJobId != null ? interceptedJobsById.get(cardJobId) : null;
-                    if (incoming == null && i < apiSnapshot.size()) {
-                        LiepinEntity posCandidate = apiSnapshot.get(i);
-                        if (cardJobId == null || cardJobId.equals(posCandidate.getJobId())) {
+                    // 2026-12-15 实测基线：登录态 JOB_CARDS 会多命中 2 个隐藏空节点，无 ID 且不可见时直接跳过以免占位
+                    if (cardJobId == null && !isVisibleSafe(card)) {
+                        continue;
+                    }
+                    int apiIdx = visibleCardIndex++;
+                    boolean ambiguousAlias = cardJobId != null && hasAmbiguousInterceptedAlias(cardJobId);
+                    LiepinEntity incoming = (cardJobId != null && !ambiguousAlias) ? resolveInterceptedJobByCardId(cardJobId) : null;
+                    if (incoming == null && !ambiguousAlias && apiIdx < apiSnapshot.size()) {
+                        LiepinEntity posCandidate = apiSnapshot.get(apiIdx);
+                        if (cardJobId == null
+                                || cardJobId.equals(posCandidate.getJobId())
+                                || (matchesJobIdAlias(cardJobId, posCandidate.getJobId())
+                                        && isUniqueAliasInSnapshot(cardJobId, posCandidate.getJobId(), apiSnapshot))) {
                             incoming = posCandidate;
                         }
                     }
@@ -1142,16 +1164,14 @@ public class Liepin {
                         }
                     }
 
-                    boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                    boolean eligibleForDetail = missingJd && !ignoredOrClosed
-                            && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
-                    if (eligibleForDetail) {
+                    if (isEligibleForLiepinDetail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
 
                     String effStatus = Integer.valueOf(1).equals(saved.getDelivered())
                             ? "已投递" : (saved.getDeliveryStatus() != null ? saved.getDeliveryStatus() : "未投递");
-                    Long verifiedCardJobId = cardJobId != null && cardJobId.equals(incoming.getJobId()) ? cardJobId : null;
+                    Long verifiedCardJobId = (!ambiguousAlias && cardJobId != null && matchesJobIdAlias(cardJobId, saved.getJobId()))
+                            ? cardJobId : null;
                     pageJobs.add(new PageJob(
                             i,
                             saved.getJobId(),
@@ -1192,9 +1212,7 @@ public class Liepin {
                         listRefreshedCount++;
                         if (res.changed()) changeDetectedCount++;
                     }
-                    boolean missingJd = isBlank(saved.getJobDescription()) && !isBlank(saved.getJobLink());
-                    if (missingJd && !ignoredOrClosed
-                            && (res.isNew() || saved.getLastDetailFetchedAt() == null || saved.getLastDetailFetchedAt().isBefore(cooldownCutoff))) {
+                    if (isEligibleForLiepinDetail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
                 }
@@ -1223,34 +1241,97 @@ public class Liepin {
                         return -1;
                     }
                     if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver()
-                            || pj.verifiedCardJobId() == null
                             || (pj.jobId() != null && closedThisRound.contains(pj.jobId()))) {
+                        continue;
+                    }
+                    if (pj.verifiedCardJobId() == null) {
+                        log.info("猎聘自动沟通跳过（卡片未核验到一致 jobId）：{} - {} (jobId={})",
+                                pj.companyName(), pj.jobTitle(), pj.jobId());
                         continue;
                     }
 
                     ElementHandle card = safeElementHandle(resolveVerifiedCardForJob(pj.index(), pj.verifiedCardJobId()));
                     if (card == null) {
-                        log.debug("猎聘自动沟通前未核对到与 jobId={} 一致的卡片，安全跳过", pj.jobId());
+                        log.info("猎聘自动沟通跳过（沟通前未核对到与 jobId={} 一致的卡片）：{} - {}",
+                                pj.jobId(), pj.companyName(), pj.jobTitle());
                         continue;
                     }
 
                     ElementHandle clickedHandle = null;
                     boolean clickStarted = false;
                     try {
-                        // 卡片可能在悬停时重排。标记具体节点，让后续查找始终限于这张卡片。
+                        // 卡片可能在点击或悬停时重排。标记具体节点，让后续查找始终限于这张卡片。
                         String cardToken = UUID.randomUUID().toString();
                         card.evaluate("(element, token) => element.dataset.zeqiChatCard = token", cardToken);
                         Locator currentJobCard = page.locator("[data-zeqi-chat-card='" + cardToken + "']");
-                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
-                        scrollAndHoverCard(currentJobCard);
-                        if (shouldStop()) {
-                            stoppedByUser = true;
-                            return -1;
-                        }
-                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
+                        if (!matchesJobIdAlias(pj.verifiedCardJobId(), extractJobIdFromCard(currentJobCard))) continue;
 
-                        Locator button = findCardChatButton(currentJobCard);
-                        if (button == null) continue;
+                        boolean splitPaneMode = hasVisibleSplitDetailPane(page);
+                        Locator actionScope = currentJobCard;
+                        Locator button = null;
+                        if (splitPaneMode) {
+                            // 2026-12-15 实测基线：登录态搜索页切换为左右分栏，点击左卡后等待右侧 div.search-job-detail-card 切到本岗
+                            Locator detailCard = selectCardAndWaitSplitDetail(currentJobCard, pj.verifiedCardJobId());
+                            if (shouldStop()) {
+                                stoppedByUser = true;
+                                return -1;
+                            }
+                            if (isBlocked()) {
+                                return -1;
+                            }
+                            if (detailCard == null) {
+                                log.info("猎聘分栏自动沟通跳过（右侧详情面板未匹配目标岗位）：{} - {} (jobId={})",
+                                        pj.companyName(), pj.jobTitle(), pj.jobId());
+                                continue;
+                            }
+                            if (isClosedOrPausedSplitDetailCard(detailCard)) {
+                                if (pj.jobId() != null && liepinService != null) {
+                                    liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(pj.jobId());
+                                }
+                                log.info("猎聘分栏自动沟通跳过（右侧详情面板显示已暂停/停止招聘）：{} - {} (jobId={})",
+                                        pj.companyName(), pj.jobTitle(), pj.jobId());
+                                continue;
+                            }
+                            actionScope = detailCard;
+                            button = findSplitDetailChatButton(detailCard, pj.verifiedCardJobId());
+                        } else {
+                            scrollAndHoverCard(currentJobCard);
+                            if (shouldStop()) {
+                                stoppedByUser = true;
+                                return -1;
+                            }
+                            if (!matchesJobIdAlias(pj.verifiedCardJobId(), extractJobIdFromCard(currentJobCard))) continue;
+                            button = findCardChatButton(currentJobCard);
+                            if (button == null && hasVisibleSplitDetailPane(page)) {
+                                splitPaneMode = true;
+                                Locator detailCard = selectCardAndWaitSplitDetail(currentJobCard, pj.verifiedCardJobId());
+                                if (shouldStop()) {
+                                    stoppedByUser = true;
+                                    return -1;
+                                }
+                                if (isBlocked()) {
+                                    return -1;
+                                }
+                                if (detailCard != null) {
+                                    if (isClosedOrPausedSplitDetailCard(detailCard)) {
+                                        if (pj.jobId() != null && liepinService != null) {
+                                            liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(pj.jobId());
+                                        }
+                                        log.info("猎聘分栏自动沟通跳过（右侧详情面板显示已暂停/停止招聘）：{} - {} (jobId={})",
+                                                pj.companyName(), pj.jobTitle(), pj.jobId());
+                                        continue;
+                                    }
+                                    actionScope = detailCard;
+                                    button = findSplitDetailChatButton(detailCard, pj.verifiedCardJobId());
+                                }
+                            }
+                        }
+
+                        if (button == null) {
+                            log.info("猎聘自动沟通跳过（未找到可用「聊一聊」按钮，splitPane={}）：{} - {} (jobId={})",
+                                    splitPaneMode, pj.companyName(), pj.jobTitle(), pj.jobId());
+                            continue;
+                        }
                         String btnText = safeStr(button.textContent()).trim();
 
                         if (btnText.contains("继续聊") || btnText.contains("已沟通")) {
@@ -1260,7 +1341,13 @@ public class Liepin {
                             }
                             continue;
                         }
-                        if (!btnText.contains("聊一聊")) {
+                        if (!btnText.contains("聊一聊") && !btnText.contains("立即沟通")) {
+                            continue;
+                        }
+                        if (button.getAttribute("disabled") != null
+                                || "true".equalsIgnoreCase(button.getAttribute("aria-disabled"))) {
+                            log.info("猎聘自动沟通跳过（「聊一聊」按钮不可用）：{} - {} (jobId={})",
+                                    pj.companyName(), pj.jobTitle(), pj.jobId());
                             continue;
                         }
 
@@ -1273,7 +1360,10 @@ public class Liepin {
                             stoppedByUser = true;
                             return -1;
                         }
-                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
+                        if (!isAutoChatTargetStillValid(currentJobCard, splitPaneMode ? actionScope : null, pj.verifiedCardJobId())
+                                || !isChatHandleStillActionable(clickedHandle, splitPaneMode, pj.verifiedCardJobId(), pj.jobId())) {
+                            continue;
+                        }
                         if (!liepinService.reserveDeliverAttempt(dailyCap)) {
                             isLimit = true;
                             log.info("猎聘自动沟通尝试已达今日自定义上限 {}", dailyCap);
@@ -1283,24 +1373,28 @@ public class Liepin {
                             stoppedByUser = true;
                             return -1;
                         }
-                        if (!pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard))) continue;
+                        if (!isAutoChatTargetStillValid(currentJobCard, splitPaneMode ? actionScope : null, pj.verifiedCardJobId())
+                                || !isChatHandleStillActionable(clickedHandle, splitPaneMode, pj.verifiedCardJobId(), pj.jobId())) {
+                            continue;
+                        }
 
                         clickStarted = true;
                         clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(8000));
                         waitForChatOverlayBriefly(page);
 
-                        boolean sameCardAfterClick = pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard));
-                        if (!sameCardAfterClick) {
+                        boolean sameTargetAfterClick = isAutoChatTargetStillValid(
+                                currentJobCard, splitPaneMode ? actionScope : null, pj.verifiedCardJobId());
+                        if (!sameTargetAfterClick) {
                             if (checkAndRecordBlock(page)) {
                                 return -1;
                             }
                             stoppedByUser = true;
-                            log.warn("猎聘自动沟通点击后目标卡片身份变化，已暂停本轮避免盲发 ({} - {})",
+                            log.warn("猎聘自动沟通点击后目标卡片/详情面板身份变化，已暂停本轮避免盲发 ({} - {})",
                                     pj.companyName(), pj.jobTitle());
                             return -1;
                         }
 
-                        ChatOutcome outcome = evaluateChatOutcome(page, null, clickedHandle, currentJobCard, chatOverlayPreExisting);
+                        ChatOutcome outcome = evaluateChatOutcome(page, null, clickedHandle, actionScope, chatOverlayPreExisting);
                         if (isBlocked() || isLimit) {
                             return -1;
                         }
@@ -1448,8 +1542,9 @@ public class Liepin {
     private static final Pattern LIEPIN_SPAN_PATTERN = Pattern.compile(
             "(?is)<span[^>]*>(.*?)</span>"
     );
+    // 2026-12-15 实测基线：直招详情页公司简介容器节点由 .inner-box 演进为 .inner（同时兼容旧名）
     private static final Pattern LIEPIN_COMP_INTRO_PATTERN = Pattern.compile(
-            "(?is)<(?:section|div)[^>]*class=[\"'][^\"']*\\bcompany-intro-container\\b[^\"']*[\"'][^>]*>.*?<div[^>]*class=[\"'][^\"']*\\binner-box\\b[^\"']*[\"'][^>]*>(.*?)</div>"
+            "(?is)<(?:section|div)[^>]*class=[\"'][^\"']*\\bcompany-intro-container\\b[^\"']*[\"'][^>]*>.*?<div[^>]*class=[\"'][^\"']*\\b(?:inner-box|inner)\\b[^\"']*[\"'][^>]*>(.*?)</div>"
     );
 
     /**
@@ -1579,7 +1674,10 @@ public class Liepin {
         }
 
         String introduce = cleanCompanyIntroduce(extractFirstText(detailPage,
+                ".company-intro-container .paragraph-box .inner",
+                ".company-intro-container .inner",
                 ".company-intro-container .inner-box",
+                "section.company-intro-container .inner",
                 "section.company-intro-container .inner-box",
                 "[class*='company-intro'] [class*='desc']",
                 ".company-introduction",
@@ -1693,6 +1791,340 @@ public class Liepin {
         return null;
     }
 
+    private boolean hasVisibleSplitDetailPane(Page targetPage) {
+        if (targetPage == null) return false;
+        try {
+            Locator pane = targetPage.locator(DETAIL_SPLIT_CARD + ":visible");
+            return pane.count() == 1 && isVisibleSafe(pane.first());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private Locator selectCardAndWaitSplitDetail(Locator currentJobCard, Long expectedJobId) {
+        if (page == null || currentJobCard == null || expectedJobId == null) return null;
+        Locator detailCard = page.locator(DETAIL_SPLIT_CARD + ":visible");
+        try {
+            currentJobCard.scrollIntoViewIfNeeded();
+        } catch (Exception ignored) {}
+        if (shouldStop()) {
+            stoppedByUser = true;
+            return null;
+        }
+        if (!matchesJobIdAlias(expectedJobId, extractJobIdFromCard(currentJobCard))) {
+            return null;
+        }
+        if (matchesSplitDetailCard(detailCard, expectedJobId)) {
+            return detailCard;
+        }
+        currentJobCard.click(new Locator.ClickOptions().setTimeout(8000));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        for (int poll = 0; poll < 16; poll++) {
+            if (shouldStop()) {
+                stoppedByUser = true;
+                return null;
+            }
+            if (checkAndRecordBlock(page)) {
+                return null;
+            }
+            if (!matchesJobIdAlias(expectedJobId, extractJobIdFromCard(currentJobCard))) {
+                return null;
+            }
+            if (matchesSplitDetailCard(detailCard, expectedJobId)) {
+                return detailCard;
+            }
+            if (poll + 1 >= 16 || System.nanoTime() >= deadline) {
+                break;
+            }
+            try {
+                page.waitForTimeout(250);
+            } catch (Exception ignored) {
+                PlaywrightUtil.sleepMs(250);
+            }
+        }
+        return null;
+    }
+
+    private boolean isChatHandleStillActionable(
+            ElementHandle handle, boolean splitPaneMode, Long expectedCardJobId, Long dbJobId
+    ) {
+        if (handle == null) return false;
+        try {
+            if (handle.getAttribute("disabled") != null
+                    || "true".equalsIgnoreCase(handle.getAttribute("aria-disabled"))) {
+                return false;
+            }
+            String liveText = safeStr(handle.textContent()).trim();
+            if (liveText.contains("继续聊") || liveText.contains("已沟通")) {
+                if (dbJobId != null && liepinService != null) {
+                    liepinService.syncAlreadyDelivered(dbJobId);
+                }
+                return false;
+            }
+            if (!liveText.contains("聊一聊") && !liveText.contains("立即沟通")) {
+                return false;
+            }
+            if (splitPaneMode && expectedCardJobId != null) {
+                String expected = String.valueOf(expectedCardJobId);
+                String attrId = safeStr(handle.getAttribute("data-job-id")).trim();
+                if (!attrId.isEmpty() && !LiepinJobKey.matches(expected, attrId)) {
+                    return false;
+                }
+                ScmCheck scmCheck = checkScmAgainstJobId(handle.getAttribute("data-tlg-scm"), expected);
+                if (scmCheck.conflicting()) return false;
+                Long extId = extractJobIdFromTlgExt(handle.getAttribute("data-tlg-ext"));
+                if (extId != null && !LiepinJobKey.matches(expected, String.valueOf(extId))) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean isAutoChatTargetStillValid(Locator currentJobCard, Locator splitDetailCard, Long expectedJobId) {
+        if (expectedJobId == null || !matchesJobIdAlias(expectedJobId, extractJobIdFromCard(currentJobCard))) {
+            return false;
+        }
+        return splitDetailCard == null
+                || (matchesSplitDetailCard(splitDetailCard, expectedJobId)
+                && !isClosedOrPausedSplitDetailCard(splitDetailCard));
+    }
+
+    /**
+     * 核验登录态搜索页右侧内嵌详情面板（div.search-job-detail-card）已加载完毕且与目标岗位一致。
+     * 2026-12-15 实测基线：面板暴露 data-status="ready"、data-job-id、data-tlg-scm="cid={kind}_{jobId}&..."。
+     */
+    boolean matchesSplitDetailCard(Locator detailCard, Long expectedJobId) {
+        if (detailCard == null || expectedJobId == null) return false;
+        try {
+            if (detailCard.count() != 1 || !isVisibleSafe(detailCard.first())) return false;
+            Locator card = detailCard.first();
+            String status = safeStr(card.getAttribute("data-status")).trim();
+            if (!status.isEmpty() && !"ready".equalsIgnoreCase(status)) {
+                return false;
+            }
+            String expected = String.valueOf(expectedJobId);
+            boolean hasEvidence = false;
+            String attrId = safeStr(card.getAttribute("data-job-id")).trim();
+            if (!attrId.isEmpty()) {
+                if (!LiepinJobKey.matches(expected, attrId)) return false;
+                hasEvidence = true;
+            }
+            String scm = card.getAttribute("data-tlg-scm");
+            ScmCheck scmCheck = checkScmAgainstJobId(scm, expected);
+            if (scmCheck.conflicting()) return false;
+            if (scmCheck.matched()) hasEvidence = true;
+
+            Long extId = extractJobIdFromTlgExt(card.getAttribute("data-tlg-ext"));
+            if (extId != null) {
+                if (!LiepinJobKey.matches(expected, String.valueOf(extId))) return false;
+                hasEvidence = true;
+            }
+            return hasEvidence;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static final String SPLIT_DETAIL_OTHER_JOBS =
+            "aside, [role='complementary'], [class*='recommend' i], [class*='similar' i], "
+                    + "[class*='related' i], [class*='other-job' i], [class*='job-card' i], [class*='jobCard' i]";
+    private static final String SPLIT_DETAIL_EXCLUDE_OTHER =
+            ":not(:is(" + SPLIT_DETAIL_OTHER_JOBS + "), :is(" + SPLIT_DETAIL_OTHER_JOBS + ") *)";
+    private static final String SPLIT_DETAIL_PRIMARY_ACTION_SCOPES =
+            ".job-apply-container, .job-apply-content, .job-detail-header, .name-box, .job-title-box, "
+                    + ".job-header-box, [class*='apply-container' i], [class*='detail-header' i], "
+                    + "[class*='job-header' i], [class*='chat-btn-box' i]";
+
+    private enum ButtonIdentity {
+        MATCHED,
+        CONFLICT,
+        UNKNOWN
+    }
+
+    private ButtonIdentity checkSplitButtonIdentity(Locator btn, String expected) {
+        if (btn == null || isBlank(expected)) return ButtonIdentity.UNKNOWN;
+        try {
+            boolean matched = false;
+            String attrId = safeStr(btn.getAttribute("data-job-id")).trim();
+            if (!attrId.isEmpty()) {
+                if (!LiepinJobKey.matches(expected, attrId)) return ButtonIdentity.CONFLICT;
+                matched = true;
+            }
+            ScmCheck scmCheck = checkScmAgainstJobId(btn.getAttribute("data-tlg-scm"), expected);
+            if (scmCheck.conflicting()) return ButtonIdentity.CONFLICT;
+            if (scmCheck.matched()) matched = true;
+            Long extId = extractJobIdFromTlgExt(btn.getAttribute("data-tlg-ext"));
+            if (extId != null) {
+                if (!LiepinJobKey.matches(expected, String.valueOf(extId))) return ButtonIdentity.CONFLICT;
+                matched = true;
+            }
+            return matched ? ButtonIdentity.MATCHED : ButtonIdentity.UNKNOWN;
+        } catch (Exception ignored) {
+            return ButtonIdentity.CONFLICT;
+        }
+    }
+
+    /**
+     * 在登录态右侧详情面板内定位「聊一聊 / 继续聊」按钮：
+     * 1) 若当前分栏面板已显示停招/暂停状态，直接返回 null；
+     * 2) 严格排除推荐/相似/相关/其他岗位卡片容器；
+     * 3) 找不到专用按钮时仅允许在主岗位头部/操作区容器内查找，且必须核实按钮自身岗位标识（data-tlg-scm / data-tlg-ext / data-job-id）与目标一致。
+     */
+    Locator findSplitDetailChatButton(Locator detailCard, Long expectedJobId) {
+        if (detailCard == null || expectedJobId == null) return null;
+        if (isClosedOrPausedSplitDetailCard(detailCard)) return null;
+        String expected = String.valueOf(expectedJobId);
+        Locator fallbackApplied = null;
+        try {
+            Locator primary = detailCard.locator(DETAIL_SPLIT_CHAT_BTN + SPLIT_DETAIL_EXCLUDE_OTHER);
+            int n = Math.min(primary.count(), 6);
+            for (int i = 0; i < n; i++) {
+                Locator btn = (i == 0) ? primary.first() : primary.nth(i);
+                if (!isVisibleSafe(btn)) continue;
+                if (checkSplitButtonIdentity(btn, expected) != ButtonIdentity.MATCHED) continue;
+                String text = safeStr(btn.textContent()).trim();
+                if (text.contains("聊一聊") || text.contains("立即沟通")) {
+                    return btn;
+                }
+                if ((text.contains("继续聊") || text.contains("已沟通")) && fallbackApplied == null) {
+                    fallbackApplied = btn;
+                }
+            }
+        } catch (Exception ignored) {}
+        if (fallbackApplied != null) {
+            return fallbackApplied;
+        }
+        try {
+            Locator scopes = detailCard.locator(SPLIT_DETAIL_PRIMARY_ACTION_SCOPES + SPLIT_DETAIL_EXCLUDE_OTHER);
+            int scopeCount = Math.min(scopes.count(), 6);
+            for (int s = 0; s < scopeCount; s++) {
+                Locator scope = (s == 0) ? scopes.first() : scopes.nth(s);
+                if (!isVisibleSafe(scope)) continue;
+                Locator scopedBtns = scope.locator("button" + SPLIT_DETAIL_EXCLUDE_OTHER);
+                int btnCount = Math.min(scopedBtns.count(), 8);
+                for (int i = 0; i < btnCount; i++) {
+                    Locator btn = (i == 0) ? scopedBtns.first() : scopedBtns.nth(i);
+                    if (!isVisibleSafe(btn)) continue;
+                    String text = safeStr(btn.textContent()).trim();
+                    if (text.isEmpty()) continue;
+                    boolean isActive = text.contains("聊一聊") || text.contains("立即沟通");
+                    boolean isExisting = text.contains("继续聊") || text.contains("已沟通");
+                    if (!isActive && !isExisting) continue;
+                    if (checkSplitButtonIdentity(btn, expected) != ButtonIdentity.MATCHED) continue;
+                    if (isActive) return btn;
+                    if (fallbackApplied == null) fallbackApplied = btn;
+                }
+            }
+        } catch (Exception ignored) {}
+        return fallbackApplied;
+    }
+
+    /**
+     * 检查登录态右侧内嵌详情面板（div.search-job-detail-card）是否已显示暂停/停止招聘：
+     * 严格排除职位描述正文与推荐/相似岗位区域，避免 JD 文案或其他岗位状态误判。
+     */
+    boolean isClosedOrPausedSplitDetailCard(Locator detailCard) {
+        if (detailCard == null) return false;
+        try {
+            if (detailCard.count() != 1 || !isVisibleSafe(detailCard.first())) return false;
+            Object scoped = detailCard.first().evaluate("""
+                (root) => {
+                  const description = "dd[data-selector='job-intro-content'], .job-intro-container, .job-description";
+                  const other = "aside, [role='complementary'], [class*='recommend' i], [class*='similar' i], "
+                    + "[class*='related' i], [class*='other-job' i], [class*='job-card' i], [class*='jobCard' i]";
+                  const exclude = other + ', ' + description + ", [hidden], [aria-hidden='true']";
+                  const scopes = ".job-status, .job-apply-container, .job-apply-content, .job-detail-header, "
+                    + ".name-box, .job-title-box, .job-header-box, .error-content, .error-box, .not-found, .empty-box, "
+                    + "[class*='job-status' i], [class*='status-tag' i], [class*='pause' i], [class*='offline' i], [class*='closed' i]";
+                  const isInlineText = (node) => {
+                    if (node.matches('button, input, select, textarea')) return false;
+                    const d = getComputedStyle(node).display || '';
+                    return d === 'inline' || d === 'contents' || d === 'inline-block' || d === 'inline-flex';
+                  };
+                  const nearestBlock = (textNode, container) => {
+                    let cur = textNode.parentElement;
+                    while (cur && cur !== container && isInlineText(cur)) cur = cur.parentElement;
+                    return cur || container;
+                  };
+                  const collectFrom = (el, parts) => {
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+                    let activeBlock = null;
+                    let buf = '';
+                    const flush = () => { if (buf) { parts.add(buf); buf = ''; } };
+                    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                      if (node.nodeType === Node.ELEMENT_NODE) {
+                        if (node.tagName === 'BR' || node.matches(exclude) || !isInlineText(node)) flush();
+                        continue;
+                      }
+                      const parent = node.parentElement;
+                      const text = node.nodeValue.trim();
+                      if (!text || text.length > 120 || !parent || parent.closest(exclude) || !parent.getClientRects().length) continue;
+                      const style = getComputedStyle(parent);
+                      if (style.visibility !== 'visible' || style.opacity === '0') continue;
+                      parts.add(text);
+                      const block = nearestBlock(node, el);
+                      if (block !== activeBlock) { flush(); activeBlock = block; }
+                      if (buf.length + text.length <= 120) buf += text;
+                    }
+                    flush();
+                  };
+                  const parts = new Set();
+                  for (const el of root.querySelectorAll(scopes)) {
+                    if (el.closest(exclude) || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') continue;
+                    collectFrom(el, parts);
+                  }
+                  for (const child of root.children) {
+                    if (child.matches(exclude) || child.matches('button, input, select, textarea')) continue;
+                    if (!child.getClientRects().length || getComputedStyle(child).visibility !== 'visible') continue;
+                    const txt = (child.innerText || '').trim();
+                    if (txt && txt.length <= 80 && !child.querySelector(exclude)) {
+                      parts.add(txt);
+                    }
+                  }
+                  return parts.size ? [...parts].join('\\n') : '';
+                }
+                """);
+            return scoped != null && isClosedOrPausedJobText(String.valueOf(scoped));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private record ScmCheck(boolean matched, boolean conflicting) {}
+
+    private static ScmCheck checkScmAgainstJobId(String scm, String expectedJobId) {
+        if (isBlank(scm) || isBlank(expectedJobId)) return new ScmCheck(false, false);
+        boolean matched = false;
+        Matcher mJob = JOB_ID_SCM_PATTERN.matcher(scm);
+        if (mJob.find()) {
+            if (!LiepinJobKey.matches(expectedJobId, mJob.group(1))) {
+                return new ScmCheck(false, true);
+            }
+            matched = true;
+        }
+        Matcher mCid = JOB_ID_CID_PATTERN.matcher(scm);
+        if (mCid.find()) {
+            if (!LiepinJobKey.matches(expectedJobId, mCid.group(1))) {
+                return new ScmCheck(false, true);
+            }
+            matched = true;
+        }
+        return new ScmCheck(matched, false);
+    }
+
+    private static Long extractJobIdFromTlgExt(String rawExt) {
+        if (isBlank(rawExt)) return null;
+        try {
+            String decoded = URLDecoder.decode(rawExt, StandardCharsets.UTF_8);
+            return readLong(OBJECT_MAPPER.readTree(decoded).path("jobId"));
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void scrollAndHoverCard(Locator currentJobCard) {
         try {
             currentJobCard.scrollIntoViewIfNeeded();
@@ -1750,18 +2182,81 @@ public class Liepin {
         return fallback;
     }
 
-    private LiepinEntity extractFallbackCardEntity(Locator card, Long jobId) {
+    LiepinEntity extractFallbackCardEntity(Locator card, Long jobId) {
         LiepinEntity e = new LiepinEntity();
         e.setJobId(jobId);
         try {
-            Locator link = card.locator("a[href*='/job/']").first();
+            Locator link = card.locator("a[href*='/job/'], a[href*='/a/']").first();
             if (link.count() > 0) {
                 e.setJobLink(normalizeJobLink(link.getAttribute("href")));
                 String t = link.textContent();
                 if (t != null && !t.isBlank()) e.setJobTitle(t.trim());
             }
+            if (isBlank(e.getJobTitle())) {
+                Locator titleEl = card.locator("[class*='job-title'], .job-title-box, [data-nick='job-detail-job-info'] [title]").first();
+                if (titleEl.count() > 0) {
+                    String t = firstNonBlank(titleEl.getAttribute("title"), titleEl.textContent());
+                    if (!isBlank(t)) e.setJobTitle(t.trim());
+                }
+            }
+            Locator compEl = card.locator("[class*='company-name'], .company-name").first();
+            if (compEl.count() > 0) {
+                String c = compEl.textContent();
+                if (!isBlank(c)) e.setCompName(c.trim());
+            }
         } catch (Exception ignored) {}
         return e;
+    }
+
+    static boolean matchesJobIdAlias(Long first, Long second) {
+        if (first == null || second == null) return false;
+        if (first.equals(second)) return true;
+        return LiepinJobKey.matches(String.valueOf(first), String.valueOf(second));
+    }
+
+    boolean hasAmbiguousInterceptedAlias(Long cardJobId) {
+        if (cardJobId == null || cardJobId <= 0) return false;
+        if (interceptedJobsById.containsKey(cardJobId)) return false;
+        Long firstHitId = null;
+        for (Long alias : LiepinJobKey.aliasesOf(cardJobId)) {
+            LiepinEntity hit = interceptedJobsById.get(alias);
+            if (hit == null || hit.getJobId() == null) continue;
+            if (firstHitId != null && !Objects.equals(firstHitId, hit.getJobId())) {
+                return true;
+            }
+            firstHitId = hit.getJobId();
+        }
+        return false;
+    }
+
+    private static boolean isUniqueAliasInSnapshot(Long cardJobId, Long candidateJobId, List<LiepinEntity> snapshot) {
+        if (cardJobId == null || candidateJobId == null || snapshot == null) return false;
+        for (LiepinEntity item : snapshot) {
+            if (item == null || item.getJobId() == null) continue;
+            if (cardJobId.equals(item.getJobId()) && !candidateJobId.equals(item.getJobId())) {
+                return false; // 快照中存在精确 ID 时禁止选别名
+            }
+            if (!candidateJobId.equals(item.getJobId()) && matchesJobIdAlias(cardJobId, item.getJobId())) {
+                return false; // 存在多个不同别名候选时禁止位置回退
+            }
+        }
+        return true;
+    }
+
+    LiepinEntity resolveInterceptedJobByCardId(Long cardJobId) {
+        if (cardJobId == null) return null;
+        LiepinEntity exact = interceptedJobsById.get(cardJobId);
+        if (exact != null || cardJobId <= 0) return exact;
+        LiepinEntity unique = null;
+        for (Long alias : LiepinJobKey.aliasesOf(cardJobId)) {
+            LiepinEntity hit = interceptedJobsById.get(alias);
+            if (hit == null) continue;
+            if (unique != null && !Objects.equals(unique.getJobId(), hit.getJobId())) {
+                return null;
+            }
+            unique = hit;
+        }
+        return unique;
     }
 
     private boolean clickNextPageIfAvailable() {
@@ -1824,28 +2319,42 @@ public class Liepin {
     }
 
     /**
-     * 按预期 jobId 核验并定位当前页对应 DOM 卡片：先验原下标，若 DOM 重排则按 ID 扫描整页，绝不对未核实卡片发起沟通。
+     * 按预期 jobId 核验并定位当前页对应 DOM 卡片：
+     * 1. 全页精确 ID 优先（即便原下标恰好命中了一个别名，只要其他位置有精确 ID 仍优先选精确 ID）；
+     * 2. 无精确匹配时仅接受全页唯一别名，存在多个别名候选时返回 null 拒绝自动沟通。
      */
     Locator resolveVerifiedCardForJob(int expectedIndex, Long expectedJobId) {
         if (page == null || expectedJobId == null) return null;
         try {
             Locator cards = page.locator(JOB_CARDS);
             int total = cards.count();
+            // 第一轮：优先原下标精确匹配，否则全页找精确匹配（精确唯一时返回）
             if (expectedIndex >= 0 && expectedIndex < total) {
                 Locator direct = cards.nth(expectedIndex);
-                Long actualId = extractJobIdFromCard(direct);
-                if (expectedJobId.equals(actualId)) {
+                if (expectedJobId.equals(extractJobIdFromCard(direct))) {
                     return direct;
                 }
             }
+            Locator exactMatch = null;
+            Locator aliasMatch = null;
+            boolean aliasAmbiguous = false;
             for (int i = 0; i < total; i++) {
-                if (i == expectedIndex) continue;
                 Locator candidate = cards.nth(i);
                 Long actualId = extractJobIdFromCard(candidate);
+                if (actualId == null) continue;
                 if (expectedJobId.equals(actualId)) {
-                    return candidate;
+                    if (exactMatch != null) return null;
+                    exactMatch = candidate;
+                } else if (matchesJobIdAlias(expectedJobId, actualId)) {
+                    if (aliasMatch != null) {
+                        aliasAmbiguous = true;
+                    } else {
+                        aliasMatch = candidate;
+                    }
                 }
             }
+            if (exactMatch != null) return exactMatch;
+            return aliasAmbiguous ? null : aliasMatch;
         } catch (Exception ignored) {}
         return null;
     }
@@ -2024,20 +2533,16 @@ public class Liepin {
             }
         } catch (Exception ignored) {}
         try {
-            String ext = card.getAttribute("data-tlg-ext");
-            if (ext != null && !ext.isEmpty()) {
-                try {
-                    String decoded = URLDecoder.decode(ext, StandardCharsets.UTF_8);
-                    Long id = readLong(OBJECT_MAPPER.readTree(decoded).path("jobId"));
-                    if (id != null) return id;
-                } catch (Exception ignored) {}
-            }
+            Long extId = extractJobIdFromTlgExt(card.getAttribute("data-tlg-ext"));
+            if (extId != null) return extId;
             String scm = card.getAttribute("data-tlg-scm");
             if (scm != null) {
                 Matcher m = JOB_ID_SCM_PATTERN.matcher(scm);
                 if (m.find()) return Long.parseLong(m.group(1));
+                Matcher mc = JOB_ID_CID_PATTERN.matcher(scm);
+                if (mc.find()) return Long.parseLong(mc.group(1));
             }
-            Locator jobAnchor = card.locator("a[href*='/job/']").first();
+            Locator jobAnchor = card.locator("a[href*='/job/'], a[href*='/a/']").first();
             if (jobAnchor.count() > 0) {
                 String href = jobAnchor.getAttribute("href");
                 if (href != null) {
@@ -2159,6 +2664,52 @@ public class Liepin {
             }
         } catch (Exception ignored) {}
         return null;
+    }
+
+    private Set<String> loadStarredWatchKeys() {
+        if (starredWatchKeysLoaded) {
+            return cachedStarredWatchKeys;
+        }
+        starredWatchKeysLoaded = true;
+        if (starredJobService == null) {
+            cachedStarredWatchKeys = null;
+            return null;
+        }
+        try {
+            cachedStarredWatchKeys = new LinkedHashSet<>(
+                    starredJobService.loadStarredTimeMap(com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_LIEPIN).keySet());
+            return cachedStarredWatchKeys;
+        } catch (Exception ignored) {
+            cachedStarredWatchKeys = null;
+            return null;
+        }
+    }
+
+    public static boolean isEligibleForLiepinDetail(
+            LiepinEntity saved,
+            boolean isNew,
+            boolean ignoredOrClosed,
+            LocalDateTime cooldownCutoff,
+            Set<String> starredWatchKeys
+    ) {
+        if (saved == null || ignoredOrClosed || isBlank(saved.getJobLink())) return false;
+        boolean cooldownReady = saved.getLastDetailFetchedAt() == null
+                || (cooldownCutoff != null && saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
+        boolean missingJd = isBlank(saved.getJobDescription());
+        if (missingJd) {
+            return isNew || cooldownReady;
+        }
+        boolean delivered = Integer.valueOf(1).equals(saved.getDelivered()) || "已投递".equals(saved.getDeliveryStatus());
+        if (isNew || delivered || !cooldownReady) {
+            return false;
+        }
+        if (starredWatchKeys == null) {
+            return com.zeqi.application.scoring.platform.CanonicalJob.isPlatformFavorite(
+                    saved.getIsPlatformFavorite(), saved.getSourceType());
+        }
+        if (starredWatchKeys.isEmpty()) return false;
+        String jk = com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter.buildLiepinJobKey(saved);
+        return !jk.isBlank() && starredWatchKeys.contains(jk);
     }
 
     private static String formatDuration(long ms) {

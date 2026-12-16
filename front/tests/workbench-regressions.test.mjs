@@ -26,7 +26,27 @@ describe('Workbench regressions in the embedded frontend', {
     await browser?.close()
   })
 
-  async function openPage(t, routePath, api) {
+  const defaultAuthStatus = {
+    runMode: 'DESKTOP',
+    lockEnabled: false,
+    lockRequired: false,
+    authDisabledByEnv: false,
+    passwordConfigured: false,
+    setupRequired: false,
+    authenticated: true,
+    canDisableInUi: false,
+    minPasswordLength: 8,
+    maxPasswordLength: 64,
+    sessionTtlDays: 7,
+    activeSessionCount: 0,
+    lockFileName: 'auth-lock.json',
+    resetFileName: 'reset-password.txt',
+    configCorrupted: false,
+    setupTokenRequired: false,
+    setupTokenFileName: 'setup-token.txt',
+  }
+
+  async function openContext(t, api, authStatus = defaultAuthStatus) {
     const context = await browser.newContext()
     t.after(() => context.close())
     await context.route('**/*', async (route) => {
@@ -38,7 +58,12 @@ describe('Workbench regressions in the embedded frontend', {
         if (url.pathname === '/api/config/disclaimer') {
           return route.fulfill({ json: { success: true, data: { accepted: true } } })
         }
-        return route.fulfill({ json: await api(url.pathname, request) ?? { success: true, items: [], tasks: [] } })
+        if (url.pathname === '/api/auth/status') {
+          return route.fulfill({ json: { success: true, data: authStatus } })
+        }
+        const custom = await api?.(url.pathname, request)
+        if (custom?.__raw) return route.fulfill(custom.response)
+        return route.fulfill({ json: custom ?? { success: true, items: [], tasks: [] } })
       }
 
       const name = url.pathname === '/' ? '/index.html'
@@ -48,6 +73,11 @@ describe('Workbench regressions in the embedded frontend', {
       const file = await stat(filename).catch(() => null)
       return file?.isFile() ? route.fulfill({ path: filename }) : route.fulfill({ status: 404 })
     })
+    return context
+  }
+
+  async function openPage(t, routePath, api, authStatus = defaultAuthStatus) {
+    const context = await openContext(t, api, authStatus)
     const page = await context.newPage()
     page.setDefaultTimeout(10_000)
     await page.goto(origin + routePath)
@@ -204,5 +234,269 @@ describe('Workbench regressions in the embedded frontend', {
     finishBindings()
     await page.getByRole('switch', { name: '启用或停用 研究方向 采集', checked: true }).waitFor()
     await weight(page, true).waitFor()
+  })
+
+  test('auth lock hides all tabs immediately during pending logout/500 and discards stale status responses', async (t) => {
+    let releaseLogout
+    let logoutFail = true
+    let delayNextStatus = false
+    let releaseDelayedStatus
+    let delayedStatusStarted
+    const delayedStatusInFlight = new Promise((resolve) => { delayedStatusStarted = resolve })
+    const lockedDesktopAuth = {
+      ...defaultAuthStatus,
+      lockEnabled: true,
+      passwordConfigured: true,
+      authenticated: true,
+      canDisableInUi: true,
+      activeSessionCount: 1,
+    }
+    const context = await browser.newContext()
+    t.after(() => context.close())
+    await context.route('**/*', async (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.origin !== origin) return route.abort()
+      if (url.pathname.startsWith('/api/')) {
+        if (url.pathname.endsWith('/stream')) return route.fulfill({ status: 204 })
+        if (url.pathname === '/api/config/disclaimer') {
+          return route.fulfill({ json: { success: true, data: { accepted: true } } })
+        }
+        if (url.pathname === '/api/auth/status') {
+          if (delayNextStatus) {
+            delayNextStatus = false
+            delayedStatusStarted()
+            await new Promise((resolve) => { releaseDelayedStatus = resolve })
+          }
+          return route.fulfill({ json: { success: true, data: lockedDesktopAuth } })
+        }
+        if (url.pathname === '/api/auth/logout') {
+          await new Promise((resolve) => { releaseLogout = resolve })
+          if (logoutFail) {
+            return route.fulfill({ status: 500, json: { success: false, message: '模拟服务端 500' } })
+          }
+          return route.fulfill({ json: { success: true, message: '已锁定工作台' } })
+        }
+        if (url.pathname === '/api/resumes') {
+          return route.fulfill({ json: { success: true, resumes: [], activeResumeId: null, aiConfigured: false } })
+        }
+        return route.fulfill({ json: { success: true, data: {} } })
+      }
+      const name = url.pathname === '/' ? '/index.html'
+        : path.extname(url.pathname) ? url.pathname : `${url.pathname}.html`
+      const filename = path.resolve(staticRoot, `.${name}`)
+      if (!filename.startsWith(staticRoot + path.sep)) return route.abort()
+      const file = await stat(filename).catch(() => null)
+      return file?.isFile() ? route.fulfill({ path: filename }) : route.fulfill({ status: 404 })
+    })
+
+    const page1 = await context.newPage()
+    const page2 = await context.newPage()
+    page1.setDefaultTimeout(10_000)
+    page2.setDefaultTimeout(10_000)
+    await page1.goto(origin + '/env-config?tab=appearance')
+    await page2.goto(origin + '/resumes')
+
+    // 桌面单设备下不应显示「下线全部设备」，且侧栏顶部提示文案已校准
+    await page1.getByRole('button', { name: '立即锁屏', exact: true }).waitFor()
+    assert.equal(await page1.getByRole('button', { name: '下线全部设备', exact: true }).count(), 0)
+    await page1.getByText('点侧栏顶部锁图标一键锁屏').waitFor()
+
+    // 1. 点击「立即锁屏」后，服务端尚未返回前，page1 与 page2 都必须立刻遮挡工作台
+    await page1.getByRole('button', { name: '立即锁屏', exact: true }).click()
+    await page1.getByText('正在安全注销当前会话并锁定工作台…').waitFor()
+    await page2.getByText('正在安全注销当前会话并锁定工作台…').waitFor()
+    assert.equal(await page1.getByRole('button', { name: '立即锁屏', exact: true }).count(), 0)
+
+    // 2. 服务端返回 HTTP 500：page1 与 page2 均停留在失败遮挡提示，不得误切到“解锁择栖工作台”或暴露工作台
+    releaseLogout()
+    await page1.getByText('服务端注销尚未完成 · 工作台已临时遮挡').waitFor()
+    await page2.getByText('服务端注销尚未完成 · 工作台已临时遮挡').waitFor()
+    assert.equal(await page1.getByRole('heading', { name: '解锁择栖工作台' }).count(), 0)
+
+    // 3. 启动第三个标签页模拟慢速 /api/auth/status（返回旧的 authenticated: true），在它返回前 page1 完成锁屏
+    delayNextStatus = true
+    const page3 = await context.newPage()
+    page3.setDefaultTimeout(10_000)
+    const page3Nav = page3.goto(origin + '/resumes')
+    await delayedStatusInFlight
+
+    logoutFail = false
+    await page1.getByRole('button', { name: '重试注销并锁屏', exact: true }).click()
+    await page1.getByText('正在安全注销当前会话并锁定工作台…').waitFor()
+    releaseLogout()
+    await page1.getByRole('heading', { name: '解锁择栖工作台' }).waitFor()
+    await page2.getByRole('heading', { name: '解锁择栖工作台' }).waitFor()
+    await page3.getByRole('heading', { name: '解锁择栖工作台' }).waitFor()
+
+    // 放行 page3 之前发出的陈旧状态响应：必须被丢弃，绝不能把 page3 重新解锁进工作台
+    releaseDelayedStatus()
+    await page3Nav
+    await page3.waitForTimeout(300)
+    await page3.getByRole('heading', { name: '解锁择栖工作台' }).waitFor()
+  })
+
+  test('server reset 401 AUTH_SETUP_REQUIRED shows setup token input immediately and settings refreshes multi-device count on focus', async (t) => {
+    // 1. NAS 服务端已解锁页面遇到重启重置后返回 401 AUTH_SETUP_REQUIRED，必须立刻出现初始化口令输入框
+    let serverAuthStatus = {
+      ...defaultAuthStatus,
+      runMode: 'SERVER',
+      lockEnabled: true,
+      lockRequired: true,
+      passwordConfigured: true,
+      authenticated: true,
+      canDisableInUi: false,
+      activeSessionCount: 1,
+    }
+    const serverContext = await browser.newContext()
+    t.after(() => serverContext.close())
+    await serverContext.route('**/*', async (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.origin !== origin) return route.abort()
+      if (url.pathname.startsWith('/api/')) {
+        if (url.pathname.endsWith('/stream')) return route.fulfill({ status: 204 })
+        if (url.pathname === '/api/config/disclaimer') {
+          return route.fulfill({ json: { success: true, data: { accepted: true } } })
+        }
+        if (url.pathname === '/api/auth/status') {
+          return route.fulfill({ json: { success: true, data: serverAuthStatus } })
+        }
+        if (url.pathname === '/api/resumes/compare-online') {
+          serverAuthStatus = {
+            ...serverAuthStatus,
+            passwordConfigured: false,
+            setupRequired: true,
+            setupTokenRequired: true,
+            authenticated: false,
+            activeSessionCount: 0,
+          }
+          return route.fulfill({
+            status: 401,
+            json: {
+              success: false,
+              code: 'AUTH_SETUP_REQUIRED',
+              locked: true,
+              setupRequired: true,
+              setupTokenRequired: true,
+            },
+          })
+        }
+        if (url.pathname === '/api/resumes') {
+          return route.fulfill({
+            json: {
+              success: true,
+              resumes: [
+                { id: 1, title: '测试母版', active: true, resumeKind: 'MASTER', fileExt: 'md', fileSize: 100, maskedCount: 0, structuredMarkdownLength: 10 },
+                { id: 2, title: '平台测试简历', resumeKind: 'MASTER', fileExt: 'md', platformSyncSource: 'boss' },
+              ],
+              activeResumeId: 1,
+              aiConfigured: false,
+            },
+          })
+        }
+        if (url.pathname === '/api/resumes/1') {
+          return route.fulfill({
+            json: {
+              success: true,
+              resume: { id: 1, title: '测试母版', active: true, resumeKind: 'MASTER', fileExt: 'md', fileSize: 100, maskedCount: 0, structuredMarkdownLength: 10 },
+              sanitizedText: '用于回归测试的简历正文',
+            },
+          })
+        }
+        return route.fulfill({ json: { success: true, items: [], tasks: [] } })
+      }
+      const name = url.pathname === '/' ? '/index.html'
+        : path.extname(url.pathname) ? url.pathname : `${url.pathname}.html`
+      const filename = path.resolve(staticRoot, `.${name}`)
+      if (!filename.startsWith(staticRoot + path.sep)) return route.abort()
+      const file = await stat(filename).catch(() => null)
+      return file?.isFile() ? route.fulfill({ path: filename }) : route.fulfill({ status: 404 })
+    })
+    const serverPage = await serverContext.newPage()
+    serverPage.setDefaultTimeout(10_000)
+    await serverPage.goto(origin + '/resumes')
+    await serverPage.getByRole('button', { name: '开始一致性体检（0-Key）', exact: true }).click()
+    await serverPage.getByRole('heading', { name: '设置访问密码' }).waitFor()
+    await serverPage.getByLabel('服务端初始化口令（一次性）').waitFor()
+
+    // 2. 桌面端设置页窗口重新聚焦后自动刷新活跃会话数，其他浏览器登录后能立即看到「下线全部设备」
+    let desktopSessions = 1
+    const deskContext = await browser.newContext()
+    t.after(() => deskContext.close())
+    await deskContext.route('**/*', async (route) => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.origin !== origin) return route.abort()
+      if (url.pathname.startsWith('/api/')) {
+        if (url.pathname.endsWith('/stream')) return route.fulfill({ status: 204 })
+        if (url.pathname === '/api/config/disclaimer') {
+          return route.fulfill({ json: { success: true, data: { accepted: true } } })
+        }
+        if (url.pathname === '/api/auth/status') {
+          return route.fulfill({
+            json: {
+              success: true,
+              data: {
+                ...defaultAuthStatus,
+                lockEnabled: true,
+                passwordConfigured: true,
+                authenticated: true,
+                canDisableInUi: true,
+                activeSessionCount: desktopSessions,
+              },
+            },
+          })
+        }
+        return route.fulfill({ json: { success: true, data: {} } })
+      }
+      const name = url.pathname === '/' ? '/index.html'
+        : path.extname(url.pathname) ? url.pathname : `${url.pathname}.html`
+      const filename = path.resolve(staticRoot, `.${name}`)
+      if (!filename.startsWith(staticRoot + path.sep)) return route.abort()
+      const file = await stat(filename).catch(() => null)
+      return file?.isFile() ? route.fulfill({ path: filename }) : route.fulfill({ status: 404 })
+    })
+    const deskPage = await deskContext.newPage()
+    deskPage.setDefaultTimeout(10_000)
+    await deskPage.goto(origin + '/env-config?tab=appearance')
+    await deskPage.getByRole('button', { name: '立即锁屏', exact: true }).waitFor()
+    assert.equal(await deskPage.getByRole('button', { name: '下线全部设备', exact: true }).count(), 0)
+
+    desktopSessions = 2
+    await deskPage.evaluate(() => window.dispatchEvent(new Event('focus')))
+    await deskPage.getByRole('button', { name: '下线全部设备', exact: true }).waitFor()
+  })
+
+  test('auth lock screen disables password reveal under Alt+P privacy mode and shows recovery guide on corrupted config', async (t) => {
+    const lockedStatus = {
+      ...defaultAuthStatus,
+      lockEnabled: true,
+      passwordConfigured: true,
+      authenticated: false,
+      canDisableInUi: true,
+    }
+    const page = await openPage(t, '/', undefined, lockedStatus)
+    await page.getByRole('heading', { name: '解锁择栖工作台' }).waitFor()
+
+    // 点击明文展开后，按 Alt+P 开启隐私模式应立刻强制切回 password 并禁用展开按钮
+    await page.getByLabel('访问密码', { exact: true }).fill('MySecret88')
+    const revealBtn = page.getByRole('button', { name: '显示密码', exact: true })
+    await revealBtn.click()
+    assert.equal(await page.getByLabel('访问密码', { exact: true }).getAttribute('type'), 'text')
+    await page.locator('h1').click()
+    await page.keyboard.press('Alt+p')
+    assert.equal(await page.getByLabel('访问密码', { exact: true }).getAttribute('type'), 'password')
+    assert.equal(await page.getByRole('button', { name: '隐私模式已开启，禁止显示密码' }).isDisabled(), true)
+
+    // 配置损坏状态必须 Fail-Closed 展示恢复指引且不加载工作台
+    const corruptedPage = await openPage(t, '/resumes', undefined, {
+      ...defaultAuthStatus,
+      lockEnabled: true,
+      configCorrupted: true,
+      authenticated: false,
+    })
+    await corruptedPage.getByRole('heading', { name: '访问密码配置文件损坏 · 已保持锁定保护' }).waitFor()
+    await corruptedPage.getByText('删除损坏文件').waitFor()
   })
 })

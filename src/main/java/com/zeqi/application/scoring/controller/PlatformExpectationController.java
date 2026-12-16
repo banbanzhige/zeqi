@@ -1,6 +1,6 @@
 package com.zeqi.application.scoring.controller;
 
-import com.zeqi.application.controller.SystemLifecycleController;
+import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.service.PlatformExpectationService;
 import com.zeqi.application.scoring.service.PlatformExpectationService.CreateTrackFromExpectationResult;
@@ -10,7 +10,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.server.ResponseStatusException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -27,12 +26,7 @@ public class PlatformExpectationController {
 
     @ModelAttribute
     void requireLocalPlatformRequest(HttpServletRequest request) {
-        String host = request.getServerName();
-        boolean localHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
-                || "::1".equals(host) || "[::1]".equals(host);
-        if (!localHost || !SystemLifecycleController.isLoopbackAddress(request.getRemoteAddr())) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "平台意向与收藏同步仅支持本机访问");
-        }
+        LocalAccessGuard.requireLocalAccess(request, "平台意向与收藏同步仅支持本机或已解锁的访问会话");
     }
 
     @GetMapping("/api/platforms/{platform}/expectations")

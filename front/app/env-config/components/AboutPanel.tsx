@@ -13,10 +13,16 @@ import {
 } from 'lucide-react'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
+import AnonymousPresenceRow from './AnonymousPresenceRow'
 import DiagnosticsModal, { type DiagnosticsModalTab } from './DiagnosticsModal'
 import { API_BASE } from '@/lib/api'
 import { copyFreshText } from '@/lib/copy-fresh-text'
 import { BRAND, formatVersionTag } from '@/lib/brand'
+import {
+  PRESENCE_STATUS_CHANGED_EVENT,
+  type PresenceStatusDto,
+  fetchPresenceStatus,
+} from '@/lib/presence'
 import { triggerUpdateCheck, type UpdateStatusDto } from '@/lib/updater'
 import { createTimeoutSignal } from '@/lib/utils'
 
@@ -140,6 +146,23 @@ export default function AboutPanel() {
   const [copyError, setCopyError] = useState<string | null>(null)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsModalTab>('self-check')
+  const [presenceStatus, setPresenceStatus] = useState<PresenceStatusDto | null>(null)
+
+  useEffect(() => {
+    let active = true
+    void fetchPresenceStatus().then((snap) => {
+      if (active && snap) setPresenceStatus(snap)
+    })
+    const onChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<PresenceStatusDto | null>
+      if (custom.detail) setPresenceStatus(custom.detail)
+    }
+    window.addEventListener(PRESENCE_STATUS_CHANGED_EVENT, onChanged)
+    return () => {
+      active = false
+      window.removeEventListener(PRESENCE_STATUS_CHANGED_EVENT, onChanged)
+    }
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -275,6 +298,15 @@ export default function AboutPanel() {
         <p className="mt-3 text-xs text-slate-500 dark:text-slate-400 tracking-wide">
           {BRAND.slogan} · 个人求职情报与决策参谋
         </p>
+
+        {presenceStatus?.mode === 'ONLINE' &&
+          presenceStatus.syncState === 'OK' &&
+          (presenceStatus.onlineCount ?? 0) >= 2 && (
+            <p className="mt-2 inline-flex items-center gap-1.5 text-[11.5px] text-slate-500/90 dark:text-slate-400">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              <span>此刻有 {presenceStatus.onlineCount} 位小伙伴正在线</span>
+            </p>
+          )}
       </section>
 
       {/* 2. 中部极简列表白卡（零多余嵌套，仅保留实用信息行） */}
@@ -336,6 +368,8 @@ export default function AboutPanel() {
         </div>
 
         <DiagnosticModeRow />
+
+        <AnonymousPresenceRow variant="about" />
 
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
           <div className="min-w-0 space-y-0.5">

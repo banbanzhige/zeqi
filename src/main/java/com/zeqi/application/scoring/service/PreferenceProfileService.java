@@ -127,6 +127,18 @@ public class PreferenceProfileService {
 
     public record SalaryBand(Integer minK, Integer maxK) {}
 
+    public static boolean isNationwideCity(String city) {
+        if (city == null) return false;
+        String trimmed = city.trim();
+        return "全国".equals(trimmed) || "不限".equals(trimmed);
+    }
+
+    public static String normalizeHomeCity(String city) {
+        if (city == null) return "";
+        String trimmed = city.trim();
+        return "不限".equals(trimmed) ? "全国" : trimmed;
+    }
+
     /**
      * 获取当前活跃偏好档案；首次使用时从现有 Boss 配置与 ai.introduce 自动引导生成。
      * <p>
@@ -377,10 +389,13 @@ public class PreferenceProfileService {
                             dto.setUserDegree(req.getUserDegree().trim());
                         }
                         if (req.isApplyCityToAllTracks()) {
-                            if (req.getHomeCity() != null && !req.getHomeCity().trim().isEmpty()) {
-                                dto.setHomeCity(req.getHomeCity().trim());
+                            String normalizedCity = normalizeHomeCity(req.getHomeCity());
+                            if (!normalizedCity.isEmpty()) {
+                                dto.setHomeCity(normalizedCity);
                             }
-                            if (req.getPreferredDistricts() != null) {
+                            if (isNationwideCity(dto.getHomeCity())) {
+                                dto.setPreferredDistricts(new ArrayList<>());
+                            } else if (req.getPreferredDistricts() != null) {
                                 dto.setPreferredDistricts(cleanStringList(req.getPreferredDistricts()));
                             }
                         }
@@ -568,9 +583,12 @@ public class PreferenceProfileService {
                     }
 
                     String bossCity = bossService.normalizeCityToName(bossCfg.getCityCode());
-                    if (bossCity != null && !bossCity.isBlank() && !"不限".equals(bossCity) && !"全国".equals(bossCity)) {
+                    if (bossCity != null && !bossCity.isBlank() && !"不限".equals(bossCity)) {
                         if (!Objects.equals(bossCity, current.getHomeCity())) {
                             current.setHomeCity(bossCity);
+                            if (isNationwideCity(bossCity)) {
+                                current.setPreferredDistricts(new ArrayList<>());
+                            }
                         }
                     }
 
@@ -672,6 +690,8 @@ public class PreferenceProfileService {
                     && !"不限".equals(matchedCity.getName().trim());
             if (validBossCity) {
                 patch.setCityCode(matchedCity.getName().trim());
+            } else if (isNationwideCity(rawCity)) {
+                patch.setCityCode("全国");
             } else {
                 warnings.add("城市「" + rawCity + "」未在 Boss 城市字典中匹配到，已保留原 Boss 城市设置");
             }
@@ -782,17 +802,22 @@ public class PreferenceProfileService {
             }
             String matchedCityCode = "";
             if (!rawCity.isEmpty()) {
-                String code = zhilianService.getCodeByTypeAndName("city", rawCity);
-                if ((code == null || code.isBlank()) && !trimmedCity.equals(rawCity)) {
-                    code = zhilianService.getCodeByTypeAndName("city", trimmedCity);
-                }
-                if (code != null && !code.isBlank()) {
-                    matchedCityCode = code.trim();
-                    patch.setCityCode(matchedCityCode);
+                if (isNationwideCity(rawCity)) {
+                    matchedCityCode = "0";
+                    patch.setCityCode("0");
                 } else {
-                    String warn = "城市「" + rawCity + "」未在智联城市字典中匹配到，已保留原智联城市设置";
-                    zlWarnings.add(warn);
-                    allWarnings.add("智联招聘：" + warn);
+                    String code = zhilianService.getCodeByTypeAndName("city", rawCity);
+                    if ((code == null || code.isBlank()) && !trimmedCity.equals(rawCity)) {
+                        code = zhilianService.getCodeByTypeAndName("city", trimmedCity);
+                    }
+                    if (code != null && !code.isBlank()) {
+                        matchedCityCode = code.trim();
+                        patch.setCityCode(matchedCityCode);
+                    } else {
+                        String warn = "城市「" + rawCity + "」未在智联城市字典中匹配到，已保留原智联城市设置";
+                        zlWarnings.add(warn);
+                        allWarnings.add("智联招聘：" + warn);
+                    }
                 }
             }
             String salaryText = PlatformSalaryFilters.zhilianRange(minK, maxK);
@@ -818,21 +843,26 @@ public class PreferenceProfileService {
             }
             String matchedCityName = "";
             if (!rawCity.isEmpty()) {
-                String code = liepinService.getCodeByTypeAndName("city", rawCity);
-                if (code != null && !code.isBlank()) {
-                    matchedCityName = rawCity;
-                } else if (!trimmedCity.equals(rawCity)) {
-                    String trimmedCode = liepinService.getCodeByTypeAndName("city", trimmedCity);
-                    if (trimmedCode != null && !trimmedCode.isBlank()) {
-                        matchedCityName = trimmedCity;
-                    }
-                }
-                if (!matchedCityName.isEmpty()) {
-                    patch.setCity(matchedCityName);
+                if (isNationwideCity(rawCity)) {
+                    matchedCityName = "全国";
+                    patch.setCity("全国");
                 } else {
-                    String warn = "城市「" + rawCity + "」未在猎聘城市字典中匹配到，已保留原猎聘城市设置";
-                    lpWarnings.add(warn);
-                    allWarnings.add("猎聘：" + warn);
+                    String code = liepinService.getCodeByTypeAndName("city", rawCity);
+                    if (code != null && !code.isBlank()) {
+                        matchedCityName = rawCity;
+                    } else if (!trimmedCity.equals(rawCity)) {
+                        String trimmedCode = liepinService.getCodeByTypeAndName("city", trimmedCity);
+                        if (trimmedCode != null && !trimmedCode.isBlank()) {
+                            matchedCityName = trimmedCity;
+                        }
+                    }
+                    if (!matchedCityName.isEmpty()) {
+                        patch.setCity(matchedCityName);
+                    } else {
+                        String warn = "城市「" + rawCity + "」未在猎聘城市字典中匹配到，已保留原猎聘城市设置";
+                        lpWarnings.add(warn);
+                        allWarnings.add("猎聘：" + warn);
+                    }
                 }
             }
             String salaryCode = PlatformSalaryFilters.liepinCode(minK, maxK);
@@ -858,21 +888,26 @@ public class PreferenceProfileService {
             }
             String matchedCityName = "";
             if (!rawCity.isEmpty()) {
-                List<Job51OptionEntity> areaOptions = job51Service.getOptionsByType("jobArea");
-                if (areaOptions != null) {
-                    for (Job51OptionEntity opt : areaOptions) {
-                        if (opt != null && (rawCity.equals(opt.getName()) || trimmedCity.equals(opt.getName()))) {
-                            matchedCityName = opt.getName();
-                            break;
+                if (isNationwideCity(rawCity)) {
+                    matchedCityName = "不限";
+                    patch.setJobArea(toJson(List.of("不限")));
+                } else {
+                    List<Job51OptionEntity> areaOptions = job51Service.getOptionsByType("jobArea");
+                    if (areaOptions != null) {
+                        for (Job51OptionEntity opt : areaOptions) {
+                            if (opt != null && (rawCity.equals(opt.getName()) || trimmedCity.equals(opt.getName()))) {
+                                matchedCityName = opt.getName();
+                                break;
+                            }
                         }
                     }
-                }
-                if (!matchedCityName.isEmpty()) {
-                    patch.setJobArea(toJson(List.of(matchedCityName)));
-                } else {
-                    String warn = "城市「" + rawCity + "」未在 51job 地区字典中匹配到，已保留原 51job 城市设置";
-                    j51Warnings.add(warn);
-                    allWarnings.add("51job：" + warn);
+                    if (!matchedCityName.isEmpty()) {
+                        patch.setJobArea(toJson(List.of(matchedCityName)));
+                    } else {
+                        String warn = "城市「" + rawCity + "」未在 51job 地区字典中匹配到，已保留原 51job 城市设置";
+                        j51Warnings.add(warn);
+                        allWarnings.add("51job：" + warn);
+                    }
                 }
             }
             List<String> matchedSalaryNames = PlatformSalaryFilters.matchingBuckets(
@@ -922,6 +957,9 @@ public class PreferenceProfileService {
                     && matchedCity.getName() != null && !"不限".equals(matchedCity.getName().trim())) {
                 cityCode = matchedCity.getCode().trim();
                 cityName = matchedCity.getName().trim();
+            } else if (isNationwideCity(rawCity)) {
+                cityCode = BossService.NATIONWIDE_CITY_CODE;
+                cityName = "全国";
             } else {
                 cityName = rawCity;
             }
@@ -1033,9 +1071,9 @@ public class PreferenceProfileService {
             }
         }
 
-        // 2. 工作城市
-        String oldCity = resolveValidBossCityName(previous.getHomeCity());
-        String newCity = resolveValidBossCityName(updated.getHomeCity());
+        // 2. 工作城市（历史档案中的「不限」统一按「全国」对比，不动 Boss 平台自身 0/不限 语义）
+        String oldCity = resolveValidBossCityName(normalizeHomeCity(previous.getHomeCity()));
+        String newCity = resolveValidBossCityName(normalizeHomeCity(updated.getHomeCity()));
         String bossCity = resolveValidBossCityName(bossCfg.getCityCode());
         if (!Objects.equals(oldCity, newCity)) {
             if (Objects.equals(bossCity, oldCity) && newCity != null) {
@@ -1283,11 +1321,12 @@ public class PreferenceProfileService {
      */
     public Map<String, Object> getLocationOptions(String selectedCity) {
         LinkedHashSet<String> cities = new LinkedHashSet<>();
+        cities.add("全国");
         if (bossService != null) {
             try {
                 for (BossOptionEntity opt : bossService.getOptionsByType("city")) {
                     String name = opt.getName() != null ? opt.getName().trim() : "";
-                    if (!name.isEmpty() && !"不限".equals(name) && !"全国".equals(name)) {
+                    if (!name.isEmpty() && !"不限".equals(name)) {
                         cities.add(name);
                     }
                 }
@@ -1299,7 +1338,7 @@ public class PreferenceProfileService {
 
         String normalizedCity = selectedCity != null ? selectedCity.trim() : "";
         LinkedHashSet<String> districts = new LinkedHashSet<>();
-        if (!normalizedCity.isEmpty()) {
+        if (!normalizedCity.isEmpty() && !isNationwideCity(normalizedCity)) {
             // 1. 先加内置核心行政区与热门商圈
             for (Map.Entry<String, List<String>> entry : BUILTIN_CITY_DISTRICTS.entrySet()) {
                 if (normalizedCity.contains(entry.getKey()) || entry.getKey().contains(normalizedCity)) {
@@ -1664,6 +1703,13 @@ public class PreferenceProfileService {
                 base.getActiveResumeId()
         );
 
+        String normalizedHomeCity = normalizeHomeCity(
+                req != null && req.getHomeCity() != null ? req.getHomeCity() : base.getHomeCity());
+        List<String> sanitizedDistricts = isNationwideCity(normalizedHomeCity)
+                ? new ArrayList<>()
+                : cleanStringList(req != null && req.getPreferredDistricts() != null
+                        ? req.getPreferredDistricts() : base.getPreferredDistricts());
+
         return PreferenceProfileDto.builder()
                 .id(base.getId())
                 .presetMode(nonBlankOr(req != null ? req.getPresetMode() : null, base.getPresetMode(), "BALANCED"))
@@ -1676,8 +1722,8 @@ public class PreferenceProfileService {
                 .expectedSalaryMinK(minK)
                 .expectedSalaryMaxK(maxK)
                 .hardFloorSalaryK(floorK)
-                .homeCity(req != null && req.getHomeCity() != null ? req.getHomeCity().trim() : (base.getHomeCity() != null ? base.getHomeCity() : ""))
-                .preferredDistricts(cleanStringList(req != null && req.getPreferredDistricts() != null ? req.getPreferredDistricts() : base.getPreferredDistricts()))
+                .homeCity(normalizedHomeCity)
+                .preferredDistricts(sanitizedDistricts)
                 .remotePreference(nonBlankOr(req != null ? req.getRemotePreference() : null, base.getRemotePreference(), "ANY"))
                 .subjectiveRatio(subRatio)
                 .dimensionStars(sanitizedStars)

@@ -116,6 +116,7 @@ export type AiAdvisorPoolItem = {
   platformClosed?: boolean
   userIgnored?: boolean
   userArchived?: boolean
+  staleArchived?: boolean
   restorable?: boolean
   favoredInOtherTrack?: boolean
   evaluated: boolean
@@ -1755,6 +1756,8 @@ export default function AiAdvisorPanel({
                             <span className="rounded border border-slate-300/80 dark:border-white/15 bg-slate-100 dark:bg-white/10 px-1.5 py-0.2 font-medium text-slate-600 dark:text-slate-300">
                               {it.platformClosed && !it.userArchived
                                 ? "平台已停招"
+                                : it.staleArchived
+                                ? "久未见已收起"
                                 : it.userArchived
                                 ? "手动停招"
                                 : "已忽略"}

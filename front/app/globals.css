@@ -233,8 +233,8 @@
     font-family: "Songti SC", "Noto Serif SC", "STSong", "FangSong", Georgia, serif;
   }
 
-  /* 宋瓷天青：极细对角青瓷折线（用于总览漏斗、页头、版本弹窗等视觉锚点） */
-  .celadon .celadon-corners {
+  /* 宋瓷天青：极细对角青瓷折线（用于总览漏斗、页头、版本弹窗等视觉锚点；排除原生 <dialog> 避免覆盖其 position: fixed 顶层居中） */
+  .celadon .celadon-corners:not(dialog) {
     position: relative;
   }
   .celadon .celadon-corners::before,
@@ -668,8 +668,8 @@ html.whale .sidebar-whale-backdrop {
   );
 }
 
-/* 大肥鱼版「鎏金对角折线」（呼应深蓝女仆裙摆的金线刺绣） */
-html.whale .celadon-corners {
+/* 大肥鱼版「鎏金对角折线」（呼应深蓝女仆裙摆的金线刺绣；排除原生 <dialog> 避免破坏顶层居中） */
+html.whale .celadon-corners:not(dialog) {
   position: relative;
 }
 html.whale .celadon-corners::before,
@@ -1000,9 +1000,12 @@ html.privacy-mode .privacy-mask-strong {
 }
 
 /* ============================================================================
-   原生 <dialog> 模态弹窗滚轮隔离与背景遮罩（遵循 Modern Web Guidance）
+   原生 <dialog> 模态弹窗视口居中、滚轮隔离与背景遮罩（遵循 Modern Web Guidance）
    ============================================================================ */
 dialog:modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
   overscroll-behavior: contain;
 }
 
@@ -1069,12 +1072,59 @@ html[data-reduce-chart-motion="true"] .zeqi-row-reveal {
   transition: none !important;
 }
 
-/* 原生顶层弹窗滚动隔离（遵循现代 Web 模态层约束） */
-dialog:modal {
-  overscroll-behavior: contain;
+/* ============================================================================
+   全端访问密码锁画布氛围层（按四套皮肤精准调和柔光与微点阵，零水合闪烁）
+   ============================================================================ */
+.auth-lock-backdrop {
+  background-color: hsl(var(--background));
+  background-image:
+    radial-gradient(640px circle at 16% 18%, rgba(37, 99, 235, 0.11), transparent 62%),
+    radial-gradient(560px circle at 84% 82%, rgba(14, 165, 233, 0.10), transparent 60%),
+    radial-gradient(rgba(100, 116, 139, 0.12) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 24px 24px;
 }
 
-dialog::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
+html.dark .auth-lock-backdrop {
+  background-image:
+    radial-gradient(640px circle at 18% 20%, rgba(59, 130, 246, 0.14), transparent 60%),
+    radial-gradient(560px circle at 82% 80%, rgba(45, 212, 191, 0.09), transparent 58%),
+    radial-gradient(rgba(148, 163, 184, 0.09) 1px, transparent 1px);
+}
+
+html.celadon .auth-lock-backdrop {
+  background-image:
+    radial-gradient(680px circle at 16% 18%, rgba(25, 107, 103, 0.11), transparent 62%),
+    radial-gradient(540px circle at 86% 84%, rgba(200, 75, 55, 0.07), transparent 58%),
+    radial-gradient(rgba(25, 107, 103, 0.09) 1px, transparent 1px);
+}
+
+html.whale .auth-lock-backdrop {
+  background-image:
+    radial-gradient(680px circle at 15% 18%, rgba(50, 98, 174, 0.13), transparent 62%),
+    radial-gradient(560px circle at 86% 82%, rgba(197, 160, 89, 0.12), transparent 58%),
+    radial-gradient(rgba(50, 98, 174, 0.10) 1px, transparent 1px);
+}
+
+.auth-lock-aside {
+  background: linear-gradient(155deg, rgba(239, 246, 255, 0.92) 0%, rgba(226, 236, 249, 0.72) 100%);
+}
+
+html.dark .auth-lock-aside {
+  background: linear-gradient(155deg, rgba(23, 32, 50, 0.96) 0%, rgba(14, 20, 32, 0.96) 100%);
+}
+
+html.celadon .auth-lock-aside {
+  background: linear-gradient(160deg, #f3f8f4 0%, #e6f0ea 100%);
+}
+
+html.whale .auth-lock-aside {
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(50, 98, 174, 0.025) 0px,
+      rgba(50, 98, 174, 0.025) 1px,
+      transparent 1px,
+      transparent 18px
+    ),
+    linear-gradient(160deg, #f5f9ff 0%, #e4effc 100%);
 }

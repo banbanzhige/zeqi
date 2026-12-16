@@ -132,6 +132,9 @@ public class WpinJobEntity {
     @TableField("last_detail_fetched_at")
     private LocalDateTime lastDetailFetchedAt;
 
+    @TableField("last_verified_active_at")
+    private LocalDateTime lastVerifiedActiveAt;
+
     @TableField("search_keywords")
     private String searchKeywords;
 

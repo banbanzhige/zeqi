@@ -378,14 +378,12 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file));
 
-        // 「壳停机交接 + 原子替换」协议只在便携根布局成立。`.app` 包内的
-        // `work_dir/app/zeqi.jar` 同样存在，会让 Java 侧 `UpdateService.isPortableLayout()`
-        // 误判为便携布局，进而尝试往已签名包内原地替换组件；包内布局既显式把协议归零、
-        // 关掉内置自更新，也清除父进程可能继承的数据库/日志路径覆盖，防止写入 Contents/Resources。
+        // 「壳停机交接 + 原子替换」协议只在便携根布局成立。`.app` 包内允许静默检查新版本
+        // 并提示用户下载新版 .dmg（状态仅落盘至用户数据目录），但必须将协议归零以禁止原地替换，
+        // 同时清除父进程可能继承的数据库/日志路径覆盖，防止写入 Contents/Resources。
         if layout.mode == "PORTABLE" {
             cmd.env("ZEQI_UPDATER_PROTOCOL", "1");
         } else if layout.mode == "APP_BUNDLE" || is_running_in_app_bundle() {
-            cmd.env("ZEQI_UPDATE_ENABLED", "false");
             cmd.env("ZEQI_UPDATER_PROTOCOL", "0");
             cmd.env_remove("ZEQI_DB_URL");
             cmd.env_remove("ZEQI_LOG_FILE");

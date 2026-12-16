@@ -116,6 +116,7 @@ public class CanonicalJob {
     private Integer userArchived;
     private Integer isBaseline;
     private LocalDateTime lastDetailFetchedAt;
+    private LocalDateTime lastVerifiedActiveAt;
     private LocalDateTime closedAt;
     private String searchKeywords;
     private String trackIdsJson;
@@ -188,6 +189,7 @@ public class CanonicalJob {
                 .businessDistrict(e.getBusinessDistrict())
                 .geoSource(e.getGeoSource())
                 .lastDetailFetchedAt(e.getLastDetailFetchedAt())
+                .lastVerifiedActiveAt(e.getLastVerifiedActiveAt())
                 .closedAt(e.getClosedAt())
                 .isBaseline(e.getIsBaseline())
                 .searchKeywords(e.getSearchKeywords())
@@ -247,6 +249,7 @@ public class CanonicalJob {
         v.setBusinessDistrict(this.businessDistrict);
         v.setGeoSource(this.geoSource);
         v.setLastDetailFetchedAt(this.lastDetailFetchedAt);
+        v.setLastVerifiedActiveAt(this.lastVerifiedActiveAt);
         v.setClosedAt(this.closedAt);
         v.setIsBaseline(this.isBaseline);
         v.setSearchKeywords(this.searchKeywords);

@@ -1,4 +1,11 @@
 ﻿# Start the local application with its Java and database prerequisites.
+param(
+    [switch]$RebuildFrontend,
+    [switch]$EnablePresence,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$GradleArgs
+)
+
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
@@ -120,5 +127,96 @@ if (-not (Test-LoopbackPortFree -Port $preferredPort)) {
     $env:SERVER_PORT = "$preferredPort"
 }
 
-& ./gradlew.bat bootRun @args
+function Get-NewestWriteTimeUtc {
+    param([string[]]$Paths)
+    $latest = [DateTime]::MinValue
+    foreach ($p in $Paths) {
+        if (-not (Test-Path $p)) { continue }
+        $item = Get-Item $p -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        if ($item.PSIsContainer) {
+            $child = Get-ChildItem $p -File -Recurse -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            if ($child -and $child.LastWriteTimeUtc -gt $latest) {
+                $latest = $child.LastWriteTimeUtc
+            }
+        } elseif ($item.LastWriteTimeUtc -gt $latest) {
+            $latest = $item.LastWriteTimeUtc
+        }
+    }
+    return $latest
+}
+
+function Sync-FrontendDistIfNeeded {
+    $frontDir = Join-Path $PSScriptRoot 'front'
+    if (-not (Test-Path $frontDir)) { return $false }
+
+    $distIndex = Join-Path $PSScriptRoot 'src\main\resources\dist\index.html'
+    $outIndex = Join-Path $frontDir 'out\index.html'
+    $sourcePaths = @(
+        (Join-Path $frontDir 'app'),
+        (Join-Path $frontDir 'components'),
+        (Join-Path $frontDir 'lib'),
+        (Join-Path $frontDir 'public'),
+        (Join-Path $frontDir 'scripts'),
+        (Join-Path $frontDir 'package.json'),
+        (Join-Path $frontDir 'next.config.ts'),
+        (Join-Path $frontDir 'next.config.mjs'),
+        (Join-Path $frontDir 'next.config.js'),
+        (Join-Path $frontDir 'tailwind.config.ts'),
+        (Join-Path $frontDir 'tailwind.config.js'),
+        (Join-Path $frontDir 'postcss.config.mjs'),
+        (Join-Path $frontDir 'postcss.config.js'),
+        (Join-Path $frontDir 'tsconfig.json')
+    )
+    $latestSource = Get-NewestWriteTimeUtc -Paths $sourcePaths
+    $distTime = if (Test-Path $distIndex) { (Get-Item $distIndex).LastWriteTimeUtc } else { [DateTime]::MinValue }
+    $outTime = if (Test-Path $outIndex) { (Get-Item $outIndex).LastWriteTimeUtc } else { [DateTime]::MinValue }
+
+    if ($RebuildFrontend) {
+        Write-Host '[择栖] 已指定 -RebuildFrontend，将在启动前重建管理页面。' -ForegroundColor Cyan
+        return $true
+    }
+    if (-not (Test-Path $distIndex)) {
+        return $false
+    }
+    if ($latestSource -le $distTime -and $outTime -le $distTime) {
+        return $false
+    }
+
+    if ((Test-Path $outIndex) -and $outTime -ge $latestSource -and $outTime -gt $distTime) {
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+        if ($nodeCmd) {
+            Write-Host '[择栖] 检测到 front/out 已为最新构建，正在快速同步至 src/main/resources/dist ...' -ForegroundColor Cyan
+            Push-Location $frontDir
+            try {
+                & $nodeCmd.Source 'scripts/copy-dist.mjs' | Out-Host
+                if ($LASTEXITCODE -eq 0) {
+                    return $false
+                }
+            } finally {
+                Pop-Location
+            }
+        }
+    }
+
+    Write-Host '[择栖] 检测到 front/ 前端源码较上次打包有更新，将自动重建管理页面...' -ForegroundColor Cyan
+    return $true
+}
+
+if ($EnablePresence) {
+    $env:ZEQI_PRESENCE_ALLOW_IN_DEV = 'true'
+    Write-Host '[择栖] 已开启开发态在线状态上报（ZEQI_PRESENCE_ALLOW_IN_DEV=true）。' -ForegroundColor Cyan
+}
+
+$extraGradleArgs = @()
+if ($GradleArgs) {
+    $extraGradleArgs += $GradleArgs
+}
+$hasRebuildProp = $extraGradleArgs | Where-Object { $_ -like '-PrebuildFrontend*' }
+if (-not $hasRebuildProp -and (Sync-FrontendDistIfNeeded)) {
+    $extraGradleArgs += '-PrebuildFrontend'
+}
+
+& ./gradlew.bat bootRun @extraGradleArgs
 exit $LASTEXITCODE

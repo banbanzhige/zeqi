@@ -369,6 +369,7 @@ public final class Phase3Models {
         private boolean platformClosed;
         private boolean userIgnored;
         private boolean userArchived;
+        private boolean staleArchived;
         private boolean restorable;
         private boolean favoredInOtherTrack;
         private boolean evaluated;

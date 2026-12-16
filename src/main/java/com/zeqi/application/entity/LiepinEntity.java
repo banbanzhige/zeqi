@@ -62,6 +62,7 @@ public class LiepinEntity {
     private Integer userArchived;
     private Integer isBaseline;
     private LocalDateTime lastDetailFetchedAt;
+    private LocalDateTime lastVerifiedActiveAt;
     private LocalDateTime closedAt;
     private String searchKeywords;
     private String trackIdsJson;

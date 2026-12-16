@@ -433,6 +433,7 @@ public class AiAdvisorService {
                     .platformClosed(platformClosed)
                     .userIgnored(userIgnored)
                     .userArchived(userArchived)
+                    .staleArchived(BossService.isStaleArchived(job))
                     .restorable(restorable)
                     .favoredInOtherTrack(favoredInOtherTracks.contains(jk))
                     .evaluated(evaluated)

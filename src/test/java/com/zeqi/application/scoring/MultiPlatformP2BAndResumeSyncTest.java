@@ -1013,6 +1013,127 @@ class MultiPlatformP2BAndResumeSyncTest {
         assertEquals("南宁", snakeJob51Expects.getFirst().cityName());
     }
 
+    @Test
+    void nationwideCityAppearsInCatalogSyncsAllFourPlatformsWithoutWarningsAndImportsFromBoss() throws Exception {
+        Env env = createEnv("nationwide_city_sync.db");
+
+        // 1. 城市候选列表应包含且置顶「全国」，且传入「全国」时商圈候选恒为空
+        Map<String, Object> opts = env.profileService.getLocationOptions("全国");
+        @SuppressWarnings("unchecked")
+        List<String> cities = (List<String>) opts.get("cities");
+        @SuppressWarnings("unchecked")
+        List<String> districts = (List<String>) opts.get("districts");
+        assertNotNull(cities);
+        assertFalse(cities.isEmpty());
+        assertEquals("全国", cities.getFirst(), "城市候选列表首位应提供「全国」");
+        assertNotNull(districts);
+        assertTrue(districts.isEmpty(), "选择「全国」时不应返回杂项商圈候选");
+
+        // 2. 全局偏好设为「全国」后一键同步四平台，零告警且各平台正确落为全国/不限配置
+        var profile = env.profileService.getOrCreateActiveProfile();
+        profile.setHomeCity("全国");
+        profile.setTargetRoles(List.of("产品经理"));
+        env.profileService.saveProfileById(profile.getId(), profile, false);
+
+        Map<String, Object> syncRes = env.profileService.applyProfileToAllPlatforms();
+        @SuppressWarnings("unchecked")
+        List<String> warnings = (List<String>) syncRes.get("warnings");
+        assertTrue(warnings == null || warnings.isEmpty(), "同步「全国」至四平台不应出现字典未匹配告警: " + warnings);
+
+        assertEquals("全国", env.bossService.getFirstConfig().getCityCode());
+        assertEquals("0", env.zhilianService.getFirstConfig().getCityCode());
+        assertEquals("0", env.zhilianService.loadZhilianConfig().getCityCode());
+        assertEquals("全国", env.liepinService.getFirstConfig().getCity());
+        assertEquals("", env.liepinService.loadLiepinConfig().getCityCode());
+        assertTrue(env.job51Service.loadJob51Config().getJobArea().isEmpty());
+
+        // 3. Boss 期望默认值与反向同步均保留「全国」
+        Map<String, Object> bossDefaults = env.profileService.computeExpectedBossFilterDefaults();
+        assertEquals(BossService.NATIONWIDE_CITY_CODE, bossDefaults.get("cityCode"));
+        assertEquals("全国", bossDefaults.get("cityName"));
+
+        profile.setHomeCity("上海");
+        profile.setPreferredDistricts(List.of("浦东新区"));
+        env.profileService.saveProfileById(profile.getId(), profile, false);
+        var imported = env.profileService.syncFromBossConfig(true).profile();
+        assertEquals("全国", imported.getHomeCity());
+        assertTrue(imported.getPreferredDistricts().isEmpty(), "从 Boss 同步为「全国」时应清空旧城市商圈");
+
+        // 4. 智联直接存中文「全国」加载时也应静默映射为 "0"
+        var zlPatch = new com.zeqi.application.entity.ZhilianConfigEntity();
+        zlPatch.setCityCode("全国");
+        env.zhilianService.saveOrUpdateFirstSelective(zlPatch);
+        assertEquals("0", env.zhilianService.loadZhilianConfig().getCityCode());
+    }
+
+    @Test
+    void unlimitedHomeCityNormalizesToNationwideAndCompatibleWithBossColdStartAndLegacyRows() throws Exception {
+        Env env = createEnv("unlimited_city_boss_compat.db");
+
+        // 1. 冷启动兜底：即便 boss_option 尚未写入「全国」字典行，Boss 加载「全国」仍返回 100010000（绝不误退为 0）
+        env.jdbc.update("DELETE FROM boss_option WHERE type = 'city' AND name = '全国'");
+        var bossNationwide = new BossConfigEntity();
+        bossNationwide.setCityCode("全国");
+        env.bossService.saveOrUpdateFirstSelective(bossNationwide);
+        assertEquals(List.of(BossService.NATIONWIDE_CITY_CODE), env.bossService.loadBossConfig().getCityCode());
+
+        // 2. 用户手输「不限」保存时规范为「全国」，并把原本未覆写的 Boss 城市（上海）联动更新为「全国」
+        env.jdbc.update("INSERT OR IGNORE INTO boss_option (type, name, code, sort_order) VALUES ('city', '上海', '101020100', 2)");
+        var bossShanghai = new BossConfigEntity();
+        bossShanghai.setCityCode("上海");
+        env.bossService.saveOrUpdateFirstSelective(bossShanghai);
+        var profile = env.profileService.getOrCreateActiveProfile();
+        profile.setHomeCity("上海");
+        env.profileService.saveProfileById(profile.getId(), profile, false);
+
+        profile.setHomeCity("不限");
+        var outcome = env.profileService.saveProfile(profile);
+        assertEquals("全国", outcome.profile().getHomeCity(), "保存入口应将手输「不限」统一规范为「全国」");
+        assertEquals("全国", env.bossService.getFirstConfig().getCityCode(), "未覆写的 Boss 城市应随「不限→全国」联动切换为全国");
+
+        // 3. 兼容历史库里已存在的 home_city='不限'：一键同步、默认映射与运行时轨道均走全国 100010000
+        env.bossService.saveOrUpdateFirstSelective(bossShanghai);
+        env.jdbc.update("UPDATE user_preference_profile SET home_city = '不限' WHERE id = ?", profile.getId());
+
+        Map<String, Object> defaults = env.profileService.computeExpectedBossFilterDefaults();
+        assertEquals(BossService.NATIONWIDE_CITY_CODE, defaults.get("cityCode"));
+        assertEquals("全国", defaults.get("cityName"));
+
+        var baseBoss = new com.zeqi.worker.boss.BossConfig();
+        baseBoss.setCityCode(List.of("101020100"));
+        var track = new JobTrackEntity();
+        var legacyUnlimitedProfile = PreferenceProfileDto.builder().homeCity("不限").build();
+        assertEquals(List.of(BossService.NATIONWIDE_CITY_CODE),
+                env.trackService.buildRuntimeBossConfig(baseBoss, track, legacyUnlimitedProfile).getCityCode(),
+                "历史库 home_city='不限' 在 Boss 运行时应走全国 100010000，而非沿用上海");
+
+        // 4. 留空 homeCity 仍按原逻辑回退继承 Boss 基础配置，不受影响
+        var blankCityProfile = PreferenceProfileDto.builder().homeCity("").build();
+        assertEquals(List.of("101020100"),
+                env.trackService.buildRuntimeBossConfig(baseBoss, track, blankCityProfile).getCityCode());
+
+        Map<String, Object> syncRes = env.profileService.applyProfileToAllPlatforms();
+        @SuppressWarnings("unchecked")
+        List<String> warnings = (List<String>) syncRes.get("warnings");
+        assertTrue(warnings == null || warnings.isEmpty(), "历史「不限」同步四平台不应告警: " + warnings);
+        assertEquals("全国", env.bossService.getFirstConfig().getCityCode());
+
+        // 5. 历史「不限」同步 Boss 为「全国」后，再修改为具体城市（上海），三方继承应正常联动 Boss 更新为上海
+        profile.setHomeCity("上海");
+        var cascadeToShanghai = env.profileService.saveProfile(profile);
+        assertEquals("上海", cascadeToShanghai.profile().getHomeCity());
+        assertTrue(cascadeToShanghai.bossSyncedFields().contains("工作城市"),
+                "历史「不限」与 Boss「全国」口径一致，切回上海应正常联动 Boss");
+        assertEquals("上海", env.bossService.getFirstConfig().getCityCode());
+
+        // 6. 全国模式主保存入口应自动清空商圈，保证评分与行情大盘口径统一
+        profile.setHomeCity("全国");
+        profile.setPreferredDistricts(List.of("浦东新区", "张江"));
+        var nationwideSaved = env.profileService.saveProfile(profile).profile();
+        assertEquals("全国", nationwideSaved.getHomeCity());
+        assertTrue(nationwideSaved.getPreferredDistricts().isEmpty(), "全国模式主保存入口应清空意向商圈");
+    }
+
     private static PlatformResumeProvider mockProvider(String platform, String title, String md) {
         PlatformResumeProvider p = mock(PlatformResumeProvider.class);
         when(p.supportsResumeSync(platform)).thenReturn(true);

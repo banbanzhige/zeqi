@@ -206,6 +206,27 @@ class SoeAttachmentAndImportM3Test {
         assertFalse(prompt.getValue().contains("13800138000"));
     }
 
+    @Test
+    void nationwideTargetCityDoesNotFlagConcreteCityAsMismatchInNoticeScreening() throws Exception {
+        var screening = new SoeNoticeAttachmentService(null, null);
+        var tracks = mock(JobTrackService.class);
+        var extractor = mock(ResumeDocumentExtractor.class);
+        ReflectionTestUtils.setField(screening, "jobTrackService", tracks);
+        ReflectionTestUtils.setField(screening, "resumeDocumentExtractor", extractor);
+        when(tracks.getTrackEntityById(8L)).thenReturn(new JobTrackEntity());
+        when(tracks.getProfileForTrack(8L)).thenReturn(ScoringModels.PreferenceProfileDto.builder()
+                .userDegree("本科").homeCity("全国").build());
+        var extracted = mock(ResumeDocumentExtractor.ExtractionResult.class);
+        when(extracted.rawText()).thenReturn("招聘单位|岗位名称|工作地点|学历要求|专业要求\n示例央企|软件研发|北京|本科|不限");
+        when(extractor.validateAndExtract(any(Path.class), anyString())).thenReturn(extracted);
+
+        var output = screening.screenAttachment(new byte[]{1}, "nationwide.pdf", null, 8L, false, null, null, null);
+        assertEquals(1, output.getEligibleCount());
+        assertEquals(1, output.getRows().size());
+        assertTrue(output.getRows().getFirst().getMismatchReasons().isEmpty(),
+                "意向城市为「全国」时不应把具体城市岗位标记为非意向城: " + output.getRows().getFirst().getMismatchReasons());
+    }
+
     private static String positionSheet(String code, String deadline, String type) {
         return """
                 <worksheet><sheetData>

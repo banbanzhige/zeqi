@@ -240,8 +240,12 @@ public class ZhilianController {
             String homeCity = profile.getHomeCity() != null ? profile.getHomeCity().trim() : "";
             String cityCode = "";
             if (!homeCity.isEmpty()) {
-                String matched = zhilianService.getCodeByTypeAndName("city", homeCity);
-                if (matched != null) cityCode = matched;
+                if (PreferenceProfileService.isNationwideCity(homeCity)) {
+                    cityCode = "0";
+                } else {
+                    String matched = zhilianService.getCodeByTypeAndName("city", homeCity);
+                    if (matched != null) cityCode = matched;
+                }
             }
             out.put("cityName", homeCity);
             out.put("cityCode", cityCode);

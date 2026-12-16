@@ -2,6 +2,8 @@ package com.zeqi.application.config;
 
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import org.springframework.web.filter.CorsFilter;
@@ -18,6 +20,7 @@ public class CorsConfig {
             "http://localhost:6866", "http://127.0.0.1:6866", "http://[::1]:6866");
 
     @Bean
+    @Order(Ordered.HIGHEST_PRECEDENCE + 20)
     public CorsFilter corsFilter(ZeQiRuntimeProperties runtime) {
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         var update = new CorsConfiguration();
@@ -25,6 +28,7 @@ public class CorsConfig {
             update.setAllowedOrigins(UPDATE_DEV_ORIGINS);
             update.setAllowedMethods(List.of("GET", "POST"));
             update.setAllowedHeaders(List.of("Content-Type", "X-ZeQi-Request"));
+            update.setAllowCredentials(true);
         }
         source.registerCorsConfiguration("/api/system/update/**", update);
 

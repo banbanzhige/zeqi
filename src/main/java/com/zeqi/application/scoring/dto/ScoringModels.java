@@ -374,6 +374,7 @@ public final class ScoringModels {
         private boolean platformClosed;
         private boolean userIgnored;
         private boolean userArchived;
+        private boolean staleArchived;
         private boolean baseline;
         private Long observedDays;
         private boolean demotedByUnseen;

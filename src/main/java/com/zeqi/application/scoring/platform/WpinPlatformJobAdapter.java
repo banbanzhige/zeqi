@@ -84,6 +84,47 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public List<Long> batchUpdateObservationStatus(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatus(dataSource, "wpin_data", "id", ids, status);
+    }
+
+    @Override
+    public SqlPlatformTableHelper.BatchObservationResult batchUpdateObservationStatusDetailed(List<Long> ids, String status) {
+        return SqlPlatformTableHelper.batchUpdateObservationStatusDetailed(dataSource, "wpin_data", "id", ids, status);
+    }
+
+    @Override
+    public List<Long> restoreObservationStates(List<SqlPlatformTableHelper.PriorObservationState> states) {
+        return SqlPlatformTableHelper.restoreObservationStates(dataSource, "wpin_data", "id", states);
+    }
+
+    @Override
+    public Map<String, LocalDateTime> listPlatformFavoriteTimes() {
+        String sql = "SELECT CASE "
+                + "WHEN TRIM(COALESCE(job_key, '')) <> '' THEN TRIM(job_key) "
+                + "WHEN TRIM(COALESCE(external_job_id, '')) <> '' THEN 'wpin:' || TRIM(external_job_id) "
+                + "ELSE 'wpin:' || id END, first_seen_at, created_at FROM wpin_data "
+                + "WHERE is_platform_favorite = 1 OR (is_platform_favorite IS NULL AND source_type = 'PLATFORM_FAVORITE')";
+        return SqlPlatformTableHelper.listPlatformFavoriteTimes(dataSource, sql);
+    }
+
+    @Override
+    public boolean markObjectivePlatformClosed(Long id) {
+        return SqlPlatformTableHelper.markObjectivePlatformClosed(dataSource, "wpin_data", "id", id);
+    }
+
+    @Override
+    public boolean recordVerifiedActiveObservation(
+            Long id, String salary, String experience, String degree,
+            String hrActiveStatus, String jobDescription, java.time.LocalDateTime observedAt
+    ) {
+        return SqlPlatformTableHelper.recordVerifiedActiveObservation(
+                dataSource, "wpin_data", "id", "salary", "experience", "degree",
+                id, salary, experience, degree, hrActiveStatus, jobDescription, observedAt
+        );
+    }
+
+    @Override
     public int refreshObservationStaleness(int warnDays) {
         return SqlPlatformTableHelper.refreshObservationStaleness(dataSource, "wpin_data", warnDays);
     }
@@ -182,6 +223,8 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
                 .deliveryStatus(e.getDeliveryStatus() != null && !e.getDeliveryStatus().isBlank() ? e.getDeliveryStatus() : "未投递")
                 .firstSeenAt(e.getFirstSeenAt() != null ? e.getFirstSeenAt() : e.getCreatedAt())
                 .lastSeenAt(e.getLastSeenAt())
+                .lastDetailFetchedAt(e.getLastDetailFetchedAt())
+                .lastVerifiedActiveAt(e.getLastVerifiedActiveAt())
                 .seenCount(e.getSeenCount())
                 .observationStatus(e.getObservationStatus())
                 .userIgnored(e.getUserIgnored())

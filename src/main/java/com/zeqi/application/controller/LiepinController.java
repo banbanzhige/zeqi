@@ -460,16 +460,22 @@ public class LiepinController {
             String matchedCityName = "";
             String matchedCityCode = "";
             if (!homeCity.isEmpty()) {
-                String code = liepinService.getCodeByTypeAndName("city", homeCity);
-                if (code != null && !code.isEmpty()) {
-                    matchedCityName = homeCity;
-                    matchedCityCode = code;
-                } else if (homeCity.endsWith("市") && homeCity.length() > 1) {
-                    String trimmed = homeCity.substring(0, homeCity.length() - 1);
-                    String trimmedCode = liepinService.getCodeByTypeAndName("city", trimmed);
-                    if (trimmedCode != null && !trimmedCode.isEmpty()) {
-                        matchedCityName = trimmed;
-                        matchedCityCode = trimmedCode;
+                if (PreferenceProfileService.isNationwideCity(homeCity)) {
+                    String code = liepinService.getCodeByTypeAndName("city", "全国");
+                    matchedCityName = "全国";
+                    matchedCityCode = (code != null && !code.isEmpty()) ? code : "410";
+                } else {
+                    String code = liepinService.getCodeByTypeAndName("city", homeCity);
+                    if (code != null && !code.isEmpty()) {
+                        matchedCityName = homeCity;
+                        matchedCityCode = code;
+                    } else if (homeCity.endsWith("市") && homeCity.length() > 1) {
+                        String trimmed = homeCity.substring(0, homeCity.length() - 1);
+                        String trimmedCode = liepinService.getCodeByTypeAndName("city", trimmed);
+                        if (trimmedCode != null && !trimmedCode.isEmpty()) {
+                            matchedCityName = trimmed;
+                            matchedCityCode = trimmedCode;
+                        }
                     }
                 }
             }

@@ -13,10 +13,16 @@
     本地全量预检，包括 Release Notes 内容生成。
 .EXAMPLE
     .\scripts\publish-release.ps1
-    推送 main 与 vX.Y.Z Tag，并在 GitHub 创建 Draft 草稿 Release 上传全部 4 个标准资产（主包 .zip、单包热更新 .zip、update-manifest.json 与 .sig）。
+    推送 main 与 vX.Y.Z Tag，创建 Draft 草稿 Release 上传 Windows 4 项标准资产，并自动触发云端 package-macos.yml 将 macOS .dmg 直传补齐至同一草稿。
+.EXAMPLE
+    .\scripts\publish-release.ps1 -SkipMacOS
+    仅上传 Windows 资产并创建 Draft 草稿 Release，不触发云端 macOS 打包。
+.EXAMPLE
+    .\scripts\publish-release.ps1 -BuildMacIntel
+    创建 Draft 草稿并同时触发 Apple Silicon (arm64) 与 Intel (x64) 双架构 macOS 云端打包。
 .EXAMPLE
     .\scripts\publish-release.ps1 -Publish
-    直接创建正式（非草稿）GitHub Release（会立即触发桌面端在线自更新检查）。
+    直接创建正式（非草稿）GitHub Release（会立即触发桌面端在线自更新检查；不自动触发 macOS 草稿补传）。
 #>
 [CmdletBinding()]
 param(
@@ -26,6 +32,9 @@ param(
     [switch]$DryRun,
     [switch]$Publish,
     [switch]$SkipPush,
+    [switch]$SkipMacOS,
+    [switch]$BuildMacIntel,
+    [string]$MacOSTemplateVersion = '',
     [switch]$AllowDirty,
     [switch]$AllowNonMain
 )
@@ -187,16 +196,34 @@ if ($AppVersion -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]
 if ($Repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'GitHub 仓库应采用 owner/repo 格式' }
 $TagName = "v$AppVersion"
 $TagRef = "refs/tags/$TagName"
+$ResolvedMacTplVersion = if ($MacOSTemplateVersion -and $MacOSTemplateVersion.Trim()) {
+    ($MacOSTemplateVersion.Trim() -replace '^[vV]', '')
+} else { '' }
+if ($ResolvedMacTplVersion -and $ResolvedMacTplVersion -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+    throw "无效的 MacOSTemplateVersion：$MacOSTemplateVersion"
+}
 if (-not $DistRoot -or -not $DistRoot.Trim()) {
-    $DistRoot = if ($env:ZEQI_DIST_ROOT) { $env:ZEQI_DIST_ROOT } else { 'E:\dist\ZeQi' }
+    if ($env:ZEQI_DIST_ROOT) {
+        $DistRoot = $env:ZEQI_DIST_ROOT
+    } else {
+        $versionedDefault = Join-Path 'E:\dist\ZeQi' $TagName
+        if (Test-Path -LiteralPath (Join-Path $versionedDefault "ZeQi-Portable-Full-$TagName-win-x64.zip") -PathType Leaf) {
+            $DistRoot = $versionedDefault
+        } else {
+            $DistRoot = 'E:\dist\ZeQi'
+        }
+    }
 }
 $DistRoot = Resolve-ZeQiDistRoot $DistRoot
+$WillTriggerMacOS = (-not $Publish) -and (-not $SkipMacOS)
+$MacArchDesc = if ($BuildMacIntel) { 'arm64 + x64' } else { 'arm64' }
 
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host "  择栖 ZeQi $TagName GitHub Release 校验与发布流水线" -ForegroundColor Cyan
 Write-Host "  仓库   : $Repo" -ForegroundColor Cyan
 Write-Host "  产物目录: $DistRoot" -ForegroundColor Cyan
 Write-Host "  模式   : $(if ($DryRun) { 'Dry-Run 预检（不写远端）' } elseif ($Publish) { '正式发布（Publish）' } else { '草稿发布（Draft · 推荐）' })" -ForegroundColor Cyan
+Write-Host "  macOS  : $(if ($WillTriggerMacOS) { "自动触发云端打包 ($MacArchDesc) 并直传本草稿" } else { '跳过云端触发' })" -ForegroundColor Cyan
 Write-Host '============================================================' -ForegroundColor Cyan
 
 # 1. 单源版本号全量核验
@@ -363,7 +390,10 @@ $GhExe = Resolve-GhExe
 Write-Host "  gh CLI : $GhExe" -ForegroundColor DarkGray
 
 if ($DryRun) {
-    Write-Host "`n[Dry-Run 完成] 以上检查全部通过，未执行 git push 或 gh release create。" -ForegroundColor Green
+    Write-Host "`n[Dry-Run 完成] 以上检查全部通过，未执行 git push、gh release create 或云端 workflow 触发。" -ForegroundColor Green
+    if ($WillTriggerMacOS) {
+        Write-Host "正式执行时将在创建 Draft 草稿后自动触发 package-macos.yml ($MacArchDesc)，云端冒烟通过后直传 .dmg 至本草稿。" -ForegroundColor DarkCyan
+    }
     Write-Host "确认无误后执行以下命令创建 Draft 草稿 Release：" -ForegroundColor Cyan
     Write-Host "  .\scripts\publish-release.ps1" -ForegroundColor White
     exit 0
@@ -430,6 +460,29 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "`n✓ GitHub Release $TagName 创建完成！" -ForegroundColor Green
+if ($WillTriggerMacOS) {
+    Write-Host "`n正在自动触发云端 macOS 预览版打包工作流 (package-macos.yml, $MacArchDesc)..." -ForegroundColor Yellow
+    $wfArgs = @(
+        'workflow', 'run', 'package-macos.yml',
+        '--repo', $Repo,
+        '--ref', $TagName,
+        '-f', "attach_draft_tag=$TagName"
+    )
+    if ($BuildMacIntel) {
+        $wfArgs += @('-f', 'build_intel=true')
+    }
+    if ($ResolvedMacTplVersion) {
+        $wfArgs += @('-f', "template_release_version=$ResolvedMacTplVersion")
+    }
+    & $GhExe @wfArgs
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "✓ 已触发云端 macOS 打包（https://github.com/$Repo/actions/workflows/package-macos.yml）" -ForegroundColor Green
+        Write-Host "  云端通过 codesign 与自动冒烟后，将直接把 .dmg 与校验文件上传至 $TagName 草稿并补全正文（无需本机中转）。" -ForegroundColor Cyan
+    } else {
+        Write-Warning "自动触发 package-macos.yml 失败，Windows 草稿已安全创建。可手动补跑："
+        Write-Host "  gh workflow run package-macos.yml --repo $Repo --ref $TagName -f attach_draft_tag=$TagName" -ForegroundColor White
+    }
+}
 if (-not $Publish) {
-    Write-Host "  当前为 Draft 草稿状态，请打开 https://github.com/$Repo/releases 核对无误后点击「Publish release」正式上线。" -ForegroundColor Cyan
+    Write-Host "  当前为 Draft 草稿状态，待云端 macOS 任务转绿后打开 https://github.com/$Repo/releases 核对无误再点击「Publish release」正式上线。" -ForegroundColor Cyan
 }

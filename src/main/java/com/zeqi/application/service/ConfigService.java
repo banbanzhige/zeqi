@@ -45,10 +45,15 @@ public class ConfigService {
     public static final String KEY_BROWSER_ENGINE_MODE = "BROWSER_ENGINE_MODE";
     public static final String KEY_BROWSER_CUSTOM_PATH = "BROWSER_CUSTOM_PATH";
     public static final String KEY_BROWSER_PROXY_MODE = "BROWSER_PROXY_MODE";
+    public static final String KEY_ANONYMOUS_PRESENCE_MODE = "ANONYMOUS_PRESENCE_MODE";
+    public static final String KEY_ANONYMOUS_PRESENCE_UPDATED_AT = "ANONYMOUS_PRESENCE_UPDATED_AT";
+    public static final String KEY_PRESENCE_MANIFEST_ENDPOINT = "PRESENCE_MANIFEST_ENDPOINT";
+    public static final String KEY_PRESENCE_MANIFEST_ENABLED = "PRESENCE_MANIFEST_ENABLED";
     public static final BrowserSettingsSnapshot DEFAULT_BROWSER_SETTINGS =
             new BrowserSettingsSnapshot(BrowserEngineMode.BUNDLED_FIRST, "", BrowserProxyMode.DIRECT);
 
     public record BrowserSettingsSnapshot(BrowserEngineMode engineMode, String customPath, BrowserProxyMode proxyMode) {}
+    public record PresenceConfigSnapshot(String mode, String updatedAt, String manifestEndpoint, Boolean manifestEnabled) {}
 
     private final ConfigMapper configMapper;
     private final LiepinService liepinService;
@@ -222,6 +227,12 @@ public class ConfigService {
                 || KEY_BROWSER_CUSTOM_PATH.equalsIgnoreCase(key)
                 || KEY_BROWSER_PROXY_MODE.equalsIgnoreCase(key)) {
             throw new IllegalArgumentException("请从系统设置的「采集浏览器与网络」面板修改浏览器与代理配置");
+        }
+        if (KEY_ANONYMOUS_PRESENCE_MODE.equalsIgnoreCase(key)
+                || KEY_ANONYMOUS_PRESENCE_UPDATED_AT.equalsIgnoreCase(key)
+                || KEY_PRESENCE_MANIFEST_ENDPOINT.equalsIgnoreCase(key)
+                || KEY_PRESENCE_MANIFEST_ENABLED.equalsIgnoreCase(key)) {
+            throw new IllegalArgumentException("请通过在线状态专用接口修改在线状态设置");
         }
     }
 
@@ -470,6 +481,91 @@ public class ConfigService {
                             || (updatePath && !upsertConfig(KEY_BROWSER_CUSTOM_PATH, nextPath))
                             || (proxyMode != null && !upsertConfig(KEY_BROWSER_PROXY_MODE, proxyMode.name()))) {
                         throw new IllegalStateException("未能保存浏览器与代理配置，请重试");
+                    }
+                    return null;
+                }
+        );
+    }
+
+    public PresenceConfigSnapshot getPresenceConfigSnapshot() {
+        Map<String, String> saved = getConfigValues(List.of(
+                KEY_ANONYMOUS_PRESENCE_MODE,
+                KEY_ANONYMOUS_PRESENCE_UPDATED_AT,
+                KEY_PRESENCE_MANIFEST_ENDPOINT,
+                KEY_PRESENCE_MANIFEST_ENABLED));
+        String rawEnabled = saved.get(KEY_PRESENCE_MANIFEST_ENABLED);
+        Boolean manifestEnabled = null;
+        if (rawEnabled != null && !rawEnabled.isBlank()) {
+            String trimmed = rawEnabled.trim();
+            if ("true".equalsIgnoreCase(trimmed) || "1".equals(trimmed)) {
+                manifestEnabled = Boolean.TRUE;
+            } else if ("false".equalsIgnoreCase(trimmed) || "0".equals(trimmed)) {
+                manifestEnabled = Boolean.FALSE;
+            }
+        }
+        return new PresenceConfigSnapshot(
+                saved.get(KEY_ANONYMOUS_PRESENCE_MODE),
+                saved.get(KEY_ANONYMOUS_PRESENCE_UPDATED_AT),
+                saved.get(KEY_PRESENCE_MANIFEST_ENDPOINT),
+                manifestEnabled);
+    }
+
+    public void savePresenceMode(String mode, String updatedAt) {
+        if (mode == null || mode.isBlank()) {
+            throw new IllegalArgumentException("在线状态模式不能为空");
+        }
+        String ts = (updatedAt != null && !updatedAt.isBlank())
+                ? updatedAt.trim()
+                : LocalDateTime.now().withNano(0).toString();
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockConfigWrites,
+                () -> {
+                    if (!upsertConfig(KEY_ANONYMOUS_PRESENCE_MODE, mode.trim())
+                            || !upsertConfig(KEY_ANONYMOUS_PRESENCE_UPDATED_AT, ts)) {
+                        throw new IllegalStateException("未能保存在线状态设置，请重试");
+                    }
+                    return null;
+                }
+        );
+    }
+
+    /**
+     * 仅由 {@link com.zeqi.application.update.UpdateService} 在 Ed25519 验签通过后调用，
+     * 写入可选的在线状态端点覆写与紧急熔断开关。
+     */
+    public void applyVerifiedPresenceManifest(String endpoint, Boolean enabled) {
+        String sanitizedEndpoint = null;
+        if (endpoint != null && !endpoint.isBlank()) {
+            String trimmed = endpoint.trim();
+            while (trimmed.endsWith("/")) {
+                trimmed = trimmed.substring(0, trimmed.length() - 1);
+            }
+            try {
+                java.net.URI uri = java.net.URI.create(trimmed);
+                if ("https".equalsIgnoreCase(uri.getScheme())
+                        && uri.getHost() != null
+                        && !uri.getHost().isBlank()
+                        && uri.getUserInfo() == null) {
+                    sanitizedEndpoint = trimmed;
+                }
+            } catch (IllegalArgumentException ignored) {
+                log.debug("忽略签名清单中非法的 presenceEndpoint");
+            }
+        }
+        if (sanitizedEndpoint == null && enabled == null) {
+            return;
+        }
+        final String endpointToSave = sanitizedEndpoint;
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockConfigWrites,
+                () -> {
+                    if (endpointToSave != null) {
+                        upsertConfig(KEY_PRESENCE_MANIFEST_ENDPOINT, endpointToSave);
+                    }
+                    if (enabled != null) {
+                        upsertConfig(KEY_PRESENCE_MANIFEST_ENABLED, enabled ? "true" : "false");
                     }
                     return null;
                 }

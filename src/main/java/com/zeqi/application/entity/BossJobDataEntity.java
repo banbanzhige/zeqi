@@ -108,7 +108,10 @@ public class BossJobDataEntity {
     private String geoSource; // BOSS_RAW / AMAP_GEOCODE / null
 
     @TableField("last_detail_fetched_at")
-    private LocalDateTime lastDetailFetchedAt; // 最近一次点击详情拉取完整 JD 的时间（用于低风控冷却）
+    private LocalDateTime lastDetailFetchedAt; // 最近一次点击详情拉取完整 JD 的时间（用于低风控冷却，含失败尝试）
+
+    @TableField("last_verified_active_at")
+    private LocalDateTime lastVerifiedActiveAt; // 最近一次实测原岗详情页明确确认仍在招的时间（不混入失败尝试）
 
     @TableField("closed_at")
     private LocalDateTime closedAt; // 确认停止招聘/招满的时间（用于计算空置招满周期）

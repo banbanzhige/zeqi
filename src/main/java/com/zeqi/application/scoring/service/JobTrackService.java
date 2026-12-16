@@ -1236,8 +1236,7 @@ public class JobTrackService {
     private String resolveBossCityCode(String rawCity) {
         if (rawCity == null || rawCity.isBlank() || bossService == null) return null;
         String trimmed = rawCity.trim();
-        if ("不限".equals(trimmed)) return null;
-        if ("全国".equals(trimmed)) return BossService.NATIONWIDE_CITY_CODE;
+        if ("全国".equals(trimmed) || "不限".equals(trimmed)) return BossService.NATIONWIDE_CITY_CODE;
         String normalized = bossService.normalizeCityToName(trimmed);
         BossOptionEntity opt = bossService.findOptionByTypeAndName("city", normalized);
         if (opt == null && normalized.endsWith("市") && normalized.length() > 1) {
@@ -2436,8 +2435,10 @@ public class JobTrackService {
             }
         }
 
-        String cleanCity = req.getHomeCity() != null ? req.getHomeCity().trim() : "";
-        List<String> cleanDistricts = req.getPreferredDistricts() != null ? cleanKeywords(req.getPreferredDistricts()) : null;
+        String cleanCity = PreferenceProfileService.normalizeHomeCity(req.getHomeCity());
+        List<String> cleanDistricts = PreferenceProfileService.isNationwideCity(cleanCity)
+                ? Collections.emptyList()
+                : (req.getPreferredDistricts() != null ? cleanKeywords(req.getPreferredDistricts()) : null);
         String cleanDegree = req.getUserDegree() != null ? req.getUserDegree().trim() : "";
         List<String> cleanExcludes = req.getExcludeKeywords() != null ? cleanKeywords(req.getExcludeKeywords()) : null;
 

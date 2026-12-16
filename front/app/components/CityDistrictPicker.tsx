@@ -253,7 +253,11 @@ export function SearchableDistrictSelect({
     return districts.filter((item) => item.toLowerCase().includes(q))
   }, [districts, draft])
 
+  const isSm = size === 'sm'
+  const isNationwide = city.trim() === '全国' || city.trim() === '不限'
+
   const commitDraft = () => {
+    if (isNationwide) return
     const parts = draft
       .replace(/，/g, ',')
       .split(',')
@@ -265,6 +269,7 @@ export function SearchableDistrictSelect({
   }
 
   const toggleItem = (item: string) => {
+    if (isNationwide) return
     if (values.includes(item)) {
       onChange(values.filter((v) => v !== item))
     } else {
@@ -272,11 +277,15 @@ export function SearchableDistrictSelect({
     }
   }
 
-  const isSm = size === 'sm'
   const visibleValues = values.slice(0, maxVisibleChips)
   const overflowCount = Math.max(0, values.length - maxVisibleChips)
   const effectivePlaceholder =
-    placeholder || (city.trim() ? `筛选 ${city.trim()} 行政区/商圈...` : '先选城市展开商圈，或直接输入...')
+    placeholder ||
+    (isNationwide
+      ? '全国不限城市，无需限定商圈'
+      : city.trim()
+        ? `筛选 ${city.trim()} 行政区/商圈...`
+        : '先选城市展开商圈，或直接输入...')
 
   return (
     <div className="space-y-1.5 relative" ref={containerRef}>
@@ -303,10 +312,15 @@ export function SearchableDistrictSelect({
 
       <div
         onClick={() => {
+          if (isNationwide) return
           inputRef.current?.focus()
           setOpen(true)
         }}
-        className={`w-full flex items-center flex-nowrap overflow-hidden gap-1 border bg-white dark:bg-white/5 transition-all cursor-text focus-within:ring-2 border-slate-300/80 dark:border-white/15 focus-within:border-teal-500 focus-within:ring-teal-400/25 ${
+        className={`w-full flex items-center flex-nowrap overflow-hidden gap-1 border transition-all ${
+          isNationwide
+            ? 'border-slate-200/80 dark:border-white/10 bg-slate-50 dark:bg-white/[0.03] opacity-70 cursor-not-allowed'
+            : 'bg-white dark:bg-white/5 cursor-text focus-within:ring-2 border-slate-300/80 dark:border-white/15 focus-within:border-teal-500 focus-within:ring-teal-400/25'
+        } ${
           isSm ? 'h-9 rounded-lg px-2.5 text-xs shadow-xs' : 'h-[40px] rounded-xl px-3 text-sm shadow-sm gap-1.5'
         }`}
       >
@@ -351,9 +365,13 @@ export function SearchableDistrictSelect({
         <input
           ref={inputRef}
           autoComplete="off"
-          value={draft}
-          onFocus={() => setOpen(true)}
+          disabled={isNationwide}
+          value={isNationwide ? '' : draft}
+          onFocus={() => {
+            if (!isNationwide) setOpen(true)
+          }}
           onChange={(e) => {
+            if (isNationwide) return
             const val = e.target.value
             if (val.endsWith(',') || val.endsWith('，')) {
               const cleaned = val.slice(0, -1).trim()
@@ -365,6 +383,7 @@ export function SearchableDistrictSelect({
             setOpen(true)
           }}
           onKeyDown={(e) => {
+            if (isNationwide) return
             if (isImeSafeEnter(e)) {
               e.preventDefault()
               commitDraft()
@@ -375,26 +394,28 @@ export function SearchableDistrictSelect({
               setOpen(false)
             }
           }}
-          placeholder={values.length === 0 ? effectivePlaceholder : '添加或筛选...'}
-          className={`flex-1 min-w-[44px] bg-transparent py-1 outline-none placeholder:text-muted-foreground/65 ${
+          placeholder={isNationwide || values.length === 0 ? effectivePlaceholder : '添加或筛选...'}
+          className={`flex-1 min-w-[44px] bg-transparent py-1 outline-none placeholder:text-muted-foreground/65 disabled:cursor-not-allowed ${
             isSm ? 'text-xs' : 'text-sm'
           }`}
         />
 
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation()
-            setOpen((v) => !v)
-          }}
-          className="ml-auto shrink-0 text-muted-foreground hover:text-foreground p-0.5 cursor-pointer"
-          aria-label="展开商圈候选"
-        >
-          <ChevronDown className={`${isSm ? 'h-3.5 w-3.5' : 'h-4 w-4'} transition-transform ${open ? 'rotate-180' : ''}`} />
-        </button>
+        {!isNationwide && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              setOpen((v) => !v)
+            }}
+            className="ml-auto shrink-0 text-muted-foreground hover:text-foreground p-0.5 cursor-pointer"
+            aria-label="展开商圈候选"
+          >
+            <ChevronDown className={`${isSm ? 'h-3.5 w-3.5' : 'h-4 w-4'} transition-transform ${open ? 'rotate-180' : ''}`} />
+          </button>
+        )}
       </div>
 
-      {open && (
+      {open && !isNationwide && (
         <div className="absolute z-[60] mt-1 w-full rounded-xl border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-xl p-2.5 max-h-56 overflow-y-auto space-y-2">
           {overflowCount > 0 && (
             <div className="pb-2 border-b border-slate-100 dark:border-neutral-800 space-y-1">
@@ -422,7 +443,11 @@ export function SearchableDistrictSelect({
 
           <div>
             <div className="text-[11px] text-muted-foreground mb-1.5">
-              {city.trim() ? `${city.trim()} 常见行政区 / 商圈（可多选或回车自定义）：` : '先选择城市即可加载商圈候选：'}
+              {isNationwide
+                ? '已选择「全国」不限城市，国内岗位均不作跨城扣分；如需聚焦特定城市商圈，请先改选具体城市。'
+                : city.trim()
+                  ? `${city.trim()} 常见行政区 / 商圈（可多选或回车自定义）：`
+                  : '先选择城市即可加载商圈候选：'}
             </div>
             {filteredOptions.length === 0 ? (
               <div className="px-1 py-1 text-xs text-muted-foreground">
@@ -434,6 +459,8 @@ export function SearchableDistrictSelect({
                   >
                     + 点击或按回车添加「{draft.trim()}」
                   </button>
+                ) : isNationwide ? (
+                  '全国模式下保持留空即可'
                 ) : (
                   '暂无预置商圈，直接输入区名或商圈名回车即可添加'
                 )}

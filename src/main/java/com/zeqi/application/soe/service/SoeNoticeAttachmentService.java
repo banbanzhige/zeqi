@@ -361,9 +361,9 @@ public class SoeNoticeAttachmentService {
                 matchReasons.add("要求专业：" + truncate(jobMajor, 24) + "（待核对）");
             }
 
-            // 3. 城市匹配（软信号加分/提醒）
+            // 3. 城市匹配（软信号加分/提醒；意向为「全国/不限」时跳过跨城提醒）
             String jobLoc = safe(row.getLocation());
-            if (!targetCity.isBlank() && !jobLoc.isBlank()) {
+            if (!targetCity.isBlank() && !SoeCityCodes.isNationwide(targetCity) && !jobLoc.isBlank()) {
                 String normTarget = normalizeCityName(targetCity);
                 if (jobLoc.contains(normTarget) || jobLoc.contains("全国") || jobLoc.contains("多地")) {
                     matchReasons.add("地点命中（" + jobLoc + "）");
