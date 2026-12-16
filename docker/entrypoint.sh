@@ -86,6 +86,7 @@ if [ -n "${JAVA_OPTS:-}" ]; then
 fi
 JAVA_ARGS+=(
   "-Djava.awt.headless=true"
+  "-Dpdfbox.fontcache=/tmp"
   "-Dfile.encoding=UTF-8"
   "-jar" "/app/zeqi.jar"
 )
@@ -96,9 +97,23 @@ if [ "$(id -u)" -eq 0 ]; then
   find "$DATA_DIR" \( ! -user "$TARGET_UID" -o ! -group "$TARGET_GID" \) \
     -exec chown "${TARGET_UID}:${TARGET_GID}" {} +
 
+  # 兼容群晖 PUID=1026 等未登记在 /etc/passwd 的 UID：兜底可写 HOME=/tmp，避免 PDFBox / fontconfig 缓存告警
+  TARGET_HOME="$(getent passwd "$TARGET_UID" | cut -d: -f6 || true)"
+  if [ -z "$TARGET_HOME" ] || [ ! -d "$TARGET_HOME" ] || ! gosu "${TARGET_UID}:${TARGET_GID}" test -w "$TARGET_HOME" 2>/dev/null; then
+    export HOME=/tmp
+  else
+    export HOME="$TARGET_HOME"
+  fi
+  export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/.cache}"
+
   echo "[zeqi-docker] 启动择栖服务（UID=${TARGET_UID}, GID=${TARGET_GID}, RUN_MODE=${ZEQI_RUN_MODE:-server}, PORT=${SERVER_PORT:-9527}）"
   exec gosu "${TARGET_UID}:${TARGET_GID}" java "${JAVA_ARGS[@]}" "$@"
 else
+  if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ] || [ ! -w "$HOME" ]; then
+    export HOME=/tmp
+  fi
+  export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/.cache}"
+
   echo "[zeqi-docker] 启动择栖服务（UID=$(id -u), GID=$(id -g), RUN_MODE=${ZEQI_RUN_MODE:-server}, PORT=${SERVER_PORT:-9527}）"
   exec java "${JAVA_ARGS[@]}" "$@"
 fi

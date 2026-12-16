@@ -2,7 +2,7 @@
 # 阶段 1 (frontend-builder): Node 20 + 固定版本 pnpm 构建 Next.js 静态前端产物
 # 阶段 2 (template-fetcher): 独立缓存层拉取官方 Release 模板库并强制 Ed25519 + 大小 + SHA-256 验签
 # 阶段 3 (backend-builder):  JDK 21 打包 Spring Boot bootJar 并经 BuildCleanTemplateDb 二次脱敏断言
-# 阶段 4 (runtime):          轻量 JRE 21 + 中文字体（fonts-noto-cjk）运行时镜像，单卷持久化至 /data
+# 阶段 4 (runtime):          轻量 JRE 21 + 中文字体（fonts-noto-cjk / fonts-wqy-zenhei）运行时镜像，单卷持久化至 /data
 
 # ==============================================================================
 # Stage 1: Frontend static build (Next.js export -> src/main/resources/dist)

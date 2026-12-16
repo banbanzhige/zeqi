@@ -27,6 +27,10 @@ src/main/java/boss/data.json
 **/.env.*
 **/*.pem
 **/*.key
+**/auth-lock.json
+**/.auth-sessions.json
+**/reset-password.txt
+**/setup-token.txt
 config.yaml
 src/main/resources/resume*
 plans/
