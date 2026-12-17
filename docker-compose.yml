@@ -24,8 +24,8 @@ services:
     image: zeqi:local
     container_name: zeqi
     restart: unless-stopped
-    # 给 Spring Boot 优雅停机与 SQLite WAL 落盘留足余量
-    stop_grace_period: 30s
+    # 给 Spring Boot 优雅停机（含活跃 SSE 长连接释放）与 SQLite WAL 落盘留足余量
+    stop_grace_period: 60s
     ports:
       # 安全护栏：默认仅绑定本机 127.0.0.1；在 NAS / 局域网内访问时可改为 "${ZEQI_HOST_PORT:-9527}:9527"
       # （切勿在无反向代理鉴权的情况下映射至公网 IP！）

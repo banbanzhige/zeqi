@@ -21,6 +21,7 @@ browser-data-*/
 browser-ui-data/
 data/
 zeqi-data/
+**/zeqi-backup-*.tar.gz
 data.json
 src/main/java/boss/data.json
 **/.env

@@ -87,6 +87,7 @@ fi
 JAVA_ARGS+=(
   "-Djava.awt.headless=true"
   "-Dpdfbox.fontcache=/tmp"
+  "-Dspring.lifecycle.timeout-per-shutdown-phase=10s"
   "-Dfile.encoding=UTF-8"
   "-jar" "/app/zeqi.jar"
 )

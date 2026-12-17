@@ -220,7 +220,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=backend-builder --chown=1000:1000 /workspace/zeqi.jar /app/zeqi.jar
-COPY --from=backend-builder --chown=1000:1000 /workspace/template/zeqi.db /app/template/zeqi.db
+COPY --from=backend-builder --chown=1000:1000 --chmod=0444 /workspace/template/zeqi.db /app/template/zeqi.db
 COPY --chown=1000:1000 LICENSE NOTICE THIRD_PARTY_NOTICES.md /app/
 COPY --chmod=0755 docker/entrypoint.sh /app/entrypoint.sh
 

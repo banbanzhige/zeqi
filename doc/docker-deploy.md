@@ -82,9 +82,9 @@ curl -fsS http://127.0.0.1:9527/api/health
    - **一次性初始化口令（默认）**：首次启动容器时自动生成口令，同时写入 `/data/setup-token.txt` 并打印到 `docker compose logs zeqi`；网页端完成设密后该口令文件自动销毁；
    - **环境变量预设密码**：在 `docker-compose.yml` 中配置 `ZEQI_ACCESS_PASSWORD`（8–64 位），启动时自动生效，无需手动输入初始化口令。
 2. **忘记密码？3 种零数据丢失本地重置方式**（绝不影响 SQLite 数据库、简历档案与配置）：
-   - **方式 A（删凭证文件）**：在宿主机删除 `./zeqi-data/auth-lock.json` 后重启容器，重新按首次启动流程通过新生成的 `setup-token.txt` 设密；
+   - **方式 A（删凭证文件）**：在宿主机删除 `./zeqi-data/auth-lock.json` 后重启容器，重新按首次启动流程通过新生成的 `setup-token.txt` 设密。注意：如果 `docker-compose.yml` 中仍配置着 `ZEQI_ACCESS_PASSWORD`，重启后会直接重新应用该预设密码，不会进入 `setup-token.txt` 设密流程；如需彻底重设，请先移除或修改该环境变量并执行 `docker compose up -d`；
    - **方式 B（触发文件）**：在宿主机创建 `./zeqi-data/reset-password.txt`（写入 8–64 位新密码直接改密，或留空以清空旧密码重新设密），重启容器生效后该文件会自动销毁；
-   - **方式 C（环境变量）**：在 `docker-compose.yml` 中临时设置 `ZEQI_RESET_PASSWORD=true`（可同时配合新的 `ZEQI_ACCESS_PASSWORD`），重启容器完成重置后移除该变量即可。
+   - **方式 C（环境变量）**：在 `docker-compose.yml` 中临时设置 `ZEQI_RESET_PASSWORD=true`（可同时配合新的 `ZEQI_ACCESS_PASSWORD`），执行 `docker compose up -d`（或 `docker compose up -d --force-recreate`，注意 `docker compose restart` 不会重新加载修改后的环境变量）完成重置；重置完成后从 `docker-compose.yml` 移除 `ZEQI_RESET_PASSWORD=true` 并再次执行 `docker compose up -d`。
 3. **反向代理与关闭开关**：
    - 通过 Nginx / Caddy / Traefik 等 HTTPS 反代访问时，请设置 `ZEQI_TRUST_PROXY=true`，确保会话 Cookie 与来源 IP 限流识别准确；
    - 仅在完全受信任的隔离局域网中如需关闭密码锁，可显式设置 `ZEQI_AUTH_MODE=off`（不推荐）。
@@ -147,21 +147,42 @@ curl -fsS http://127.0.0.1:9527/api/health
 
 ### 1. 备份数据
 
-因为 SQLite 启用了 WAL 日志模式，**强烈建议先停止容器再备份**，避免冷拷贝时遗漏 `-wal` 未落盘事务：
+因为 SQLite 启用了 WAL 日志模式，**强烈建议先停止容器再备份**，并将备份文件保存到仓库目录之外（如上级目录 `../`），避免冷拷贝遗漏 `-wal` 未落盘事务或误把个人备份留在源码目录中。如自定义了 `ZEQI_HOST_DATA_DIR`，可先导出该变量再执行：
 
 ```bash
+DATA_DIR="${ZEQI_HOST_DATA_DIR:-./zeqi-data}"
+BACKUP_FILE="../zeqi-backup-$(date +%Y%m%d).tar.gz"
+
 docker compose stop
-tar -czf zeqi-backup-$(date +%Y%m%d).tar.gz ./zeqi-data
+tar -czf "$BACKUP_FILE" -C "$DATA_DIR" .
 docker compose start
 ```
 
-### 2. 恢复数据
+### 2. 安全恢复数据
+
+恢复前先校验压缩包完整性，并把现有数据目录改名保留为回滚副本，确认恢复启动正常后再删除旧副本（切勿先 `rm -rf`）：
 
 ```bash
+DATA_DIR="${ZEQI_HOST_DATA_DIR:-./zeqi-data}"
+BACKUP_FILE="../zeqi-backup-YYYYMMDD.tar.gz"
+ROLLBACK_DIR="${DATA_DIR}.bak-$(date +%Y%m%d%H%M%S)"
+
+# 1. 校验备份包可读且完整
+tar -tzf "$BACKUP_FILE" >/dev/null
+
+# 2. 停止容器并保留原目录作为回滚副本
 docker compose down
-rm -rf ./zeqi-data
-tar -xzf zeqi-backup-YYYYMMDD.tar.gz
+if [ -d "$DATA_DIR" ]; then
+  mv "$DATA_DIR" "$ROLLBACK_DIR"
+fi
+
+# 3. 解压恢复并启动验证
+mkdir -p "$DATA_DIR"
+tar -xzf "$BACKUP_FILE" -C "$DATA_DIR"
 docker compose up -d
+
+# 4. 确认 /api/health 返回 UP 且页面数据无误后，再手动清理回滚副本：
+# rm -rf "$ROLLBACK_DIR"
 ```
 
 ### 3. 升级新版本
