@@ -4498,11 +4498,38 @@ public class PlaywrightManager {
     private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
         if (scanPage == null || scanPage.isClosed()) return;
         if (scanPage == getPlatformPage(key)) return;
-        if (isInteractiveUserPageUrl(key, safePageUrl(scanPage))) {
-            log.info("检测到 {} 临时后台页已切至用户交互页面，保留该页不自动关闭", key);
+        if (isInteractiveUserPageUrl(key, safePageUrl(scanPage)) || hasActiveUserInputOnPage(scanPage)) {
+            log.info("检测到 {} 临时后台页正处于用户交互或输入状态，保留该页不自动关闭", key);
             return;
         }
         closeQuietly(scanPage, key + "定时监控临时后台页");
+    }
+
+    private boolean hasActiveUserInputOnPage(Page page) {
+        if (page == null) return false;
+        try {
+            if (page.isClosed()) return false;
+            Object active = page.evaluate("""
+                () => {
+                  const el = document.activeElement;
+                  if (!el) return false;
+                  const tag = (el.tagName || '').toUpperCase();
+                  const inputType = tag === 'INPUT' ? ((el.type || 'text').toLowerCase()) : '';
+                  const isTextInput = tag === 'INPUT'
+                    && !el.disabled
+                    && !el.readOnly
+                    && (inputType === '' || inputType === 'text' || inputType === 'search'
+                        || inputType === 'email' || inputType === 'tel' || inputType === 'url');
+                  const editable = el.isContentEditable || tag === 'TEXTAREA' || isTextInput;
+                  if (!editable) return false;
+                  const raw = el.isContentEditable ? (el.innerText || el.textContent || '') : (el.value || '');
+                  return raw.trim().length > 0;
+                }
+                """);
+            return Boolean.TRUE.equals(active);
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     static boolean isInteractiveUserPageUrl(String platform, String rawUrl) {

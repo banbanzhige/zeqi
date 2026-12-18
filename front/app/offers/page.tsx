@@ -653,6 +653,16 @@ function OffersWorkbenchInner() {
   }, [])
 
   const effectiveFollowResumeStatus = (item: WorkspaceItem): string => {
+    const stage = (item.stage || item.tracker?.stage || '').trim().toUpperCase()
+    if (
+      stage !== 'APPLIED' &&
+      stage !== 'REPLIED' &&
+      stage !== 'INTERVIEW_SCHEDULED' &&
+      stage !== 'INTERVIEWING' &&
+      stage !== 'OFFER'
+    ) {
+      return ''
+    }
     const raw = (item.resumeSentStatus || item.tracker?.resumeSentStatus || '').trim().toUpperCase()
     if (raw) return raw
     return isChatFirstPlatform(item.platform) ? 'NOT_SENT' : ''
@@ -660,7 +670,7 @@ function OffersWorkbenchInner() {
 
   const hasChatFirstFollowItems = useMemo(() => {
     if (!workspace) return false
-    return workspace.items.some((item) => isChatFirstPlatform(item.platform))
+    return workspace.items.some((item) => isChatFirstPlatform(item.platform) && Boolean(effectiveFollowResumeStatus(item)))
   }, [workspace])
 
   const resumeFilterCounts = useMemo(() => {
@@ -691,14 +701,23 @@ function OffersWorkbenchInner() {
     return filteredFollowItems[0] || null
   }, [filteredFollowItems, selectedKey])
 
-  // 切换选中岗位时同步面试节点与库外笔记草稿并关闭编辑态
+  const effectiveSelectedKey = selectedItem ? offerKey(selectedItem) : null
+
+  // 当筛选导致原选中岗位不可见时，同步将 selectedKey 对齐到当前展示的岗位，避免列表高亮与详情错位
+  useEffect(() => {
+    if (effectiveSelectedKey !== selectedKey) {
+      setSelectedKey(effectiveSelectedKey)
+    }
+  }, [effectiveSelectedKey, selectedKey])
+
+  // 切换实际选中岗位时同步面试节点与库外笔记草稿并关闭编辑态（严禁按旧 selectedKey 漏重置导致跨岗位误写）
   useEffect(() => {
     setEditingSchedule(false)
     setDraftRound(selectedItem?.interviewRound || '')
     setDraftNextAction(selectedItem?.nextActionAt || '')
     setDraftOffDbSalaryNotes(selectedItem?.salaryNotes || '')
     setDraftOffDbUserNotes(selectedItem?.userNotes || '')
-  }, [selectedKey, selectedItem?.interviewRound, selectedItem?.nextActionAt, selectedItem?.salaryNotes, selectedItem?.userNotes])
+  }, [effectiveSelectedKey, selectedItem?.interviewRound, selectedItem?.nextActionAt, selectedItem?.salaryNotes, selectedItem?.userNotes])
 
   // 阶段筛选芯片实时计数
   const filterCounts = useMemo<Partial<Record<string, number>>>(() => {
@@ -904,6 +923,34 @@ function OffersWorkbenchInner() {
     }
   }, [loadAutoSyncConfig, loadCommFeed, loadWorkspace])
 
+  // 当存在任意后台顺延提示（如扫岗后顺延或定时顺延）时，低频复查状态并在补拉完成后自动消退提示与刷新页面
+  useEffect(() => {
+    if (!hasDeferredAutoSync && !autoSyncDeferredHint) return
+    let cancelled = false
+    const timer = window.setInterval(async () => {
+      if (cancelled) return
+      try {
+        const res = await fetch(`${API_BASE}/api/scoring/offers/comm/status?runningOnly=true`, { cache: 'no-store' })
+        if (!res.ok || cancelled) return
+        const data = await res.json().catch(() => ({}))
+        const stillDeferred = Boolean(data.hasDeferredSync || data.deferredPageOpen)
+        const nextHint = typeof data.deferredHint === 'string' && data.deferredHint ? data.deferredHint : null
+        setHasDeferredAutoSync(stillDeferred)
+        setAutoSyncDeferredHint(nextHint)
+        if (!stillDeferred && !nextHint && data.autoSyncRunning === false) {
+          await Promise.all([loadWorkspace(), loadCommFeed(), loadAutoSyncConfig()])
+          notifyOffersBadgeRefresh()
+        }
+      } catch {
+        // 静默忽略
+      }
+    }, 8000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [hasDeferredAutoSync, autoSyncDeferredHint, loadAutoSyncConfig, loadCommFeed, loadWorkspace])
+
   const handleSyncPlatformComm = async (platforms?: PlatformId[]) => {
     if (syncingComm) return
     setSyncingComm(true)
@@ -945,6 +992,7 @@ function OffersWorkbenchInner() {
       }
       const claimedJobKey = data.tracker?.jobKey || snap.matchedJobKey || `comm:${snap.externalThreadKey}`
       focusAfterJoin.current = `${snap.platform}:${claimedJobKey}`
+      setResumeFilter('ALL')
       const titleLabel = snap.jobName || snap.companyName || snap.platformLabel
       setNotice({ ok: true, text: `已将「${titleLabel}」纳入跟进，可随时切到「跟进与情报」查看` })
       await Promise.all([
@@ -1041,6 +1089,7 @@ function OffersWorkbenchInner() {
 
   const handleOpenLinkedSnapshot = (snap: PlatformCommSnapshot) => {
     if (snap.matchedJobKey) focusAfterJoin.current = `${snap.platform}:${snap.matchedJobKey}`
+    setResumeFilter('ALL')
     setMainTab('follow')
     if (stageFilterRef.current === 'ALL') {
       void loadWorkspace('ALL')
@@ -1443,6 +1492,7 @@ function OffersWorkbenchInner() {
       closePicker()
       setNotice({ ok: true, text: `已在跟进中打开「${c.companyName} · ${c.jobName}」` })
       focusAfterJoin.current = offerKey(c)
+      setResumeFilter('ALL')
       if (stageFilterRef.current === 'ALL') {
         await loadWorkspace()
       } else {
@@ -1715,11 +1765,11 @@ function OffersWorkbenchInner() {
               <span className="text-muted-foreground mr-0.5">简历送达：</span>
               {(
                 [
-                  { key: 'ALL', label: '全部', count: workspace?.items.length ?? 0, activeCls: 'border-primary/45 bg-primary/12 text-primary font-semibold' },
-                  { key: 'NOT_SENT', label: '未发简历', count: resumeFilterCounts.NOT_SENT, activeCls: 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold' },
-                  { key: 'UNCONFIRMED', label: '图简待核对', count: resumeFilterCounts.UNCONFIRMED, activeCls: 'border-orange-500 bg-orange-500/15 text-orange-900 dark:text-orange-200 font-semibold' },
-                  { key: 'IMAGE_SENT', label: '含图简', count: resumeFilterCounts.IMAGE_SENT, activeCls: 'border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 font-semibold' },
-                  { key: 'RESUME_SENT', label: '已发简历', count: resumeFilterCounts.RESUME_SENT, activeCls: 'border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 font-semibold' },
+                  { key: 'ALL', label: '全部', count: workspace?.items.length ?? 0, activeCls: 'border-primary/45 bg-primary/12 text-primary font-semibold', title: '显示当前阶段下的全部跟进岗位' },
+                  { key: 'NOT_SENT', label: '未发/待标', count: resumeFilterCounts.NOT_SENT, activeCls: 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold', title: '仅看在途已跟进且尚未发简历或未标注简历状态的先沟通平台岗位（不含已结束/未入轨）' },
+                  { key: 'UNCONFIRMED', label: '图简待核对', count: resumeFilterCounts.UNCONFIRMED, activeCls: 'border-orange-500 bg-orange-500/15 text-orange-900 dark:text-orange-200 font-semibold', title: '图片简历已尝试上传但未观察到回执的在途岗位' },
+                  { key: 'IMAGE_SENT', label: '含图简', count: resumeFilterCounts.IMAGE_SENT, activeCls: 'border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 font-semibold', title: '已确认附带图片简历的在途岗位' },
+                  { key: 'RESUME_SENT', label: '已发简历', count: resumeFilterCounts.RESUME_SENT, activeCls: 'border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 font-semibold', title: '已发送完整简历的在途岗位' },
                 ] as const
               )
                 .filter((opt) => opt.key === 'ALL' || opt.count > 0 || resumeFilter === opt.key)
@@ -1729,6 +1779,7 @@ function OffersWorkbenchInner() {
                     <button
                       key={opt.key}
                       type="button"
+                      title={opt.title}
                       onClick={() => setResumeFilter(opt.key)}
                       className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition-colors cursor-pointer ${
                         active
@@ -1804,7 +1855,7 @@ function OffersWorkbenchInner() {
                 <div className="divide-y divide-slate-100 dark:divide-white/[0.07] max-h-[74vh] overflow-y-auto">
                   {filteredFollowItems.map((item) => {
                     const key = offerKey(item)
-                    const active = key === selectedKey
+                    const active = key === effectiveSelectedKey
                     const inCompare = item.jobId != null && compareRefs.some((r) => offerKey(r) === offerKey(item))
                     const stMeta = trackerStageMeta(item.stage)
                     return (

@@ -3459,12 +3459,9 @@ public class Boss {
             }
             AtomicBoolean observedUploadRequest = new AtomicBoolean(false);
             Consumer<com.microsoft.playwright.Request> uploadRequestWatcher = req -> {
-                try {
-                    String method = req != null ? req.method() : null;
-                    if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method)) {
-                        observedUploadRequest.set(true);
-                    }
-                } catch (Throwable ignored) {}
+                if (isLikelyImageUploadRequest(req)) {
+                    observedUploadRequest.set(true);
+                }
             };
             try {
                 targetPage.onRequest(uploadRequestWatcher);
@@ -3838,6 +3835,44 @@ public class Boss {
             }
         }
         return true;
+    }
+
+    private static final Pattern NON_UPLOAD_TELEMETRY_URL = Pattern.compile(
+            "(?i)(?:/|^|[._-])(heartbeat|ping|beacon|log|logs|metric|metrics|report|track|stat|stats|collect|analytics|trace|telemetry)(?:[/?#._-]|$)"
+    );
+    private static final Pattern IMAGE_UPLOAD_URL = Pattern.compile(
+            "(?i)(upload|sendimg|sendimage|send-img|chat/send|im/send|image|img|pic|picture|file|media|oss|cos|cdn)"
+    );
+
+    static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req) {
+        if (req == null) return false;
+        try {
+            String method = req.method();
+            if (!"POST".equalsIgnoreCase(method) && !"PUT".equalsIgnoreCase(method)) {
+                return false;
+            }
+            String url = Objects.toString(req.url(), "");
+            String urlNoQuery = url.split("[?#]", 2)[0];
+            if (!urlNoQuery.isBlank() && NON_UPLOAD_TELEMETRY_URL.matcher(urlNoQuery).find()) {
+                return false;
+            }
+            Map<String, String> headers = req.headers();
+            if (headers != null) {
+                for (Map.Entry<String, String> entry : headers.entrySet()) {
+                    if ("content-type".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                        String ct = entry.getValue().toLowerCase(Locale.ROOT);
+                        if (ct.contains("multipart/form-data")
+                                || ct.contains("image/")
+                                || ct.contains("application/octet-stream")) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return !urlNoQuery.isBlank() && IMAGE_UPLOAD_URL.matcher(urlNoQuery).find();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static String formatSanitizedImageStateForLog(JSONObject state) {

@@ -1702,13 +1702,20 @@ class PlatformCommSyncTest {
         var scheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(h.syncService);
         ReflectionTestUtils.setField(scheduler, "playwrightManager", pm);
         try {
-            // 直接触发调度内部方法（0 秒首轮触发，遇用户活跃后应重排延后任务，而非直接丢弃）
+            // 1. 正常扫岗结束的默认 5 秒延迟（未遇用户活跃）绝不能误报为不打扰顺延
+            ReflectionTestUtils.invokeMethod(scheduler, "scheduleAfterScanSync", "boss", 0, 60L);
+            assertFalse(scheduler.hasAnyDeferredSync(), "正常扫岗后 5 秒默认延迟绝不能误报 hasAnyDeferredSync=true");
+            assertNull(scheduler.getDeferredHint(), "正常扫岗后延迟绝不能误报用户活跃顺延提示");
+
+            // 2. 直接触发调度内部方法（0 秒首轮触发，遇用户活跃后应重排延后任务，而非直接丢弃，且正确标记顺延状态）
             ReflectionTestUtils.invokeMethod(scheduler, "scheduleAfterScanSync", "boss", 0, 0L);
             Thread.sleep(300L);
             @SuppressWarnings("unchecked")
             Map<String, ?> pending = (Map<String, ?>) ReflectionTestUtils.getField(scheduler, "pendingAfterScan");
             assertNotNull(pending);
             assertTrue(pending.containsKey("boss"), "扫岗后同步遇用户活跃时应保留延迟重试任务而非直接丢弃");
+            assertTrue(scheduler.hasAnyDeferredSync(), "真实遇用户活跃延后重排后应标记 hasAnyDeferredSync=true");
+            assertNotNull(scheduler.getDeferredHint(), "真实遇用户活跃延后后应暴露顺延轻提示");
         } finally {
             ReflectionTestUtils.invokeMethod(scheduler, "shutdown");
         }

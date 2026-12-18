@@ -200,6 +200,24 @@ class BossRealBrowserIntegrationTest {
             ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", fakeBossJobs);
             assertFalse(fakeBossJobs.isClosed(), "双保险绝不能误关当前平台主标签页");
 
+            // 边界 2：若用户在扫描期间切入临时后台页并正在输入搜索关键词，释放时必须保留不关；清空后正常关闭
+            Page activeTypingScanTab = ReflectionTestUtils.invokeMethod(pm, "preservePlatformPageOnPlaywrightThread", "boss");
+            assertNotNull(activeTypingScanTab);
+            activeTypingScanTab.navigate("https://www.zhipin.com/web/geek/jobs?query=rust");
+            activeTypingScanTab.waitForTimeout(150);
+            activeTypingScanTab.evaluate("""
+                () => {
+                  const inp = document.getElementById('search-input');
+                  inp.value = 'Rust 后端';
+                  inp.focus();
+                }
+                """);
+            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", activeTypingScanTab);
+            assertFalse(activeTypingScanTab.isClosed(), "用户已在临时扫描页聚焦输入关键词时，任务结束绝不能强行关闭该页");
+            activeTypingScanTab.evaluate("() => { const inp = document.getElementById('search-input'); inp.value = ''; inp.blur(); }");
+            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", activeTypingScanTab);
+            assertTrue(activeTypingScanTab.isClosed(), "用户结束输入后临时扫描页应能正常关闭");
+
             // 验证搜索框 <input type="text"> 正在输入关键词时也能被识别为用户活跃
             fakeBossJobs.evaluate("""
                 () => {
@@ -575,7 +593,26 @@ class BossRealBrowserIntegrationTest {
                         emptyBaseline, emptyKeys, slowAfter, false, false);
                 assertEquals(Boolean.FALSE, slowIsNewWithoutUpload,
                         "空基线下 2.6s 延迟出现的远端孤立历史图片，在无上传证据时绝不能误判为本次发送成功");
-                // 对照：若确实观察到 POST/PUT 图片上传请求，则正常确认
+                // 边界 1：无关的心跳/埋点 POST 请求绝不能被误认作图片上传证据，只有真实 multipart/image 上传请求才认可
+                Request heartbeatReq = mock(Request.class);
+                when(heartbeatReq.method()).thenReturn("POST");
+                when(heartbeatReq.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/heartbeat?t=123");
+                when(heartbeatReq.headers()).thenReturn(Map.of("content-type", "application/json"));
+                assertFalse(Boss.isLikelyImageUploadRequest(heartbeatReq), "心跳 POST 请求绝不能被误判为图片上传");
+
+                Request telemetryReq = mock(Request.class);
+                when(telemetryReq.method()).thenReturn("POST");
+                when(telemetryReq.url()).thenReturn("https://www.zhipin.com/wapi/zpgeek/common/action");
+                when(telemetryReq.headers()).thenReturn(Map.of("content-type", "application/json"));
+                assertFalse(Boss.isLikelyImageUploadRequest(telemetryReq), "普通业务 JSON POST 绝不能被误判为图片上传");
+
+                Request realUploadReq = mock(Request.class);
+                when(realUploadReq.method()).thenReturn("POST");
+                when(realUploadReq.url()).thenReturn("https://www.zhipin.com/wapi/zpupload/image/upload");
+                when(realUploadReq.headers()).thenReturn(Map.of("content-type", "multipart/form-data; boundary=----abc"));
+                assertTrue(Boss.isLikelyImageUploadRequest(realUploadReq), "multipart 图片上传 POST 必须被准确识别");
+
+                // 对照：若确实观察到真实图片上传请求，则正常确认
                 Boolean slowIsNewWithUpload = ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
                         emptyBaseline, emptyKeys, slowAfter, false, true);
                 assertEquals(Boolean.TRUE, slowIsNewWithUpload,

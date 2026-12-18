@@ -43,6 +43,7 @@ public class PlatformCommAutoSyncScheduler {
         return t;
     });
     private final ConcurrentHashMap<String, ScheduledFuture<?>> pendingAfterScan = new ConcurrentHashMap<>();
+    private final java.util.Set<String> deferredKeys = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean autoTaskActive = new AtomicBoolean(false);
     private volatile long lastDeferredAtMs = 0L;
     private volatile String lastDeferredTrigger = null;
@@ -74,6 +75,9 @@ public class PlatformCommAutoSyncScheduler {
         synchronized (pendingAfterScan) {
             ScheduledFuture<?> prev = pendingAfterScan.remove(platform);
             if (prev != null) prev.cancel(false);
+            if (attempt <= 0) {
+                deferredKeys.remove(platform);
+            }
 
             java.util.concurrent.atomic.AtomicReference<ScheduledFuture<?>> selfRef = new java.util.concurrent.atomic.AtomicReference<>();
             ScheduledFuture<?> task = executor.schedule(
@@ -85,31 +89,42 @@ public class PlatformCommAutoSyncScheduler {
                             } else {
                                 pendingAfterScan.remove(platform);
                             }
+                            deferredKeys.remove(platform);
                         }
                         if (!autoTaskActive.compareAndSet(false, true)) return;
                         boolean shouldRetry = false;
+                        boolean deferredNow = false;
                         try {
                             CommAutoSyncConfigDto current = commSyncService.loadAutoSyncConfig();
                             if (current.isSyncAfterScan()) {
                                 if (shouldDeferForUserActivity(current)) {
-                                    recordDeferral("扫岗顺手同步");
+                                    deferredNow = true;
                                     if (attempt < MAX_DEFER_ATTEMPTS) {
+                                        recordDeferral("扫岗顺手同步");
                                         shouldRetry = true;
                                         log.debug("[offers-auto-sync] 扫岗后同步 {} 遇用户活跃，将在 {} 秒后重排（第 {}/{} 次延后）",
                                                 platform, DEFER_RETRY_DELAY_SECONDS, attempt + 1, MAX_DEFER_ATTEMPTS);
                                     } else {
+                                        if (deferredKeys.isEmpty()) clearDeferralHint();
                                         log.debug("[offers-auto-sync] 扫岗后同步 {} 连续延后已达上限，本轮结束", platform);
                                     }
                                 } else {
-                                    runQuietSyncSafely(List.of(platform), current.getIntervalMinutes(), "扫岗顺手同步",
+                                    boolean deferredInside = runQuietSyncSafely(List.of(platform), current.getIntervalMinutes(), "扫岗顺手同步",
                                             current.isAvoidInterruptingUser());
+                                    if (!deferredInside && deferredKeys.isEmpty()) {
+                                        clearDeferralHint();
+                                    }
                                 }
+                            } else if (deferredKeys.isEmpty()) {
+                                clearDeferralHint();
                             }
                         } finally {
                             autoTaskActive.set(false);
                         }
                         if (shouldRetry) {
                             scheduleAfterScanSync(platform, attempt + 1, DEFER_RETRY_DELAY_SECONDS);
+                        } else if (!deferredNow && deferredKeys.isEmpty()) {
+                            clearDeferralHint();
                         }
                     },
                     delaySeconds,
@@ -117,6 +132,9 @@ public class PlatformCommAutoSyncScheduler {
             );
             selfRef.set(task);
             pendingAfterScan.put(platform, task);
+            if (attempt > 0) {
+                deferredKeys.add(platform);
+            }
         }
     }
 
@@ -135,35 +153,47 @@ public class PlatformCommAutoSyncScheduler {
                             } else {
                                 pendingAfterScan.remove(PAGE_OPEN_DEFER_KEY);
                             }
+                            deferredKeys.remove(PAGE_OPEN_DEFER_KEY);
                         }
                         if (commSyncService == null || commSyncService.isSyncRunning()) return;
                         if (!autoTaskActive.compareAndSet(false, true)) return;
                         boolean shouldRetry = false;
+                        boolean deferredNow = false;
                         try {
                             CommAutoSyncConfigDto current = commSyncService.loadAutoSyncConfig();
                             if (current.isSyncOnPageOpen() && !isBrowserBusyOrFrozen()) {
                                 if (shouldDeferForUserActivity(current)) {
-                                    recordDeferral("进页自动补拉");
+                                    deferredNow = true;
                                     if (attempt < MAX_DEFER_ATTEMPTS) {
+                                        recordDeferral("进页自动补拉");
                                         shouldRetry = true;
                                         log.debug("[offers-auto-sync] 进页自动补拉遇用户活跃，将在 {} 秒后重排（第 {}/{} 次延后）",
                                                 DEFER_RETRY_DELAY_SECONDS, attempt + 1, MAX_DEFER_ATTEMPTS);
                                     } else {
+                                        if (deferredKeys.isEmpty()) clearDeferralHint();
                                         log.debug("[offers-auto-sync] 进页自动补拉连续延后已达上限，本轮结束");
                                     }
                                 } else {
                                     List<String> eligible = commSyncService.findEligibleAutoSyncPlatforms(null, current.getIntervalMinutes());
+                                    boolean deferredInside = false;
                                     if (!eligible.isEmpty()) {
-                                        runQuietSyncSafely(eligible, current.getIntervalMinutes(), "进页自动补拉",
+                                        deferredInside = runQuietSyncSafely(eligible, current.getIntervalMinutes(), "进页自动补拉",
                                                 current.isAvoidInterruptingUser());
                                     }
+                                    if (!deferredInside && deferredKeys.isEmpty()) {
+                                        clearDeferralHint();
+                                    }
                                 }
+                            } else if (deferredKeys.isEmpty()) {
+                                clearDeferralHint();
                             }
                         } finally {
                             autoTaskActive.set(false);
                         }
                         if (shouldRetry) {
                             scheduleDeferredPageOpenSync(attempt + 1, DEFER_RETRY_DELAY_SECONDS);
+                        } else if (!deferredNow && deferredKeys.isEmpty()) {
+                            clearDeferralHint();
                         }
                     },
                     delaySeconds,
@@ -171,6 +201,7 @@ public class PlatformCommAutoSyncScheduler {
             );
             selfRef.set(task);
             pendingAfterScan.put(PAGE_OPEN_DEFER_KEY, task);
+            deferredKeys.add(PAGE_OPEN_DEFER_KEY);
         }
     }
 
@@ -200,11 +231,15 @@ public class PlatformCommAutoSyncScheduler {
         synchronized (pendingAfterScan) {
             ScheduledFuture<?> staleDeferred = pendingAfterScan.remove(PAGE_OPEN_DEFER_KEY);
             if (staleDeferred != null) staleDeferred.cancel(false);
+            deferredKeys.remove(PAGE_OPEN_DEFER_KEY);
         }
 
         executor.submit(() -> {
             try {
-                runQuietSyncSafely(eligible, cfg.getIntervalMinutes(), "进页自动补拉", cfg.isAvoidInterruptingUser());
+                boolean deferredInside = runQuietSyncSafely(eligible, cfg.getIntervalMinutes(), "进页自动补拉", cfg.isAvoidInterruptingUser());
+                if (!deferredInside && deferredKeys.isEmpty()) {
+                    clearDeferralHint();
+                }
             } finally {
                 autoTaskActive.set(false);
             }
@@ -236,7 +271,10 @@ public class PlatformCommAutoSyncScheduler {
 
         executor.submit(() -> {
             try {
-                runQuietSyncSafely(eligible, cfg.getIntervalMinutes(), "后台定时拉取", cfg.isAvoidInterruptingUser());
+                boolean deferredInside = runQuietSyncSafely(eligible, cfg.getIntervalMinutes(), "后台定时拉取", cfg.isAvoidInterruptingUser());
+                if (!deferredInside && deferredKeys.isEmpty()) {
+                    clearDeferralHint();
+                }
             } finally {
                 autoTaskActive.set(false);
             }
@@ -248,27 +286,38 @@ public class PlatformCommAutoSyncScheduler {
     }
 
     public boolean hasDeferredPageOpenSync() {
+        if (!deferredKeys.contains(PAGE_OPEN_DEFER_KEY)) return false;
         ScheduledFuture<?> pending = pendingAfterScan.get(PAGE_OPEN_DEFER_KEY);
-        return pending != null && !pending.isDone() && !pending.isCancelled();
+        if (pending != null && !pending.isDone() && !pending.isCancelled()) {
+            return true;
+        }
+        deferredKeys.remove(PAGE_OPEN_DEFER_KEY);
+        return false;
+    }
+
+    private boolean isRecentlyDeferred() {
+        long deferredAt = lastDeferredAtMs;
+        return deferredAt > 0L && (System.currentTimeMillis() - deferredAt) <= DEFERRED_HINT_TTL_MS;
     }
 
     public boolean hasAnyDeferredSync() {
-        for (ScheduledFuture<?> future : pendingAfterScan.values()) {
+        boolean hasQueued = false;
+        for (String key : deferredKeys) {
+            ScheduledFuture<?> future = pendingAfterScan.get(key);
             if (future != null && !future.isDone() && !future.isCancelled()) {
-                return true;
+                hasQueued = true;
+            } else {
+                deferredKeys.remove(key);
             }
         }
-        return false;
+        return hasQueued || isRecentlyDeferred();
     }
 
     /**
      * 当不打扰模式正在顺延后台沟通进展同步（或 3 分钟内刚因用户活跃顺延且尚未完成补拉）时，返回简明人话提示。
      */
     public String getDeferredHint() {
-        boolean pending = hasAnyDeferredSync();
-        long deferredAt = lastDeferredAtMs;
-        boolean recentlyDeferred = deferredAt > 0L && (System.currentTimeMillis() - deferredAt) <= DEFERRED_HINT_TTL_MS;
-        if (!pending && !recentlyDeferred) {
+        if (!hasAnyDeferredSync()) {
             return null;
         }
         String kind = lastDeferredTrigger != null && !lastDeferredTrigger.isBlank() ? lastDeferredTrigger : "自动拉取";
@@ -300,19 +349,19 @@ public class PlatformCommAutoSyncScheduler {
         return false;
     }
 
-    private void runQuietSyncSafely(List<String> platforms, int minIntervalMinutes, String triggerLabel, boolean avoidInterruptingUser) {
-        if (platforms == null || platforms.isEmpty()) return;
+    private boolean runQuietSyncSafely(List<String> platforms, int minIntervalMinutes, String triggerLabel, boolean avoidInterruptingUser) {
+        if (platforms == null || platforms.isEmpty()) return false;
         for (String platform : platforms) {
             if (isBrowserBusyOrFrozen() || commSyncService.isSyncRunning()) {
                 log.debug("自动同步 {} 进展已自动让路（浏览器正忙或正在同步）", platform);
-                return;
+                return false;
             }
             if (playwrightManager != null
                     && (playwrightManager.isAnyPlatformLoggingIn()
                     || (avoidInterruptingUser && playwrightManager.isUserActiveInControlledBrowser()))) {
                 recordDeferral(triggerLabel);
                 log.debug("自动同步 {} 进展已顺延（用户正在操作受控招聘浏览器）", platform);
-                return;
+                return true;
             }
             boolean slotAcquired = false;
             try {
@@ -336,5 +385,6 @@ public class PlatformCommAutoSyncScheduler {
                 }
             }
         }
+        return false;
     }
 }
