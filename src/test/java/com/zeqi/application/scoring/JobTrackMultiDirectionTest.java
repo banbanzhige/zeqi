@@ -11,6 +11,7 @@ import com.zeqi.application.entity.Job51OptionEntity;
 import com.zeqi.application.scoring.controller.JobTrackController;
 import com.zeqi.application.scoring.dto.JobTrackModels;
 import com.zeqi.application.scoring.dto.JobTrackModels.CreateJobTrackRequest;
+import com.zeqi.application.scoring.dto.JobTrackModels.DuplicateJobTrackRequest;
 import com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto;
 import com.zeqi.application.scoring.dto.JobTrackModels.UpdateJobTrackRequest;
 import com.zeqi.application.scoring.dto.JobTrackModels.UpdatePersonalBaselineRequest;
@@ -744,6 +745,7 @@ class JobTrackMultiDirectionTest {
         BossConfig baseBoss = new BossConfig();
         baseBoss.setCityCode(List.of("101300100"));
         baseBoss.setSalary(List.of("404"));
+        baseBoss.setAutoGreet(true);
         BossConfig rtBoss = env.trackService.buildRuntimeBossConfig(baseBoss, track, profile);
         assertEquals(List.of("AI产品经理", "大模型产品"), rtBoss.getKeywords());
         assertEquals(List.of("101280600"), rtBoss.getCityCode(), "Boss 城市必须转为字典编码而非中文");
@@ -751,11 +753,13 @@ class JobTrackMultiDirectionTest {
         assertEquals(List.of("203"), rtBoss.getDegree());
         assertEquals("1901", rtBoss.getJobType());
         assertEquals(baseBoss.getSayHi(), rtBoss.getSayHi());
+        assertTrue(rtBoss.getAutoGreet());
 
-        // 未命中城市字典时保留基础配置编码，绝不塞入无效中文
+        // 显式填写的城市未命中字典时：退回全国纯采集并强制关闭自动打招呼，绝不静默沿用旧城市发错消息
         PreferenceProfileDto unknownCityProf = PreferenceProfileDto.builder().homeCity("未知星球").build();
         BossConfig rtBossFallback = env.trackService.buildRuntimeBossConfig(baseBoss, track, unknownCityProf);
-        assertEquals(List.of("101300100"), rtBossFallback.getCityCode());
+        assertEquals(List.of(BossService.NATIONWIDE_CITY_CODE), rtBossFallback.getCityCode());
+        assertFalse(rtBossFallback.getAutoGreet());
 
         // 2. 猎聘运行时编码与 min$max 映射
         LiepinConfig baseLp = new LiepinConfig();
@@ -1137,5 +1141,173 @@ class JobTrackMultiDirectionTest {
         List<JobTrackDto> singleBound = (List<JobTrackDto>) singleResp.get("boundTracks");
         assertEquals(1, singleBound.size());
         assertEquals(t2.getId(), singleBound.get(0).getId());
+    }
+
+    @Test
+    void quickDuplicateTrackClearsOldDistrictsOnCityChangeAndRespectsOverrides() {
+        TestEnv env = createTestEnv("track_quick_duplicate.db");
+
+        JobTrackDto src = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("产品经理·上海")
+                .platforms(List.of("boss", "zhilian"))
+                .searchKeywords(List.of("产品经理", "AI产品经理"))
+                .inheritBaseline(false)
+                .applyResumeDraft(false)
+                .build());
+        PreferenceProfileDto srcProfile = env.trackService.getProfileForTrack(src.getId());
+        srcProfile.setHomeCity("上海");
+        srcProfile.setPreferredDistricts(List.of("徐汇区", "张江"));
+        srcProfile.setCoreSkills(List.of("PRD", "数据分析", "SQL"));
+        srcProfile.setExpectedSalaryMinK(20);
+        srcProfile.setExpectedSalaryMaxK(30);
+        srcProfile.setHardFloorSalaryK(18);
+        env.profileService.saveProfileById(src.getProfileId(), srcProfile, false);
+
+        // 1. 换城市快速复制（不传自定义名称 -> 智能替换旧城后缀；自动清旧商圈；支持调薪与沿用原平台）
+        JobTrackDto hzCopy = env.trackService.duplicateTrack(src.getId(), DuplicateJobTrackRequest.builder()
+                .homeCity("杭州")
+                .overrideSalary(true)
+                .expectedSalaryMinK(16)
+                .expectedSalaryMaxK(25)
+                .hardFloorSalaryK(14)
+                .inheritPlatforms(true)
+                .build());
+        assertEquals("产品经理·杭州", hzCopy.getName());
+        assertEquals(List.of("boss", "zhilian"), hzCopy.getPlatforms());
+        PreferenceProfileDto hzProfile = env.trackService.getProfileForTrack(hzCopy.getId());
+        assertEquals("杭州", hzProfile.getHomeCity());
+        assertTrue(hzProfile.getPreferredDistricts().isEmpty(), "换城复制必须自动清空原城市商圈");
+        assertEquals(List.of("PRD", "数据分析", "SQL"), hzProfile.getCoreSkills(), "应完整继承原方向核心技能");
+        assertEquals(16, hzProfile.getExpectedSalaryMinK());
+        assertEquals(25, hzProfile.getExpectedSalaryMaxK());
+        assertEquals(14, hzProfile.getHardFloorSalaryK());
+
+        // 原方向不受任何影响
+        PreferenceProfileDto srcAfter = env.trackService.getProfileForTrack(src.getId());
+        assertEquals("上海", srcAfter.getHomeCity());
+        assertEquals(List.of("徐汇区", "张江"), srcAfter.getPreferredDistricts());
+
+        // 2. 同城派生相近岗位（保留旧商圈 + 覆盖关键词 + 取消沿用采集平台）
+        JobTrackDto opsCopy = env.trackService.duplicateTrack(src.getId(), DuplicateJobTrackRequest.builder()
+                .name("AI增长产品")
+                .homeCity("上海")
+                .searchKeywords(List.of("增长产品经理", "策略产品"))
+                .inheritPlatforms(false)
+                .build());
+        assertEquals("AI增长产品", opsCopy.getName());
+        assertTrue(opsCopy.getPlatforms().isEmpty(), "inheritPlatforms=false 时暂不开启平台采集");
+        assertEquals(List.of("增长产品经理", "策略产品"), opsCopy.getSearchKeywords());
+        PreferenceProfileDto opsProfile = env.trackService.getProfileForTrack(opsCopy.getId());
+        assertEquals("上海", opsProfile.getHomeCity());
+        assertEquals(List.of("徐汇区", "张江"), opsProfile.getPreferredDistricts(), "同城复制应保留原有商圈");
+        assertEquals(List.of("增长产品经理", "策略产品"), opsProfile.getTargetRoles());
+        assertEquals(20, opsProfile.getExpectedSalaryMinK(), "未传薪资时应沿用原方向薪资");
+
+        // 3. 薪资下限高于上限应被明确拒绝
+        assertThrows(IllegalArgumentException.class, () -> env.trackService.duplicateTrack(src.getId(),
+                DuplicateJobTrackRequest.builder()
+                        .homeCity("苏州")
+                        .overrideSalary(true)
+                        .expectedSalaryMinK(30)
+                        .expectedSalaryMaxK(20)
+                        .build()));
+
+        // 4. 切换为「跟随全局默认简历」时必须同步清空原方向残留的 resumeText / greetingIntroduce / sayHiOverride
+        PreferenceProfileDto withOldResume = env.trackService.getProfileForTrack(src.getId());
+        withOldResume.setActiveResumeId(99L);
+        withOldResume.setResumeText("原方向旧简历正文，绝不能泄露给切换全局默认简历后的新方向");
+        withOldResume.setGreetingIntroduce("原方向个人简介");
+        env.profileService.saveProfileById(src.getProfileId(), withOldResume, false);
+        env.trackService.updateTrack(src.getId(), UpdateJobTrackRequest.builder()
+                .sayHiOverride("原方向专属打招呼语")
+                .build());
+
+        JobTrackDto globalResumeCopy = env.trackService.duplicateTrack(src.getId(), DuplicateJobTrackRequest.builder()
+                .name("运营·全局默认简历")
+                .homeCity("南京")
+                .clearResume(true)
+                .build());
+        assertNull(globalResumeCopy.getResumeId());
+        assertNull(globalResumeCopy.getSayHiOverride(), "切换简历来源应清空旧方向专属打招呼语");
+        PreferenceProfileDto globalResumeProfile = env.trackService.getProfileForTrack(globalResumeCopy.getId());
+        assertNull(globalResumeProfile.getActiveResumeId());
+        assertEquals("", globalResumeProfile.getResumeText(), "切回全局默认简历时不得残留原方向简历正文");
+        assertEquals("", globalResumeProfile.getGreetingIntroduce(), "切回全局默认简历时不得残留原方向个人简介");
+
+        // 5. 原平台关闭「关键词搜索」时，快速复制接口应明确返回提醒
+        BossConfigEntity bossCfgDisabledKw = new BossConfigEntity();
+        bossCfgDisabledKw.setEnableKeywordSearch(0);
+        when(env.mockBossService.getFirstConfig()).thenReturn(bossCfgDisabledKw);
+        env.trackService.setPlatformServicesForTesting(env.mockBossService, null, null, null);
+        JobTrackController controller = new JobTrackController(env.trackService, env.profileService, env.scoringService);
+        var dupResp = controller.duplicateTrack(src.getId(), DuplicateJobTrackRequest.builder()
+                .name("产品经理·苏州")
+                .homeCity("苏州")
+                .inheritPlatforms(true)
+                .build());
+        assertEquals(200, dupResp.getStatusCode().value());
+        Map<String, Object> dupBody = dupResp.getBody();
+        assertNotNull(dupBody);
+        assertEquals(List.of("boss"), dupBody.get("keywordSearchDisabledPlatforms"));
+        assertTrue(String.valueOf(dupBody.get("message")).contains("关键词搜索"));
+    }
+
+    @Test
+    void switchingResumeOnOriginalTrackSyncsDerivedTextBeforeDuplicate() throws Exception {
+        TestEnv env = createTestEnv("track_resume_switch_sync.db");
+
+        Long resume11Id = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("母版11")
+                .structuredMarkdown("## 经历\n简历11专属经历内容")
+                .summaryText("简历11个人简介")
+                .build()).resume().getId();
+        Long resume22Id = env.resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("母版22")
+                .structuredMarkdown("## 经历\n简历22全新运营经历")
+                .summaryText("简历22个人简介")
+                .build()).resume().getId();
+
+        JobTrackDto src = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("电商运营·上海")
+                .resumeId(resume11Id)
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("电商运营"))
+                .inheritBaseline(false)
+                .applyResumeDraft(true)
+                .build());
+        assertTrue(env.trackService.getProfileForTrack(src.getId()).getResumeText().contains("简历11专属经历内容"));
+
+        // 1. 在原方向直接将母版简历从 11 切到 22，再快速复制到杭州 -> 原方向与副本均应使用简历 22 的正文和简介
+        env.trackService.updateTrack(src.getId(), UpdateJobTrackRequest.builder().resumeId(resume22Id).build());
+        PreferenceProfileDto srcAfterSwitch = env.trackService.getProfileForTrack(src.getId());
+        assertEquals(resume22Id, srcAfterSwitch.getActiveResumeId());
+        assertTrue(srcAfterSwitch.getResumeText().contains("简历22全新运营经历"));
+        assertFalse(srcAfterSwitch.getResumeText().contains("简历11"));
+        assertEquals("简历22个人简介", srcAfterSwitch.getGreetingIntroduce());
+
+        JobTrackDto copyAfterSwitch = env.trackService.duplicateTrack(src.getId(), DuplicateJobTrackRequest.builder()
+                .homeCity("杭州")
+                .build());
+        assertEquals(resume22Id, copyAfterSwitch.getResumeId());
+        PreferenceProfileDto copyProfile = env.trackService.getProfileForTrack(copyAfterSwitch.getId());
+        assertTrue(copyProfile.getResumeText().contains("简历22全新运营经历"));
+        assertFalse(copyProfile.getResumeText().contains("简历11"));
+        assertEquals("简历22个人简介", copyProfile.getGreetingIntroduce());
+
+        // 2. 在原方向切为「跟随全局默认简历」，再快速复制 -> 原方向与副本均应清空旧正文与旧简介
+        env.trackService.updateTrack(src.getId(), UpdateJobTrackRequest.builder().clearResume(true).build());
+        PreferenceProfileDto srcAfterClear = env.trackService.getProfileForTrack(src.getId());
+        assertNull(srcAfterClear.getActiveResumeId());
+        assertEquals("", srcAfterClear.getResumeText());
+        assertEquals("", srcAfterClear.getGreetingIntroduce());
+
+        JobTrackDto copyAfterClear = env.trackService.duplicateTrack(src.getId(), DuplicateJobTrackRequest.builder()
+                .homeCity("苏州")
+                .build());
+        assertNull(copyAfterClear.getResumeId());
+        PreferenceProfileDto copyClearProfile = env.trackService.getProfileForTrack(copyAfterClear.getId());
+        assertNull(copyClearProfile.getActiveResumeId());
+        assertEquals("", copyClearProfile.getResumeText());
+        assertEquals("", copyClearProfile.getGreetingIntroduce());
     }
 }

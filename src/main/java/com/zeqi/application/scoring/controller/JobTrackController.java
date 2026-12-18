@@ -192,16 +192,15 @@ public class JobTrackController {
     }
 
     /**
-     * 复制现有求职岗位快速派生新方向。
+     * 快速复制现有求职岗位派生新方向（支持换城市自动清商圈、微调关键词/薪资/简历与选择是否沿用采集平台）。
      */
     @PostMapping("/{id}/duplicate")
     public ResponseEntity<Map<String, Object>> duplicateTrack(
             @PathVariable Long id,
-            @RequestBody(required = false) Map<String, String> body
+            @RequestBody(required = false) DuplicateJobTrackRequest body
     ) {
         try {
-            String newName = body != null ? body.get("name") : null;
-            JobTrackDto created = jobTrackService.duplicateTrack(id, newName);
+            JobTrackDto created = jobTrackService.duplicateTrack(id, body);
             PreferenceProfileDto profile = jobTrackService.getProfileForTrack(created.getId());
             int scored = preScreenScoringService.rescoreAllPlatforms(profile, created.getId());
             Map<String, Object> resp = new LinkedHashMap<>();
@@ -210,7 +209,24 @@ public class JobTrackController {
             resp.put("profile", profile);
             resp.put("tracks", jobTrackService.listTracks(null));
             resp.put("recalculatedCount", scored);
-            resp.put("message", "已复制为新求职岗位「" + created.getName() + "」");
+            boolean hasPlatforms = created.getPlatforms() != null && !created.getPlatforms().isEmpty();
+            List<String> disabledKwPlatforms = hasPlatforms
+                    ? jobTrackService.findPlatformsWithKeywordSearchDisabled(created.getPlatforms())
+                    : List.of();
+            resp.put("keywordSearchDisabledPlatforms", disabledKwPlatforms);
+            String message;
+            if (!hasPlatforms) {
+                message = "已快速复制为「" + created.getName() + "」，如需采集请前往左侧对应招聘平台的「平台配置」开启";
+            } else if (!disabledKwPlatforms.isEmpty()) {
+                String disabledNames = disabledKwPlatforms.stream()
+                        .map(ScoringModels::platformLabel)
+                        .collect(java.util.stream.Collectors.joining("、"));
+                message = "已快速复制为「" + created.getName() + "」（注意：" + disabledNames
+                        + " 当前未开启「关键词搜索」，新方向无平台自选期望绑定，请前往对应平台配置开启关键词搜索或在原网站补充期望后再采集）";
+            } else {
+                message = "已快速复制为「" + created.getName() + "」，已沿用原采集平台（按关键词补搜，不占用原方向平台自选期望）";
+            }
+            resp.put("message", message);
             return ResponseEntity.ok(resp);
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(404).body(Map.of("success", false, "message", e.getMessage()));
@@ -229,13 +245,14 @@ public class JobTrackController {
     ) {
         try {
             JobTrackDto updated = jobTrackService.updateTrack(id, req);
+            PreferenceProfileDto refreshedProfile = jobTrackService.getProfileForTrack(id);
             if (req != null && req.getSearchKeywords() != null) {
-                PreferenceProfileDto profile = jobTrackService.getProfileForTrack(id);
-                preScreenScoringService.rescoreAllPlatforms(profile, id);
+                preScreenScoringService.rescoreAllPlatforms(refreshedProfile, id);
             }
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("track", updated);
+            resp.put("profile", refreshedProfile);
             resp.put("tracks", jobTrackService.listTracks(null));
             resp.put("message", "已更新求职岗位设置");
             return ResponseEntity.ok(resp);

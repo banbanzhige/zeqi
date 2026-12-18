@@ -881,17 +881,19 @@ export default function Sidebar({
               ? 'bg-teal-500'
               : 'bg-slate-300 dark:bg-slate-600'
 
+            const overseasNote = item.overseas ? '（海外/驻外招聘，支持按大洲与国家多选）' : ''
             const statusTip = !loginRequired
               ? `${item.label}：公开官方源，免登录开箱即用`
               : login?.isLoggedIn
-              ? `${item.label}：已登录`
+              ? `${item.label}${overseasNote}：已登录`
               : login && !login.checked
-              ? `${item.label}：正在检测登录状态`
+              ? `${item.label}${overseasNote}：正在检测登录状态`
               : login?.savedSession
-              ? `${item.label}：已缓存登录凭证（抓岗浏览器待命，按需唤醒）`
-              : `${item.label}：未登录`
+              ? `${item.label}${overseasNote}：已缓存登录凭证（抓岗浏览器待命，按需唤醒）`
+              : `${item.label}${overseasNote}：未登录`
 
             const showPill = !loginRequired || Boolean(login?.isLoggedIn || login?.savedSession || (login && !login.checked))
+            const showOverseasBadge = Boolean(item.overseas && !showPill)
 
             return (
               <div key={item.href} className="group/row relative">
@@ -943,6 +945,16 @@ export default function Sidebar({
                             >
                               <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} />
                               {!loginRequired ? '免登录' : login?.isLoggedIn ? '在线' : login && !login.checked ? '检测' : '待命'}
+                            </span>
+                          </Tooltip>
+                        ) : showOverseasBadge ? (
+                          <Tooltip content={statusTip} side="right">
+                            <span
+                              className={`inline-flex items-center rounded-full bg-sky-500/10 text-sky-700 dark:text-sky-300 px-1.5 py-0.5 text-[10px] font-medium shrink-0 transition-opacity ${
+                                canHide ? 'group-hover/row:opacity-0' : ''
+                              }`}
+                            >
+                              海外
                             </span>
                           </Tooltip>
                         ) : null}

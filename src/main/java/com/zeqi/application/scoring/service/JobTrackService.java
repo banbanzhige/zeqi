@@ -43,6 +43,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import java.math.BigInteger;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -92,6 +93,9 @@ public class JobTrackService {
 
     @Autowired(required = false)
     private Job51Service job51Service;
+
+    @Autowired(required = false)
+    private com.zeqi.application.wpin.service.WpinService wpinService;
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
@@ -397,6 +401,10 @@ public class JobTrackService {
      * 新建「求职岗位（Job Track）」：支持 30 秒建轨（自动继承个人基线、可选套用母版识别结果或行业/应届预设、或克隆已有岗位）。
      */
     public JobTrackDto createTrack(CreateJobTrackRequest req) {
+        return createTrackInternal(req, null);
+    }
+
+    private JobTrackDto createTrackInternal(CreateJobTrackRequest req, Consumer<PreferenceProfileDto> profileCustomizer) {
         if (req == null) throw new IllegalArgumentException("创建求职岗位参数不能为空");
         String cleanName = sanitizeName(req.getName());
         if (cleanName.isBlank()) {
@@ -540,6 +548,9 @@ public class JobTrackService {
         }
         final List<String> finalKeywords = new ArrayList<>(keywords);
         seed.setTargetRoles(new ArrayList<>(finalKeywords));
+        if (profileCustomizer != null) {
+            profileCustomizer.accept(seed);
+        }
 
         List<String> platforms = normalizePlatforms(req.getPlatforms(), req.getPlatforms() != null);
         String colorTag = normalizeColor(req.getColorTag(), listTrackEntitiesRaw().size());
@@ -580,25 +591,231 @@ public class JobTrackService {
     }
 
     public JobTrackDto duplicateTrack(Long sourceTrackId, String newName) {
+        return duplicateTrack(sourceTrackId, DuplicateJobTrackRequest.builder().name(newName).build());
+    }
+
+    public JobTrackDto duplicateTrack(Long sourceTrackId, DuplicateJobTrackRequest req) {
         JobTrackEntity src = requireTrackEntity(sourceTrackId);
-        String name = sanitizeName(newName);
-        if (name.isBlank()) {
-            name = trimLen(src.getName() + "（副本）", 32);
+        PreferenceProfileDto srcProfile = getProfileForTrack(src.getId());
+        String srcHomeCity = srcProfile != null && srcProfile.getHomeCity() != null
+                ? srcProfile.getHomeCity().trim()
+                : "";
+
+        String requestedCity = null;
+        if (req != null && req.getHomeCity() != null && !req.getHomeCity().trim().isEmpty()) {
+            String trimmed = req.getHomeCity().trim();
+            requestedCity = PreferenceProfileService.isNationwideCity(trimmed) ? "全国" : trimmed;
         }
-        return createTrack(CreateJobTrackRequest.builder()
+        boolean cityChanged = requestedCity != null && !isSameCityName(srcHomeCity, requestedCity);
+        boolean clearDistricts = cityChanged
+                || (requestedCity != null && PreferenceProfileService.isNationwideCity(requestedCity));
+
+        String name = sanitizeName(req != null ? req.getName() : null);
+        if (name.isBlank()) {
+            name = cityChanged
+                    ? buildCityDuplicatedTrackName(src.getName(), srcHomeCity, requestedCity)
+                    : trimLen(src.getName() + "（副本）", 32);
+        }
+
+        List<String> srcKeywords = parseStringList(src.getSearchKeywordsJson());
+        List<String> keywords = srcKeywords;
+        boolean keywordsChanged = false;
+        if (req != null && req.getSearchKeywords() != null) {
+            List<String> cleanedKeywords = cleanKeywords(req.getSearchKeywords());
+            if (!cleanedKeywords.isEmpty()) {
+                keywords = cleanedKeywords;
+                keywordsChanged = !cleanedKeywords.equals(srcKeywords);
+            }
+        }
+
+        boolean overrideSalary = req != null && (Boolean.TRUE.equals(req.getOverrideSalary())
+                || req.getExpectedSalaryMinK() != null
+                || req.getExpectedSalaryMaxK() != null
+                || req.getHardFloorSalaryK() != null);
+        Integer nextMinK = srcProfile != null ? srcProfile.getExpectedSalaryMinK() : null;
+        Integer nextMaxK = srcProfile != null ? srcProfile.getExpectedSalaryMaxK() : null;
+        Integer nextFloorK = srcProfile != null ? srcProfile.getHardFloorSalaryK() : null;
+        if (overrideSalary) {
+            if (Boolean.TRUE.equals(req.getOverrideSalary())) {
+                nextMinK = normalizePositiveSalaryK(req.getExpectedSalaryMinK());
+                nextMaxK = normalizePositiveSalaryK(req.getExpectedSalaryMaxK());
+                nextFloorK = normalizePositiveSalaryK(req.getHardFloorSalaryK());
+            } else {
+                if (req.getExpectedSalaryMinK() != null) nextMinK = normalizePositiveSalaryK(req.getExpectedSalaryMinK());
+                if (req.getExpectedSalaryMaxK() != null) nextMaxK = normalizePositiveSalaryK(req.getExpectedSalaryMaxK());
+                if (req.getHardFloorSalaryK() != null) nextFloorK = normalizePositiveSalaryK(req.getHardFloorSalaryK());
+            }
+            if (nextMinK != null && nextMaxK != null && nextMinK > nextMaxK) {
+                throw new IllegalArgumentException("期望薪资下限不能高于上限");
+            }
+        }
+
+        Long srcEffectiveResumeId = src.getResumeId() != null
+                ? src.getResumeId()
+                : (srcProfile != null ? srcProfile.getActiveResumeId() : null);
+        boolean clearResume = req != null && Boolean.TRUE.equals(req.getClearResume());
+        Long targetResumeId = clearResume
+                ? null
+                : (req != null && req.getResumeId() != null ? req.getResumeId() : src.getResumeId());
+        boolean switchingToGlobalDefault = clearResume;
+        boolean switchingToAnotherMaster = !clearResume
+                && targetResumeId != null
+                && !Objects.equals(targetResumeId, srcEffectiveResumeId);
+        boolean resumeSourceChanged = switchingToGlobalDefault || switchingToAnotherMaster;
+
+        String nextSayHiOverride = (resumeSourceChanged || keywordsChanged) ? null : src.getSayHiOverride();
+
+        boolean inheritPlatforms = req == null || !Boolean.FALSE.equals(req.getInheritPlatforms());
+        List<String> platforms = inheritPlatforms
+                ? resolveStoredPlatforms(src.getPlatformsJson())
+                : List.of();
+
+        final String finalTargetCity = requestedCity;
+        final boolean finalClearDistricts = clearDistricts;
+        final boolean finalOverrideSalary = overrideSalary;
+        final Integer finalMinK = nextMinK;
+        final Integer finalMaxK = nextMaxK;
+        final Integer finalFloorK = nextFloorK;
+        final boolean finalSwitchingToGlobalDefault = switchingToGlobalDefault;
+        final boolean finalSwitchingToAnotherMaster = switchingToAnotherMaster;
+        final Long finalTargetResumeId = targetResumeId;
+
+        return createTrackInternal(CreateJobTrackRequest.builder()
                 .name(name)
                 .colorTag(nextColorAfter(src.getColorTag()))
                 .enabled(true)
                 .quotaWeight(src.getQuotaWeight())
-                .resumeId(src.getResumeId())
-                .platforms(resolveStoredPlatforms(src.getPlatformsJson()))
-                .searchKeywords(parseStringList(src.getSearchKeywordsJson()))
-                .sayHiOverride(src.getSayHiOverride())
+                .resumeId(targetResumeId)
+                .platforms(platforms)
+                .searchKeywords(keywords)
+                .sayHiOverride(nextSayHiOverride)
                 .autoGreet(false)
                 .inheritBaseline(false)
                 .cloneFromTrackId(src.getId())
                 .applyResumeDraft(false)
-                .build());
+                .build(), seed -> {
+            if (finalTargetCity != null) {
+                seed.setHomeCity(finalTargetCity);
+            }
+            if (finalClearDistricts) {
+                seed.setPreferredDistricts(new ArrayList<>());
+            }
+            if (finalOverrideSalary) {
+                seed.setExpectedSalaryMinK(finalMinK);
+                seed.setExpectedSalaryMaxK(finalMaxK);
+                seed.setHardFloorSalaryK(finalFloorK);
+            }
+            if (finalSwitchingToGlobalDefault) {
+                seed.setActiveResumeId(null);
+                seed.setResumeText("");
+                seed.setGreetingIntroduce("");
+            } else if (finalSwitchingToAnotherMaster) {
+                ResumeDerivedText derived = extractResumeDerivedText(finalTargetResumeId);
+                seed.setResumeText(derived.resumeText());
+                seed.setGreetingIntroduce(derived.greetingIntroduce());
+            }
+        });
+    }
+
+    private record ResumeDerivedText(String resumeText, String greetingIntroduce) {}
+
+    private ResumeDerivedText extractResumeDerivedText(Long resumeId) {
+        if (userResumeService == null || resumeId == null || resumeId <= 0) {
+            return new ResumeDerivedText("", "");
+        }
+        try {
+            UserResumeService.ResumeDetailResult detail = userResumeService.getResumeDetail(resumeId);
+            if (detail == null) return new ResumeDerivedText("", "");
+            String md = detail.draft() != null
+                    && detail.draft().getStructuredMarkdown() != null
+                    && !detail.draft().getStructuredMarkdown().isBlank()
+                    ? detail.draft().getStructuredMarkdown()
+                    : detail.sanitizedText();
+            String resumeText = md != null && !md.isBlank() ? md : "";
+            String greetingIntroduce = detail.summaryText() != null && !detail.summaryText().isBlank()
+                    ? detail.summaryText()
+                    : "";
+            return new ResumeDerivedText(resumeText, greetingIntroduce);
+        } catch (Exception e) {
+            log.debug("读取母版简历派生正文与简介失败 (resumeId={}): {}", resumeId, e.getMessage());
+            return new ResumeDerivedText("", "");
+        }
+    }
+
+    /**
+     * 检查给定平台列表中哪些平台当前关闭了「关键词搜索」（新复制的方向无自选期望绑定，关闭关键词搜索将无法采到新岗）。
+     */
+    public List<String> findPlatformsWithKeywordSearchDisabled(List<String> platforms) {
+        if (platforms == null || platforms.isEmpty()) return List.of();
+        List<String> disabled = new ArrayList<>();
+        for (String raw : platforms) {
+            String p = ScoringModels.normalizePlatform(raw);
+            if (ScoringModels.PLATFORM_BOSS.equals(p) && bossService != null) {
+                var cfg = bossService.getFirstConfig();
+                if (cfg != null && Integer.valueOf(0).equals(cfg.getEnableKeywordSearch())) {
+                    disabled.add(p);
+                }
+            } else if (ScoringModels.PLATFORM_ZHILIAN.equals(p) && zhilianService != null) {
+                var cfg = zhilianService.getFirstConfig();
+                if (cfg != null && Integer.valueOf(0).equals(cfg.getEnableKeywordSearch())) {
+                    disabled.add(p);
+                }
+            } else if (ScoringModels.PLATFORM_LIEPIN.equals(p) && liepinService != null) {
+                var cfg = liepinService.getFirstConfig();
+                if (cfg != null && Integer.valueOf(0).equals(cfg.getEnableKeywordSearch())) {
+                    disabled.add(p);
+                }
+            } else if (ScoringModels.PLATFORM_JOB51.equals(p) && job51Service != null) {
+                var cfg = job51Service.getFirstConfig();
+                if (cfg != null && Integer.valueOf(0).equals(cfg.getEnableKeywordSearch())) {
+                    disabled.add(p);
+                }
+            } else if (ScoringModels.PLATFORM_WPIN.equals(p) && wpinService != null) {
+                var cfg = wpinService.getConfig();
+                if (cfg != null && !cfg.isEnableKeywordSearch()) {
+                    disabled.add(p);
+                }
+            }
+        }
+        return disabled;
+    }
+
+    private static Integer normalizePositiveSalaryK(Integer v) {
+        return (v != null && v > 0) ? v : null;
+    }
+
+    private static String stripCitySuffix(String city) {
+        if (city == null) return "";
+        String t = city.trim();
+        if (PreferenceProfileService.isNationwideCity(t)) return "全国";
+        if (t.endsWith("市") && t.length() > 1) {
+            return t.substring(0, t.length() - 1);
+        }
+        return t;
+    }
+
+    private static boolean isSameCityName(String a, String b) {
+        String na = stripCitySuffix(a);
+        String nb = stripCitySuffix(b);
+        return na.equalsIgnoreCase(nb);
+    }
+
+    static String buildCityDuplicatedTrackName(String sourceName, String sourceCity, String targetCity) {
+        String base = sourceName != null ? sourceName.trim() : "求职方向";
+        String oldCityShort = stripCitySuffix(sourceCity);
+        if (!oldCityShort.isEmpty()) {
+            String escaped = Pattern.quote(oldCityShort);
+            String stripped = base.replaceFirst("(?:[\\s·•・\\-_/]+|[（(])" + escaped + "市?[）)]?$", "").trim();
+            if (!stripped.isEmpty()) {
+                base = stripped;
+            }
+        }
+        String nextCityShort = stripCitySuffix(targetCity);
+        if (nextCityShort.isEmpty()) {
+            return trimLen(base + "（副本）", 32);
+        }
+        int maxBaseLen = Math.max(4, 32 - 1 - nextCityShort.length());
+        return trimLen(base, maxBaseLen) + "·" + nextCityShort;
     }
 
     public JobTrackDto updateTrack(Long trackId, UpdateJobTrackRequest req) {
@@ -625,11 +842,15 @@ public class JobTrackService {
                     if (req.getQuotaWeight() != null) {
                         cur.setQuotaWeight(Math.max(1, Math.min(5, req.getQuotaWeight())));
                     }
-                    if (Boolean.TRUE.equals(req.getClearResume())) {
+                    Long prevResumeId = cur.getResumeId();
+                    boolean clearResume = Boolean.TRUE.equals(req.getClearResume());
+                    if (clearResume) {
                         cur.setResumeId(null);
                     } else if (req.getResumeId() != null) {
                         cur.setResumeId(validateMasterResumeId(req.getResumeId()));
                     }
+                    boolean resumeSourceSwitched = clearResume
+                            || (req.getResumeId() != null && !Objects.equals(cur.getResumeId(), prevResumeId));
                     List<String> prevPlatforms = resolveStoredPlatforms(cur.getPlatformsJson());
                     List<String> nextPlatforms = null;
                     if (req.getPlatforms() != null) {
@@ -675,7 +896,16 @@ public class JobTrackService {
                     }
                     if (resumeChanged) {
                         boolean isDefault = Integer.valueOf(1).equals(cur.getIsDefault());
-                        preferenceProfileService.updateProfileActiveResumeId(cur.getProfileId(), cur.getResumeId(), isDefault);
+                        if (resumeSourceSwitched) {
+                            ResumeDerivedText derived = cur.getResumeId() != null
+                                    ? extractResumeDerivedText(cur.getResumeId())
+                                    : new ResumeDerivedText("", "");
+                            preferenceProfileService.syncProfileResumeBinding(
+                                    cur.getProfileId(), cur.getResumeId(), isDefault,
+                                    derived.resumeText(), derived.greetingIntroduce());
+                        } else {
+                            preferenceProfileService.updateProfileActiveResumeId(cur.getProfileId(), cur.getResumeId(), isDefault);
+                        }
                     }
                     if (req.getSearchKeywords() != null) {
                         preferenceProfileService.updateProfileTargetRoles(cur.getProfileId(), parseStringList(cur.getSearchKeywordsJson()));
@@ -1045,13 +1275,17 @@ public class JobTrackService {
         List<String> trackKeywords = resolveTrackKeywords(track, profile);
         copy.setKeywords(!trackKeywords.isEmpty() ? trackKeywords : base.getKeywords());
 
-        // 1. 城市编码（按 boss_option 字典转为真实编码；未命中保留基础配置，绝不把未解析中文写进 URL）
-        copy.setCityCode(base.getCityCode());
-        if (profile != null && profile.getHomeCity() != null && !profile.getHomeCity().isBlank()) {
-            String bossCityCode = resolveBossCityCode(profile.getHomeCity());
-            if (bossCityCode != null && !bossCityCode.isBlank()) {
-                copy.setCityCode(List.of(bossCityCode));
-            }
+        // 1. 城市编码（按 boss_option 字典转为真实编码；显式填写的城市未命中字典时退回全国纯采集并强制关闭自动打招呼，绝不静默沿用旧城市）
+        String rawBossCity = profile != null ? profile.getHomeCity() : null;
+        String bossCityCode = resolveBossCityCode(rawBossCity);
+        boolean unresolvedCity = bossCityCode == null && rawBossCity != null && !rawBossCity.isBlank();
+        if (bossCityCode != null && !bossCityCode.isBlank()) {
+            copy.setCityCode(List.of(bossCityCode));
+        } else if (unresolvedCity) {
+            log.warn("Boss 城市字典未命中「{}」，本轮按全国纯采集并关闭自动打招呼", rawBossCity.trim());
+            copy.setCityCode(List.of(BossService.NATIONWIDE_CITY_CODE));
+        } else {
+            copy.setCityCode(base.getCityCode());
         }
         copy.setCustomCityCode(base.getCustomCityCode());
 
@@ -1090,7 +1324,7 @@ public class JobTrackService {
         copy.setAllowRepeatChat(base.getAllowRepeatChat());
         copy.setRepeatChatMessages(base.getRepeatChatMessages());
         copy.setDailyGreetLimit(base.getDailyGreetLimit());
-        copy.setAutoGreet(base.getAutoGreet());
+        copy.setAutoGreet(unresolvedCity ? Boolean.FALSE : base.getAutoGreet());
         copy.setMonitorEnabled(base.getMonitorEnabled());
         copy.setMonitorIntervalMinutes(base.getMonitorIntervalMinutes());
         copy.setMonitorActiveHours(base.getMonitorActiveHours());
@@ -1234,9 +1468,10 @@ public class JobTrackService {
     }
 
     private String resolveBossCityCode(String rawCity) {
-        if (rawCity == null || rawCity.isBlank() || bossService == null) return null;
+        if (rawCity == null || rawCity.isBlank()) return null;
         String trimmed = rawCity.trim();
         if ("全国".equals(trimmed) || "不限".equals(trimmed)) return BossService.NATIONWIDE_CITY_CODE;
+        if (bossService == null) return null;
         String normalized = bossService.normalizeCityToName(trimmed);
         BossOptionEntity opt = bossService.findOptionByTypeAndName("city", normalized);
         if (opt == null && normalized.endsWith("市") && normalized.length() > 1) {

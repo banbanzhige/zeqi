@@ -34,6 +34,8 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
             "liepin_config", OLD_BOSS_DEMO,
             "job51_config", "[\"java\", \"python\", \"go\", \"golang\", \"大模型\", \"软件工程师\"]",
             "zhilian_config", "[\"大模型\",\"Java\",\"Python\",\"Golang\"]");
+    private static final Set<String> LEGACY_FACTORY_BLACKLIST = Set.of(
+            "job:视觉", "job:设计", "job:外包", "job:现场", "job:驻场", "job:劳务派遣", "recruiter:猎头");
     private final JdbcTemplate jdbc;
     private final ObjectMapper objectMapper;
     private final JobTrackService jobTrackService;
@@ -62,7 +64,9 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
         jdbc.execute("CREATE TABLE IF NOT EXISTS default_page_config_seed (id INTEGER PRIMARY KEY)");
         if (jdbc.queryForObject("SELECT COUNT(*) FROM default_page_config_seed WHERE id = 1", Integer.class) > 0) {
             retireLegacyDemoOnce();
-            return retireLegacySalaryDefaultsOnce();
+            boolean clearedSalary = retireLegacySalaryDefaultsOnce();
+            retireLegacyFactoryBlacklistOnce();
+            return clearedSalary;
         }
         boolean fresh = true;
         for (String table : TABLES) {
@@ -98,8 +102,44 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
             log.info("检测到已有页面配置，保留用户设置，不加载项目默认值");
         }
         // Remember even skipped installations, so a deliberately cleared blacklist stays empty.
-        jdbc.update("INSERT INTO default_page_config_seed (id) VALUES (1), (2), (3)");
+        jdbc.update("INSERT INTO default_page_config_seed (id) VALUES (1), (2), (3), (4)");
         return false;
+    }
+
+    private void retireLegacyFactoryBlacklistOnce() {
+        if (jdbc.update("INSERT OR IGNORE INTO default_page_config_seed (id) VALUES (4)") != 1) return;
+        Set<String> cols = columnsOf("boss_blacklist");
+        if (!cols.containsAll(Set.of("id", "type", "value"))) return;
+        boolean hasTimestamps = cols.containsAll(Set.of("created_at", "updated_at"));
+        String sql = hasTimestamps
+                ? "SELECT id, type, value, created_at, updated_at FROM boss_blacklist WHERE type IN ('job', 'recruiter')"
+                : "SELECT id, type, value FROM boss_blacklist WHERE type IN ('job', 'recruiter')";
+        List<Map<String, Object>> rows = jdbc.queryForList(sql);
+        if (rows.size() != LEGACY_FACTORY_BLACKLIST.size()) return;
+
+        List<Long> idsToDelete = new java.util.ArrayList<>(rows.size());
+        Set<String> matched = new java.util.HashSet<>();
+        for (Map<String, Object> row : rows) {
+            String type = row.get("type") != null ? row.get("type").toString().trim() : "";
+            String value = row.get("value") != null ? row.get("value").toString().trim() : "";
+            String key = type + ":" + value;
+            if (!LEGACY_FACTORY_BLACKLIST.contains(key)) return;
+            if (hasTimestamps) {
+                Object createdAt = row.get("created_at");
+                Object updatedAt = row.get("updated_at");
+                if (createdAt != null && updatedAt != null && !createdAt.toString().equals(updatedAt.toString())) {
+                    return;
+                }
+            }
+            if (!(row.get("id") instanceof Number num)) return;
+            matched.add(key);
+            idsToDelete.add(num.longValue());
+        }
+        if (matched.size() != LEGACY_FACTORY_BLACKLIST.size()) return;
+
+        String placeholders = String.join(",", java.util.Collections.nCopies(idsToDelete.size(), "?"));
+        jdbc.update("DELETE FROM boss_blacklist WHERE id IN (" + placeholders + ")", idsToDelete.toArray());
+        log.info("已清理未改动的出厂默认黑名单（{} 条），保留全部公司黑名单与用户自建项", idsToDelete.size());
     }
 
     private boolean retireLegacySalaryDefaultsOnce() {

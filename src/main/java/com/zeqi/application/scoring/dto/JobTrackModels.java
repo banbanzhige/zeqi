@@ -146,6 +146,33 @@ public final class JobTrackModels {
         private Boolean autoGreet;
     }
 
+    /**
+     * 快速复制现有求职岗位请求（全部微调字段均为可选，留空沿用原方向配置）。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class DuplicateJobTrackRequest {
+        /** 新方向名称（留空时换城自动生成「原岗位·新城市」，否则生成「原岗位（副本）」） */
+        private String name;
+        /** 目标城市（留空沿用原城市；与原城市不同或设为「全国」时自动清空继承的旧城市商圈） */
+        private String homeCity;
+        /** 搜索关键词列表（null 表示沿用原方向关键词） */
+        private List<String> searchKeywords;
+        /** 是否显式覆盖薪资与底薪设置（true 时允许将某项置空；false/null 仅在对应值非空时覆盖） */
+        private Boolean overrideSalary;
+        private Integer expectedSalaryMinK;
+        private Integer expectedSalaryMaxK;
+        private Integer hardFloorSalaryK;
+        /** 可选：切换绑定母版简历；clearResume=true 时改为跟随全局默认简历 */
+        private Long resumeId;
+        private Boolean clearResume;
+        /** 是否沿用原方向已开启的采集平台（默认 true） */
+        @Builder.Default
+        private Boolean inheritPlatforms = Boolean.TRUE;
+    }
+
     @Data
     @Builder
     @NoArgsConstructor

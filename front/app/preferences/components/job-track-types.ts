@@ -241,7 +241,7 @@ export const INDUSTRY_SKILL_GROUPS: IndustrySkillGroup[] = [
       '项目管理', '跨部门协作', '数据分析', 'Excel/PPT', 'SQL', 'AI工具提效',
       '用户洞察', '方案撰写', '汇报沟通', '复盘总结', 'SOP搭建', '商业分析',
     ],
-    excludes: ['外包', '驻场', '劳务派遣', '培训贷', '招转培', '电话销售', '无底薪', '单休'],
+    excludes: ['培训贷', '招转培', '电话销售', '无底薪'],
   },
   {
     id: 'product_ops',
@@ -250,7 +250,7 @@ export const INDUSTRY_SKILL_GROUPS: IndustrySkillGroup[] = [
       '产品规划', '需求分析', '原型设计', '用户增长', '活动策划', '内容运营',
       '电商运营', '直播投流', '千川/巨量', '私域运营', '转化漏斗', 'A/B测试', 'AI产品',
     ],
-    excludes: ['纯电销', '地推', '刷单', '客服坐席', '外包', '劳务派遣', '无责底薪'],
+    excludes: ['纯电销', '地推', '刷单', '客服坐席', '无责底薪'],
   },
   {
     id: 'tech_ai',
@@ -259,7 +259,7 @@ export const INDUSTRY_SKILL_GROUPS: IndustrySkillGroup[] = [
       'Java', 'Spring Boot', 'Python', 'Golang', 'TypeScript', 'React', 'Vue',
       '大模型', 'Agent', 'RAG', 'MySQL', 'Redis', 'Kafka', 'Kubernetes', 'Docker', '高并发',
     ],
-    excludes: ['外包', '驻场', '人力外派', '纯运维', '传统ERP', '出差', '劳务派遣'],
+    excludes: ['人力外派', '纯运维', '传统ERP', '出差'],
   },
   {
     id: 'design_media',
@@ -268,7 +268,7 @@ export const INDUSTRY_SKILL_GROUPS: IndustrySkillGroup[] = [
       'Figma', 'Photoshop', 'Illustrator', 'UI设计', '交互设计', '品牌视觉',
       '电商详情页', 'AIGC绘图', 'C4D', 'After Effects', '视频剪辑', '编导脚本',
     ],
-    excludes: ['无偿试稿', '外包', '驻场', '劳务派遣', '纯套模板'],
+    excludes: ['无偿试稿', '纯套模板'],
   },
   {
     id: 'marketing_sales',
@@ -277,7 +277,7 @@ export const INDUSTRY_SKILL_GROUPS: IndustrySkillGroup[] = [
       '品牌策划', '市场投放', '小红书/抖音营销', '新媒体矩阵', '大客户销售', 'B端商务',
       '渠道拓展', '解决方案', '商务谈判', '招投标', 'CRM管理', '公关传播',
     ],
-    excludes: ['纯电销', '保险代理', '网销话术', '地推发单', '无底薪', '外包'],
+    excludes: ['纯电销', '保险代理', '网销话术', '地推发单', '无底薪'],
   },
   {
     id: 'finance_hr',
@@ -286,6 +286,6 @@ export const INDUSTRY_SKILL_GROUPS: IndustrySkillGroup[] = [
       '财务分析', '总账会计', '预算管理', '税务筹划', '审计风控', 'SAP/用友/金蝶',
       'HRBP', '招聘配置', '薪酬绩效', '员工关系', '劳动法合规', '行政统筹',
     ],
-    excludes: ['代理记账销售', '电话邀约', '外包', '劳务派遣', '驻场'],
+    excludes: ['代理记账销售', '电话邀约'],
   },
 ]

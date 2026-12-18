@@ -15,6 +15,7 @@ import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
+import { formatVetoReasonsForDisplay } from "@/lib/veto-display"
 import { createSSEWithBackoff } from "@/lib/sse"
 import Radar10DimChart from "./Radar10DimChart"
 import CompanyResearchSection, { type SavedCompanyNotes } from "./CompanyResearchSection"
@@ -2243,7 +2244,7 @@ export default function AiAdvisorPanel({
                           <p className="text-xs leading-6 text-foreground/90">
                             {signals?.executiveVerdict ||
                               (report.summary?.recommendReasons?.length
-                                ? report.summary.recommendReasons.join("；")
+                                ? formatVetoReasonsForDisplay(report.summary.recommendReasons, privacyMode).join("；")
                                 : "请结合下方切入点与风险提示综合决策。")}
                           </p>
                         </div>

@@ -22,6 +22,7 @@ import com.zeqi.application.scoring.service.*;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
+import com.zeqi.application.service.ZhilianService;
 import com.zeqi.worker.boss.BossPlatformFeedProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -190,6 +191,7 @@ class PlatformExpectationP2ATest {
             com.zeqi.application.scoring.dto.JobTrackModels.CreateJobTrackRequest req = inv.getArgument(0);
             long tid = nextTrackId.incrementAndGet();
             JobTrackEntity added = makeTrack(tid, req.getName(), 0, "[\"" + req.getName() + "\"]");
+            added.setProfileId(tid);
             trackRepo.add(added);
             return com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto.builder()
                     .id(tid).name(req.getName()).profileId(tid).enabled(true).build();
@@ -1175,6 +1177,251 @@ class PlatformExpectationP2ATest {
 
         PlatformExpectationBindingEntity findByExpectId(String expectId) {
             return bindings.stream().filter(b -> expectId.equals(b.getExpectId())).findFirst().orElse(null);
+        }
+    }
+
+    @Test
+    void sameRoleDifferentCitiesSplitIntoSeparateTracksWhileSameCityCrossPlatformMerges(@TempDir java.nio.file.Path tempDir) throws Exception {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        JobTrackService trackService = mock(JobTrackService.class);
+        PreferenceProfileService profileService = mock(PreferenceProfileService.class);
+        BossService bossService = mock(BossService.class);
+        ZhilianService zhilianService = mock(ZhilianService.class);
+
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("city_change_no_job_migrate.db"));
+        try (var conn = ds.getConnection(); var stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE boss_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        encrypt_id TEXT,
+                        job_name TEXT,
+                        location TEXT,
+                        source_type TEXT,
+                        source_expect_id TEXT,
+                        track_ids_json TEXT
+                    )
+                    """);
+        }
+
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        service.setJobTrackServiceForTesting(trackService);
+        service.setPreferenceProfileServiceForTesting(profileService);
+        service.setBossServiceForTesting(bossService);
+        service.setZhilianServiceForTesting(zhilianService);
+        service.setDataSourceForTesting(ds);
+
+        List<JobTrackEntity> trackRepo = new ArrayList<>();
+        Map<Long, ScoringModels.PreferenceProfileDto> profileRepo = new HashMap<>();
+        AtomicLong nextId = new AtomicLong(20L);
+
+        when(trackService.listTrackEntities()).thenAnswer(inv -> new ArrayList<>(trackRepo));
+        when(profileService.getProfileById(anyLong())).thenAnswer(inv -> profileRepo.get(inv.getArgument(0)));
+        when(profileService.saveProfileById(anyLong(), any(), anyBoolean())).thenAnswer(inv -> {
+            Long pid = inv.getArgument(0);
+            ScoringModels.PreferenceProfileDto saved = inv.getArgument(1);
+            profileRepo.put(pid, saved);
+            return null;
+        });
+        when(trackService.getTrackDto(anyLong())).thenAnswer(inv -> {
+            Long tid = inv.getArgument(0);
+            JobTrackEntity e = trackRepo.stream().filter(t -> tid.equals(t.getId())).findFirst().orElseThrow();
+            ScoringModels.PreferenceProfileDto p = profileRepo.get(e.getProfileId());
+            return com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto.builder()
+                    .id(e.getId()).name(e.getName()).profileId(e.getProfileId())
+                    .homeCity(p != null ? p.getHomeCity() : null).enabled(true).build();
+        });
+        when(trackService.createTrack(any())).thenAnswer(inv -> {
+            com.zeqi.application.scoring.dto.JobTrackModels.CreateJobTrackRequest req = inv.getArgument(0);
+            long tid = nextId.incrementAndGet();
+            JobTrackEntity added = makeTrack(tid, req.getName(), 0, "[\"" + req.getName() + "\"]");
+            added.setProfileId(tid);
+            trackRepo.add(added);
+            ScoringModels.PreferenceProfileDto prof = ScoringModels.PreferenceProfileDto.builder()
+                    .id(tid).homeCity("").preferredDistricts(new ArrayList<>()).build();
+            profileRepo.put(tid, prof);
+            return com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto.builder()
+                    .id(tid).name(req.getName()).profileId(tid).homeCity("").enabled(true).build();
+        });
+
+        // 1. Boss 同时存在「产品经理·上海」和「产品经理·杭州」两条期望 -> 自动拆成 2 个独立城市方向，互不扣跨城分
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
+                "boss", "ok", List.of(
+                        new DetectedExpectation("boss-sh", "产品经理 · 上海", "产品经理", null, "上海", "101020100", "20-30K", 20, 30),
+                        new DetectedExpectation("boss-hz", "产品经理 · 杭州", "产品经理", null, "杭州", "101210100", "18-28K", 18, 28)
+                )));
+
+        assertEquals(2, trackRepo.size(), "同岗位不同城市应拆为两个独立方向");
+        Long shTrackId = store.findByExpectId("boss-sh").getTrackId();
+        Long hzTrackId = store.findByExpectId("boss-hz").getTrackId();
+        assertNotNull(shTrackId);
+        assertNotNull(hzTrackId);
+        assertNotEquals(shTrackId, hzTrackId);
+        assertEquals("上海", profileRepo.get(shTrackId).getHomeCity());
+        assertEquals("杭州", profileRepo.get(hzTrackId).getHomeCity());
+        assertEquals("产品经理·杭州", trackRepo.stream().filter(t -> hzTrackId.equals(t.getId())).findFirst().orElseThrow().getName());
+
+        // 2. 智联同步到同岗同城「产品经理·杭州」 -> 精准合并入杭州方向，而非上海方向
+        service.reconcileDetectedExpectations("zhilian", ExpectationDetectionResult.success(
+                "zhilian", "ok", List.of(
+                        new DetectedExpectation("zl-hz", "产品经理 · 杭州", "产品经理", null, "杭州", "653", "18-26K", 18, 26)
+                )));
+
+        assertEquals(2, trackRepo.size(), "跨平台同岗同城应合并到已有杭州方向，不重复新建");
+        assertEquals(hzTrackId, store.findByExpectId("zl-hz").getTrackId());
+        verify(trackService, times(1)).ensureTrackBoundToPlatform(hzTrackId, "zhilian");
+
+        // 3. 已有「全国」方向时，同岗位具体城市期望仍可兼容归入，不强行重复建轨
+        long nationwideId = nextId.incrementAndGet();
+        JobTrackEntity nationwideTrack = makeTrack(nationwideId, "后端开发", 0, "[\"后端开发\"]");
+        nationwideTrack.setProfileId(nationwideId);
+        trackRepo.add(nationwideTrack);
+        profileRepo.put(nationwideId, ScoringModels.PreferenceProfileDto.builder().id(nationwideId).homeCity("全国").build());
+
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
+                "boss", "ok", List.of(
+                        new DetectedExpectation("boss-sh", "产品经理 · 上海", "产品经理", null, "上海", "101020100", "20-30K", 20, 30),
+                        new DetectedExpectation("boss-hz", "产品经理 · 杭州", "产品经理", null, "杭州", "101210100", "18-28K", 18, 28),
+                        new DetectedExpectation("boss-be-cd", "后端开发 · 成都", "后端开发", null, "成都", "101270100", "18-25K", 18, 25)
+                )));
+        assertEquals(nationwideId, store.findByExpectId("boss-be-cd").getTrackId());
+
+        // 4. 平台原站将已自动绑定的「boss-sh」城市从上海改为杭州（保持同 expectId）->
+        // 自动重匹配迁移后续采集绑定到杭州方向，但原上海历史岗位必须保留在上海方向、绝不迁进杭州方向
+        try (var conn = ds.getConnection();
+             var ps = conn.prepareStatement("INSERT INTO boss_data (encrypt_id, job_name, location, source_type, source_expect_id, track_ids_json) VALUES (?, ?, ?, ?, ?, ?)")) {
+            ps.setString(1, "sh_job_1");
+            ps.setString(2, "产品经理");
+            ps.setString(3, "上海·徐汇区");
+            ps.setString(4, CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED);
+            ps.setString(5, "boss-sh");
+            ps.setString(6, "[" + shTrackId + "]");
+            ps.executeUpdate();
+        }
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
+                "boss", "ok", List.of(
+                        new DetectedExpectation("boss-sh", "产品经理 · 杭州", "产品经理", null, "杭州", "101210100", "20-30K", 20, 30),
+                        new DetectedExpectation("boss-hz", "产品经理 · 杭州", "产品经理", null, "杭州", "101210100", "18-28K", 18, 28),
+                        new DetectedExpectation("boss-be-cd", "后端开发 · 成都", "后端开发", null, "成都", "101270100", "18-25K", 18, 25)
+                )));
+        assertEquals(hzTrackId, store.findByExpectId("boss-sh").getTrackId(),
+                "自动绑定的平台期望在原站改城市后应重新按新城市归轨");
+        try (var conn = ds.getConnection();
+             var stmt = conn.createStatement();
+             var rs = stmt.executeQuery("SELECT track_ids_json FROM boss_data WHERE encrypt_id = 'sh_job_1'")) {
+            assertTrue(rs.next());
+            assertEquals("[" + shTrackId + "]", rs.getString(1),
+                    "期望改城只更新后续采集绑定，原上海历史岗位不得被错误迁入杭州方向");
+        }
+
+        // 5. 若为用户手动绑定（manual_bound=1），即使原站改城也应尊重手动绑定不强行迁移
+        store.findByExpectId("boss-hz").setManualBound(1);
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
+                "boss", "ok", List.of(
+                        new DetectedExpectation("boss-sh", "产品经理 · 杭州", "产品经理", null, "杭州", "101210100", "20-30K", 20, 30),
+                        new DetectedExpectation("boss-hz", "产品经理 · 上海", "产品经理", null, "上海", "101020100", "18-28K", 18, 28),
+                        new DetectedExpectation("boss-be-cd", "后端开发 · 成都", "后端开发", null, "成都", "101270100", "18-25K", 18, 25)
+                )));
+        assertEquals(hzTrackId, store.findByExpectId("boss-hz").getTrackId(),
+                "用户手动绑定的期望改城时应保留原手动绑定");
+    }
+
+    @Test
+    void defaultTrackWithCitySuffixPreservesHistoricalJobsOnCityChange(@TempDir java.nio.file.Path tempDir) throws Exception {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        JobTrackService trackService = mock(JobTrackService.class);
+        PreferenceProfileService profileService = mock(PreferenceProfileService.class);
+        BossService bossService = mock(BossService.class);
+
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("default_track_city_change.db"));
+        try (var conn = ds.getConnection(); var stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE boss_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        encrypt_id TEXT,
+                        job_name TEXT,
+                        location TEXT,
+                        source_type TEXT,
+                        source_expect_id TEXT,
+                        track_ids_json TEXT
+                    )
+                    """);
+            stmt.execute("""
+                    INSERT INTO boss_data (encrypt_id, job_name, location, source_type, source_expect_id, track_ids_json)
+                    VALUES ('sh_default_job', '产品经理', '上海·徐汇区', 'PLATFORM_EXPECT_FEED', 'exp-sh-default', '[1]')
+                    """);
+        }
+
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        service.setJobTrackServiceForTesting(trackService);
+        service.setPreferenceProfileServiceForTesting(profileService);
+        service.setBossServiceForTesting(bossService);
+        service.setDataSourceForTesting(ds);
+
+        JobTrackEntity defaultShTrack = makeTrack(1L, "产品经理·上海", 1, "[\"产品经理\"]");
+        defaultShTrack.setProfileId(1L);
+        List<JobTrackEntity> trackRepo = new ArrayList<>(List.of(defaultShTrack));
+        Map<Long, ScoringModels.PreferenceProfileDto> profileRepo = new HashMap<>();
+        profileRepo.put(1L, ScoringModels.PreferenceProfileDto.builder().id(1L).homeCity("上海").build());
+        AtomicLong nextId = new AtomicLong(10L);
+
+        PlatformExpectationBindingEntity existingBinding = new PlatformExpectationBindingEntity();
+        existingBinding.setId(1L);
+        existingBinding.setPlatform("boss");
+        existingBinding.setExpectId("exp-sh-default");
+        existingBinding.setExpectLabel("产品经理 · 上海");
+        existingBinding.setPositionName("产品经理");
+        existingBinding.setCityName("上海");
+        existingBinding.setTrackId(1L);
+        existingBinding.setEnabled(1);
+        existingBinding.setRemovedOnPlatform(0);
+        existingBinding.setDismissed(0);
+        existingBinding.setManualBound(0);
+        store.bindings.add(existingBinding);
+
+        when(trackService.listTrackEntities()).thenAnswer(inv -> new ArrayList<>(trackRepo));
+        when(profileService.getProfileById(anyLong())).thenAnswer(inv -> profileRepo.get(inv.getArgument(0)));
+        when(profileService.saveProfileById(anyLong(), any(), anyBoolean())).thenAnswer(inv -> {
+            profileRepo.put(inv.getArgument(0), inv.getArgument(1));
+            return null;
+        });
+        when(trackService.getTrackDto(anyLong())).thenAnswer(inv -> {
+            Long tid = inv.getArgument(0);
+            JobTrackEntity e = trackRepo.stream().filter(t -> tid.equals(t.getId())).findFirst().orElseThrow();
+            ScoringModels.PreferenceProfileDto p = profileRepo.get(e.getProfileId());
+            return com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto.builder()
+                    .id(e.getId()).name(e.getName()).profileId(e.getProfileId())
+                    .homeCity(p != null ? p.getHomeCity() : null).enabled(true).build();
+        });
+        when(trackService.createTrack(any())).thenAnswer(inv -> {
+            com.zeqi.application.scoring.dto.JobTrackModels.CreateJobTrackRequest req = inv.getArgument(0);
+            long tid = nextId.incrementAndGet();
+            JobTrackEntity added = makeTrack(tid, req.getName(), 0, "[\"" + req.getName() + "\"]");
+            added.setProfileId(tid);
+            trackRepo.add(added);
+            profileRepo.put(tid, ScoringModels.PreferenceProfileDto.builder()
+                    .id(tid).homeCity("").preferredDistricts(new ArrayList<>()).build());
+            return com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto.builder()
+                    .id(tid).name(req.getName()).profileId(tid).homeCity("").enabled(true).build();
+        });
+
+        // 带城市后缀的默认方向「产品经理·上海」对应的期望在原站改城为杭州 -> 拆新杭州方向，但原上海历史岗位绝不迁移
+        service.reconcileDetectedExpectations("boss", ExpectationDetectionResult.success(
+                "boss", "ok", List.of(
+                        new DetectedExpectation("exp-sh-default", "产品经理 · 杭州", "产品经理", null, "杭州", "101210100", "20-30K", 20, 30)
+                )));
+
+        Long newTrackId = store.findByExpectId("exp-sh-default").getTrackId();
+        assertNotNull(newTrackId);
+        assertNotEquals(1L, newTrackId, "改城后应绑定到新杭州方向");
+        assertEquals("杭州", profileRepo.get(newTrackId).getHomeCity());
+        try (var conn = ds.getConnection();
+             var stmt = conn.createStatement();
+             var rs = stmt.executeQuery("SELECT track_ids_json FROM boss_data WHERE encrypt_id = 'sh_default_job'")) {
+            assertTrue(rs.next());
+            assertEquals("[1]", rs.getString(1),
+                    "带城市后缀的默认方向改城时，原上海历史岗位必须保留在原默认上海方向，不得迁移到杭州方向");
         }
     }
 }

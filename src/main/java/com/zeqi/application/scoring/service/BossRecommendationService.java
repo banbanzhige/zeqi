@@ -1905,7 +1905,47 @@ public class BossRecommendationService {
         return count;
     }
 
-    private static final Set<String> BLACKLIST_VETO_LABELS = Set.of("命中公司黑名单", "命中职位黑名单", "命中招聘者黑名单");
+    private static final int MAX_BLACKLIST_TERM_LABEL_LEN = 20;
+
+    static boolean isBlacklistVetoReason(String reason) {
+        if (reason == null || reason.isBlank()) return false;
+        return reason.startsWith("命中公司黑名单")
+                || reason.startsWith("命中职位黑名单")
+                || reason.startsWith("命中招聘者黑名单");
+    }
+
+    /**
+     * 外发外部大模型前剥离黑名单具体命中词（保留通用红线原因，避免泄露现东家等私人黑名单偏好）。
+     */
+    public static String stripBlacklistHitDetail(String reason) {
+        if (reason == null || reason.isBlank()) return reason;
+        String prefix = "";
+        String body = reason;
+        if (body.startsWith("红线：")) {
+            prefix = "红线：";
+            body = body.substring(3);
+        } else if (body.startsWith("红线:")) {
+            prefix = "红线:";
+            body = body.substring(3);
+        }
+        for (String label : List.of("命中公司黑名单", "命中职位黑名单", "命中招聘者黑名单")) {
+            if (body.startsWith(label)) {
+                return prefix + label;
+            }
+        }
+        return reason;
+    }
+
+    static String formatBlacklistVetoReason(String prefix, String matchedTerm) {
+        if (matchedTerm == null || matchedTerm.isBlank()) {
+            return prefix;
+        }
+        String trimmed = matchedTerm.trim();
+        String display = trimmed.length() > MAX_BLACKLIST_TERM_LABEL_LEN
+                ? trimmed.substring(0, MAX_BLACKLIST_TERM_LABEL_LEN) + "…"
+                : trimmed;
+        return prefix + "（" + display + "）";
+    }
 
     /**
      * 双向实时黑名单校验：
@@ -1937,13 +1977,13 @@ public class BossRecommendationService {
         }
 
         List<String> existingVetos = summary.getVetoReasons() != null ? summary.getVetoReasons() : Collections.emptyList();
-        boolean hadBlacklistVeto = existingVetos.stream().anyMatch(BLACKLIST_VETO_LABELS::contains);
+        boolean hadBlacklistVeto = existingVetos.stream().anyMatch(BossRecommendationService::isBlacklistVetoReason);
         if (liveHits.isEmpty() && !hadBlacklistVeto) {
             return summary;
         }
 
         List<String> nonBlacklistVetos = existingVetos.stream()
-                .filter(v -> !BLACKLIST_VETO_LABELS.contains(v))
+                .filter(v -> !isBlacklistVetoReason(v))
                 .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
         List<String> mergedVetos = new ArrayList<>(liveHits);
         mergedVetos.addAll(nonBlacklistVetos);
@@ -1984,19 +2024,29 @@ public class BossRecommendationService {
     }
 
     public static List<String> liveBlacklistHits(BossJobDataEntity job, Set<String> companies, Set<String> jobs, Set<String> recruiters) {
+        if (job == null) return List.of();
         List<String> hits = new ArrayList<>(3);
-        if (containsAnyTerm(job.getCompanyName(), companies)) hits.add("命中公司黑名单");
-        if (containsAnyTerm(job.getJobName(), jobs)) hits.add("命中职位黑名单");
-        if (containsAnyTerm(job.getHrPosition(), recruiters)) hits.add("命中招聘者黑名单");
+        String matchedCompany = findFirstMatchingTerm(job.getCompanyName(), companies);
+        if (matchedCompany != null) hits.add(formatBlacklistVetoReason("命中公司黑名单", matchedCompany));
+        String matchedJob = findFirstMatchingTerm(job.getJobName(), jobs);
+        if (matchedJob != null) hits.add(formatBlacklistVetoReason("命中职位黑名单", matchedJob));
+        String matchedRecruiter = findFirstMatchingTerm(job.getHrPosition(), recruiters);
+        if (matchedRecruiter != null) hits.add(formatBlacklistVetoReason("命中招聘者黑名单", matchedRecruiter));
         return hits;
     }
 
-    private static boolean containsAnyTerm(String text, Set<String> terms) {
-        if (text == null || text.isBlank() || terms == null || terms.isEmpty()) return false;
-        for (String t : terms) {
-            if (t != null && !t.isBlank() && text.contains(t)) return true;
+    static String findFirstMatchingTerm(String text, Set<String> terms) {
+        if (text == null || text.isBlank() || terms == null || terms.isEmpty()) return null;
+        String best = null;
+        for (String raw : terms) {
+            if (raw == null || raw.isBlank()) continue;
+            if (!text.contains(raw)) continue;
+            if (best == null || raw.length() > best.length()
+                    || (raw.length() == best.length() && raw.compareTo(best) < 0)) {
+                best = raw;
+            }
         }
-        return false;
+        return best;
     }
 
     public record ResponseHeat(String code, String label) {}

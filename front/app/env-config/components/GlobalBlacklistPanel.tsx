@@ -133,11 +133,11 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
             <BiBuilding className="text-orange-500 shrink-0" />
             <span>全局黑名单管理 ({items.length} 条)</span>
             <span className="rounded-full bg-orange-500/12 text-orange-700 dark:text-orange-300 px-2 py-0.5 text-[11px] font-medium">
-              全 4 平台 &amp; 评分红线共享
+              全平台 &amp; 评分红线共享
             </span>
             <InfoTip
-              maxWidth={360}
-              content="添加或移除不想投递的公司（含现东家防撞）、岗位词或 HR；增删后即时落库，同时对 Boss直聘、猎聘、51job、智联招聘的自动投递与 10 维规则评分红线生效。"
+              maxWidth={380}
+              content="用于全站永久屏蔽不想触达的对象（如现东家防撞、拉黑公司或特定 HR/岗位词）；增删后即时落库，对全平台采集、推送、投递与评分红线生效。按方向灵活排除外包或猎头，建议在「求职意向 → 避坑与红线」用开关控制。"
             />
           </CardTitle>
           <span className="text-[11px] text-muted-foreground">增删即刻生效，无需点击保存</span>
@@ -165,7 +165,7 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
                 ? '输入公司名称（如现东家、外包集团名）后按回车添加'
                 : type === 'job'
                 ? '输入不想看的岗位关键词（如电销、外派）'
-                : '输入想跳过的 HR 职位或关键词（如猎头顾问）'
+                : '输入想永久跳过的 HR 称呼/职位（常规筛猎头请用「避坑与红线」开关）'
             }
             onKeyDown={(e) => {
               if (isImeSafeEnter(e)) {

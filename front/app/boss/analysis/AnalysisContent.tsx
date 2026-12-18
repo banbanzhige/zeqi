@@ -89,6 +89,7 @@ import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/con
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { notifyStarsChanged } from "@/lib/explore-search"
 import { createSSEWithBackoff } from "@/lib/sse"
+import { formatVetoReasonsForDisplay, maskVetoReasonForPrivacy } from "@/lib/veto-display"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { getTrackColorStyle } from "@/app/preferences/components/job-track-types"
 import {
@@ -4171,7 +4172,7 @@ const AnalysisContent = memo(function AnalysisContent({
                             !/^(已上市|未融资|不需要融资|[A-D]轮|天使轮|\d+-\d+人|\d+人以上)/.test(r)
                         )
                         .map((r) =>
-                          r
+                          maskVetoReasonForPrivacy(r, privacyMode)
                             .replace(/^成长线索[：:]\s*/, "成长: ")
                             .replace(/^学历门槛风险\((.+)\)$/, "学历风险: $1")
                         )
@@ -4295,7 +4296,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                       )}
                                       {primaryEval?.recommendReasons && primaryEval.recommendReasons.length > 0 && (
                                         <div className="border-t border-white/10 pt-1 text-[11px] text-slate-200">
-                                          {primaryEval.recommendReasons.slice(0, 3).join(" · ")}
+                                          {formatVetoReasonsForDisplay(primaryEval.recommendReasons.slice(0, 3), privacyMode).join(" · ")}
                                         </div>
                                       )}
                                       <div className="text-[10.5px] text-slate-400">
@@ -4387,7 +4388,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                     <div className="font-semibold text-white">{it.jobName || "-"}</div>
                                     {pre?.vetoTriggered ? (
                                       <div className="text-rose-300 text-[11px]">
-                                        触发红线：{(pre.vetoReasons || []).join("；")}
+                                        触发红线：{formatVetoReasonsForDisplay(pre.vetoReasons, privacyMode).join("；")}
                                       </div>
                                     ) : roleMeta.tooltip ? (
                                       <div className="text-slate-300 text-[11px]">{roleMeta.tooltip}</div>
@@ -4453,7 +4454,7 @@ const AnalysisContent = memo(function AnalysisContent({
                               {pre?.vetoTriggered && (
                                 <span className="inline-flex items-center gap-0.5 rounded-md bg-rose-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-700 dark:text-rose-300 whitespace-nowrap">
                                   <ShieldAlert className="h-3 w-3 shrink-0" />
-                                  {(pre.vetoReasons || ["红线"])[0]}
+                                  {maskVetoReasonForPrivacy((pre.vetoReasons || ["红线"])[0], privacyMode)}
                                 </span>
                               )}
                               {(() => {

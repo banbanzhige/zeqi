@@ -305,7 +305,7 @@ export default function TrackBindingBar({
                 className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-foreground hover:bg-slate-100 dark:hover:bg-white/10"
               >
                 <Copy className="h-3.5 w-3.5 text-muted-foreground" />
-                <span>复制派生新岗位</span>
+                <span>快速复制方向</span>
               </button>
               {!track.isDefault && (
                 <button

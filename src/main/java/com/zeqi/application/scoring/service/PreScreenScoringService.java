@@ -892,9 +892,7 @@ public class PreScreenScoringService {
         String labelsText = labels != null && !labels.isEmpty() ? String.join(" ", labels) : "";
 
         if (rules.isVetoBlacklist()) {
-            if (containsAny(company, blackCompanies)) reasons.add("命中公司黑名单");
-            if (containsAny(jobName, blackJobs)) reasons.add("命中职位黑名单");
-            if (containsAny(hrPos, blackRecruiters)) reasons.add("命中招聘者黑名单");
+            reasons.addAll(BossRecommendationService.liveBlacklistHits(job, blackCompanies, blackJobs, blackRecruiters));
         }
         if (rules.isVetoOutsource()) {
             if (hasPositiveOutsourceSignal(company, jobName, jd + (labelsText.isBlank() ? "" : " " + labelsText))) {

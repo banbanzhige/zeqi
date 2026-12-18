@@ -39,6 +39,7 @@ import ResumeSanitizePreviewModal, { SanitizePreviewTarget } from './components/
 import { ResumeReviewPayload, ResumeSummary } from './components/resume-types'
 import JobTrackSwitcherBar from './components/JobTrackSwitcherBar'
 import CreateJobTrackModal, { type CreateJobTrackPayload } from './components/CreateJobTrackModal'
+import DuplicateJobTrackModal, { type DuplicateJobTrackPayload } from './components/DuplicateJobTrackModal'
 import TrackBindingBar, { type TrackMetaDraft } from './components/TrackBindingBar'
 import PersonalBaselineCard, { type SavePersonalBaselinePayload } from './components/PersonalBaselineCard'
 import FeedbackInsightsCard, { type FeedbackTuningSuggestion } from './components/FeedbackInsightsCard'
@@ -146,7 +147,7 @@ const REMOTE_OPTIONS = [
 ]
 
 const QUICK_EXCLUDE_KEYWORDS = [
-  '外包', '驻场', '电销', '客服', '销售', '纯运维', '出差', '传统ERP', '劳务派遣',
+  '电销', '客服', '销售', '纯运维', '出差', '传统ERP',
   '培训贷', '付费培训', '招转培', '无底薪',
 ]
 
@@ -677,6 +678,7 @@ export default function PreferencesPage() {
   const [presets, setPresets] = useState<PresetDefinition[]>([])
   const [dimensions, setDimensions] = useState<DimensionMeta[]>([])
   const [profile, setProfileState] = useState<PreferenceProfile | null>(null)
+  const [savedProfileSnapshot, setSavedProfileSnapshot] = useState<PreferenceProfile | null>(null)
   const editVersionRef = useRef(0)
   const trackDraftVersionRef = useRef(0)
   const saveOperationRef = useRef(0)
@@ -721,6 +723,8 @@ export default function PreferencesPage() {
   const [industryPresets, setIndustryPresets] = useState<IndustryTrackPreset[]>([])
   const [createModalOpen, setCreateModalOpen] = useState(false)
   const [creatingTrack, setCreatingTrack] = useState(false)
+  const [duplicateTarget, setDuplicateTarget] = useState<{ track: JobTrack; focus: 'name' | 'city' } | null>(null)
+  const [duplicatingTrack, setDuplicatingTrack] = useState(false)
   const [deleteTrackTarget, setDeleteTrackTarget] = useState<JobTrack | null>(null)
   const [busyTrackAction, setBusyTrackAction] = useState<string | null>(null)
   const [skillIndustryId, setSkillIndustryId] = useState<string>('general')
@@ -887,6 +891,7 @@ export default function PreferencesPage() {
       syncWithBossConfig: rawP.syncWithBossConfig !== false,
     }
     setProfileState(p)
+    setSavedProfileSnapshot(p)
     setLoadedProfileTrackId(trackId)
     loadedProfileTrackIdRef.current = trackId
     setHasDirtyProfile(false)
@@ -1006,9 +1011,14 @@ export default function PreferencesPage() {
           setTracks(loadedTracks)
           let initialId: number = listData.defaultTrackId || loadedTracks[0].id
           if (typeof window !== 'undefined') {
-            const urlTrackId = Number(new URLSearchParams(window.location.search).get('trackId'))
+            const urlParams = new URLSearchParams(window.location.search)
+            const urlTrackId = Number(urlParams.get('trackId'))
             if (Number.isFinite(urlTrackId) && loadedTracks.some((t) => t.id === urlTrackId)) {
               initialId = urlTrackId
+            }
+            const urlTab = urlParams.get('tab')
+            if (urlTab && TABS.some((t) => t.id === urlTab)) {
+              setActiveTab(urlTab as TabId)
             }
           }
           await loadTrackDetail(initialId, false)
@@ -1225,8 +1235,19 @@ export default function PreferencesPage() {
     const operation = ++saveOperationRef.current
     const isCurrent = () => operation === saveOperationRef.current && selectedTrackIdRef.current === savingTrackId
     const resumeChoice = pendingResumeChoice.current
+    const resumeBindingSwitched = Boolean(
+      savingTrackId &&
+        selectedTrack &&
+        trackDraft &&
+        (trackDraft.resumeId ?? null) !== (selectedTrack.resumeId ?? null)
+    )
+    const userEditedResumeText =
+      (targetProfile.resumeText || '') !== (savedProfileSnapshot?.resumeText || '')
+    const userEditedGreeting =
+      (targetProfile.greetingIntroduce || '') !== (savedProfileSnapshot?.greetingIntroduce || '')
+    let metaRefreshedProfile: PreferenceProfile | null = null
     if (savingTrackId && selectedTrack && trackDraft && hasDirtyTrackMeta) {
-      const metaOk = await handleSaveTrackMeta(
+      const metaRes = await handleSaveTrackMeta(
         {
           ...trackDraft,
           name: trackDraft.name.trim(),
@@ -1234,14 +1255,25 @@ export default function PreferencesPage() {
         },
         true
       )
-      if (!metaOk) {
+      if (!metaRes.ok) {
         if (isCurrent()) setSaving(false)
         return false
       }
+      metaRefreshedProfile = metaRes.refreshedProfile ?? null
     }
     const { activeResumeId: _activeResumeId, ...payload } = targetProfile
+    const effectiveResumeText =
+      resumeBindingSwitched && metaRefreshedProfile && !userEditedResumeText
+        ? metaRefreshedProfile.resumeText || ''
+        : targetProfile.resumeText
+    const effectiveGreetingIntroduce =
+      resumeBindingSwitched && metaRefreshedProfile && !userEditedGreeting
+        ? metaRefreshedProfile.greetingIntroduce || ''
+        : targetProfile.greetingIntroduce
     const normalizedPayload = {
       ...payload,
+      resumeText: effectiveResumeText,
+      greetingIntroduce: effectiveGreetingIntroduce,
       targetLevels: targetProfile.targetLevels || [],
       targetLevel: targetProfile.targetLevels?.[0] ?? '',
       expectedSalaryMinK: targetProfile.expectedSalaryMinK ?? 0,
@@ -1278,6 +1310,24 @@ export default function PreferencesPage() {
         }
         const resumeChoiceUnchanged = pendingResumeChoice.current === resumeChoice
         if (resumeChoiceUnchanged) pendingResumeChoice.current = null
+        const savedNormalized: PreferenceProfile = {
+          ...data.profile,
+          resumeText: data.profile.resumeText || '',
+          expectedSalaryMinK:
+            data.profile.expectedSalaryMinK != null && data.profile.expectedSalaryMinK > 0
+              ? data.profile.expectedSalaryMinK
+              : null,
+          expectedSalaryMaxK:
+            data.profile.expectedSalaryMaxK != null && data.profile.expectedSalaryMaxK > 0
+              ? data.profile.expectedSalaryMaxK
+              : null,
+          hardFloorSalaryK:
+            data.profile.hardFloorSalaryK != null && data.profile.hardFloorSalaryK > 0
+              ? data.profile.hardFloorSalaryK
+              : null,
+          activeResumeId: data.profile.activeResumeId ?? null,
+        }
+        setSavedProfileSnapshot(savedNormalized)
         // 若用户在保存请求飞行期间继续修改了表单，保留用户最新草稿，只更新服务端元字段
         setProfileState((prev) => {
           if (!prev) return prev
@@ -1291,7 +1341,7 @@ export default function PreferencesPage() {
               activeResumeId,
             }
           }
-          return { ...data.profile, activeResumeId }
+          return { ...savedNormalized, activeResumeId }
         })
         if (editVersionRef.current === snapshotVersion) {
           setHasDirtyProfile(false)
@@ -1392,26 +1442,37 @@ export default function PreferencesPage() {
     }
   }
 
-  const handleDuplicateTrack = async (track: JobTrack) => {
+  const openDuplicateModal = (track: JobTrack, focus: 'name' | 'city' = 'name') => {
+    setDuplicateTarget({ track, focus })
+  }
+
+  const handleSubmitDuplicateTrack = async (
+    trackId: number,
+    payload: DuplicateJobTrackPayload
+  ): Promise<string | null> => {
+    setDuplicatingTrack(true)
     setBusyTrackAction('duplicate')
     setSaveNotice(null)
     try {
-      const res = await fetch(`${API_BASE}/api/tracks/${track.id}/duplicate`, {
+      const res = await fetch(`${API_BASE}/api/tracks/${trackId}/duplicate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify(payload),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success || !data.track) {
-        setSaveNotice({ success: false, text: data.message || '复制求职岗位失败' })
-        return
+        return data.message || '复制求职方向失败，请稍后重试'
       }
+      trackDetailCacheRef.current.clear()
       if (Array.isArray(data.tracks)) setTracks(data.tracks)
-      setSaveNotice({ success: true, text: data.message || `已复制为「${data.track.name}」` })
+      setDuplicateTarget(null)
       await loadTrackDetail(data.track.id, false)
+      setSaveNotice({ success: true, text: data.message || `已快速复制为「${data.track.name}」` })
+      return null
     } catch {
-      setSaveNotice({ success: false, text: '复制求职岗位失败，请检查后端连接' })
+      return '复制求职方向失败，请检查后端连接'
     } finally {
+      setDuplicatingTrack(false)
       setBusyTrackAction(null)
     }
   }
@@ -1497,8 +1558,11 @@ export default function PreferencesPage() {
     }
   }
 
-  const handleSaveTrackMeta = async (draft: TrackMetaDraft, silent = false): Promise<boolean> => {
-    if (!selectedTrack) return true
+  const handleSaveTrackMeta = async (
+    draft: TrackMetaDraft,
+    silent = false
+  ): Promise<{ ok: boolean; refreshedProfile?: PreferenceProfile | null }> => {
+    if (!selectedTrack) return { ok: true }
     const trackId = selectedTrack.id
     const session = trackLoadSeqRef.current
     const draftVersion = trackDraftVersionRef.current
@@ -1518,7 +1582,9 @@ export default function PreferencesPage() {
         }),
       })
       const data = await res.json().catch(() => ({}))
-      if (!isCurrent()) return Boolean(res.ok && data.success)
+      const refreshedProfile: PreferenceProfile | null =
+        data?.profile && typeof data.profile === 'object' ? (data.profile as PreferenceProfile) : null
+      if (!isCurrent()) return { ok: Boolean(res.ok && data.success), refreshedProfile }
       if (res.ok && data.success) {
         const updatedTrack: JobTrack | undefined = data.track ?? data.tracks?.find((t: JobTrack) => t.id === trackId)
         if (updatedTrack) setTracks((prev) => prev.map((t) => t.id === trackId ? updatedTrack : t))
@@ -1526,18 +1592,31 @@ export default function PreferencesPage() {
           setTrackDraft(updatedTrack ? buildTrackDraft(updatedTrack) : draft)
         }
         if (bindingChanged && !resumeChoice && pendingResumeChoice.current === resumeChoice) {
-          setProfileState((prev) => prev ? { ...prev, activeResumeId: draft.resumeId } : prev)
+          setProfileState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeResumeId: draft.resumeId,
+                  ...(refreshedProfile
+                    ? {
+                        resumeText: refreshedProfile.resumeText || '',
+                        greetingIntroduce: refreshedProfile.greetingIntroduce || '',
+                      }
+                    : {}),
+                }
+              : prev
+          )
         }
         if (!silent) {
           setSaveNotice({ success: true, text: `已更新「${draft.name}」的简历绑定与基础设置` })
         }
-        return true
+        return { ok: true, refreshedProfile }
       }
       setSaveNotice({ success: false, text: data.message || '更新岗位设置失败' })
-      return false
+      return { ok: false }
     } catch {
       if (isCurrent()) setSaveNotice({ success: false, text: '更新岗位设置失败，请检查后端连接' })
-      return false
+      return { ok: false }
     }
   }
 
@@ -1898,7 +1977,7 @@ export default function PreferencesPage() {
                 if (!trackProfileReady) return
                 void handleOpenResumeReviewById(rid)
               }}
-              onDuplicateTrack={(t) => void handleDuplicateTrack(t)}
+              onDuplicateTrack={(t) => openDuplicateModal(t, 'name')}
               onSetDefaultTrack={(t) => void handleSetDefaultTrack(t)}
               onToggleEnabled={(t) => void handleToggleTrackEnabled(t)}
               onDeleteTrack={(t) => void handleDeleteTrack(t)}
@@ -2300,22 +2379,38 @@ export default function PreferencesPage() {
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
-                <SearchableCitySelect
-                  value={profile.homeCity}
-                  cities={catalog.cities}
-                  required
-                  hasError={missingFieldKeys.includes('homeCity')}
-                  size="md"
-                  onChange={(city) => {
-                    const nationwide = city.trim() === '全国' || city.trim() === '不限'
-                    setProfile({
-                      ...profile,
-                      homeCity: city,
-                      preferredDistricts: nationwide ? [] : profile.preferredDistricts,
-                    })
-                    if (city.trim()) setMissingFieldKeys((prev) => prev.filter((k) => k !== 'homeCity'))
-                  }}
-                />
+                <div className="space-y-1.5">
+                  <SearchableCitySelect
+                    value={profile.homeCity}
+                    cities={catalog.cities}
+                    required
+                    hasError={missingFieldKeys.includes('homeCity')}
+                    size="md"
+                    onChange={(city) => {
+                      const nationwide = city.trim() === '全国' || city.trim() === '不限'
+                      setProfile({
+                        ...profile,
+                        homeCity: city,
+                        preferredDistricts: nationwide ? [] : profile.preferredDistricts,
+                      })
+                      if (city.trim()) setMissingFieldKeys((prev) => prev.filter((k) => k !== 'homeCity'))
+                    }}
+                  />
+                  {selectedTrack && !selectedTrack.baselineOnly && (
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      多城投递？
+                      <button
+                        type="button"
+                        disabled={Boolean(busyTrackAction) || !trackProfileReady}
+                        onClick={() => openDuplicateModal(selectedTrack, 'city')}
+                        className="mx-0.5 font-medium text-teal-700 dark:text-teal-300 hover:underline disabled:opacity-50"
+                      >
+                        快速复制当前方向换城市
+                      </button>
+                      ，或不限城选「全国」
+                    </p>
+                  )}
+                </div>
                 <SearchableDistrictSelect
                   city={profile.homeCity}
                   values={profile.preferredDistricts}
@@ -2608,13 +2703,13 @@ export default function PreferencesPage() {
               />
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
                 <span>
-                  在职防撞提示：可在黑名单中添加<strong>现东家 / 关联集团</strong>跳过自动打招呼；工位浏览按 <kbd className="rounded bg-black/10 dark:bg-white/10 px-1.5 py-0.5 font-mono text-[10px]">Alt+P</kbd> 可一键隐私打码。
+                  全站永久屏蔽（如<strong>现东家 / 关联集团</strong>防撞、拉黑特定公司或 HR）请在全局黑名单管理；上方排雷词仅作软扣分，下方硬红线开关按方向直接判 D 级。工位浏览按 <kbd className="rounded bg-black/10 dark:bg-white/10 px-1.5 py-0.5 font-mono text-[10px]">Alt+P</kbd> 可一键隐私打码。
                 </span>
                 <Link
                   href="/env-config?tab=blacklist"
                   className="inline-flex items-center gap-1 font-semibold text-amber-800 dark:text-amber-200 hover:underline shrink-0"
                 >
-                  管理屏蔽公司
+                  管理全局黑名单
                   <ArrowRight className="h-3 w-3" />
                 </Link>
               </div>
@@ -2837,6 +2932,55 @@ export default function PreferencesPage() {
           const data = await res.json()
           if (Array.isArray(data.tracks)) setTracks(data.tracks)
         }}
+      />
+
+      <DuplicateJobTrackModal
+        open={Boolean(duplicateTarget)}
+        submitting={duplicatingTrack}
+        sourceTrack={
+          duplicateTarget
+            ? tracks.find((t) => t.id === duplicateTarget.track.id) ?? duplicateTarget.track
+            : null
+        }
+        sourceProfile={{
+          homeCity: (savedProfileSnapshot ?? profile).homeCity || '',
+          preferredDistricts: (savedProfileSnapshot ?? profile).preferredDistricts || [],
+          targetRoles: (savedProfileSnapshot ?? profile).targetRoles || [],
+          expectedSalaryMinK: (savedProfileSnapshot ?? profile).expectedSalaryMinK ?? null,
+          expectedSalaryMaxK: (savedProfileSnapshot ?? profile).expectedSalaryMaxK ?? null,
+          hardFloorSalaryK: (savedProfileSnapshot ?? profile).hardFloorSalaryK ?? null,
+        }}
+        draftTrack={
+          duplicateTarget
+            ? {
+                ...(tracks.find((t) => t.id === duplicateTarget.track.id) ?? duplicateTarget.track),
+                name: (activeDraft?.name ?? duplicateTarget.track.name).trim() || duplicateTarget.track.name,
+                resumeId: activeDraft ? activeDraft.resumeId : duplicateTarget.track.resumeId,
+                sayHiOverride: activeDraft ? activeDraft.sayHiOverride : duplicateTarget.track.sayHiOverride,
+                searchKeywords:
+                  (profile.targetRoles || []).length > 0
+                    ? profile.targetRoles
+                    : duplicateTarget.track.searchKeywords,
+              }
+            : null
+        }
+        draftProfile={{
+          homeCity: profile.homeCity || '',
+          preferredDistricts: profile.preferredDistricts || [],
+          targetRoles: profile.targetRoles || [],
+          expectedSalaryMinK: profile.expectedSalaryMinK ?? null,
+          expectedSalaryMaxK: profile.expectedSalaryMaxK ?? null,
+          hardFloorSalaryK: profile.hardFloorSalaryK ?? null,
+        }}
+        cities={catalog.cities}
+        resumes={resumes}
+        initialFocus={duplicateTarget?.focus ?? 'name'}
+        hasUnsavedChanges={hasUnsavedChanges}
+        onSaveBeforeDuplicate={() => handleSave()}
+        onClose={() => {
+          if (!duplicatingTrack) setDuplicateTarget(null)
+        }}
+        onSubmit={handleSubmitDuplicateTrack}
       />
 
       <ConfirmDialog

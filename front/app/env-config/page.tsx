@@ -1457,7 +1457,7 @@ export default function EnvConfig() {
               </button>
             </div>
             <span className="text-[11.5px] text-muted-foreground">
-              全 4 平台与评分/行情引擎共享，修改后自动落库生效
+              全平台与评分/行情引擎共享，修改后自动落库生效
             </span>
           </div>
 

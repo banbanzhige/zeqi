@@ -1287,6 +1287,62 @@ class ScoringPhase1ATest {
         assertEquals("A", unblRes.getItems().get(0).getPreScreen().getGrade());
         assertEquals(79.0, unblRes.getItems().get(0).getPreScreen().getTotalScore(),
                 "解除拉黑应保留已发布快照里的排雷词扣分");
+
+        // 5. 黑名单命中原因应携带具体命中词，且带词版本解除拉黑后同样可即时撤销
+        BossJobDataEntity recruiterBlackJob = new BossJobDataEntity();
+        recruiterBlackJob.setId(10L);
+        recruiterBlackJob.setEncryptId("rec_e");
+        recruiterBlackJob.setEncryptUserId("u10");
+        recruiterBlackJob.setCompanyName("某科技公司");
+        recruiterBlackJob.setJobName("后端工程师");
+        recruiterBlackJob.setHrPosition("资深猎头顾问");
+        recruiterBlackJob.setSalary("25-35K");
+        recruiterBlackJob.setObservationStatus(BossService.OBS_ACTIVE);
+
+        List<String> hits = BossRecommendationService.liveBlacklistHits(
+                recruiterBlackJob, Set.of("某科技"), Set.of("后端"), Set.of("猎头", "猎头顾问"));
+        assertEquals(List.of("命中公司黑名单（某科技）", "命中职位黑名单（后端）", "命中招聘者黑名单（猎头顾问）"), hits);
+
+        JobEvaluationEntity withTermEval = new JobEvaluationEntity();
+        withTermEval.setJobKey("rec_e:u10");
+        withTermEval.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        withTermEval.setTotalScore(82.0);
+        withTermEval.setSubjectiveScore(85.0);
+        withTermEval.setGrade("D");
+        withTermEval.setQuadrantLabel("红线避坑");
+        withTermEval.setVetoTriggered(1);
+        withTermEval.setVetoReasonsJson("[\"命中招聘者黑名单（猎头顾问）\"]");
+        withTermEval.setRecommendReasonsJson("[\"红线：命中招聘者黑名单（猎头顾问）\",\"技能命中 3/4\"]");
+        withTermEval.setProfileInputHash("h1");
+        withTermEval.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        try {
+            withTermEval.setDimensionScoresJson(
+                    new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(buildUniformDimensions(85.0, false))
+            );
+        } catch (Exception e) {
+            fail(e);
+        }
+        when(unblBoss.listAllBossJobs()).thenReturn(List.of(recruiterBlackJob));
+        when(unblMapper.selectList(any())).thenReturn(List.of(withTermEval), Collections.emptyList());
+
+        RecommendationPagedResult termClearedRes = recSvc.listRecommendations(
+                null, null, null, null, null, null, null, false,
+                null, "DEFAULT", true, "score", 1, 20
+        );
+        assertEquals(1, termClearedRes.getTotal(), "带命中词的新格式黑名单红线移除后也应立即放行");
+        assertFalse(termClearedRes.getItems().get(0).getPreScreen().isVetoTriggered());
+        assertTrue(termClearedRes.getItems().get(0).getPreScreen().getVetoReasons().isEmpty());
+        assertEquals(List.of("技能命中 3/4"), termClearedRes.getItems().get(0).getPreScreen().getRecommendReasons());
+
+        // 6. 外发外部大模型前，黑名单具体命中词（含嵌套括号）必须剥离为通用原因
+        assertEquals("红线：命中公司黑名单",
+                BossRecommendationService.stripBlacklistHitDetail("红线：命中公司黑名单（示例（上海）示范事业部）"));
+        assertEquals("命中招聘者黑名单",
+                BossRecommendationService.stripBlacklistHitDetail("命中招聘者黑名单（猎头顾问）"));
+        assertEquals("命中职位黑名单",
+                BossRecommendationService.stripBlacklistHitDetail("命中职位黑名单（驻场）"));
+        assertEquals("技能命中 3/4",
+                BossRecommendationService.stripBlacklistHitDetail("技能命中 3/4"));
     }
 
     @Test

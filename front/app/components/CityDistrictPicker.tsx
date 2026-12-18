@@ -1,10 +1,25 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, MapPin, Search, X } from 'lucide-react'
+import Link from 'next/link'
+import { ArrowUpRight, ChevronDown, Globe, MapPin, Search, X } from 'lucide-react'
 import { Label } from '@/components/ui/label'
 import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
+
+const OVERSEAS_SEARCH_KEYWORDS = [
+  '海外', '国外', '出国', '驻外', '出海', '外派', '境外',
+  '新加坡', '迪拜', '阿联酋', '沙特', '中东', '东南亚', '欧洲', '北美', '非洲', '拉美', '澳洲',
+  '美国', '英国', '日本', '东京', '大阪', '韩国', '首尔', '德国', '法国', '加拿大', '澳大利亚', '新西兰',
+  '马来西亚', '吉隆坡', '泰国', '曼谷', '越南', '胡志明', '河内', '印尼', '雅加达', '菲律宾', '墨西哥', '巴西',
+  'overseas', 'abroad', 'singapore', 'dubai', 'japan', 'usa', 'uk', 'europe', 'australia', 'canada',
+]
+
+function isOverseasSearchQuery(raw: string): boolean {
+  const q = (raw || '').trim().toLowerCase()
+  if (!q) return false
+  return OVERSEAS_SEARCH_KEYWORDS.some((kw) => q.includes(kw))
+}
 
 /**
  * 拉取后端城市字典与指定城市的行政区/热门商圈候选（含已抓岗位提取的真实商圈）。
@@ -55,6 +70,7 @@ type SearchableCitySelectProps = {
   required?: boolean
   hasError?: boolean
   size?: 'sm' | 'md'
+  autoFocus?: boolean
 }
 
 export function SearchableCitySelect({
@@ -66,14 +82,26 @@ export function SearchableCitySelect({
   required = false,
   hasError = false,
   size = 'md',
+  autoFocus = false,
 }: SearchableCitySelectProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState(value)
   const boxRef = useRef<HTMLDivElement | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     setQuery(value)
   }, [value])
+
+  useEffect(() => {
+    if (!autoFocus) return
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+      setOpen(true)
+    }, 20)
+    return () => window.clearTimeout(timer)
+  }, [autoFocus])
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -120,6 +148,7 @@ export function SearchableCitySelect({
           }`}
         />
         <input
+          ref={inputRef}
           autoComplete="off"
           value={query}
           onFocus={() => setOpen(true)}
@@ -174,16 +203,37 @@ export function SearchableCitySelect({
       {open && (
         <div className="absolute z-[60] mt-1 w-full rounded-xl border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-xl p-2 max-h-56 overflow-y-auto">
           {filtered.length === 0 ? (
-            <button
-              type="button"
-              onClick={() => {
-                if (query.trim()) selectCity(query.trim())
-                else setOpen(false)
-              }}
-              className="w-full px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-slate-100 dark:hover:bg-neutral-800 rounded-lg cursor-pointer"
-            >
-              {query.trim() ? `直接使用城市「${query.trim()}」` : '暂无候选城市，请直接输入'}
-            </button>
+            <div className="space-y-1.5">
+              {isOverseasSearchQuery(query) && (
+                <div className="rounded-lg border border-teal-500/25 bg-teal-500/[0.07] px-2.5 py-2 text-[11.5px] leading-relaxed text-teal-900 dark:text-teal-200">
+                  <div className="flex items-center gap-1 font-semibold">
+                    <Globe className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-300" />
+                    <span>找海外 / 驻外岗位？</span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-teal-800/90 dark:text-teal-200/85">
+                    此处面向国内城市；出海与海外岗位请前往左侧「外聘网」工作台，支持按大洲与国家多选。
+                  </p>
+                  <Link
+                    href="/wpin"
+                    onClick={() => setOpen(false)}
+                    className="mt-1 inline-flex items-center gap-0.5 font-semibold text-teal-700 dark:text-teal-300 hover:underline"
+                  >
+                    <span>前往外聘网</span>
+                    <ArrowUpRight className="h-3 w-3" />
+                  </Link>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (query.trim()) selectCity(query.trim())
+                  else setOpen(false)
+                }}
+                className="w-full px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-slate-100 dark:hover:bg-neutral-800 rounded-lg cursor-pointer"
+              >
+                {query.trim() ? `直接使用城市「${query.trim()}」` : '暂无候选城市，请直接输入'}
+              </button>
+            </div>
           ) : (
             <div className="grid grid-cols-3 gap-1">
               {filtered.map((c) => {

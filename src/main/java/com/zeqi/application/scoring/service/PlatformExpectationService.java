@@ -370,6 +370,7 @@ public class PlatformExpectationService {
             ExpectationMatches matches = matchExpectationBindings(platform, existingRows, detected, cities);
             List<JobTrackEntity> workingTracks = detected.isEmpty() ? List.of() : new ArrayList<>(loadTracks());
             Map<Long, JobTrackEntity> trackById = toTrackMap(workingTracks);
+            Map<Long, String> trackCityCache = new HashMap<>();
             Set<Long> tracksToRescore = new LinkedHashSet<>();
             int createdTrackCount = 0;
             Set<Long> seenRows = new HashSet<>(matches.ambiguousRowIds());
@@ -378,7 +379,8 @@ public class PlatformExpectationService {
                 if (matches.ambiguousIncomingIds().contains(expectId)) continue;
                 PlatformExpectationBindingEntity existing = matches.byIncomingId().get(expectId);
                 String cityName = expectationCityName(item.cityName(), item.cityCode(), cities);
-                ResolvedImport resolved = resolveExpectationImport(platform, item, cityName, existing, workingTracks, trackById);
+                ResolvedImport resolved = resolveExpectationImport(
+                        platform, item, cityName, existing, workingTracks, trackById, trackCityCache);
                 if (resolved.createdTrack()) createdTrackCount++;
                 if (existing != null) {
                     seenRows.add(existing.getId());
@@ -516,7 +518,8 @@ public class PlatformExpectationService {
     private record ResolvedImport(Long targetTrackId, Long migratedFromTrackId, boolean createdTrack) {}
 
     private ResolvedImport resolveExpectationImport(String platform, DetectedExpectation item, String cityName,
-            PlatformExpectationBindingEntity existing, List<JobTrackEntity> tracks, Map<Long, JobTrackEntity> trackById) {
+            PlatformExpectationBindingEntity existing, List<JobTrackEntity> tracks, Map<Long, JobTrackEntity> trackById,
+            Map<Long, String> trackCityCache) {
         if (existing != null && (Integer.valueOf(1).equals(existing.getDismissed())
                 || Integer.valueOf(0).equals(existing.getEnabled())
                 || Integer.valueOf(1).equals(existing.getManualBound())
@@ -528,12 +531,16 @@ public class PlatformExpectationService {
         JobTrackEntity existingTrack = existingTrackId != null ? trackById.get(existingTrackId) : null;
         boolean legacyDefault = existingTrack != null && Integer.valueOf(1).equals(existingTrack.getIsDefault())
                 && !isTrackNameCompatibleWithExpectation(existingTrack, item, cityName);
-        if (existingTrack != null && !legacyDefault) {
+        boolean cityConflict = existingTrack != null
+                && !isTrackCityCompatibleWithExpectation(existingTrack, cityName, trackCityCache);
+        if (existingTrack != null && !legacyDefault && !cityConflict) {
             return new ResolvedImport(existingTrackId, null, false);
         }
 
-        Long migratedFrom = legacyDefault ? existingTrackId : null;
-        JobTrackEntity matched = findTrackMatchingExpectationName(item, cityName, tracks);
+        // 仅历史默认轨纠偏（legacyDefault）且非明确城市变更（!cityConflict）时才回迁历史岗位归属；
+        // 即便原方向本身是带城市后缀的默认方向（如「产品经理·上海」），期望改到其他城市时也必须保留原城市历史岗位归属。
+        Long migratedFrom = (legacyDefault && !cityConflict) ? existingTrackId : null;
+        JobTrackEntity matched = findTrackMatchingExpectationName(item, cityName, tracks, trackCityCache);
         if (matched != null && matched.getId() != null) {
             if (jobTrackService != null) jobTrackService.ensureTrackBoundToPlatform(matched.getId(), platform);
             return new ResolvedImport(matched.getId(), migratedFrom, false);
@@ -551,6 +558,11 @@ public class PlatformExpectationService {
         track.setIsDefault(0);
         tracks.add(track);
         trackById.put(track.getId(), track);
+        String createdCity = trimNullable(created.getHomeCity());
+        if (createdCity == null) createdCity = trimNullable(cityName);
+        if (trackCityCache != null && createdCity != null) {
+            trackCityCache.put(track.getId(), createdCity);
+        }
         return new ResolvedImport(track.getId(), migratedFrom, true);
     }
 
@@ -1808,17 +1820,81 @@ public class PlatformExpectationService {
     }
 
     /**
-     * 按方向名称精确查找已有轨道（支持跨平台同名合并，如 Boss 与智联均有「运维工程师」时归入同一轨道）。
-     * 仅比对轨道名本身，绝不因某轨道搜索词包含泛词而误把全新自选方向塞入旧轨道。
+     * 按方向名称与城市兼容度查找已有轨道：
+     * - 支持跨平台同岗同城合并（如 Boss 与智联均有「运维工程师·南宁」时归入同一轨道）；
+     * - 同岗不同城（已有轨道明确设了具体国内城市且非「全国」，而新期望城市不同）绝不误合并，避免第二城岗位被扣跨城低分；
+     * - 仅比对轨道名本身，绝不因某轨道搜索词包含泛词而误把全新自选方向塞入旧轨道。
      */
-    private JobTrackEntity findTrackMatchingExpectationName(DetectedExpectation item, String cityName, List<JobTrackEntity> tracks) {
+    private JobTrackEntity findTrackMatchingExpectationName(
+            DetectedExpectation item,
+            String cityName,
+            List<JobTrackEntity> tracks,
+            Map<Long, String> trackCityCache
+    ) {
         if (item == null || tracks == null || tracks.isEmpty()) return null;
+        String expCity = normalizeComparableCity(cityName);
+        JobTrackEntity fallbackMatch = null;
         for (JobTrackEntity track : tracks) {
-            if (isTrackNameCompatibleWithExpectation(track, item, cityName)) {
+            if (!isTrackNameCompatibleWithExpectation(track, item, cityName)) {
+                continue;
+            }
+            if (!isTrackCityCompatibleWithExpectation(track, cityName, trackCityCache)) {
+                // 轨道与新期望均指定了明确城市且不同，拒绝合并以免第二城岗位被误判跨城扣分
+                continue;
+            }
+            String trackCity = normalizeComparableCity(resolveTrackHomeCity(track, trackCityCache));
+            if (!expCity.isEmpty() && !trackCity.isEmpty() && trackCity.equals(expCity)) {
                 return track;
             }
+            if (fallbackMatch == null) {
+                fallbackMatch = track;
+            }
         }
-        return null;
+        return fallbackMatch;
+    }
+
+    private boolean isTrackCityCompatibleWithExpectation(
+            JobTrackEntity track,
+            String cityName,
+            Map<Long, String> trackCityCache
+    ) {
+        String expCity = normalizeComparableCity(cityName);
+        if (expCity.isEmpty()) return true;
+        String trackCity = normalizeComparableCity(resolveTrackHomeCity(track, trackCityCache));
+        if (trackCity.isEmpty()) return true;
+        return trackCity.equals(expCity);
+    }
+
+    private String resolveTrackHomeCity(JobTrackEntity track, Map<Long, String> trackCityCache) {
+        if (track == null) return "";
+        if (trackCityCache != null && track.getId() != null && trackCityCache.containsKey(track.getId())) {
+            return trackCityCache.get(track.getId());
+        }
+        String resolved = "";
+        if (preferenceProfileService != null && track.getProfileId() != null) {
+            try {
+                ScoringModels.PreferenceProfileDto prof = preferenceProfileService.getProfileById(track.getProfileId());
+                if (prof != null && prof.getHomeCity() != null) {
+                    resolved = prof.getHomeCity().trim();
+                }
+            } catch (Exception ignored) {
+                // 忽略单条档案读取异常，退回名称匹配
+            }
+        }
+        if (trackCityCache != null && track.getId() != null) {
+            trackCityCache.put(track.getId(), resolved);
+        }
+        return resolved;
+    }
+
+    private static String normalizeComparableCity(String rawCity) {
+        if (rawCity == null || rawCity.isBlank()) return "";
+        String trimmed = rawCity.trim();
+        if (PreferenceProfileService.isNationwideCity(trimmed)) return "";
+        if (trimmed.endsWith("市") && trimmed.length() > 1) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed.toLowerCase(Locale.ROOT);
     }
 
     private static boolean isTrackNameCompatibleWithExpectation(JobTrackEntity track, DetectedExpectation item, String cityName) {

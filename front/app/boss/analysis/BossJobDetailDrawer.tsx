@@ -38,6 +38,12 @@ import type { ApplicationTracker } from "./ApplicationTrackerBar"
 import type { SavedCompanyNotes } from "./CompanyResearchSection"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { buildExploreUrl, notifyStarsChanged } from "@/lib/explore-search"
+import {
+  classifyVetoShortcutTargets,
+  formatVetoReasonsForDisplay,
+  maskVetoReasonForPrivacy,
+} from "@/lib/veto-display"
+import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { API_BASE } from "@/lib/api"
 import { getTrackColorStyle, type TrackScoreSummary } from "@/app/preferences/components/job-track-types"
 import SoeNoticeScreeningPanel from "@/app/soe/components/SoeNoticeScreeningPanel"
@@ -417,6 +423,7 @@ export default function BossJobDetailDrawer({
   onToggleStar?: (job: BossJob, nextStarred: boolean, explicitTrackId?: number | null) => void | Promise<void>
   disableEnterAnimation?: boolean
 }) {
+  const { privacyMode } = usePrivacy()
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const initialTrackId = selectedTrackId ?? job?.bestTrackId ?? job?.trackScores?.[0]?.trackId ?? null
@@ -963,15 +970,45 @@ export default function BossJobDetailDrawer({
           )}
 
           {/* 红线告警（如有） */}
-          {pre?.vetoTriggered && (
-            <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300 flex items-start gap-2">
-              <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
-              <div>
-                <span className="font-semibold">触发硬性红线（自动降为 D）：</span>
-                {(pre.vetoReasons || []).join("；") || "命中黑名单或红线过滤规则"}
+          {pre?.vetoTriggered && (() => {
+            const rawReasons = pre.vetoReasons || []
+            const displayReasons = formatVetoReasonsForDisplay(rawReasons, privacyMode)
+            const { showBlacklistLink, showRedlineLink } = classifyVetoShortcutTargets(rawReasons)
+            const redlineHref = viewTrackId != null
+              ? `/preferences?trackId=${viewTrackId}&tab=redlines`
+              : "/preferences?tab=redlines"
+            return (
+              <div className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300 flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <span className="font-semibold">触发硬性红线（自动降为 D）：</span>
+                    <span>{displayReasons.join("；") || "命中黑名单或红线过滤规则"}</span>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 pl-6 sm:pl-0">
+                  {showBlacklistLink && (
+                    <Link
+                      href="/env-config?tab=blacklist"
+                      onClick={onClose}
+                      className="inline-flex items-center gap-0.5 rounded-md border border-red-500/30 bg-white/75 dark:bg-black/25 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:text-red-200 hover:bg-white dark:hover:bg-black/40 transition-colors"
+                    >
+                      管理黑名单
+                    </Link>
+                  )}
+                  {showRedlineLink && (
+                    <Link
+                      href={redlineHref}
+                      onClick={onClose}
+                      className="inline-flex items-center gap-0.5 rounded-md border border-red-500/30 bg-white/75 dark:bg-black/25 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:text-red-200 hover:bg-white dark:hover:bg-black/40 transition-colors"
+                    >
+                      调整红线
+                    </Link>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )
+          })()}
 
           {/* Phase 5-C：跨平台同公司 / 同岗位关联提示（防重复投递 + 薪资对照） */}
           {job.crossPlatformMatches && job.crossPlatformMatches.length > 0 && (() => {
@@ -1100,7 +1137,7 @@ export default function BossJobDetailDrawer({
                           : "bg-blue-500/10 text-blue-700 dark:text-blue-300"
                       }`}
                     >
-                      {r}
+                      {maskVetoReasonForPrivacy(r, privacyMode)}
                     </span>
                   ))}
                 </div>

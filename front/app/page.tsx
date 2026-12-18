@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { maskVetoReasonForPrivacy } from '@/lib/veto-display'
 import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
@@ -1762,6 +1763,7 @@ export default function HomeOverviewPage() {
                   const hotHr = job.responseHeat === 'HOT' || job.responseHeat === 'WARM'
                   const reasons = (pre?.recommendReasons || [])
                     .filter((r) => !r.startsWith('同城') && !r.startsWith('商圈'))
+                    .map((r) => maskVetoReasonForPrivacy(r, privacyMode))
                     .slice(0, 2)
                   const isActiveRow =
                     drawerTarget?.platform === itemPlatform && drawerTarget?.jobId === job.id

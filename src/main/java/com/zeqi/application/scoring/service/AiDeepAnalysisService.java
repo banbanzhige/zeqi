@@ -1839,7 +1839,10 @@ public class AiDeepAnalysisService {
             sb.append("- P2 规则初筛参考：").append(String.format(Locale.ROOT, "%.1f 分（%s 级）",
                     localCtx.preScreenScore(), safe(localCtx.preScreenGrade())));
             if (localCtx.preScreenReasons() != null && !localCtx.preScreenReasons().isEmpty()) {
-                sb.append(" | 初筛命中点：").append(String.join("；", localCtx.preScreenReasons()));
+                List<String> sanitizedReasons = localCtx.preScreenReasons().stream()
+                        .map(BossRecommendationService::stripBlacklistHitDetail)
+                        .toList();
+                sb.append(" | 初筛命中点：").append(String.join("；", sanitizedReasons));
             }
             sb.append("\n");
         } else {

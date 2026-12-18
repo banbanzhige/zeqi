@@ -461,6 +461,50 @@ public class PreferenceProfileService {
     }
 
     /**
+     * 切换或清空轨道绑定母版简历时，同步刷新关联档案的 active_resume_id、resume_text 与 greeting_introduce，
+     * 防止旧母版的派生正文与个人简介残留在新简历来源或「跟随全局默认简历」状态下。
+     */
+    public void syncProfileResumeBinding(
+            Long profileId,
+            Long resumeId,
+            boolean syncGlobalActiveFlag,
+            String nextResumeText,
+            String nextGreetingIntroduce
+    ) {
+        if (profileId == null || profileId <= 0) return;
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    UserPreferenceProfileEntity entity = profileMapper.selectById(profileId);
+                    if (entity == null) return null;
+                    PreferenceProfileDto dto = toDto(entity);
+                    dto.setActiveResumeId(resumeId);
+                    dto.setResumeText(nextResumeText != null ? nextResumeText : "");
+                    dto.setGreetingIntroduce(nextGreetingIntroduce != null ? nextGreetingIntroduce : "");
+                    String newHash = computeInputHash(dto);
+                    boolean hashChanged = !Objects.equals(newHash, entity.getProfileInputHash());
+                    dto.setProfileInputHash(newHash);
+                    applyDtoToEntity(dto, entity);
+                    entity.setActiveResumeId(resumeId);
+                    if (hashChanged) {
+                        entity.setScoringRevision(entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L);
+                    }
+                    entity.setUpdatedAt(LocalDateTime.now());
+                    UpdateWrapper<UserPreferenceProfileEntity> write = new UpdateWrapper<UserPreferenceProfileEntity>().eq("id", profileId);
+                    if (resumeId == null) {
+                        write.set("active_resume_id", null);
+                    }
+                    profileMapper.update(entity, write);
+                    if (syncGlobalActiveFlag && resumeId != null && resumeId > 0) {
+                        syncActiveResumeSelection(resumeId);
+                    }
+                    return null;
+                }
+        );
+    }
+
+    /**
      * 轻量同步轨道的搜索词到其偏好档案的 target_roles_json。
      */
     public PreferenceProfileDto updateProfileTargetRoles(Long profileId, List<String> roles) {

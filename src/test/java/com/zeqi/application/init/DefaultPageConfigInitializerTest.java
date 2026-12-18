@@ -37,7 +37,9 @@ class DefaultPageConfigInitializerTest {
             defaults = mapper.readValue(input, new TypeReference<>() {});
         }
         for (var table : defaults.entrySet()) {
-            String columns = String.join(",", table.getValue().getFirst().keySet());
+            String columns = table.getValue().isEmpty()
+                    ? "type,value"
+                    : String.join(",", table.getValue().getFirst().keySet());
             jdbc.execute("CREATE TABLE " + table.getKey()
                     + " (id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
                     + columns + ")");
@@ -63,14 +65,14 @@ class DefaultPageConfigInitializerTest {
         assertNull(jdbc.queryForObject("SELECT expected_salary_max FROM boss_config", Integer.class));
         assertEquals("", jdbc.queryForObject("SELECT salary_code FROM liepin_config", String.class));
         assertEquals("", jdbc.queryForObject("SELECT salary FROM zhilian_config", String.class));
-        assertEquals(7, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist", Integer.class));
         assertEquals(5, jdbc.queryForObject("SELECT prompt FROM ai", String.class).split("%s", -1).length - 1);
         assertEquals("existing-session", jdbc.queryForObject("SELECT value FROM cookie", String.class));
         jdbc.update("UPDATE boss_config SET city_code='用户修改的城市'");
-        jdbc.update("DELETE FROM boss_blacklist");
+        jdbc.update("INSERT INTO boss_blacklist (type, value) VALUES ('company', '现东家集团')");
         initializer.run();
         assertEquals("用户修改的城市", jdbc.queryForObject("SELECT city_code FROM boss_config", String.class));
-        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist", Integer.class));
     }
 
     @Test
@@ -130,5 +132,38 @@ class DefaultPageConfigInitializerTest {
         assertEquals("", jdbc.queryForObject("SELECT salary FROM zhilian_config", String.class));
         verify(tracks, times(1)).clearLegacyFactorySalaryOnBlankBaseline();
         verify(tracks, times(2)).retireBlankBaselineIfRealTrackExists();
+    }
+
+    @Test
+    void retiresUntouchedFactoryBlacklistOnceAndPreservesCompanyBlacklist() {
+        jdbc.execute("CREATE TABLE default_page_config_seed (id INTEGER PRIMARY KEY)");
+        jdbc.update("INSERT INTO default_page_config_seed VALUES (1), (2), (3)");
+        for (String job : List.of("视觉", "设计", "外包", "现场", "驻场", "劳务派遣")) {
+            jdbc.update("INSERT INTO boss_blacklist (type, value) VALUES ('job', ?)", job);
+        }
+        jdbc.update("INSERT INTO boss_blacklist (type, value) VALUES ('recruiter', '猎头')");
+        jdbc.update("INSERT INTO boss_blacklist (type, value) VALUES ('company', '现东家科技')");
+
+        initializer.run();
+        initializer.run();
+
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist WHERE type IN ('job', 'recruiter')", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist WHERE type = 'company' AND value = '现东家科技'", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM default_page_config_seed WHERE id = 4", Integer.class));
+    }
+
+    @Test
+    void preservesCuratedFactoryBlacklistWhenUserModifiedJobOrRecruiterList() {
+        jdbc.execute("CREATE TABLE default_page_config_seed (id INTEGER PRIMARY KEY)");
+        jdbc.update("INSERT INTO default_page_config_seed VALUES (1), (2), (3)");
+        for (String job : List.of("外包", "现场", "驻场", "劳务派遣")) {
+            jdbc.update("INSERT INTO boss_blacklist (type, value) VALUES ('job', ?)", job);
+        }
+        jdbc.update("INSERT INTO boss_blacklist (type, value) VALUES ('recruiter', '猎头')");
+
+        initializer.run();
+
+        assertEquals(5, jdbc.queryForObject("SELECT COUNT(*) FROM boss_blacklist WHERE type IN ('job', 'recruiter')", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM default_page_config_seed WHERE id = 4", Integer.class));
     }
 }
