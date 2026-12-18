@@ -90,7 +90,7 @@ public class SoeSourceCatalogService {
 
     public SourceCatalogFile loadBuiltinCatalog() {
         if (cachedBuiltin != null) return cachedBuiltin;
-        try (InputStream is = new ClassPathResource(BUILTIN_CATALOG_PATH).getInputStream()) {
+        try (InputStream is = new ClassPathResource(BUILTIN_CATALOG_PATH, SoeSourceCatalogService.class.getClassLoader()).getInputStream()) {
             SourceCatalogFile file = MAPPER.readValue(is, SourceCatalogFile.class);
             cachedBuiltin = file != null ? file : new SourceCatalogFile();
             return cachedBuiltin;

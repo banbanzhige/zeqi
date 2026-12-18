@@ -1,0 +1,64 @@
+# Git & IDE metadata
+.git
+.github
+.idea
+.vscode
+*.iml
+*.iws
+*.ipr
+.DS_Store
+
+# Personal data, databases & secrets — NEVER send into Docker build context
+db/
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
+cookies/
+**/cookie.json
+browser-data/
+browser-data-*/
+browser-ui-data/
+data/
+zeqi-data/
+**/zeqi-backup-*.tar.gz
+data.json
+src/main/java/boss/data.json
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/auth-lock.json
+**/.auth-sessions.json
+**/reset-password.txt
+**/setup-token.txt
+config.yaml
+src/main/resources/resume*
+plans/
+
+# Playwright & release staging artifacts
+.playwright/
+ms-playwright/
+playwright-*
+release-assets-*/
+ZeQi-Portable-*.zip
+SHA256SUMS-*.txt
+
+# Local build outputs & caches
+build/
+target/
+.gradle/
+.updater/
+runtime/
+dist/
+dist-desktop/
+dist.zip
+desktop/
+front/node_modules/
+front/.next/
+front/out/
+src/main/resources/dist/
+
+# Misc docs / screenshots / logs not needed for runtime image
+doc/
+**/*.log

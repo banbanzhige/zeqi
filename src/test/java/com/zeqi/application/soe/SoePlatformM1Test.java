@@ -269,4 +269,25 @@ class SoePlatformM1Test {
         invalid.setMonitorActiveHours("22:00-06:00");
         assertEquals(List.of("全国"), service.saveConfig(invalid).getTargetCities());
     }
+
+    @Test
+    void loadBuiltinCatalogWorksEvenWhenThreadContextClassLoaderCannotSeeAppResources() {
+        ClassLoader originalTccl = Thread.currentThread().getContextClassLoader();
+        ClassLoader isolatedTccl = ClassLoader.getPlatformClassLoader();
+        assertNull(
+                isolatedTccl.getResource(SoeSourceCatalogService.BUILTIN_CATALOG_PATH),
+                "测试前提：隔离后的 TCCL 不应能直接看到应用内置资源"
+        );
+        try {
+            Thread.currentThread().setContextClassLoader(isolatedTccl);
+            SoeSourceCatalogService catalogService = new SoeSourceCatalogService(null, null);
+            SoeModels.SourceCatalogFile catalog = catalogService.loadBuiltinCatalog();
+            assertNotNull(catalog);
+            assertNotNull(catalog.getSources());
+            assertFalse(catalog.getSources().isEmpty(),
+                    "在独立 bootJar 异步线程（如 ForkJoinPool.commonPool）中仍必须能加载内置央国企官方源目录");
+        } finally {
+            Thread.currentThread().setContextClassLoader(originalTccl);
+        }
+    }
 }
