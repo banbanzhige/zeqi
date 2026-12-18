@@ -1893,15 +1893,20 @@ const AnalysisContent = memo(function AnalysisContent({
       const res = await fetch(`${API_BASE}/api/scoring/${reqPlatform}/jobs/${reqJobId}/fetch-jd${trackQs}`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
+        const errText = String(data.message || "拉取原岗 JD 失败，请确认平台登录状态后重试")
+        if (/未登录|登录.*失效|重新登录|安全验证|滑块|风控/.test(errText)) {
+          autoFetchFavoriteJdPausedRef.current[reqPlatform] = true
+        }
         if (isSameDrawerOpen()) {
           setOriginalJdError({
             jobId: reqJobId,
             platform: reqPlatform,
-            text: data.message || "拉取原岗 JD 失败，请确认平台登录状态后重试",
+            text: errText,
           })
         }
         return
       }
+      autoFetchFavoriteJdPausedRef.current[reqPlatform] = false
       const curView = latestViewRef.current
       const samePlatform = curView.platform === reqPlatform
       const sameTrack = (curView.selectedTrackId ?? null) === reqTrackId
@@ -2231,6 +2236,29 @@ const AnalysisContent = memo(function AnalysisContent({
     [drawerJobId, items]
   )
   const drawerJob = drawerIndex >= 0 ? items[drawerIndex] : externalDrawerJob
+  const autoFetchedFavoriteJdRef = useRef<Set<string>>(new Set())
+  const autoFetchFavoriteJdPausedRef = useRef<Record<string, boolean>>({})
+
+  // 点开缺 JD 的在招平台收藏岗时自动静默只读补拉一次（同岗同会话仅自动触发一次；遇未登录/风控自动暂停防连撞）
+  useEffect(() => {
+    if (!drawerJob || platform === "soe") return
+    if (fetchingOriginalJdId != null) return
+    if (autoFetchFavoriteJdPausedRef.current[platform]) return
+    const hasJd = Boolean(drawerJob.jobDescription && drawerJob.jobDescription.trim().length > 0)
+    if (hasJd) return
+    const isFav = Boolean(drawerJob.platformFavorite ?? drawerJob.sourceType === "PLATFORM_FAVORITE")
+    if (!isFav) return
+    const isClosed =
+      Boolean(drawerJob.platformClosed) ||
+      drawerJob.observationStatus === "CLOSED_CONFIRMED" ||
+      Boolean(drawerJob.userArchived)
+    if (isClosed) return
+    const key = `${platform}:${drawerJob.id}`
+    if (autoFetchedFavoriteJdRef.current.has(key)) return
+    autoFetchedFavoriteJdRef.current.add(key)
+    void handleFetchOriginalJd(drawerJob)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawerJob?.id, drawerJob?.jobDescription, drawerJob?.platformFavorite, drawerJob?.sourceType, platform, fetchingOriginalJdId])
 
   const openDrawer = (job: BossJob, tab: DrawerTab = "jd") => {
     setExternalDrawerJob(null)
@@ -5218,14 +5246,14 @@ const AnalysisContent = memo(function AnalysisContent({
                   setShowSyncMenu(false)
                   void handleSyncFavorites()
                 }}
-                title={`只读同步你在 ${platformDesc.displayName} 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 15 条缺 JD 收藏岗保护账号`}
+                title={`只读同步你在 ${platformDesc.displayName} 手机 App / 网页收藏（感兴趣）的岗位并入库打分；老岗 0 点击打标，单次最多补抓 30 条缺 JD 收藏岗（含每日独立保底额度）`}
                 className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-50 cursor-pointer"
               >
                 <Star className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
                 <span className="min-w-0">
                   <span className="block font-medium text-foreground">仅同步平台收藏</span>
                   <span className="block text-[11px] text-muted-foreground">
-                    拉取收藏夹岗位入库，缺 JD 最多补抓 15 条
+                    拉取收藏夹岗位入库，缺 JD 最多补抓 30 条
                   </span>
                 </span>
               </button>

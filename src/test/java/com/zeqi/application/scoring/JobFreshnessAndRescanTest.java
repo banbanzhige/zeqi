@@ -265,6 +265,20 @@ class JobFreshnessAndRescanTest {
         assertEquals(Boss.CardScanAction.LIST_ONLY_REFRESH, Boss.decideCardScanAction(
                 Boss.ExecutionMode.MONITOR_SCAN, lowGrade, null, highGrades, 0, 15, 0, 150, 24, now));
 
+        // 6.5 平台收藏但尚缺 JD 正文的在招岗 -> 定时监控在预算内应顺带补抓详情；补齐 JD 后恢复 0 点击
+        BossJobDataEntity favMissingJd = new BossJobDataEntity();
+        favMissingJd.setEncryptId("e_fav_nojd");
+        favMissingJd.setEncryptUserId("u3");
+        favMissingJd.setDeliveryStatus("未投递");
+        favMissingJd.setIsPlatformFavorite(1);
+        assertEquals(Boss.CardScanAction.FETCH_DETAIL_FALLBACK, Boss.decideCardScanAction(
+                Boss.ExecutionMode.MONITOR_SCAN, favMissingJd, null, highGrades, 0, 15, 0, 150, 24, now));
+        assertEquals(Boss.CardScanAction.LIST_ONLY_REFRESH, Boss.decideCardScanAction(
+                Boss.ExecutionMode.MONITOR_SCAN, favMissingJd, null, highGrades, 15, 15, 0, 150, 24, now));
+        favMissingJd.setJobDescription("已补齐完整职位描述正文");
+        assertEquals(Boss.CardScanAction.LIST_ONLY_REFRESH, Boss.decideCardScanAction(
+                Boss.ExecutionMode.MONITOR_SCAN, favMissingJd, null, highGrades, 0, 15, 0, 150, 24, now));
+
         // 7. 已停招岗位意外重新出现在活跃搜索列表 -> 预算内核实是否重启
         BossJobDataEntity closed = new BossJobDataEntity();
         closed.setEncryptId("e_closed");

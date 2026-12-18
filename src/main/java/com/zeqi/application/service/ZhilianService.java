@@ -609,6 +609,12 @@ public class ZhilianService {
             incoming.setJobTitle(title);
             incoming.setCompanyName(company);
             incoming.setSalary(newSalary);
+            if (nonBlank(incoming.getJobDescription())) {
+                incoming.setJobDescription(com.zeqi.application.util.JobTextSanitizer.cleanRichText(incoming.getJobDescription()));
+            }
+            if (nonBlank(incoming.getIntroduce())) {
+                incoming.setIntroduce(com.zeqi.application.util.JobTextSanitizer.cleanRichText(incoming.getIntroduce()));
+            }
             incoming.setFirstSeenAt(now);
             incoming.setLastSeenAt(now);
             incoming.setSeenCount(1);
@@ -693,7 +699,10 @@ public class ZhilianService {
         if (nonBlank(incoming.getCompanyScale()) && !nonBlank(existing.getCompanyScale())) update.setCompanyScale(incoming.getCompanyScale().trim());
         if (nonBlank(incoming.getFinancingStage()) && !nonBlank(existing.getFinancingStage())) update.setFinancingStage(incoming.getFinancingStage().trim());
         if (nonBlank(incoming.getCompanyAddress()) && !nonBlank(existing.getCompanyAddress())) update.setCompanyAddress(incoming.getCompanyAddress().trim());
-        if (nonBlank(incoming.getIntroduce()) && !nonBlank(existing.getIntroduce())) update.setIntroduce(incoming.getIntroduce().trim());
+        if (nonBlank(incoming.getIntroduce()) && !nonBlank(existing.getIntroduce())) {
+            String cleanIntro = com.zeqi.application.util.JobTextSanitizer.cleanRichText(incoming.getIntroduce());
+            if (nonBlank(cleanIntro)) update.setIntroduce(cleanIntro);
+        }
         if (nonBlank(incoming.getHrName()) && !nonBlank(existing.getHrName())) update.setHrName(incoming.getHrName().trim());
         if (nonBlank(incoming.getHrTitle()) && !nonBlank(existing.getHrTitle())) update.setHrTitle(incoming.getHrTitle().trim());
         if (nonBlank(incoming.getHrActiveStatus())) {
@@ -703,8 +712,10 @@ public class ZhilianService {
         if (nonBlank(incoming.getJobLabels())) {
             update.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), incoming.getJobLabels()));
         }
-        if (nonBlank(incoming.getJobDescription()) && (!nonBlank(existing.getJobDescription()) || incoming.getJobDescription().length() > existing.getJobDescription().length())) {
-            update.setJobDescription(incoming.getJobDescription().trim());
+        String cleanIncomingJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(incoming.getJobDescription());
+        String cleanExistingJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(existing.getJobDescription());
+        if (nonBlank(cleanIncomingJd) && (!nonBlank(cleanExistingJd) || cleanIncomingJd.length() > cleanExistingJd.length())) {
+            update.setJobDescription(cleanIncomingJd);
         }
         if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
             update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
@@ -772,9 +783,11 @@ public class ZhilianService {
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(id);
         boolean hasDetailPayload = false;
-        if (nonBlank(jobDescription)) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
+        String cleanDetailJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(jobDescription);
+        String cleanDetailIntro = com.zeqi.application.util.JobTextSanitizer.cleanRichText(introduce);
+        if (nonBlank(cleanDetailJd)) { upd.setJobDescription(cleanDetailJd); hasDetailPayload = true; }
         if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
-        if (nonBlank(introduce)) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
+        if (nonBlank(cleanDetailIntro)) { upd.setIntroduce(cleanDetailIntro); hasDetailPayload = true; }
         if (nonBlank(hrName)) { upd.setHrName(hrName.trim()); hasDetailPayload = true; }
         if (nonBlank(hrTitle)) { upd.setHrTitle(hrTitle.trim()); hasDetailPayload = true; }
         if (nonBlank(jobLabels)) {
@@ -956,8 +969,9 @@ public class ZhilianService {
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(rowId);
         boolean changed = false;
-        if (nonBlank(detail.jobDescription()) && !nonBlank(existing.getJobDescription())) {
-            upd.setJobDescription(detail.jobDescription().trim());
+        String cleanFavJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(detail.jobDescription());
+        if (nonBlank(cleanFavJd) && !nonBlank(existing.getJobDescription())) {
+            upd.setJobDescription(cleanFavJd);
             upd.setLastDetailFetchedAt(now);
             changed = true;
         }

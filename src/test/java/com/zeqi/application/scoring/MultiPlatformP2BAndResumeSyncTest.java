@@ -754,11 +754,13 @@ class MultiPlatformP2BAndResumeSyncTest {
         clearInvocations(mockFetcher);
         job51.setMonitorDailyDetailLimit(60);
         env.job51Service.saveOrUpdateFirstSelective(job51);
-        var queue = IntStream.range(0, 17).mapToObj(i -> favorite(Integer.toString(99887660 + i), false)).toList();
+        int batchCap = PlatformExpectationService.FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC;
+        var queue = IntStream.range(0, batchCap + 2).mapToObj(i -> favorite(Integer.toString(99887660 + i), false)).toList();
+        String lastTailId = Integer.toString(99887660 + batchCap + 1);
         env.expectationService.reconcilePlatformFavorites("job51", queue, false, false);
-        verify(mockFetcher, never()).fetchSingleJobDetail(eq("job51"), anyString(), eq("99887676"));
+        verify(mockFetcher, never()).fetchSingleJobDetail(eq("job51"), anyString(), eq(lastTailId));
         env.expectationService.reconcilePlatformFavorites("job51", queue, false, false);
-        verify(mockFetcher, times(1)).fetchSingleJobDetail(eq("job51"), anyString(), eq("99887676"));
+        verify(mockFetcher, times(1)).fetchSingleJobDetail(eq("job51"), anyString(), eq(lastTailId));
     }
 
     @Test

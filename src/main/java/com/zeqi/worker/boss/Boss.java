@@ -103,6 +103,9 @@ public class Boss {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @Setter
     private ResumeResolutionService resumeResolutionService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @Setter
+    private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
     private Set<String> blackCompanies;
     private Set<String> blackRecruiters;
     private Set<String> blackJobs;
@@ -1578,6 +1581,10 @@ public class Boss {
         if (monitor) {
             if (exhausted || "已投递".equals(existing.getDeliveryStatus())) {
                 return CardScanAction.LIST_ONLY_REFRESH;
+            }
+            // 3.5 监控模式：用户明确收藏但尚缺 JD 正文的在招岗，在预算内自动顺带补抓详情
+            if (Integer.valueOf(1).equals(existing.getIsPlatformFavorite()) && !hasCompleteDetail(existing)) {
+                return CardScanAction.FETCH_DETAIL_FALLBACK;
             }
             // 4. 监控模式：仅对 S/A 高优在招岗在冷却期满（默认 24h）且预算内抽检详情
             String jobKey = BossService.buildBossJobKey(existing);
@@ -3458,6 +3465,7 @@ public class Boss {
                 return ImageResumeOutcome.FAILED;
             }
             AtomicBoolean observedUploadSuccess = new AtomicBoolean(false);
+            AtomicInteger uploadRespSeen = new AtomicInteger(0);
             Set<Request> inFlightUploads = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
             Consumer<Request> uploadRequestWatcher = req -> {
                 if (isLikelyImageUploadRequest(req)) {
@@ -3469,6 +3477,7 @@ public class Boss {
                 Request req = resp.request();
                 if (isLikelyImageUploadRequest(req)) {
                     inFlightUploads.remove(req);
+                    uploadRespSeen.incrementAndGet();
                     int status = resp.status();
                     if (status >= 200 && status < 400) {
                         observedUploadSuccess.set(true);
@@ -3514,13 +3523,18 @@ public class Boss {
                         if (hasCandidateAfterErr && afterErr.optBoolean("failed", false)) {
                             log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}",
                                     imagePath.getFileName(), afterErr.optString("status", ""));
+                            recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, beforeState, afterErr,
+                                    afterErr.optBoolean("sending", false), observedUploadSuccess.get(),
+                                    false, uploadRespSeen.get(), inFlightUploads.size(), 0);
                             return ImageResumeOutcome.FAILED;
                         }
                         if (hasCandidateAfterErr || hasLocalPreviewAfterErr || !inFlightUploads.isEmpty()) {
                             return waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
-                                    observedUploadSuccess, inFlightUploads, imagePath.getFileName().toString());
+                                    observedUploadSuccess, uploadRespSeen, inFlightUploads, imagePath.getFileName().toString());
                         }
                     }
+                    recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, beforeState, null,
+                            false, observedUploadSuccess.get(), false, uploadRespSeen.get(), inFlightUploads.size(), 0);
                     return ImageResumeOutcome.UNCONFIRMED;
                 }
                 log.info("已选择图片简历，等待 Boss 确认发送：{}", imagePath.getFileName());
@@ -3528,7 +3542,7 @@ public class Boss {
                 // 必须等到聊天记录中出现新的本人尾部图片消息，并且上传/发送状态已经结束。
                 // 这一步完成前不能关闭详情页，否则大图片或网络较慢时上传会被中断。
                 ImageResumeOutcome receipt = waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
-                        observedUploadSuccess, inFlightUploads, imagePath.getFileName().toString());
+                        observedUploadSuccess, uploadRespSeen, inFlightUploads, imagePath.getFileName().toString());
                 if (receipt == ImageResumeOutcome.UNCONFIRMED) {
                     log.warn("图片简历已提交但未在等待窗口内观察到发送回执，不再自动重复上传（避免发重）：{}", imagePath.getFileName());
                 }
@@ -3873,6 +3887,20 @@ public class Boss {
             boolean observedSendingTransition,
             boolean observedUploadSuccess
     ) {
+        return isCandidateNewTailImage(
+                beforeState, beforeKeys, currentState,
+                observedSendingTransition, observedUploadSuccess, false
+        );
+    }
+
+    private static boolean isCandidateNewTailImage(
+            JSONObject beforeState,
+            Set<String> beforeKeys,
+            JSONObject currentState,
+            boolean observedSendingTransition,
+            boolean observedUploadSuccess,
+            boolean observedPreviewToRemote
+    ) {
         if (!hasStructuralNewTailImage(beforeState, beforeKeys, currentState)) {
             return false;
         }
@@ -3882,22 +3910,30 @@ public class Boss {
         }
         // 本地 blob:/data: 乐观预览只能证明浏览器已选图，绝不能单独证明已发送成功：
         // 气泡仍为本地预览时必须观察到真实上传请求返回 2xx/3xx 成功响应；
-        // 已替换为远端图片地址时需具备上传成功响应或真实的 sending -> 完成状态流转。
+        // 已替换为远端图片地址时需具备上传成功响应、真实 sending -> 完成流转、或同一气泡由本地预览切换为远端图片地址的跃迁证据。
         boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
         if (hasLocalPreview) {
             return observedUploadSuccess;
         }
-        return observedSendingTransition || observedUploadSuccess;
+        return observedSendingTransition || observedUploadSuccess || observedPreviewToRemote;
     }
 
     private static final Pattern NON_UPLOAD_TELEMETRY_URL = Pattern.compile(
             "(?i)(?:/|^|[._-])(heartbeat|ping|beacon|log|logs|metric|metrics|report|track|stat|stats|collect|analytics|trace|telemetry)(?:[/?#._-]|$)"
     );
     private static final Pattern IMAGE_UPLOAD_PATH = Pattern.compile(
-            "(?i)(?:^|[/_.-])(?:upload|sendimg|sendimage|send-img|send_img|chatphoto|chat_photo|chat-photo|image|img|picture|media)(?:[/_.-]|$)"
-                    + "|(?:^|[/_.-])(?:chat)?upload(?:img|image|file|pic|photo|media)(?:[/_.-]|$)"
-                    + "|(?:^|[/_.-])(?:chat)?(?:img|image|photo|pic|file)upload(?:[/_.-]|$)"
+            "(?i)(?:^|[/_.-])(?:upload[a-z0-9]*|sendimg|sendimage|send-img|send_img|chatphoto|chat_photo|chat-photo|image|img|picture|media)(?:[/_.-]|$)"
+                    + "|(?:^|[/_.-])(?:chat)?(?:img|image|photo|pic|file)upload[a-z0-9]*(?:[/_.-]|$)"
                     + "|/(?:chat|im)/send(?:[/?#._-]|$)"
+    );
+    private static final Pattern IMAGE_UPLOAD_HOST = Pattern.compile(
+            "(?i)^(?:(?:img|up|upload|file|media)[a-z0-9.-]*\\.(?:bosszhipin|zhipin)\\.com"
+                    + "|[a-z0-9.-]*upload[a-z0-9.-]*\\.(?:bosszhipin|zhipin)\\.com"
+                    + "|[a-z0-9.-]+\\.aliyuncs\\.com"
+                    + "|[a-z0-9.-]+\\.qiniup\\.com"
+                    + "|[a-z0-9.-]+\\.myqcloud\\.com"
+                    + "|[a-z0-9.-]+\\.bcebos\\.com"
+                    + "|[a-z0-9.-]+\\.volces\\.com)$"
     );
 
     static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req) {
@@ -3909,27 +3945,65 @@ public class Boss {
             }
             String url = Objects.toString(req.url(), "");
             String urlNoQuery = url.split("[?#]", 2)[0];
+            String host = extractUrlHost(urlNoQuery);
             String pathOnly = extractUrlPath(urlNoQuery);
             if (!pathOnly.isBlank() && NON_UPLOAD_TELEMETRY_URL.matcher(pathOnly).find()) {
                 return false;
             }
-            Map<String, String> headers = req.headers();
-            if (headers != null) {
-                for (Map.Entry<String, String> entry : headers.entrySet()) {
-                    if ("content-type".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
-                        String ct = entry.getValue().toLowerCase(Locale.ROOT);
-                        if (ct.contains("multipart/form-data")
-                                || ct.contains("image/")
-                                || ct.contains("application/octet-stream")) {
-                            return true;
-                        }
-                    }
-                }
+            // Playwright 中 FormData 自动生成的 multipart/form-data Content-Type 往往仅在 allHeaders() 可见，优先读取并回退 headers()
+            if (hasBinaryUploadContentType(readRequestHeadersSafely(req))) {
+                return true;
             }
-            return !pathOnly.isBlank() && IMAGE_UPLOAD_PATH.matcher(pathOnly).find();
+            if (!pathOnly.isBlank() && IMAGE_UPLOAD_PATH.matcher(pathOnly).find()) {
+                return true;
+            }
+            return !host.isBlank() && IMAGE_UPLOAD_HOST.matcher(host).matches();
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static Map<String, String> readRequestHeadersSafely(com.microsoft.playwright.Request req) {
+        try {
+            Map<String, String> all = req.allHeaders();
+            if (all != null && !all.isEmpty()) {
+                return all;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            return req.headers();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean hasBinaryUploadContentType(Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) return false;
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if ("content-type".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                String ct = entry.getValue().toLowerCase(Locale.ROOT);
+                if (ct.contains("multipart/form-data")
+                        || ct.contains("image/")
+                        || ct.contains("application/octet-stream")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String extractUrlHost(String urlNoQuery) {
+        if (urlNoQuery == null || urlNoQuery.isBlank()) return "";
+        int schemeIdx = urlNoQuery.indexOf("://");
+        if (schemeIdx < 0) return "";
+        int start = schemeIdx + 3;
+        int slashIdx = urlNoQuery.indexOf('/', start);
+        String authority = slashIdx >= 0 ? urlNoQuery.substring(start, slashIdx) : urlNoQuery.substring(start);
+        int atIdx = authority.lastIndexOf('@');
+        if (atIdx >= 0) authority = authority.substring(atIdx + 1);
+        int colonIdx = authority.indexOf(':');
+        if (colonIdx >= 0) authority = authority.substring(0, colonIdx);
+        return authority.trim().toLowerCase(Locale.ROOT);
     }
 
     private static String extractUrlPath(String urlNoQuery) {
@@ -3940,6 +4014,56 @@ public class Boss {
             return slashIdx >= 0 ? urlNoQuery.substring(slashIdx) : "";
         }
         return urlNoQuery;
+    }
+
+    private void recordBossImageReceiptDiag(
+            ImageResumeOutcome outcome,
+            JSONObject baseline,
+            JSONObject lastState,
+            boolean observedSending,
+            boolean observedUploadOk,
+            boolean observedPreviewToRemote,
+            int uploadRespSeen,
+            int inFlightAtEnd,
+            int elapsedSeconds
+    ) {
+        if (diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) {
+            return;
+        }
+        try {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("outcome", outcome != null ? outcome.name() : "UNKNOWN");
+            meta.put("rootFound", lastState != null && lastState.optBoolean("rootFound", false));
+            meta.put("beforeImgCount", baseline != null ? baseline.optInt("imageCount", 0) : 0);
+            meta.put("afterImgCount", lastState != null ? lastState.optInt("imageCount", 0) : 0);
+            meta.put("beforeOwnCount", baseline != null ? baseline.optInt("totalOwnCount", 0) : 0);
+            meta.put("afterOwnCount", lastState != null ? lastState.optInt("totalOwnCount", 0) : 0);
+            meta.put("lastOwnIsImage", lastState != null && lastState.optBoolean("lastOwnIsImage", false));
+            meta.put("localPreview", lastState != null && lastState.optBoolean("lastImageLocalPreview", false));
+            meta.put("sending", lastState != null && lastState.optBoolean("sending", false));
+            meta.put("failed", lastState != null && lastState.optBoolean("failed", false));
+            meta.put("observedSending", observedSending);
+            meta.put("observedUploadOk", observedUploadOk);
+            meta.put("observedPreviewToRemote", observedPreviewToRemote);
+            meta.put("uploadRespSeen", uploadRespSeen);
+            meta.put("inFlightAtEnd", inFlightAtEnd);
+            meta.put("elapsedSeconds", elapsedSeconds);
+            String level = outcome == ImageResumeOutcome.SENT ? "INFO" : "WARN";
+            String summary = String.format(
+                    "Boss 图片简历回执=%s（root=%s, img=%d->%d, uploadOk=%s, previewToRemote=%s, sending=%s, elapsed=%ds）",
+                    meta.get("outcome"), meta.get("rootFound"),
+                    meta.get("beforeImgCount"), meta.get("afterImgCount"),
+                    observedUploadOk, observedPreviewToRemote, observedSending, elapsedSeconds
+            );
+            diagnosticsService.record(
+                    "boss",
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    level,
+                    "BOSS_IMAGE_RECEIPT",
+                    summary,
+                    meta
+            );
+        } catch (Throwable ignored) {}
     }
 
     static String formatSanitizedImageStateForLog(JSONObject state) {
@@ -3966,6 +4090,7 @@ public class Boss {
             JSONObject initialBaseline,
             Set<String> initialBeforeKeys,
             AtomicBoolean observedUploadSuccess,
+            AtomicInteger uploadRespSeen,
             Set<Request> inFlightUploads,
             String filename
     ) {
@@ -3973,11 +4098,17 @@ public class Boss {
         Set<String> beforeKeys = initialBeforeKeys != null ? new HashSet<>(initialBeforeKeys) : new HashSet<>();
         boolean baselineHadRoot = baseline.optBoolean("rootFound", false);
         boolean observedSendingTransition = false;
+        boolean observedLocalPreviewBubble = false;
+        boolean observedPreviewToRemote = false;
         JSONObject lastState = null;
         int stableSeconds = 0;
         for (int second = 1; second <= IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
             if (page.isClosed()) {
                 log.warn("图片简历发送回执未确认：聊天页面在等待期间关闭，文件：{}", filename);
+                recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, baseline, lastState,
+                        observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
+                        observedPreviewToRemote, uploadRespSeen != null ? uploadRespSeen.get() : 0,
+                        inFlightUploads != null ? inFlightUploads.size() : 0, second);
                 return ImageResumeOutcome.UNCONFIRMED;
             }
 
@@ -4004,15 +4135,30 @@ public class Boss {
                     }
                 }
 
+                if (hasStructuralNewTailImage(baseline, beforeKeys, lastState)) {
+                    if (lastState.optBoolean("lastImageLocalPreview", false)) {
+                        observedLocalPreviewBubble = true;
+                    } else if (observedLocalPreviewBubble) {
+                        // 同一新气泡先出现本地 blob:/data: 预览、后被平台替换为远端图片 URL，证明本次上传已完成
+                        observedPreviewToRemote = true;
+                    }
+                }
+
+                boolean uploadOk = observedUploadSuccess != null && observedUploadSuccess.get();
                 boolean hasNewTailImage = isCandidateNewTailImage(
                         baseline,
                         beforeKeys,
                         lastState,
                         observedSendingTransition,
-                        observedUploadSuccess != null && observedUploadSuccess.get()
+                        uploadOk,
+                        observedPreviewToRemote
                 );
                 if (hasNewTailImage && failed) {
                     log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}", filename, status);
+                    recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, baseline, lastState,
+                            observedSendingTransition, uploadOk, observedPreviewToRemote,
+                            uploadRespSeen != null ? uploadRespSeen.get() : 0,
+                            inFlightUploads != null ? inFlightUploads.size() : 0, second);
                     return ImageResumeOutcome.FAILED;
                 }
                 boolean hasInFlightUpload = inFlightUploads != null && !inFlightUploads.isEmpty();
@@ -4022,6 +4168,10 @@ public class Boss {
                     if (stableSeconds >= 3) {
                         log.info("图片简历已出现在本人聊天记录尾部，确认发送完成，文件：{}，状态：{}",
                                 filename, status);
+                        recordBossImageReceiptDiag(ImageResumeOutcome.SENT, baseline, lastState,
+                                observedSendingTransition, uploadOk, observedPreviewToRemote,
+                                uploadRespSeen != null ? uploadRespSeen.get() : 0,
+                                inFlightUploads != null ? inFlightUploads.size() : 0, second);
                         return ImageResumeOutcome.SENT;
                     }
                 } else {
@@ -4040,6 +4190,10 @@ public class Boss {
                 IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS,
                 filename,
                 formatSanitizedImageStateForLog(lastState));
+        recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, baseline, lastState,
+                observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
+                observedPreviewToRemote, uploadRespSeen != null ? uploadRespSeen.get() : 0,
+                inFlightUploads != null ? inFlightUploads.size() : 0, IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS);
         return ImageResumeOutcome.UNCONFIRMED;
     }
 
@@ -4074,16 +4228,28 @@ public class Boss {
                   };
                   const allMessages = Array.from(root.querySelectorAll('li.message-item'));
                   const ownMessages = allMessages.filter(item => item.classList.contains('item-myself'));
+                  const findContent = (item) =>
+                    item.querySelector('.message-content')
+                      || item.querySelector('.text, .message-text, .img-box, .image-box');
+                  const findContentImage = (content) => {
+                    if (!content) return null;
+                    const imgs = Array.from(content.querySelectorAll('img'));
+                    return imgs.find(img => {
+                      const cls = typeof img.className === 'string' ? img.className.toLowerCase() : '';
+                      return !/emoji|face|avatar/.test(cls);
+                    }) || null;
+                  };
                   const isImageItem = (item) => {
-                    const content = item.querySelector('.message-content');
+                    const content = findContent(item);
                     if (!content) return false;
+                    if (findContentImage(content)) return true;
                     return Boolean(content.querySelector(
-                      'img, [class*="image-content"], [class*="message-image"], [class*="message-img"], ' +
+                      '[class*="image-content"], [class*="message-image"], [class*="message-img"], ' +
                       '[class*="picture"], [style*="background-image"]'
                     ));
                   };
                   const readImageSrc = (item) => {
-                    const img = item.querySelector('.message-content img');
+                    const img = findContentImage(findContent(item));
                     return img ? (img.getAttribute('src') || img.currentSrc || '').trim() : '';
                   };
                   const keyOfImage = (item, idx) => {
@@ -4095,7 +4261,8 @@ public class Boss {
                       || '';
                     if (id) return 'id:' + hashText(String(id).trim());
                     const src = readImageSrc(item);
-                    const bgEl = !src ? item.querySelector('.message-content [style*="background-image"]') : null;
+                    const content = findContent(item);
+                    const bgEl = !src && content ? content.querySelector('[style*="background-image"]') : null;
                     const bg = bgEl ? (bgEl.getAttribute('style') || '').trim() : '';
                     if (src) return 'h:' + hashText(src) + ':' + src.length;
                     if (bg) return 'b:' + hashText(bg) + ':' + bg.length;

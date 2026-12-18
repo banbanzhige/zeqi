@@ -345,6 +345,73 @@ function vacancyStageBadgeClass(stage?: string) {
   }
 }
 
+const CLEAN_RICH_HTML_ATTRS =
+  "(?:\\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s\"'=<>`]+))?)*\\s*/?>"
+const CLEAN_RICH_BLOCK_MULTI =
+  "div|li|tr|h[1-6]|section|article|header|footer|blockquote|pre|hr|br|dt|dd|ul|ol|table|thead|tbody"
+const CLEAN_RICH_BLOCK_ALL = `${CLEAN_RICH_BLOCK_MULTI}|p`
+const CLEAN_RICH_INLINE_MULTI =
+  "span|strong|em|del|ins|small|big|sub|sup|font|img|label|code|mark|abbr|cite|time|figure|figcaption|caption|col|colgroup|td|th|center|nobr|wbr|o:p"
+const CLEAN_RICH_INLINE_ALL = `${CLEAN_RICH_INLINE_MULTI}|a|b|i|u|s`
+const CLEAN_RICH_BLOCK_CLOSE_RE = new RegExp(`<\\s*\\/\\s*(?:${CLEAN_RICH_BLOCK_ALL})\\s*>`, "gi")
+const CLEAN_RICH_BLOCK_OPEN_RE = new RegExp(`(?:<\\s*(?:${CLEAN_RICH_BLOCK_MULTI})|<p)(?=[\\s/>])${CLEAN_RICH_HTML_ATTRS}`, "gi")
+const CLEAN_RICH_INLINE_CLOSE_RE = new RegExp(`<\\s*\\/\\s*(?:${CLEAN_RICH_INLINE_ALL})\\s*>`, "gi")
+const CLEAN_RICH_INLINE_OPEN_RE = new RegExp(`(?:<\\s*(?:${CLEAN_RICH_INLINE_MULTI})|<[abius])(?=[\\s/>])${CLEAN_RICH_HTML_ATTRS}`, "gi")
+const CLEAN_RICH_NAMED_ENTITIES: Record<string, string> = {
+  nbsp: " ",
+  lt: "<",
+  gt: ">",
+  amp: "&",
+  quot: "\"",
+  apos: "'",
+  ldquo: "“",
+  rdquo: "”",
+  lsquo: "‘",
+  rsquo: "’",
+  mdash: "—",
+  ndash: "–",
+  middot: "·",
+  hellip: "…",
+}
+
+function cleanRichJdText(raw?: string | null): string {
+  if (!raw) return ""
+  let text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  if (text.includes("<")) {
+    text = text
+      .replace(/<\s*(script|style)(?:\s[^>]*)?>[\s\S]*?<\s*\/\s*\1\s*>/gi, "\n")
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(CLEAN_RICH_BLOCK_CLOSE_RE, "\n")
+      .replace(CLEAN_RICH_BLOCK_OPEN_RE, "\n")
+      .replace(CLEAN_RICH_INLINE_CLOSE_RE, "")
+      .replace(CLEAN_RICH_INLINE_OPEN_RE, "")
+  }
+  if (text.includes("&")) {
+    text = text.replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z]{2,10}));/g, (full, dec, hex, named) => {
+      if (dec || hex) {
+        const cp = Number.parseInt(dec || hex, dec ? 10 : 16)
+        if (cp === 160 || cp === 9) return " "
+        if (cp === 10 || cp === 13) return "\n"
+        if (cp >= 32 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
+          try {
+            return String.fromCodePoint(cp)
+          } catch {
+            return full
+          }
+        }
+        return full
+      }
+      return CLEAN_RICH_NAMED_ENTITIES[String(named).toLowerCase()] ?? full
+    })
+  }
+  return text
+    .split("\n")
+    .map((line) => line.replace(/[ \t\u00A0\u200B\uFEFF]+/g, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+}
+
 export default function BossJobDetailDrawer({
   platform = "boss",
   job,
@@ -379,6 +446,7 @@ export default function BossJobDetailDrawer({
   onCompanyNotesChanged,
   onSoeJobsImported,
   onToggleStar,
+  disableEnterAnimation,
 }: {
   platform?: PlatformId
   job: BossJob | null
@@ -414,6 +482,7 @@ export default function BossJobDetailDrawer({
   onCompanyNotesChanged?: (jobId: number, notes: SavedCompanyNotes) => void
   onSoeJobsImported?: () => void
   onToggleStar?: (job: BossJob, nextStarred: boolean, explicitTrackId?: number | null) => void | Promise<void>
+  disableEnterAnimation?: boolean
 }) {
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
@@ -554,10 +623,12 @@ export default function BossJobDetailDrawer({
     return () => window.removeEventListener("keydown", handleKeyDown)
   }, [job, onClose, onPrev, onNext, showFooterMoreMenu, showDeliverSplitMenu])
 
+  const cleanedJdText = useMemo(() => cleanRichJdText(job?.jobDescription), [job?.jobDescription])
+
   const jdRendered = useMemo(() => {
-    if (!job?.jobDescription) return null
-    return renderHighlightedJd(job.jobDescription, prefHint.coreSkills, prefHint.bonusSkills)
-  }, [job?.jobDescription, prefHint.coreSkills, prefHint.bonusSkills])
+    if (!cleanedJdText) return null
+    return renderHighlightedJd(cleanedJdText, prefHint.coreSkills, prefHint.bonusSkills)
+  }, [cleanedJdText, prefHint.coreSkills, prefHint.bonusSkills])
 
   const copyText = async (label: string, content?: string) => {
     if (!content) return
@@ -600,7 +671,11 @@ export default function BossJobDetailDrawer({
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      <div className="relative flex h-full w-full max-w-[650px] flex-col bg-white dark:bg-neutral-900 shadow-2xl border-l border-slate-200 dark:border-white/15 animate-in slide-in-from-right duration-200">
+      <div
+        className={`relative flex h-full w-full max-w-[650px] flex-col bg-white dark:bg-neutral-900 shadow-2xl border-l border-slate-200 dark:border-white/15${
+          disableEnterAnimation ? "" : " animate-in slide-in-from-right duration-200"
+        }`}
+      >
         {/* 顶部导航条：上一条 / 下一条 + 关闭 */}
         <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 px-5 py-3 bg-slate-50/80 dark:bg-white/5">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -1153,8 +1228,8 @@ export default function BossJobDetailDrawer({
                   </span>
                   <button
                     type="button"
-                    onClick={() => copyText("jd", job.jobDescription)}
-                    disabled={!job.jobDescription}
+                    onClick={() => copyText("jd", cleanedJdText)}
+                    disabled={!cleanedJdText}
                     className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
                   >
                     {copiedField === "jd" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
@@ -1164,8 +1239,14 @@ export default function BossJobDetailDrawer({
                 {jdRendered ? (
                   jdRendered
                 ) : (
-                  <div className="flex flex-col items-center gap-2 py-8 text-xs text-muted-foreground">
-                    <p>该岗位暂无抓取到完整 JD 正文</p>
+                  <div className="flex flex-col items-center gap-2 py-8 text-xs text-muted-foreground text-center px-4">
+                    <p>
+                      {fetchingOriginalJd
+                        ? "正在拉取原岗完整 JD 正文并重算规则评分..."
+                        : (job.platformFavorite ?? job.sourceType === "PLATFORM_FAVORITE")
+                        ? "平台收藏列表本身不含 JD 正文，该岗尚未轮到批量补抓"
+                        : "该岗位暂无抓取到完整 JD 正文"}
+                    </p>
                     {onFetchOriginalJd && (
                       <Button type="button" size="sm" onClick={onFetchOriginalJd} disabled={fetchingOriginalJd}>
                         {fetchingOriginalJd && <Loader2 aria-hidden="true" className="mr-1 h-3.5 w-3.5 animate-spin" />}

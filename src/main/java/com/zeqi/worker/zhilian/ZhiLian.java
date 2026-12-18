@@ -2515,9 +2515,9 @@ public class ZhiLian {
             JsonNode dc = jobDetail.path("detailedCompany");
             if (!dp.isObject() && !dc.isObject()) return null;
 
-            String jd = firstText(dp, "description");
+            String jd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(firstText(dp, "description"));
             String addr = firstText(dp, "workAddress", "address");
-            String intro = firstText(dc, "companyDescription");
+            String intro = com.zeqi.application.util.JobTextSanitizer.cleanRichText(firstText(dc, "companyDescription"));
             String financing = firstText(dc, "financingStageName", "property", "propertyName");
             String scale = firstText(dc, "companySize");
             String industry = firstText(dc, "industryNameLevel");
@@ -2737,9 +2737,11 @@ public class ZhiLian {
                 }
                 e.setFinancingStage(financing);
 
-                // 优先取 2026 新版内嵌完整 JD（jobDetailData.position.desc.description），回退顶层 jobSummary
-                String fullDesc = detailDesc.isObject() ? firstText(detailDesc, "description") : null;
-                String summaryDesc = firstText(item, "jobSummary", "positionDesc", "jobDescription");
+                // 优先取 2026 新版内嵌完整 JD（jobDetailData.position.desc.description），回退顶层 jobSummary；统一清洗智联富文本 HTML 标签
+                String fullDesc = com.zeqi.application.util.JobTextSanitizer.cleanRichText(
+                        detailDesc.isObject() ? firstText(detailDesc, "description") : null);
+                String summaryDesc = com.zeqi.application.util.JobTextSanitizer.cleanRichText(
+                        firstText(item, "jobSummary", "positionDesc", "jobDescription"));
                 if (!isBlank(fullDesc) && (isBlank(summaryDesc) || fullDesc.length() >= summaryDesc.length())) {
                     e.setJobDescription(fullDesc);
                 } else if (!isBlank(summaryDesc)) {

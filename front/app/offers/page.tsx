@@ -503,11 +503,15 @@ function OffersWorkbenchInner() {
   const [commDrawerJob, setCommDrawerJob] = useState<BossJob | null>(null)
   const [commDrawerTab, setCommDrawerTab] = useState<DrawerTab>('jd')
   const [commDrawerLoading, setCommDrawerLoading] = useState(false)
+  const [commDrawerFallbackReady, setCommDrawerFallbackReady] = useState(false)
+  const [commDrawerSkipEnterAnim, setCommDrawerSkipEnterAnim] = useState(false)
   const [commDrawerFetchingJd, setCommDrawerFetchingJd] = useState(false)
   const [commDrawerError, setCommDrawerError] = useState<string | null>(null)
   const [drawerUpdatingObsId, setDrawerUpdatingObsId] = useState<number | null>(null)
   const [drawerBlacklistingComp, setDrawerBlacklistingComp] = useState<string | null>(null)
   const [drawerAiRefreshKey, setDrawerAiRefreshKey] = useState(0)
+  const commDrawerDelayTimerRef = useRef<number | null>(null)
+  const commDrawerWasVisibleRef = useRef(false)
   const [prefHint, setPrefHint] = useState<UserPreferenceHint>({
     coreSkills: [],
     bonusSkills: [],
@@ -1121,30 +1125,75 @@ function OffersWorkbenchInner() {
     }
   }, [])
 
+  const clearCommDrawerDelayTimer = useCallback(() => {
+    if (commDrawerDelayTimerRef.current != null) {
+      window.clearTimeout(commDrawerDelayTimerRef.current)
+      commDrawerDelayTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearCommDrawerDelayTimer(), [clearCommDrawerDelayTimer])
+
   const openCommSnapshotDrawer = useCallback(async (snap: PlatformCommSnapshot) => {
     const seq = ++drawerReqSeq.current
+    clearCommDrawerDelayTimer()
+    const alreadyOpen = commDrawerWasVisibleRef.current
+    const needsLocalFetch = Boolean(snap.matchedLocalJob && snap.matchedSourceRowId != null)
     setCommDrawerSnapId(snap.id)
     setCommDrawerTab('jd')
-    setCommDrawerJob(null)
     setCommDrawerError(null)
     setCommDrawerFetchingJd(false)
-    setCommDrawerLoading(Boolean(snap.matchedLocalJob && snap.matchedSourceRowId != null))
+    setCommDrawerLoading(needsLocalFetch)
+    setCommDrawerSkipEnterAnim(alreadyOpen)
+    if (needsLocalFetch) {
+      if (!alreadyOpen) {
+        setCommDrawerJob(null)
+        setCommDrawerFallbackReady(false)
+        // 本地详情通常 5~20ms 返回，延迟 120ms 再展示占位抽屉，避免占位与完整抽屉各滑出一次
+        commDrawerDelayTimerRef.current = window.setTimeout(() => {
+          commDrawerDelayTimerRef.current = null
+          if (seq === drawerReqSeq.current) {
+            commDrawerWasVisibleRef.current = true
+            setCommDrawerFallbackReady(true)
+          }
+        }, 120)
+      } else {
+        setCommDrawerFallbackReady(true)
+      }
+    } else {
+      setCommDrawerJob(null)
+      commDrawerWasVisibleRef.current = true
+      setCommDrawerFallbackReady(true)
+    }
     void ensurePrefHintLoaded()
 
-    if (snap.matchedLocalJob && snap.matchedSourceRowId != null) {
+    if (needsLocalFetch) {
       try {
         const res = await fetch(`${API_BASE}/api/scoring/${snap.platform}/recommendations/${snap.matchedSourceRowId}`, {
           cache: 'no-store',
         })
         const data = await res.json().catch(() => ({}))
         if (seq !== drawerReqSeq.current) return
+        clearCommDrawerDelayTimer()
         if (res.ok && data.success && data.item) {
+          setCommDrawerSkipEnterAnim(commDrawerWasVisibleRef.current)
+          commDrawerWasVisibleRef.current = true
           setCommDrawerJob(data.item as BossJob)
+          setCommDrawerFallbackReady(true)
         } else {
+          setCommDrawerJob(null)
+          setCommDrawerSkipEnterAnim(commDrawerWasVisibleRef.current)
+          commDrawerWasVisibleRef.current = true
+          setCommDrawerFallbackReady(true)
           setCommDrawerError(data.message || '本地岗位详情暂不可用，可尝试重新拉取原岗 JD')
         }
       } catch {
         if (seq === drawerReqSeq.current) {
+          clearCommDrawerDelayTimer()
+          setCommDrawerJob(null)
+          setCommDrawerSkipEnterAnim(commDrawerWasVisibleRef.current)
+          commDrawerWasVisibleRef.current = true
+          setCommDrawerFallbackReady(true)
           setCommDrawerError('无法连接后端加载岗位详情')
         }
       } finally {
@@ -1153,16 +1202,20 @@ function OffersWorkbenchInner() {
         }
       }
     }
-  }, [ensurePrefHintLoaded])
+  }, [clearCommDrawerDelayTimer, ensurePrefHintLoaded])
 
   const closeCommDrawer = useCallback(() => {
     drawerReqSeq.current++
+    clearCommDrawerDelayTimer()
+    commDrawerWasVisibleRef.current = false
     setCommDrawerSnapId(null)
     setCommDrawerJob(null)
     setCommDrawerError(null)
     setCommDrawerLoading(false)
+    setCommDrawerFallbackReady(false)
+    setCommDrawerSkipEnterAnim(false)
     setCommDrawerFetchingJd(false)
-  }, [])
+  }, [clearCommDrawerDelayTimer])
 
   const handleFetchSnapshotJd = async (snap: PlatformCommSnapshot) => {
     if (commDrawerFetchingJd) return
@@ -1182,6 +1235,8 @@ function OffersWorkbenchInner() {
       void loadWorkspace()
       if (seq !== drawerReqSeq.current) return
       if (data.item) {
+        setCommDrawerSkipEnterAnim(commDrawerWasVisibleRef.current)
+        commDrawerWasVisibleRef.current = true
         setCommDrawerJob(data.item as BossJob)
         setCommDrawerTab('jd')
       }
@@ -3747,6 +3802,7 @@ function OffersWorkbenchInner() {
           onPrev={() => stepCommDrawer(-1)}
           onNext={() => stepCommDrawer(1)}
           onClose={closeCommDrawer}
+          disableEnterAnimation={commDrawerSkipEnterAnim}
           prefHint={prefHint}
           deliveringId={null}
           updatingObsId={drawerUpdatingObsId}
@@ -3771,9 +3827,11 @@ function OffersWorkbenchInner() {
         />
       )}
 
-      {commDrawerSnap && !commDrawerJob && typeof document !== 'undefined' && createPortal(
+      {commDrawerSnap && !commDrawerJob && commDrawerFallbackReady && typeof document !== 'undefined' && createPortal(
         <div
-          className="fixed inset-0 z-[9980] flex justify-end bg-slate-950/35 dark:bg-black/55 backdrop-blur-[1px] animate-in fade-in duration-150"
+          className={`fixed inset-0 z-[9980] flex justify-end bg-slate-950/35 dark:bg-black/55 backdrop-blur-[1px]${
+            commDrawerSkipEnterAnim ? '' : ' animate-in fade-in duration-150'
+          }`}
           role="dialog"
           aria-modal="true"
           onMouseDown={(e) => {
@@ -3781,7 +3839,9 @@ function OffersWorkbenchInner() {
           }}
         >
           <div
-            className="w-full max-w-2xl h-full bg-white dark:bg-[#171d29] border-l border-[#d7e0ec] dark:border-white/[0.12] shadow-2xl flex flex-col animate-in slide-in-from-right duration-200"
+            className={`w-full max-w-2xl h-full bg-white dark:bg-[#171d29] border-l border-[#d7e0ec] dark:border-white/[0.12] shadow-2xl flex flex-col${
+              commDrawerSkipEnterAnim ? '' : ' animate-in slide-in-from-right duration-200'
+            }`}
             onClick={(e) => e.stopPropagation()}
           >
             {/* 顶部导航条（对齐 BossJobDetailDrawer） */}

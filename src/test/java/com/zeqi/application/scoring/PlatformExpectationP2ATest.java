@@ -435,7 +435,7 @@ class PlatformExpectationP2ATest {
         fetched.add(new PlatformFavoriteItem("old_complete_1", "hr_1", "AI产品经理", "老牌公司",
                 "25-40K", "北京", null, null, null, null, null, null, null, null,
                 "https://www.zhipin.com/job_detail/old_complete_1.html", null));
-        for (int i = 1; i <= 20; i++) {
+        for (int i = 1; i <= 35; i++) {
             fetched.add(new PlatformFavoriteItem("new_fav_" + i, "hr_n_" + i, "新收藏岗" + i, "公司" + i,
                     "20-35K", "北京", null, null, null, null, null, null, null, null,
                     "https://www.zhipin.com/job_detail/new_fav_" + i + ".html", null));
@@ -443,8 +443,8 @@ class PlatformExpectationP2ATest {
 
         FavoriteSyncResponse resp = service.reconcileBossFavorites(fetched);
         assertTrue(resp.success());
-        assertEquals(21, resp.totalFetched());
-        assertEquals(20, resp.newlyInserted());
+        assertEquals(36, resp.totalFetched());
+        assertEquals(35, resp.newlyInserted());
         assertEquals(1, resp.existingMarked());
         assertEquals(PlatformExpectationService.FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC, resp.detailsBackfilled());
         assertEquals(5, resp.remainingMissingDetails());
@@ -454,9 +454,31 @@ class PlatformExpectationP2ATest {
         verify(commFetcher, never()).fetchSingleJobDetail(eq("boss"), anyString(), eq("old_complete_1"));
         assertEquals(originalUpdatedAt, existingComplete.getUpdatedAt());
         assertEquals(CanonicalJob.SOURCE_KEYWORD_SEARCH, existingComplete.getSourceType());
-        // 严格只补抓了 15 次且每次都从共享日桶扣减
-        verify(bossService, times(15)).reserveDetailAttempt(any(LocalDate.class), eq(150));
-        verify(commFetcher, times(15)).fetchSingleJobDetail(eq("boss"), anyString(), anyString());
+        // 严格只补抓了单次上限（30 次）且优先从共享日桶扣减
+        verify(bossService, times(30)).reserveDetailAttempt(any(LocalDate.class), eq(150));
+        verify(commFetcher, times(30)).fetchSingleJobDetail(eq("boss"), anyString(), anyString());
+
+        // 验证当常规每日详情总桶已被定时监控耗尽（reserveDetailAttempt 返回 false）时，
+        // 收藏同步自动启用独立每日保底额度（60 条/天），不会被彻底饿死，且超额后平稳停止。
+        PlatformExpectationService reservedSvc = new PlatformExpectationService(
+                mock(PlatformExpectationBindingMapper.class),
+                mock(PlatformExpectationSyncStateMapper.class));
+        LocalDate testDay = LocalDate.of(2026, 12, 18);
+        assertFalse(reservedSvc.reserveFavoriteDetailAttempt("boss", testDay, 0, () -> true),
+                "显式将每日详情上限设为 0 时绝不绕过限制");
+        assertFalse(reservedSvc.reserveFavoriteDetailAttempt("boss", testDay, 1, () -> false),
+                "显式低配额（<20）耗尽后应严格遵守，不额外放行保底额度");
+        int granted = 0;
+        for (int i = 0; i < 80; i++) {
+            if (reservedSvc.reserveFavoriteDetailAttempt("boss", testDay, 150, () -> false)) {
+                granted++;
+            }
+        }
+        assertEquals(PlatformExpectationService.FAVORITE_DAILY_RESERVED_DETAIL_QUOTA, granted,
+                "正常档位日桶耗尽后，收藏专属每日保底额度应恰好放行 60 次");
+        assertFalse(reservedSvc.reserveFavoriteDetailAttempt("boss", testDay, 150, () -> false));
+        assertTrue(reservedSvc.reserveFavoriteDetailAttempt("boss", testDay.plusDays(1), 150, () -> false),
+                "跨日后收藏专属保底额度应自动重置");
     }
 
     @Test

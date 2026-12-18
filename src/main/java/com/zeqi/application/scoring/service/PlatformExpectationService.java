@@ -44,6 +44,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 /**
  * T-18（P2）：跨平台自选求职期望管理与收藏同步核心服务。
@@ -65,8 +67,11 @@ public class PlatformExpectationService {
 
     public static final long AUTO_SYNC_COOLDOWN_HOURS = 6L;
     public static final long AUTO_SYNC_FAILURE_COOLDOWN_MINUTES = 4L;
-    public static final int FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC = 15;
+    public static final int FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC = 30;
+    /** 收藏岗位对用户价值高，独立预留每日保底详情补抓额度（常规每日桶耗尽时仍可按风控节奏继续补齐收藏 JD） */
+    public static final int FAVORITE_DAILY_RESERVED_DETAIL_QUOTA = 60;
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    private final ConcurrentHashMap<String, AtomicInteger> favoriteReservedBudgetByDay = new ConcurrentHashMap<>();
 
     private final PlatformExpectationBindingMapper bindingMapper;
     private final PlatformExpectationSyncStateMapper syncStateMapper;
@@ -864,7 +869,7 @@ public class PlatformExpectationService {
                     0, 0, 0, 0, 0, 0);
         }
 
-        // 阶段 2：受限补抓缺失 JD（单次最多 15 条 + 严格共用每日详情总桶）
+        // 阶段 2：受限补抓缺失 JD（单次最多 30 条；优先消耗共享日桶，耗尽后自动启用收藏专属每日保底额度）
         int detailsBackfilled = 0;
         int detailsClosedInStage2 = 0;
         boolean stoppedByBudget = false;
@@ -880,7 +885,8 @@ public class PlatformExpectationService {
             int cap = Math.min(backfillLimit, missingJdQueue.size());
             for (int i = 0; i < cap; i++) {
                 BossBackfillCandidate cand = missingJdQueue.get(i);
-                if (!bossService.reserveDetailAttempt(today, dailyLimit)) {
+                if (!reserveFavoriteDetailAttempt(ScoringModels.PLATFORM_BOSS, today, dailyLimit,
+                        () -> bossService.reserveDetailAttempt(today, dailyLimit))) {
                     stoppedByBudget = true;
                     break;
                 }
@@ -945,11 +951,11 @@ public class PlatformExpectationService {
         if (stoppedByAuthOrRisk) {
             msg.append("；补抓途中遇到登录失效或安全验证已提前停止");
         } else if (stoppedByBudget) {
-            msg.append("；今日详情总配额已满，其余 ").append(remainingMissing).append(" 条可在明日再次同步收藏时补抓");
+            msg.append("；今日详情配额与收藏保底额度均已用完，其余 ").append(remainingMissing).append(" 条可在明日同步收藏或点开单个岗位按需拉取");
         } else if (!CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
                 && missingJdQueue.size() > FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC && remainingMissing > 0) {
             msg.append("；为保护账号单次最多补抓 ").append(FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC)
-                    .append(" 条，其余 ").append(remainingMissing).append(" 条已入库列表，可再次同步收藏继续补抓");
+                    .append(" 条，其余 ").append(remainingMissing).append(" 条已入库列表，可再次同步收藏继续补抓或点开岗位自动补拉");
         } else if (remainingMissing > 0) {
             msg.append("；其余 ").append(remainingMissing).append(" 条暂未读到完整 JD，可打开原岗位链接查看");
         }
@@ -1168,6 +1174,7 @@ public class PlatformExpectationService {
         boolean stoppedByAuthOrRisk = false;
         if (!missingJdQueue.isEmpty() && commFetcher != null) {
             int dailyLimit = store.resolveDailyDetailLimit();
+            LocalDate today = LocalDate.now();
             missingJdQueue.sort(Comparator.comparing(candidate -> candidate.row().detailAttemptedAt(),
                     Comparator.nullsFirst(Comparator.naturalOrder())));
             int backfillLimit = CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
@@ -1176,7 +1183,7 @@ public class PlatformExpectationService {
             int cap = Math.min(backfillLimit, missingJdQueue.size());
             for (int i = 0; i < cap; i++) {
                 GenericBackfillCandidate candidate = missingJdQueue.get(i);
-                if (!store.reserveDetailAttempt(dailyLimit)) {
+                if (!reserveFavoriteDetailAttempt(platform, today, dailyLimit, () -> store.reserveDetailAttempt(dailyLimit))) {
                     stoppedByBudget = true;
                     break;
                 }
@@ -1239,11 +1246,11 @@ public class PlatformExpectationService {
         if (stoppedByAuthOrRisk) {
             msg.append("；补抓途中遇到登录失效或安全验证已提前停止");
         } else if (stoppedByBudget) {
-            msg.append("；今日详情总配额已满，其余 ").append(remainingMissing).append(" 条可在明日再次同步收藏时补抓");
+            msg.append("；今日详情配额与收藏保底额度均已用完，其余 ").append(remainingMissing).append(" 条可在明日同步收藏或点开单个岗位按需拉取");
         } else if (!CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
                 && missingJdQueue.size() > FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC && remainingMissing > 0) {
             msg.append("；为保护账号单次最多补抓 ").append(FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC)
-                    .append(" 条，其余 ").append(remainingMissing).append(" 条已入库列表，可再次同步收藏继续补抓");
+                    .append(" 条，其余 ").append(remainingMissing).append(" 条已入库列表，可再次同步收藏继续补抓或点开岗位自动补拉");
         } else if (remainingMissing > 0) {
             msg.append("；其余 ").append(remainingMissing).append(" 条暂未读到完整 JD，可打开原岗位链接查看");
         }
@@ -1252,6 +1259,46 @@ public class PlatformExpectationService {
                 true, platform, STATUS_SUCCESS, msg.toString(),
                 items.size(), newlyInserted, existingMarked, detailsBackfilled, remainingMissing, scoredCount
         );
+    }
+
+    /**
+     * 为收藏同步预留详情补抓额度：
+     * - 若用户显式将每日详情上限设得极低（&lt; 20，如 0 或 1），严格尊重用户的低配额限制，不绕过上限；
+     * - 正常档位（保守 100 / 均衡 150 / 深度 240 等）优先消耗常规每日详情桶，耗尽后自动回退至每平台每日独立保底额度
+     *   （{@link #FAVORITE_DAILY_RESERVED_DETAIL_QUOTA}，且不超过 {@code dailyLimit}），避免收藏岗被定时扫岗彻底饿死。
+     */
+    public boolean reserveFavoriteDetailAttempt(
+            String platform,
+            LocalDate day,
+            int dailyLimit,
+            BooleanSupplier primaryBudgetReserver
+    ) {
+        if (dailyLimit <= 0 && !CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()) {
+            return false;
+        }
+        if (primaryBudgetReserver != null && primaryBudgetReserver.getAsBoolean()) {
+            return true;
+        }
+        if (CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()) {
+            return true;
+        }
+        if (dailyLimit < 20) {
+            return false;
+        }
+        int effectiveReservedQuota = Math.min(FAVORITE_DAILY_RESERVED_DETAIL_QUOTA, dailyLimit);
+        String daySuffix = ":" + (day != null ? day : LocalDate.now());
+        String key = ScoringModels.normalizePlatform(platform) + daySuffix;
+        favoriteReservedBudgetByDay.keySet().removeIf(existing -> !existing.endsWith(daySuffix));
+        AtomicInteger counter = favoriteReservedBudgetByDay.computeIfAbsent(key, ignored -> new AtomicInteger(0));
+        while (true) {
+            int cur = counter.get();
+            if (cur >= effectiveReservedQuota) {
+                return false;
+            }
+            if (counter.compareAndSet(cur, cur + 1)) {
+                return true;
+            }
+        }
     }
 
     private FavoriteListChanges applyFavoriteSnapshot(String platform, NonBossFavoriteStore store,

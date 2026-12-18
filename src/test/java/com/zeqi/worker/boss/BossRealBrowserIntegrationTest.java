@@ -446,6 +446,33 @@ class BossRealBrowserIntegrationTest {
                             .setStatus(200)
                             .setContentType("application/json; charset=utf-8")
                             .setBody("{\"code\":0,\"zpData\":{\"url\":\"https://img.bosszhipin.com/demo-resume.png\"}}"));
+                } else if (url.contains("/web/geek/chat-blob-to-remote")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list"></ul></div>
+                                      <div class="btn-sendimg" aria-label="发送图片">
+                                        <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                                      </div>
+                                      <script>
+                                        // 模拟真实极速/非标准通道上传：0s 渲染本地 blob: 预览，1.3s 替换为平台远端图片 URL
+                                        document.getElementById('imgInput').addEventListener('change', (e) => {
+                                          if (e.target.files && e.target.files.length > 0) {
+                                            const blobUrl = URL.createObjectURL(e.target.files[0]);
+                                            const li = document.createElement('li');
+                                            li.className = 'message-item item-myself';
+                                            li.innerHTML = '<div class="message-content"><img src="' + blobUrl + '" /></div><span class="message-status"></span>';
+                                            document.querySelector('.chat-message .im-list').appendChild(li);
+                                            setTimeout(() => {
+                                              li.querySelector('img').setAttribute('src', 'https://img.bosszhipin.com/chat-ok-demo.png');
+                                              li.querySelector('.message-status').textContent = '送达';
+                                            }, 1300);
+                                          }
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
                 } else if (url.contains("/web/geek/chat-local-preview-fail-4200")) {
                     route.fulfill(new Route.FulfillOptions()
                             .setContentType("text/html; charset=utf-8")
@@ -684,6 +711,25 @@ class BossRealBrowserIntegrationTest {
                 when(camelUploadReq.headers()).thenReturn(Map.of("content-type", "application/json"));
                 assertTrue(Boss.isLikelyImageUploadRequest(camelUploadReq), "驼峰命名 uploadImage.json 上传接口应被准确识别");
 
+                Request uploadSingleReq = mock(Request.class);
+                when(uploadSingleReq.method()).thenReturn("POST");
+                when(uploadSingleReq.url()).thenReturn("https://www.zhipin.com/wapi/zpCommon/file/uploadSingle");
+                when(uploadSingleReq.headers()).thenReturn(Map.of("content-type", "application/x-www-form-urlencoded"));
+                assertTrue(Boss.isLikelyImageUploadRequest(uploadSingleReq), "Boss 常见 uploadSingle 上传接口应被准确识别");
+
+                Request allHeadersMultipartReq = mock(Request.class);
+                when(allHeadersMultipartReq.method()).thenReturn("POST");
+                when(allHeadersMultipartReq.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/binary");
+                when(allHeadersMultipartReq.headers()).thenReturn(Map.of());
+                when(allHeadersMultipartReq.allHeaders()).thenReturn(Map.of("content-type", "multipart/form-data; boundary=----WebKitFormBoundary"));
+                assertTrue(Boss.isLikelyImageUploadRequest(allHeadersMultipartReq), "仅在 allHeaders() 可见的 multipart/form-data 必须被准确识别");
+
+                Request ossHostReq = mock(Request.class);
+                when(ossHostReq.method()).thenReturn("PUT");
+                when(ossHostReq.url()).thenReturn("https://boss-im.oss-cn-beijing.aliyuncs.com/12345/abcd");
+                when(ossHostReq.headers()).thenReturn(Map.of());
+                assertTrue(Boss.isLikelyImageUploadRequest(ossHostReq), "对象存储直传域名 PUT/POST 必须被准确识别");
+
                 // P1 回归：即使上传前聊天区已有一条 HR 消息（非空基线），若无客观上传证据，延迟历史图片同样绝不能误判为 SENT
                 org.json.JSONObject hrMsgBaseline = new org.json.JSONObject()
                         .put("rootFound", true)
@@ -748,6 +794,31 @@ class BossRealBrowserIntegrationTest {
                         "0s 本地 blob: 预览 + 4.2s 标红失败（0 上传请求）必须判定为 FAILED，绝不能提前误判 SENT");
             } finally {
                 localPreviewFailPage.close();
+            }
+
+            // 8. 真 Chromium 端到端回归：0 秒生成本地 blob: 预览，1.3 秒替换为远端 https:// 图片并显示「送达」（且在 Beta 详细诊断下写入脱敏事件）
+            java.util.Properties betaProps = new java.util.Properties();
+            betaProps.setProperty("version", "1.2.4-beta.2");
+            var diagSvc = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                    new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                    Optional.of(new org.springframework.boot.info.BuildProperties(betaProps)));
+            boss.setDiagnosticsService(diagSvc);
+            Page blobToRemotePage = context.newPage();
+            try {
+                blobToRemotePage.navigate("https://www.zhipin.com/web/geek/chat-blob-to-remote");
+                blobToRemotePage.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome transitionOutcome = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", blobToRemotePage, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.SENT, transitionOutcome,
+                        "同一新气泡由本地 blob: 预览替换为远端图片地址时必须判定为 SENT，不能卡死在图简待核对");
+                var events = diagSvc.getRecentEvents(10);
+                assertTrue(events.stream().anyMatch(ev -> "BOSS_IMAGE_RECEIPT".equals(ev.code())
+                        && "SENT".equals(ev.meta().get("outcome"))
+                        && Boolean.TRUE.equals(ev.meta().get("observedPreviewToRemote"))),
+                        "详细诊断模式下应记录脱敏的 BOSS_IMAGE_RECEIPT 事件");
+            } finally {
+                blobToRemotePage.close();
             }
         } finally {
             context.close();
