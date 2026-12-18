@@ -400,6 +400,17 @@ class BossDeliveryAndGreetingTest {
             assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, histOutcome, "历史聊天图片绝不能误判为本次发送成功");
             verify(uploadInput, times(1)).setInputFiles(any(java.nio.file.Path.class));
         }
+
+        // 5. 仅出现本地 blob: 预览（0 次上传成功响应、无失败标红） -> 必须保持 UNCONFIRMED，绝不误判为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:blobonly:30\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"imageKeys\":[\"h:blobonly:30\"]}");
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome localPreviewOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, localPreviewOutcome, "仅有本地 blob: 预览且无真实上传成功响应时，绝不能误判为 SENT");
+            verify(uploadInput, times(1)).setInputFiles(any(java.nio.file.Path.class));
+        }
     }
 
     @Test

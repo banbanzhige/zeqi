@@ -3457,14 +3457,40 @@ public class Boss {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 return ImageResumeOutcome.FAILED;
             }
-            AtomicBoolean observedUploadRequest = new AtomicBoolean(false);
-            Consumer<com.microsoft.playwright.Request> uploadRequestWatcher = req -> {
+            AtomicBoolean observedUploadSuccess = new AtomicBoolean(false);
+            Set<Request> inFlightUploads = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+            Consumer<Request> uploadRequestWatcher = req -> {
                 if (isLikelyImageUploadRequest(req)) {
-                    observedUploadRequest.set(true);
+                    inFlightUploads.add(req);
+                }
+            };
+            Consumer<Response> uploadResponseWatcher = resp -> {
+                if (resp == null) return;
+                Request req = resp.request();
+                if (isLikelyImageUploadRequest(req)) {
+                    inFlightUploads.remove(req);
+                    int status = resp.status();
+                    if (status >= 200 && status < 400) {
+                        observedUploadSuccess.set(true);
+                    }
+                }
+            };
+            Consumer<Request> uploadDoneWatcher = req -> {
+                if (req != null) {
+                    inFlightUploads.remove(req);
                 }
             };
             try {
                 targetPage.onRequest(uploadRequestWatcher);
+            } catch (Throwable ignored) {}
+            try {
+                targetPage.onResponse(uploadResponseWatcher);
+            } catch (Throwable ignored) {}
+            try {
+                targetPage.onRequestFinished(uploadDoneWatcher);
+            } catch (Throwable ignored) {}
+            try {
+                targetPage.onRequestFailed(uploadDoneWatcher);
             } catch (Throwable ignored) {}
             try {
                 try {
@@ -3480,14 +3506,19 @@ public class Boss {
                     log.warn("提交图片简历后遇到页面切换或控件异常，不自动重试上传以避免重复发送：{}", uploadErr.getMessage());
                     if (!targetPage.isClosed()) {
                         JSONObject afterErr = readOwnImageMessageState(targetPage);
-                        if (isCandidateNewTailImage(beforeState, beforeImageKeys, afterErr, false, observedUploadRequest.get())) {
-                            if (afterErr.optBoolean("failed", false)) {
-                                log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}",
-                                        imagePath.getFileName(), afterErr.optString("status", ""));
-                                return ImageResumeOutcome.FAILED;
-                            }
+                        boolean hasCandidateAfterErr = isCandidateNewTailImage(
+                                beforeState, beforeImageKeys, afterErr,
+                                afterErr.optBoolean("sending", false),
+                                observedUploadSuccess.get());
+                        boolean hasLocalPreviewAfterErr = isNewTailLocalPreviewBubble(beforeState, beforeImageKeys, afterErr);
+                        if (hasCandidateAfterErr && afterErr.optBoolean("failed", false)) {
+                            log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}",
+                                    imagePath.getFileName(), afterErr.optString("status", ""));
+                            return ImageResumeOutcome.FAILED;
+                        }
+                        if (hasCandidateAfterErr || hasLocalPreviewAfterErr || !inFlightUploads.isEmpty()) {
                             return waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
-                                    observedUploadRequest, imagePath.getFileName().toString());
+                                    observedUploadSuccess, inFlightUploads, imagePath.getFileName().toString());
                         }
                     }
                     return ImageResumeOutcome.UNCONFIRMED;
@@ -3497,7 +3528,7 @@ public class Boss {
                 // 必须等到聊天记录中出现新的本人尾部图片消息，并且上传/发送状态已经结束。
                 // 这一步完成前不能关闭详情页，否则大图片或网络较慢时上传会被中断。
                 ImageResumeOutcome receipt = waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
-                        observedUploadRequest, imagePath.getFileName().toString());
+                        observedUploadSuccess, inFlightUploads, imagePath.getFileName().toString());
                 if (receipt == ImageResumeOutcome.UNCONFIRMED) {
                     log.warn("图片简历已提交但未在等待窗口内观察到发送回执，不再自动重复上传（避免发重）：{}", imagePath.getFileName());
                 }
@@ -3505,6 +3536,15 @@ public class Boss {
             } finally {
                 try {
                     targetPage.offRequest(uploadRequestWatcher);
+                } catch (Throwable ignored) {}
+                try {
+                    targetPage.offResponse(uploadResponseWatcher);
+                } catch (Throwable ignored) {}
+                try {
+                    targetPage.offRequestFinished(uploadDoneWatcher);
+                } catch (Throwable ignored) {}
+                try {
+                    targetPage.offRequestFailed(uploadDoneWatcher);
                 } catch (Throwable ignored) {}
             }
         } catch (SecurityVerifyPausedException e) {
@@ -3788,12 +3828,10 @@ public class Boss {
         return isCandidateNewTailImage(beforeState, beforeKeys, currentState, observedSendingTransition, false);
     }
 
-    private static boolean isCandidateNewTailImage(
+    private static boolean hasStructuralNewTailImage(
             JSONObject beforeState,
             Set<String> beforeKeys,
-            JSONObject currentState,
-            boolean observedSendingTransition,
-            boolean observedUploadRequest
+            JSONObject currentState
     ) {
         if (currentState == null || !currentState.optBoolean("rootFound", false)) {
             return false;
@@ -3816,16 +3854,40 @@ public class Boss {
         if (!lastKey.isBlank() && beforeKeys != null && !beforeKeys.isEmpty() && beforeKeys.contains(lastKey)) {
             return false;
         }
-        // 无论上传前聊天记录是否为空（哪怕已有 HR 消息或历史消息），只要不是明确标红的失败气泡，
-        // 均必须具备客观的本次上传证据（合法上传请求、观察到上传中态、或本地 blob:/data: 预览），
-        // 绝不能仅凭延迟到达的历史图片误判为本次发送成功。
-        boolean isFailedBubble = currentState.optBoolean("failed", false);
-        boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
-        boolean hasUploadEvidence = observedSendingTransition || observedUploadRequest || hasLocalPreview;
-        if (!isFailedBubble && !hasUploadEvidence) {
+        return true;
+    }
+
+    private static boolean isNewTailLocalPreviewBubble(
+            JSONObject beforeState,
+            Set<String> beforeKeys,
+            JSONObject currentState
+    ) {
+        return hasStructuralNewTailImage(beforeState, beforeKeys, currentState)
+                && currentState.optBoolean("lastImageLocalPreview", false);
+    }
+
+    private static boolean isCandidateNewTailImage(
+            JSONObject beforeState,
+            Set<String> beforeKeys,
+            JSONObject currentState,
+            boolean observedSendingTransition,
+            boolean observedUploadSuccess
+    ) {
+        if (!hasStructuralNewTailImage(beforeState, beforeKeys, currentState)) {
             return false;
         }
-        return true;
+        // 明确标红的失败气泡直接放行，确保立即识别为 FAILED（哪怕本地预览尚未发起上传即失败）。
+        if (currentState.optBoolean("failed", false)) {
+            return true;
+        }
+        // 本地 blob:/data: 乐观预览只能证明浏览器已选图，绝不能单独证明已发送成功：
+        // 气泡仍为本地预览时必须观察到真实上传请求返回 2xx/3xx 成功响应；
+        // 已替换为远端图片地址时需具备上传成功响应或真实的 sending -> 完成状态流转。
+        boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
+        if (hasLocalPreview) {
+            return observedUploadSuccess;
+        }
+        return observedSendingTransition || observedUploadSuccess;
     }
 
     private static final Pattern NON_UPLOAD_TELEMETRY_URL = Pattern.compile(
@@ -3903,7 +3965,8 @@ public class Boss {
             Page page,
             JSONObject initialBaseline,
             Set<String> initialBeforeKeys,
-            AtomicBoolean observedUploadRequest,
+            AtomicBoolean observedUploadSuccess,
+            Set<Request> inFlightUploads,
             String filename
     ) {
         JSONObject baseline = initialBaseline != null ? initialBaseline : new JSONObject();
@@ -3931,7 +3994,8 @@ public class Boss {
                 // 上传前聊天容器尚未挂载，若此时首次挂载就已带非上传中历史图片，无法区分是否为历史记录，将其吸收为基线而非误判成功
                 if (!baselineHadRoot && rootFound) {
                     baselineHadRoot = true;
-                    if (!sending && !failed && lastState.optInt("imageCount", 0) > 0) {
+                    boolean alreadyUploaded = observedUploadSuccess != null && observedUploadSuccess.get();
+                    if (!sending && !failed && !alreadyUploaded && lastState.optInt("imageCount", 0) > 0) {
                         baseline = lastState;
                         beforeKeys = extractImageKeys(lastState);
                         stableSeconds = 0;
@@ -3945,13 +4009,14 @@ public class Boss {
                         beforeKeys,
                         lastState,
                         observedSendingTransition,
-                        observedUploadRequest != null && observedUploadRequest.get()
+                        observedUploadSuccess != null && observedUploadSuccess.get()
                 );
                 if (hasNewTailImage && failed) {
                     log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}", filename, status);
                     return ImageResumeOutcome.FAILED;
                 }
-                if (hasNewTailImage && !sending) {
+                boolean hasInFlightUpload = inFlightUploads != null && !inFlightUploads.isEmpty();
+                if (hasNewTailImage && !sending && !hasInFlightUpload) {
                     stableSeconds++;
                     // 新图片消息连续稳定三秒后再关闭页面，避免刚插入的临时消息仍在后台上传。
                     if (stableSeconds >= 3) {

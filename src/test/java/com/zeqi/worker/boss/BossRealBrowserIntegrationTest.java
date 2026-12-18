@@ -441,6 +441,38 @@ class BossRealBrowserIntegrationTest {
                                       </script>
                                     </body></html>
                                     """));
+                } else if (url.contains("/wapi/zpupload/image/upload")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setStatus(200)
+                            .setContentType("application/json; charset=utf-8")
+                            .setBody("{\"code\":0,\"zpData\":{\"url\":\"https://img.bosszhipin.com/demo-resume.png\"}}"));
+                } else if (url.contains("/web/geek/chat-local-preview-fail-4200")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list"></ul></div>
+                                      <div class="btn-sendimg" aria-label="发送图片">
+                                        <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                                      </div>
+                                      <script>
+                                        // 模拟慢上传/未发出上传：0s 立刻渲染本地 blob: 预览且无 sending 类，4.2s 才标红发送失败
+                                        document.getElementById('imgInput').addEventListener('change', (e) => {
+                                          if (e.target.files && e.target.files.length > 0) {
+                                            const blobUrl = URL.createObjectURL(e.target.files[0]);
+                                            const li = document.createElement('li');
+                                            li.className = 'message-item item-myself';
+                                            li.innerHTML = '<div class="message-content"><img src="' + blobUrl + '" /></div><span class="message-status"></span>';
+                                            document.querySelector('.chat-message .im-list').appendChild(li);
+                                            setTimeout(() => {
+                                              li.classList.add('message-fail');
+                                              li.querySelector('.message-status').textContent = '发送失败';
+                                            }, 4200);
+                                          }
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
                 } else if (url.contains("/web/geek/chat")) {
                     route.fulfill(new Route.FulfillOptions()
                             .setContentType("text/html; charset=utf-8")
@@ -453,10 +485,15 @@ class BossRealBrowserIntegrationTest {
                                       <script>
                                         document.getElementById('imgInput').addEventListener('change', (e) => {
                                           if (e.target.files && e.target.files.length > 0) {
-                                            const li = document.createElement('li');
-                                            li.className = 'message-item item-myself';
-                                            li.innerHTML = '<div class="message-content"><img src="data:image/png;base64,iVBORw0KGgo=" /></div><span class="message-status">已送达</span>';
-                                            document.querySelector('.chat-message .im-list').appendChild(li);
+                                            const fd = new FormData();
+                                            fd.append('file', e.target.files[0]);
+                                            fetch('/wapi/zpupload/image/upload', { method: 'POST', body: fd })
+                                              .then(() => {
+                                                const li = document.createElement('li');
+                                                li.className = 'message-item item-myself';
+                                                li.innerHTML = '<div class="message-content"><img src="https://img.bosszhipin.com/demo-resume.png" /></div><span class="message-status">已送达</span>';
+                                                document.querySelector('.chat-message .im-list').appendChild(li);
+                                              });
                                           }
                                         });
                                       </script>
@@ -658,13 +695,59 @@ class BossRealBrowserIntegrationTest {
                 assertEquals(Boolean.FALSE, nonEmptyWithoutUpload,
                         "已有 HR 消息但无客观上传证据时，延迟历史图片仍不得误判为本次发送成功");
 
-                // 对照：若确实观察到真实图片上传请求，则正常确认
+                // 对照：若确实观察到真实图片上传成功响应，则正常确认
                 Boolean slowIsNewWithUpload = ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
                         emptyBaseline, emptyKeys, slowAfter, false, true);
                 assertEquals(Boolean.TRUE, slowIsNewWithUpload,
-                        "真实发生图片上传请求并出现尾部图片时应能正常确认");
+                        "真实发生图片上传成功响应并出现尾部图片时应能正常确认");
+
+                // P1 回归（本地 blob: 预览绝不能单独证明发送成功）：
+                org.json.JSONObject localPreviewOnly = new org.json.JSONObject()
+                        .put("rootFound", true)
+                        .put("imageCount", 1)
+                        .put("totalOwnCount", 1)
+                        .put("totalMessageCount", 1)
+                        .put("sending", false)
+                        .put("failed", false)
+                        .put("lastOwnIsImage", true)
+                        .put("lastImageKey", "h:localblob1:32")
+                        .put("lastImageHistorical", false)
+                        .put("lastImageLocalPreview", true);
+                assertEquals(Boolean.FALSE,
+                        ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                                emptyBaseline, emptyKeys, localPreviewOnly, false, false),
+                        "仅有本地 blob: 预览且无上传成功响应时，绝不能判定为发送成功");
+                assertEquals(Boolean.FALSE,
+                        ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                                emptyBaseline, emptyKeys, localPreviewOnly, true, false),
+                        "本地 blob: 预览即使曾闪烁过发送态，未收到真实上传成功响应前仍不得判定为发送成功");
+                assertEquals(Boolean.TRUE,
+                        ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                                emptyBaseline, emptyKeys, localPreviewOnly, false, true),
+                        "本地预览气泡已伴随真实上传 2xx/3xx 成功响应时应允许正常确认");
+                org.json.JSONObject localPreviewFailed = new org.json.JSONObject(localPreviewOnly.toString())
+                        .put("failed", true)
+                        .put("status", "发送失败");
+                assertEquals(Boolean.TRUE,
+                        ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                                emptyBaseline, emptyKeys, localPreviewFailed, false, false),
+                        "本地预览气泡标红发送失败时必须立刻放行以识别为 FAILED");
             } finally {
                 slowHistChat.close();
+            }
+
+            // 7. 真 Chromium 端到端回归：0 秒生成本地 blob: 预览（0 次上传请求），4.2 秒后标红「发送失败」 -> 必须等出 FAILED，绝不能在 2~3 秒提前误判 SENT
+            Page localPreviewFailPage = context.newPage();
+            try {
+                localPreviewFailPage.navigate("https://www.zhipin.com/web/geek/chat-local-preview-fail-4200");
+                localPreviewFailPage.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome previewFailOutcome = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", localPreviewFailPage, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.FAILED, previewFailOutcome,
+                        "0s 本地 blob: 预览 + 4.2s 标红失败（0 上传请求）必须判定为 FAILED，绝不能提前误判 SENT");
+            } finally {
+                localPreviewFailPage.close();
             }
         } finally {
             context.close();
