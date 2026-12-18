@@ -133,6 +133,21 @@ export default function CommAutoSyncPopover({ config, saving, ready, onReload, o
                 onCheckedChange={(v) => patch({ periodicEnabled: v })}
               />
             </label>
+
+            <label className="flex items-start justify-between gap-3 cursor-pointer pt-2 border-t border-slate-100 dark:border-white/[0.08]">
+              <div className="space-y-0.5">
+                <div className="font-medium text-foreground">不打扰模式（防抢焦点）</div>
+                <div className="text-[11px] text-muted-foreground leading-4">
+                  检测到正在招聘浏览器看岗或聊天时自动顺延，空闲后再后台静默拉取
+                </div>
+              </div>
+              <Switch
+                size="sm"
+                checked={config.avoidInterruptingUser !== false}
+                disabled={saving || !ready}
+                onCheckedChange={(v) => patch({ avoidInterruptingUser: v })}
+              />
+            </label>
           </div>
 
           <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-white/[0.08]">

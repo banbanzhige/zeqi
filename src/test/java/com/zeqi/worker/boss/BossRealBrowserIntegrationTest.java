@@ -1,0 +1,590 @@
+package com.zeqi.worker.boss;
+
+import com.microsoft.playwright.*;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.service.BossResumeImageService;
+import com.zeqi.application.service.BossService;
+import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.utils.DeliveryBlock;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+/**
+ * 真实 Patchright + 真实 Chromium 离线路由集成测试（绝不连接外网招聘站、绝不向真实 HR 发消息）：
+ * 1. 验证 CDP Target.createTarget(background=true) 在真实有头浏览器下不抢前台激活标签页，且后台页能完成导航/点击/读取；
+ * 2. 验证 preservePlatformPageIfUserBrowsing 在用户停留在聊天页时保留原页并切后台扫描页；
+ * 3. 验证 Boss 停招识别、简化层切完整聊天弹窗+二次确认框上传图片简历、以及无图片控件时返回 FAILED 告警。
+ */
+@EnabledIfEnvironmentVariable(named = "BOSS_CHAT_DOM_TEST", matches = "true")
+class BossRealBrowserIntegrationTest {
+
+    static Playwright playwright;
+
+    @BeforeAll
+    static void initPlaywright() {
+        Path patchrightDir = Path.of("build", "patchright-driver").toAbsolutePath();
+        if (Files.isRegularFile(patchrightDir.resolve("package").resolve("cli.js"))) {
+            System.setProperty("playwright.cli.dir", patchrightDir.toString());
+        }
+        var env = new HashMap<>(System.getenv());
+        env.put("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1");
+        if (!env.containsKey("PLAYWRIGHT_NODEJS_PATH")) {
+            Path defaultNode = Path.of("C:\\Program Files\\nodejs\\node.exe");
+            if (Files.isRegularFile(defaultNode)) {
+                env.put("PLAYWRIGHT_NODEJS_PATH", defaultNode.toString());
+            }
+        }
+        playwright = Playwright.create(new Playwright.CreateOptions().setEnv(env));
+    }
+
+    @AfterAll
+    static void closePlaywright() {
+        if (playwright != null) playwright.close();
+    }
+
+    private BrowserContext launchRealPersistentContext(Path profileDir, boolean headless) {
+        String chrome = System.getenv("BOSS_TEST_CHROME");
+        var opts = new BrowserType.LaunchPersistentContextOptions()
+                .setHeadless(headless)
+                .setArgs(List.of("--no-first-run", "--no-default-browser-check", "--window-size=1100,760"));
+        if (chrome != null && !chrome.isBlank()) {
+            opts.setExecutablePath(Path.of(chrome));
+        }
+        return playwright.chromium().launchPersistentContext(profileDir, opts);
+    }
+
+    @Test
+    void headedBackgroundTabDoesNotStealActiveTabAndSupportsClickAndRead(@TempDir Path tempDir) throws Exception {
+        BrowserContext context = launchRealPersistentContext(tempDir.resolve("profile-headed"), false);
+        try {
+            Page userTab = context.pages().isEmpty() ? context.newPage() : context.pages().getFirst();
+            AtomicBoolean tabSwitchedClicked = new AtomicBoolean(false);
+            context.route("http://zeqi.test/**", route -> {
+                String url = route.request().url();
+                if (url.endsWith("/chat")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><head><title>Boss Chat</title></head><body>
+                                    <textarea id="draft">正在和HR沟通薪资</textarea>
+                                    <script>
+                                      window.__visibilityLostCount = 0;
+                                      document.addEventListener('visibilitychange', () => {
+                                        if (document.visibilityState !== 'visible') window.__visibilityLostCount++;
+                                      });
+                                    </script>
+                                    </body></html>
+                                    """));
+                } else if (url.endsWith("/api/tab2")) {
+                    tabSwitchedClicked.set(true);
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("application/json; charset=utf-8")
+                            .setBody("{\"ok\":true,\"items\":[\"viewed-job-1\"]}"));
+                } else {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><head><title>Zhilian Schedule</title></head><body>
+                                    <ul class="scheduletab">
+                                      <li><a id="tab-viewed" href="javascript:;" onclick="fetch('/api/tab2').then(r=>r.text()).then(t=>{document.getElementById('out').textContent=t})">被查看</a></li>
+                                    </ul>
+                                    <div id="out"></div>
+                                    </body></html>
+                                    """));
+                }
+            });
+
+            userTab.navigate("http://zeqi.test/chat");
+            userTab.bringToFront();
+            userTab.waitForTimeout(300);
+            assertEquals("visible", userTab.evaluate("() => document.visibilityState"),
+                    "前提：用户正在查看的标签页应为前台可见状态");
+
+            PlaywrightManager pm = new PlaywrightManager();
+            ReflectionTestUtils.setField(pm, "playwright", playwright);
+            ReflectionTestUtils.setField(pm, "context", context);
+            ReflectionTestUtils.setField(pm, "bossPage", userTab);
+            ReflectionTestUtils.setField(pm, "browserClosed", false);
+            @SuppressWarnings("unchecked")
+            Set<String> initialized = (Set<String>) ReflectionTestUtils.getField(pm, "initializedPlatforms");
+            initialized.add("boss");
+            @SuppressWarnings("unchecked")
+            Map<String, Boolean> loginStatus = (Map<String, Boolean>) ReflectionTestUtils.getField(pm, "loginStatus");
+            loginStatus.put("boss", true);
+
+            // 直接在同线程触发 withTemporaryReadOnlyPage(..., background=true) 验证真实 CDP 后台标签页行为
+            String fetched = ReflectionTestUtils.invokeMethod(pm, "withTemporaryReadOnlyPage",
+                    "zhilian", (java.util.function.Function<Page, String>) bgPage -> {
+                        bgPage.navigate("http://zeqi.test/schedule");
+                        Locator tab = bgPage.locator(".scheduletab li a:has-text('被查看')").first();
+                        assertTrue(tab.count() > 0, "后台标签页应能找到分栏按钮");
+                        boolean visibleInBg = tab.isVisible();
+                        System.out.println("[REAL-CDP-CHECK] bgTab tab.isVisible()=" + visibleInBg);
+                        if (visibleInBg) {
+                            tab.click(new Locator.ClickOptions().setTimeout(3_000));
+                        } else {
+                            tab.dispatchEvent("click");
+                        }
+                        bgPage.waitForTimeout(400);
+                        return bgPage.locator("#out").textContent();
+                    }, true);
+
+            userTab.waitForTimeout(200);
+            Object visAfter = userTab.evaluate("() => document.visibilityState");
+            Object lostCount = userTab.evaluate("() => window.__visibilityLostCount");
+            Object draftVal = userTab.evaluate("() => document.getElementById('draft').value");
+            System.out.println("[REAL-CDP-CHECK] userTab visibilityAfter=" + visAfter
+                    + ", visibilityLostCount=" + lostCount + ", tabSwitchedClicked=" + tabSwitchedClicked.get()
+                    + ", fetched=" + fetched);
+
+            assertEquals("visible", visAfter, "后台同步期间及结束后，用户标签页应全程保持 visible");
+            assertEquals(0, ((Number) lostCount).intValue(), "CDP 后台标签页绝不应触发用户标签页失活（visibilitychange）");
+            assertEquals("正在和HR沟通薪资", draftVal, "用户聊天草稿应完好无损");
+            assertTrue(tabSwitchedClicked.get(), "后台标签页点击分栏应成功触发接口请求");
+            assertTrue(fetched != null && fetched.contains("viewed-job-1"), "后台标签页应成功读取数据");
+            assertEquals(1, context.pages().size(), "后台临时页用毕应立即关闭，不留残余标签页");
+
+            // 验证 preservePlatformPageOnPlaywrightThread 在 Boss /web/geek/jobs 分栏浏览时也会保留用户标签页并切用独立后台扫描页
+            Page fakeBossJobs = userTab;
+            context.route("https://www.zhipin.com/web/geek/jobs*", route -> route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8")
+                    .setBody("""
+                            <html><body>
+                              <input id="search-input" type="text" placeholder="搜索职位" />
+                              <div class="job-list">Boss Jobs Split View</div>
+                              <script>
+                                window.__visibilityLostCount = 0;
+                                document.addEventListener('visibilitychange', () => {
+                                  if (document.visibilityState !== 'visible') window.__visibilityLostCount++;
+                                });
+                              </script>
+                            </body></html>
+                            """)));
+            fakeBossJobs.navigate("https://www.zhipin.com/web/geek/jobs?query=java");
+            fakeBossJobs.waitForTimeout(200);
+            Object lostBeforePreserve = fakeBossJobs.evaluate("() => window.__visibilityLostCount || 0");
+
+            Page detached1 = ReflectionTestUtils.invokeMethod(pm, "preservePlatformPageOnPlaywrightThread", "boss");
+            assertNotNull(detached1, "定时扫描应创建独立临时后台页");
+            assertNotSame(fakeBossJobs, detached1, "Boss /web/geek/jobs 浏览页必须被保留，绝不能被定时扫描直接接管");
+            assertSame(fakeBossJobs, ReflectionTestUtils.getField(pm, "bossPage"),
+                    "定时扫描绝不应覆盖主平台页引用，避免用户原页脱管");
+            assertEquals("visible", fakeBossJobs.evaluate("() => document.visibilityState"),
+                    "新建后台扫描页绝不应切走用户正在浏览的 Boss 岗位列表页");
+            detached1.navigate("http://zeqi.test/schedule");
+            detached1.waitForTimeout(150);
+            assertEquals("visible", fakeBossJobs.evaluate("() => document.visibilityState"),
+                    "后台扫描页导航期间用户页仍应全程保持前台可见");
+            assertEquals(0, ((Number) fakeBossJobs.evaluate("() => window.__visibilityLostCount")).intValue(),
+                    "Boss /web/geek/jobs 在后台扫描页创建与导航前后绝不能触发 visibilitychange");
+
+            // 正常扫描结束后释放临时后台页：立即关闭且不留僵尸后台页供用户误切入，原用户页完好无损
+            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", detached1);
+            assertTrue(detached1.isClosed(), "定时扫描正常结束后应关闭临时后台页");
+            assertFalse(fakeBossJobs.isClosed(), "释放后台临时页绝不能影响用户正在浏览的主页");
+            assertEquals(1, context.pages().size(), "扫描结束后应不残留多余后台标签页");
+            assertEquals("visible", fakeBossJobs.evaluate("() => document.visibilityState"));
+            assertEquals(0, ((Number) fakeBossJobs.evaluate("() => window.__visibilityLostCount")).intValue());
+
+            // 若误将主平台页传入释放方法，双保险绝不误关用户主页
+            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", fakeBossJobs);
+            assertFalse(fakeBossJobs.isClosed(), "双保险绝不能误关当前平台主标签页");
+
+            // 验证搜索框 <input type="text"> 正在输入关键词时也能被识别为用户活跃
+            fakeBossJobs.evaluate("""
+                () => {
+                  const inp = document.getElementById('search-input');
+                  inp.value = '高级后端';
+                  inp.focus();
+                }
+                """);
+            Boolean typingInputActive = ReflectionTestUtils.invokeMethod(pm, "probeAnyPageFocusedOnPlaywrightThread");
+            assertEquals(Boolean.TRUE, typingInputActive, "用户在招聘页搜索框输入关键词时应判定为用户活跃");
+            fakeBossJobs.evaluate("() => { const inp = document.getElementById('search-input'); inp.value = ''; inp.blur(); }");
+            assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(pm, "probeAnyPageFocusedOnPlaywrightThread"));
+
+            // 验证 preservePlatformPageIfUserBrowsing 在 /web/geek/chat 下保留用户标签页并另建后台扫描页
+            Page fakeBossChat = userTab;
+            context.route("https://www.zhipin.com/web/geek/chat", route -> route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8")
+                    .setBody("<html><body>Boss Chat Page</body></html>")));
+            fakeBossChat.navigate("https://www.zhipin.com/web/geek/chat");
+            fakeBossChat.waitForTimeout(200);
+
+            Page detached = ReflectionTestUtils.invokeMethod(pm, "createBackgroundTabOrFallback", "boss定时监控独立页");
+            assertNotNull(detached);
+            assertNotSame(fakeBossChat, detached);
+            assertEquals("visible", fakeBossChat.evaluate("() => document.visibilityState"),
+                    "新建后台监控页也不应切走用户聊天页");
+            detached.close();
+            assertEquals(lostBeforePreserve, fakeBossChat.evaluate("() => window.__visibilityLostCount || 0"));
+
+            // 真实并发竞态：在 createBackgroundTabOrFallback 创建后台目标的同一时间窗口内，页面并发 window.open 新标签页，
+            // 验证严格按 CDP targetId 匹配，绝不误接管或关闭用户并发新开的标签页
+            List<Page> concurrentUserPopups = java.util.Collections.synchronizedList(new ArrayList<>());
+            java.util.concurrent.atomic.AtomicBoolean spawnedRace = new java.util.concurrent.atomic.AtomicBoolean(false);
+            java.util.function.Consumer<Page> raceHook = p -> {
+                if (spawnedRace.compareAndSet(false, true)) {
+                    try {
+                        Page userConcurrent = context.newPage();
+                        concurrentUserPopups.add(userConcurrent);
+                    } catch (Exception ignored) {
+                    }
+                }
+            };
+            context.onPage(raceHook);
+            Page strictlyMatchedBg;
+            try {
+                strictlyMatchedBg = ReflectionTestUtils.invokeMethod(pm, "createBackgroundTabOrFallback", "真实并发归属校验后台页");
+            } finally {
+                context.offPage(raceHook);
+            }
+            assertNotNull(strictlyMatchedBg);
+            assertNotSame(fakeBossChat, strictlyMatchedBg);
+            assertFalse(concurrentUserPopups.isEmpty(), "并发钩子应已在同一窗口内打开用户竞争标签页");
+            Page concurrentUserTab = concurrentUserPopups.getFirst();
+            assertNotSame(concurrentUserTab, strictlyMatchedBg, "后台标签页绝不能误接管并发新开的用户标签页");
+            strictlyMatchedBg.close();
+            assertFalse(concurrentUserTab.isClosed(), "关闭后台任务页后，并发新开的用户标签页必须完好保留");
+            concurrentUserTab.close();
+
+            // 验证 probeAnyPageFocusedOnPlaywrightThread 不会受 Playwright focus 模拟与 userGesture=true 误导
+            Boolean idleActive = ReflectionTestUtils.invokeMethod(pm, "probeAnyPageFocusedOnPlaywrightThread");
+            assertEquals(Boolean.FALSE, idleActive, "受控浏览器无正在编辑草稿时，不应误判为用户活跃（防止后台同步永久顺延）");
+            fakeBossChat.evaluate("""
+                () => {
+                  const box = document.createElement('div');
+                  box.id = 'chat-input';
+                  box.contentEditable = 'true';
+                  box.innerText = '您好，请问薪资范围是多少';
+                  document.body.appendChild(box);
+                  box.focus();
+                }
+                """);
+            Boolean editingActive = ReflectionTestUtils.invokeMethod(pm, "probeAnyPageFocusedOnPlaywrightThread");
+            assertEquals(Boolean.TRUE, editingActive, "用户在聊天框中正在编辑未发送草稿时，应判定为用户活跃并暂缓打扰");
+            fakeBossChat.evaluate("() => { const b = document.getElementById('chat-input'); if (b) b.innerText = ''; }");
+            Boolean clearedActive = ReflectionTestUtils.invokeMethod(pm, "probeAnyPageFocusedOnPlaywrightThread");
+            assertEquals(Boolean.FALSE, clearedActive, "清空或发出草稿后，应立即恢复为非活跃状态");
+
+            // 验证 Boss 零开页只读快路径（tryFetchBossCommInPlace）：严格校验真实 .json 接口路径，不新建标签页、零跳转、零打断
+            context.route("https://www.zhipin.com/wapi/zprelation/friend/getGeekFriendList.json*", route -> route.fulfill(
+                    new Route.FulfillOptions()
+                            .setContentType("application/json; charset=utf-8")
+                            .setBody("""
+                                    {"code":0,"zpData":{"friendList":[{
+                                      "encryptJobId":"job999","encryptBossId":"boss888","uid":888,
+                                      "brandName":"栖木科技","jobName":"资深后端","salaryDesc":"25-35K",
+                                      "name":"王女士","title":"HRBP","unreadMsgCount":1,
+                                      "lastMessageInfo":{"showText":"方便发份简历吗？","fromId":888,"msgTime":1797528000000,"type":1}
+                                    }]}}
+                                    """)));
+            context.route("https://www.zhipin.com/wapi/zprelation/friend/geekFilterByLabel*", route -> route.fulfill(
+                    new Route.FulfillOptions()
+                            .setContentType("application/json; charset=utf-8")
+                            .setBody("{\"code\":0,\"zpData\":{\"friendList\":[]}}")));
+            var fetcher = new com.zeqi.worker.comm.PlaywrightPlatformCommFetcher(pm);
+            var batch = ReflectionTestUtils.invokeMethod(fetcher, "tryFetchBossCommInPlace", fakeBossChat);
+            assertNotNull(batch, "Boss 零开页快路径应直接命中并解析返回");
+            com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch parsed =
+                    (com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch) batch;
+            assertEquals("SUCCESS", parsed.status());
+            assertEquals(1, parsed.items().size());
+            assertEquals("栖木科技", parsed.items().getFirst().companyName());
+            assertEquals(1, context.pages().size(), "零开页快路径绝不应创建任何新标签页");
+            assertEquals("visible", fakeBossChat.evaluate("() => document.visibilityState"));
+        } finally {
+            context.close();
+        }
+    }
+
+    @Test
+    void bossRealDomHandlesStoppedHiringAndPopupImageResume(@TempDir Path tempDir) throws Exception {
+        BrowserContext context = launchRealPersistentContext(tempDir.resolve("profile-boss-dom"), true);
+        try {
+            Page listing = context.pages().isEmpty() ? context.newPage() : context.pages().getFirst();
+            // 写一张最小合法 1x1 PNG 作为真实图片简历文件
+            Path pngFile = tempDir.resolve("resume-demo.png");
+            byte[] tinyPng = Base64.getDecoder().decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+            Files.write(pngFile, tinyPng);
+
+            BossService bossService = mock(BossService.class);
+            BossResumeImageService imgService = mock(BossResumeImageService.class);
+            when(imgService.getCurrentImagePath()).thenReturn(Optional.of(pngFile));
+
+            context.route("https://www.zhipin.com/**", route -> {
+                String url = route.request().url();
+                if (url.contains("/job_detail/stopped.html")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="job-banner"><span class="job-status">该职位已停止招聘</span></div>
+                                      <div class="job-op"><a class="btn-startchat">停止招聘</a></div>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/job_detail/lightweight.html")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="job-op"><a id="chatBtn" class="btn-startchat" href="javascript:;">立即沟通</a></div>
+                                      <div id="overlay"></div>
+                                      <div id="modal"></div>
+                                      <script>
+                                        const btn = document.getElementById('chatBtn');
+                                        btn.addEventListener('click', () => {
+                                          if (btn.textContent.trim() === '立即沟通') {
+                                            document.getElementById('overlay').innerHTML = `
+                                              <div class="mini-chat">
+                                                <i class="icon-close" onclick="document.getElementById('overlay').innerHTML=''">X</i>
+                                                <textarea class="input-area"></textarea>
+                                                <button class="btn-send" onclick="document.getElementById('chatBtn').textContent='继续沟通'">发送</button>
+                                              </div>`;
+                                          } else {
+                                            document.getElementById('modal').innerHTML = `
+                                              <div class="greet-boss-dialog">
+                                                <div class="greet-boss-footer">
+                                                  <a class="default-btn cancel-btn">留在此页</a>
+                                                  <a class="default-btn sure-btn" onclick="document.getElementById('modal').innerHTML=''; window.open('/web/geek/chat?id=1','_blank')">继续沟通</a>
+                                                </div>
+                                              </div>`;
+                                          }
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/web/geek/chat-slow-history-2600")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list"></ul></div>
+                                      <div class="btn-sendimg" aria-label="发送图片">
+                                        <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                                      </div>
+                                      <script>
+                                        // 模拟慢网络：空列表已挂载但 2.6 秒后才加载出 1 张带签名参数的远端历史图片，本次并未上传
+                                        setTimeout(() => {
+                                          const li = document.createElement('li');
+                                          li.className = 'message-item item-myself';
+                                          li.innerHTML = '<div class="message-content"><img src="https://fixture.invalid/old.png?token=syntheticMarker" /></div><span class="message-status">已读</span>';
+                                          document.querySelector('.chat-message .im-list').appendChild(li);
+                                        }, 2600);
+                                      </script>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/web/geek/chat-delayed-history")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list"></ul></div>
+                                      <div class="btn-sendimg" aria-label="发送图片">
+                                        <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                                      </div>
+                                      <script>
+                                        // 模拟选择文件完全没有触发图片上传，但 900ms 后聊天历史异步回填了一张历史图片
+                                        setTimeout(() => {
+                                          const li = document.createElement('li');
+                                          li.className = 'message-item item-myself';
+                                          li.setAttribute('data-mid', 'hist-img-001');
+                                          li.innerHTML = '<div class="message-content"><img src="data:image/png;base64,OLDHIST=" /></div><span class="message-status">已读</span>';
+                                          document.querySelector('.chat-message .im-list').appendChild(li);
+                                        }, 900);
+                                      </script>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/web/geek/chat")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list"></ul></div>
+                                      <div class="btn-sendimg" aria-label="发送图片">
+                                        <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                                      </div>
+                                      <script>
+                                        document.getElementById('imgInput').addEventListener('change', (e) => {
+                                          if (e.target.files && e.target.files.length > 0) {
+                                            const li = document.createElement('li');
+                                            li.className = 'message-item item-myself';
+                                            li.innerHTML = '<div class="message-content"><img src="data:image/png;base64,iVBORw0KGgo=" /></div><span class="message-status">已送达</span>';
+                                            document.querySelector('.chat-message .im-list').appendChild(li);
+                                          }
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/job_detail/hidden-closed.html")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <span class="job-status" style="display:none">该职位已停止招聘</span>
+                                      <div class="job-op"><a id="chatBtn" class="btn-startchat" href="javascript:;">立即沟通</a></div>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/job_detail/post-click-closed.html")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="job-op"><a id="chatBtn" class="btn-startchat" href="javascript:;">立即沟通</a></div>
+                                      <div id="modal"></div>
+                                      <script>
+                                        document.getElementById('chatBtn').addEventListener('click', () => {
+                                          document.getElementById('modal').innerHTML =
+                                            '<div class="boss-dialog"><div class="dialog-con">该职位已停止招聘，暂无法沟通</div></div>';
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/job_detail/no-img-btn.html")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="job-op"><a id="chatBtn" class="btn-startchat" href="javascript:;" onclick="document.getElementById('panel').innerHTML='<textarea class=input-area></textarea><button class=btn-send>发送</button>'">立即沟通</a></div>
+                                      <div id="panel"></div>
+                                    </body></html>
+                                    """));
+                } else {
+                    route.fulfill(new Route.FulfillOptions().setStatus(200).setBody("ok"));
+                }
+            });
+
+            Boss boss = new Boss(bossService, null, imgService);
+            BossConfig cfg = new BossConfig();
+            cfg.setSayHi("您好，期待交流");
+            cfg.setSendImgResume(true);
+            boss.setConfig(cfg);
+            boss.setPage(listing);
+
+            // 1. 停招岗位自动识别与标记已关闭
+            BossJobDataEntity stoppedJob = new BossJobDataEntity();
+            stoppedJob.setId(101L);
+            stoppedJob.setEncryptId("stopped");
+            stoppedJob.setJobUrl("https://www.zhipin.com/job_detail/stopped.html");
+            stoppedJob.setCompanyName("停招科技");
+            stoppedJob.setJobName("后端开发");
+            Boss.SingleDeliverResult stoppedRes = boss.deliverSingleJobWithResult(stoppedJob, "您好", true, false, null, null, null);
+            assertFalse(stoppedRes.success());
+            assertTrue(stoppedRes.jobClosed());
+            assertTrue(stoppedRes.skipped());
+            assertEquals(DeliveryBlock.NONE, stoppedRes.block());
+            verify(bossService).markBossJobClosedWithoutTouchingUpdatedAt(101L);
+
+            // 2. 简化打招呼层 -> 关层点继续沟通 -> 二次确认框 -> 新弹窗聊天页上传图片简历并确认送达
+            BossJobDataEntity imgJob = new BossJobDataEntity();
+            imgJob.setId(102L);
+            imgJob.setEncryptId("lightweight");
+            imgJob.setJobUrl("https://www.zhipin.com/job_detail/lightweight.html");
+            imgJob.setCompanyName("栖木科技");
+            imgJob.setJobName("高级产品经理");
+            Boss.SingleDeliverResult imgRes = boss.deliverSingleJobWithResult(imgJob, "您好，附件发图简", true, false, null, null, null);
+            assertTrue(imgRes.success(), "文字打招呼应成功");
+            assertEquals(Boss.ImageResumeOutcome.SENT, imgRes.imageResumeOutcome(),
+                    "通过二次确认框+弹窗进入完整聊天页后，图片简历应确认发送成功");
+            assertEquals(1, context.pages().size(), "详情页与弹窗聊天页用毕均应关闭");
+
+            // 3. 隐藏的停招 DOM 节点 + 可见的「立即沟通」按钮 -> 绝不能误判停招
+            Page hiddenClosedPage = context.newPage();
+            try {
+                hiddenClosedPage.navigate("https://www.zhipin.com/job_detail/hidden-closed.html");
+                hiddenClosedPage.waitForTimeout(150);
+                assertFalse(Boss.detectClosedJob(hiddenClosedPage), "隐藏的停招文案加上可见沟通按钮，绝不能误判岗位停招");
+            } finally {
+                hiddenClosedPage.close();
+            }
+
+            // 4. 点击「立即沟通」后才弹出停招提示 -> 应在数秒内快速识别并标为已关闭（不等满 20s 超时）
+            when(bossService.markBossJobClosedWithoutTouchingUpdatedAt(103L)).thenReturn(true);
+            BossJobDataEntity postClickClosedJob = new BossJobDataEntity();
+            postClickClosedJob.setId(103L);
+            postClickClosedJob.setEncryptId("postclick");
+            postClickClosedJob.setJobUrl("https://www.zhipin.com/job_detail/post-click-closed.html");
+            postClickClosedJob.setCompanyName("延迟停招科技");
+            postClickClosedJob.setJobName("前端开发");
+            long t0 = System.currentTimeMillis();
+            Boss.SingleDeliverResult postClickRes = boss.deliverSingleJobWithResult(
+                    postClickClosedJob, "您好", false, false, null, null, null);
+            long elapsedMs = System.currentTimeMillis() - t0;
+            assertFalse(postClickRes.success());
+            assertTrue(postClickRes.jobClosed(), "点击沟通后弹出的停招提示必须被识别为停招");
+            assertTrue(postClickRes.skipped());
+            assertTrue(elapsedMs < 8_000, "点击后停招应快速识别而无需等满 20s 超时，实际耗时 " + elapsedMs + "ms");
+            verify(bossService).markBossJobClosedWithoutTouchingUpdatedAt(103L);
+
+            // 5. 历史聊天图片延迟 900ms 加载且本次未实际发图 -> 绝不能误判 SENT
+            Page delayedHistChat = context.newPage();
+            try {
+                delayedHistChat.navigate("https://www.zhipin.com/web/geek/chat-delayed-history");
+                delayedHistChat.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                // 直接走真实 waitForChatHistoryBaseline + setInputFiles，然后缩短等待窗口断言结果不是 SENT
+                Boss.ImageResumeOutcome delayedOutcome;
+                Object beforeBaseline = ReflectionTestUtils.invokeMethod(boss, "waitForChatHistoryBaseline", delayedHistChat);
+                org.json.JSONObject baselineJson = (org.json.JSONObject) beforeBaseline;
+                assertEquals(1, baselineJson.optInt("imageCount", 0),
+                        "waitForChatHistoryBaseline 应将 900ms 后到达的历史聊天图片吸收进上传前基线");
+                Set<String> keys = ReflectionTestUtils.invokeMethod(Boss.class, "extractImageKeys", baselineJson);
+                assertNotNull(keys);
+                assertEquals(1, keys.size(), "基线应记录哈希后的历史图片消息指纹");
+                assertFalse(keys.iterator().next().contains("hist-img-001"), "指纹必须已做不可逆哈希，不得回传原始消息 ID");
+                // 验证在完全没有新图发送的情况下，历史图不会被判定为新尾部图片
+                org.json.JSONObject afterRead = ReflectionTestUtils.invokeMethod(boss, "readOwnImageMessageState", delayedHistChat);
+                Boolean isNew = ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                        baselineJson, keys, afterRead, false, false);
+                assertEquals(Boolean.FALSE, isNew, "900ms 延迟加载的历史图片绝不能被判定为本次新发送成功");
+            } finally {
+                delayedHistChat.close();
+            }
+
+            // 6. 慢网络 2.6 秒后空聊天容器才加载出带 token 的远端历史图片 -> 既不得误判 SENT，也不得在状态/日志中泄露原始 URL 与 token
+            Page slowHistChat = context.newPage();
+            try {
+                slowHistChat.navigate("https://www.zhipin.com/web/geek/chat-slow-history-2600");
+                slowHistChat.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                org.json.JSONObject emptyBaseline = ReflectionTestUtils.invokeMethod(boss, "waitForChatHistoryBaseline", slowHistChat);
+                assertEquals(0, emptyBaseline.optInt("imageCount", 0), "2.6s 慢加载在 1.5s 基线窗口内尚未到达");
+                Set<String> emptyKeys = ReflectionTestUtils.invokeMethod(Boss.class, "extractImageKeys", emptyBaseline);
+                slowHistChat.waitForTimeout(1_400);
+                org.json.JSONObject slowAfter = ReflectionTestUtils.invokeMethod(boss, "readOwnImageMessageState", slowHistChat);
+                assertEquals(1, slowAfter.optInt("imageCount", 0), "2.6s 后历史图片已渲染");
+                // P1-2：页面回传状态与脱敏日志摘要绝不得包含原始 URL 或 token 参数
+                assertFalse(slowAfter.toString().contains("fixture.invalid"), "回传状态不得包含原始图片域名");
+                assertFalse(slowAfter.toString().contains("syntheticMarker"), "回传状态不得包含签名 token");
+                String sanitizedLog = Boss.formatSanitizedImageStateForLog(slowAfter);
+                assertFalse(sanitizedLog.contains("fixture.invalid") || sanitizedLog.contains("syntheticMarker")
+                        || sanitizedLog.contains("imageKeys"), "脱敏日志不得包含 URL/token/imageKeys");
+                // P1-1：无上传请求、无上传态、无本人前置文字消息、非本地预览 -> 拒判为新发
+                Boolean slowIsNewWithoutUpload = ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                        emptyBaseline, emptyKeys, slowAfter, false, false);
+                assertEquals(Boolean.FALSE, slowIsNewWithoutUpload,
+                        "空基线下 2.6s 延迟出现的远端孤立历史图片，在无上传证据时绝不能误判为本次发送成功");
+                // 对照：若确实观察到 POST/PUT 图片上传请求，则正常确认
+                Boolean slowIsNewWithUpload = ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                        emptyBaseline, emptyKeys, slowAfter, false, true);
+                assertEquals(Boolean.TRUE, slowIsNewWithUpload,
+                        "真实发生图片上传请求并出现尾部图片时应能正常确认");
+            } finally {
+                slowHistChat.close();
+            }
+        } finally {
+            context.close();
+        }
+    }
+}

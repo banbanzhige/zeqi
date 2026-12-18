@@ -23,6 +23,7 @@ import {
   MapPin,
   MessageSquarePlus,
   MoreHorizontal,
+  RotateCcw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -362,6 +363,7 @@ export default function BossJobDetailDrawer({
   ignoreDisabledReason,
   onDeliver,
   onMarkDelivered,
+  onUnmarkDelivered,
   originalJobUrl,
   onFetchOriginalJd,
   fetchingOriginalJd = false,
@@ -395,6 +397,7 @@ export default function BossJobDetailDrawer({
   ignoreDisabledReason?: string
   onDeliver?: (job: BossJob, customGreeting?: string, explicitTrackId?: number | null) => void
   onMarkDelivered?: (job: BossJob) => void
+  onUnmarkDelivered?: (job: BossJob) => void
   originalJobUrl?: string
   onFetchOriginalJd?: () => void
   fetchingOriginalJd?: boolean
@@ -848,7 +851,13 @@ export default function BossJobDetailDrawer({
                 {job.salary || "面议"}
               </div>
               <div className="text-[11px] text-muted-foreground mt-0.5">
-                {job.deliveryStatus || "未投递"}
+                {job.deliveryStatus === "已投递"
+                  ? platform === "soe"
+                    ? "已网申"
+                    : platformDesc.deliveryMode === "CHAT_GREETING"
+                    ? "已打招呼"
+                    : "已投递"
+                  : job.deliveryStatus || "未投递"}
               </div>
             </div>
           </div>
@@ -1554,8 +1563,29 @@ export default function BossJobDetailDrawer({
                   {showFooterMoreMenu && (
                     <div
                       role="menu"
-                      className="absolute bottom-full left-0 mb-1.5 z-30 w-44 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
+                      className="absolute bottom-full left-0 mb-1.5 z-30 w-48 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 shadow-2xl p-1.5 text-xs space-y-0.5 animate-in fade-in zoom-in-95 duration-150"
                     >
+                      {isDelivered && onUnmarkDelivered && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={loadingTrackView || deliveringId != null}
+                          onClick={() => {
+                            setShowFooterMoreMenu(false)
+                            onUnmarkDelivered(activeJob)
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-45 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {platform === "soe"
+                              ? "撤销已网申（恢复未投）"
+                              : platformDesc.deliveryMode === "CHAT_GREETING"
+                              ? "撤销已打招呼（恢复未投）"
+                              : "撤销已投递（恢复未投）"}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         role="menuitem"
@@ -1611,22 +1641,36 @@ export default function BossJobDetailDrawer({
                 {platform === "soe" ? (
                   <>
                     {(onDeliver || onMarkDelivered) && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
-                        onClick={() =>
-                          onDeliver
-                            ? onDeliver(activeJob, undefined, effectiveTrackId)
-                            : onMarkDelivered?.(activeJob)
-                        }
-                        className={`h-8 px-2.5 text-xs shrink-0 ${
-                          isDelivered ? "text-emerald-700 dark:text-emerald-300 border-emerald-500/40" : ""
-                        }`}
-                      >
-                        {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已网申" : "标记已网申"}
-                      </Button>
+                      isDelivered && onUnmarkDelivered ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={loadingTrackView || deliveringId != null}
+                          onClick={() => onUnmarkDelivered(activeJob)}
+                          title="点击撤销「已网申」标记并恢复为未投递"
+                          className="h-8 px-2.5 text-xs shrink-0 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 hover:bg-amber-500/10 hover:text-amber-700 hover:border-amber-500/40"
+                        >
+                          {deliveringId === job.id ? "撤销中..." : "✓ 已网申 · 撤销"}
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
+                          onClick={() =>
+                            onDeliver
+                              ? onDeliver(activeJob, undefined, effectiveTrackId)
+                              : onMarkDelivered?.(activeJob)
+                          }
+                          className={`h-8 px-2.5 text-xs shrink-0 ${
+                            isDelivered ? "text-emerald-700 dark:text-emerald-300 border-emerald-500/40" : ""
+                          }`}
+                        >
+                          {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已网申" : "标记已网申"}
+                        </Button>
+                      )
                     )}
                     {job.jobUrl && (
                       <Button asChild size="sm" className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0">
@@ -1688,9 +1732,62 @@ export default function BossJobDetailDrawer({
                         >
                           <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                           <span className="min-w-0">
-                            <span className="block font-medium text-foreground">标记已投递</span>
+                            <span className="block font-medium text-foreground">
+                              {platformDesc.deliveryMode === "CHAT_GREETING" ? "标记已打招呼" : "标记已投递"}
+                            </span>
                             <span className="block text-[11px] text-muted-foreground">
-                              已在{platformDesc.shortLabel}原页手投？同步状态并跟进
+                              已在{platformDesc.shortLabel}原页操作？同步状态并跟进
+                            </span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : isDelivered && onUnmarkDelivered ? (
+                  <div ref={deliverSplitRef} className="relative inline-flex shrink-0">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={loadingTrackView || deliveringId != null}
+                      aria-expanded={showDeliverSplitMenu}
+                      aria-haspopup="menu"
+                      onClick={() => {
+                        setShowFooterMoreMenu(false)
+                        setShowDeliverSplitMenu((v) => !v)
+                      }}
+                      title="点击可撤销当前已标记状态"
+                      className="h-8 px-3 text-xs shrink-0 border-slate-300/90 dark:border-white/15 bg-slate-100/90 dark:bg-white/10 text-foreground/80 hover:bg-slate-200/80 dark:hover:bg-white/15 gap-1 cursor-pointer"
+                    >
+                      <span>
+                        {deliveringId === job.id
+                          ? "处理中..."
+                          : `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`}
+                      </span>
+                      <ChevronDown className={`h-3.5 w-3.5 text-muted-foreground transition-transform ${showDeliverSplitMenu ? "rotate-180" : ""}`} />
+                    </Button>
+                    {showDeliverSplitMenu && (
+                      <div
+                        role="menu"
+                        className="absolute bottom-full right-0 mb-1.5 z-30 w-56 rounded-xl border border-slate-200 dark:border-white/15 bg-white dark:bg-neutral-900 text-foreground shadow-2xl p-1.5 text-xs animate-in fade-in zoom-in-95 duration-150"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={loadingTrackView || deliveringId != null}
+                          onClick={() => {
+                            setShowDeliverSplitMenu(false)
+                            onUnmarkDelivered(activeJob)
+                          }}
+                          className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-amber-500/10 disabled:opacity-50 cursor-pointer"
+                        >
+                          <RotateCcw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span className="min-w-0">
+                            <span className="block font-medium text-amber-800 dark:text-amber-300">
+                              {platformDesc.deliveryMode === "CHAT_GREETING" ? "撤销已打招呼" : "撤销已投递"}
+                            </span>
+                            <span className="block text-[11px] text-muted-foreground">
+                              恢复为未投递，并同步移出投后跟进
                             </span>
                           </span>
                         </button>

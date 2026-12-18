@@ -1634,13 +1634,15 @@ class PlatformCommSyncTest {
         assertTrue(defaults.isPeriodicEnabled());
         assertEquals(60, defaults.getIntervalMinutes());
         assertEquals("08:00-23:00", defaults.getActiveHours());
+        assertTrue(defaults.isAvoidInterruptingUser());
 
-        h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(false, false, null, null, null));
+        h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(false, false, null, null, null, false));
         var saved = h.syncService.patchAutoSyncConfig(new CommAutoSyncConfigPatch(null, null, null, 120, null));
         assertEquals(120, saved.getIntervalMinutes());
         assertFalse(saved.isSyncAfterScan());
         assertFalse(saved.isSyncOnPageOpen());
         assertTrue(saved.isPeriodicEnabled());
+        assertFalse(saved.isAvoidInterruptingUser());
     }
 
     @Test
@@ -1662,6 +1664,158 @@ class PlatformCommSyncTest {
         var verify = fetcher.fetchSingleJobDetail("zhilian", jobUrl, "CCL123");
         assertEquals(PlatformCommFetcher.STATUS_RISK_PAUSED, verify.status());
         verify(cooldown).recordPause(eq("zhilian"), any());
+    }
+
+    @Test
+    void bindCommTrackerToLocalJobPreservesHigherResumeSentStatus(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity localJob = new BossJobDataEntity();
+        localJob.setId(501L);
+        localJob.setEncryptId("enc501");
+        localJob.setEncryptUserId("usr501");
+        localJob.setCompanyName("栖木科技");
+        localJob.setJobName("后端架构师");
+        h.registerPlatformJobs("boss", localJob);
+
+        // 本地先打过招呼并附带了图片简历（IMAGE_SENT）
+        h.trackerService.ensureAppliedForBossJob(localJob, ApplicationTrackerService.RESUME_IMAGE_SENT);
+        // 用独立 commKey 模拟认领合并冲突场景
+        var claimed = h.trackerService.upsertOffDbTracker("boss", "comm:enc501:usr501",
+                "栖木科技", "后端架构师", ApplicationTrackerService.STAGE_REPLIED);
+        assertNull(claimed.getResumeSentStatus());
+
+        ReflectionTestUtils.invokeMethod(h.trackerService, "bindCommTrackerToLocalJob",
+                "boss", "comm:enc501:usr501", "enc501:usr501", 501L, "栖木科技", "后端架构师");
+        var merged = h.trackerService.getTrackerByJobKey("boss", "enc501:usr501");
+        assertNotNull(merged);
+        assertEquals(ApplicationTrackerService.RESUME_IMAGE_SENT, merged.getResumeSentStatus(),
+                "合并库外认领记录与本地记录时，必须保留较高的 resume_sent_status");
+    }
+
+    @Test
+    void notifyScanCompletedReschedulesWhenUserIsActive(@TempDir Path tempDir) throws Exception {
+        TestHarness h = createHarness(tempDir);
+        PlaywrightManager pm = mock(PlaywrightManager.class);
+        when(pm.isAnyPlatformLoggingIn()).thenReturn(false);
+        when(pm.isUserActiveInControlledBrowser()).thenReturn(true, false);
+
+        var scheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(h.syncService);
+        ReflectionTestUtils.setField(scheduler, "playwrightManager", pm);
+        try {
+            // 直接触发调度内部方法（0 秒首轮触发，遇用户活跃后应重排延后任务，而非直接丢弃）
+            ReflectionTestUtils.invokeMethod(scheduler, "scheduleAfterScanSync", "boss", 0, 0L);
+            Thread.sleep(300L);
+            @SuppressWarnings("unchecked")
+            Map<String, ?> pending = (Map<String, ?>) ReflectionTestUtils.getField(scheduler, "pendingAfterScan");
+            assertNotNull(pending);
+            assertTrue(pending.containsKey("boss"), "扫岗后同步遇用户活跃时应保留延迟重试任务而非直接丢弃");
+        } finally {
+            ReflectionTestUtils.invokeMethod(scheduler, "shutdown");
+        }
+    }
+
+    @Test
+    void deliveryUndoAllowsReTrackingWhileExplicitRemoveStillBlocksAutoResurrect(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity job = new BossJobDataEntity();
+        job.setId(601L);
+        job.setEncryptId("enc601");
+        job.setEncryptUserId("usr601");
+        job.setCompanyName("清河科技");
+        job.setJobName("增长运营");
+        h.registerPlatformJobs("boss", job);
+
+        // 1. 首次标记已打招呼 -> 创建跟进
+        assertNotNull(h.trackerService.ensureAppliedForBossJob(job, ApplicationTrackerService.RESUME_NOT_SENT));
+        assertNotNull(h.trackerService.getTrackerByJobKey("boss", "enc601:usr601"));
+
+        // 2. 撤销误标投递（deleteTrackerForDeliveryUndo）-> 物理清理，不留 removed_at 墓碑
+        assertTrue(h.trackerService.deleteTrackerForDeliveryUndo("boss", 601L));
+        assertNull(h.trackerService.getTrackerByJobKey("boss", "enc601:usr601"));
+
+        // 3. 重新标记或后续真实投递 -> 正常恢复跟进记录
+        var restored = h.trackerService.ensureAppliedForBossJob(job, ApplicationTrackerService.RESUME_UNCONFIRMED);
+        assertNotNull(restored, "撤销误标投递后再次标记/真实投递必须能正常恢复跟进记录");
+        assertEquals(ApplicationTrackerService.RESUME_UNCONFIRMED, restored.getResumeSentStatus());
+
+        // 3b. P2-2：先沟通平台（Boss）已有图简待核对 / 含图简 / 已发简历状态 -> 撤销投递时必须保留跟进档案
+        assertEquals(ApplicationTrackerService.UndoTrackerOutcome.PRESERVED_HAS_PROGRESS,
+                h.trackerService.cleanupTrackerForDeliveryUndo("boss", 601L),
+                "Boss 图简待核对（UNCONFIRMED）属于有效简历发送证据，撤销时应保留跟进记录");
+        h.trackerService.ensureAppliedForBossJob(job, ApplicationTrackerService.RESUME_IMAGE_SENT);
+        assertEquals(ApplicationTrackerService.UndoTrackerOutcome.PRESERVED_HAS_PROGRESS,
+                h.trackerService.cleanupTrackerForDeliveryUndo("boss", 601L),
+                "Boss 含图简（IMAGE_SENT）记录撤销时应保留跟进记录");
+        assertNotNull(h.trackerService.getTrackerByJobKey("boss", "enc601:usr601"));
+
+        // 3c. 对照：智联默认自带 RESUME_SENT，纯初始 APPLIED 无笔记时撤销仍应正常清理误触空记录
+        BossJobDataEntity zlJob = new BossJobDataEntity();
+        zlJob.setId(701L);
+        zlJob.setEncryptId("zl701");
+        zlJob.setCompanyName("云舟数科");
+        zlJob.setJobName("产品专家");
+        h.registerPlatformJobs("zhilian", zlJob);
+        var zlTracked = h.trackerService.ensureAppliedForJob("zhilian", zlJob);
+        assertEquals(ApplicationTrackerService.RESUME_SENT, zlTracked.getResumeSentStatus());
+        assertEquals(ApplicationTrackerService.UndoTrackerOutcome.DELETED,
+                h.trackerService.cleanupTrackerForDeliveryUndo("zhilian", 701L),
+                "智联默认自带 RESUME_SENT，纯初始误触记录撤销时仍应正常清理");
+        assertNull(h.trackerService.getTrackerByJobKey("zhilian", "zl701"));
+
+        // 4. 已有面试进展与笔记的岗位撤销投递 -> 绝不删除投后记录，保留面试轮次和笔记
+        h.trackerService.upsertJobTracker(
+                "boss", 601L,
+                ApplicationTrackerService.STAGE_INTERVIEWING,
+                "二面", null, null, "面试官重点追问了分布式事务与稳定性", true);
+        var guardOutcome = h.trackerService.cleanupTrackerForDeliveryUndo("boss", 601L);
+        assertEquals(ApplicationTrackerService.UndoTrackerOutcome.PRESERVED_HAS_PROGRESS, guardOutcome,
+                "已有面试阶段/笔记的岗位撤销投递时必须保留投后记录，严禁物理删除");
+        var keptAfterUndo = h.trackerService.getTrackerByJobKey("boss", "enc601:usr601");
+        assertNotNull(keptAfterUndo);
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEWING, keptAfterUndo.getStage());
+        assertEquals("二面", keptAfterUndo.getInterviewRound());
+        assertEquals("面试官重点追问了分布式事务与稳定性", keptAfterUndo.getUserNotes());
+
+        // 5. 对比：用户主动点击「移出跟进（removeJobTracker）」仍保留防自动拉回保护
+        assertTrue(h.trackerService.removeJobTracker("boss", 601L));
+        assertNull(h.trackerService.ensureAppliedForBossJob(job, ApplicationTrackerService.RESUME_NOT_SENT),
+                "用户主动移出跟进后仍应保持防自动拉回保护");
+    }
+
+    @Test
+    void pageOpenSyncQueuesDeferredRetryWhenUserIsActive(@TempDir Path tempDir) throws Exception {
+        TestHarness h = createHarness(tempDir);
+        PlatformCommFetcher hotFetcher = mock(PlatformCommFetcher.class);
+        when(hotFetcher.isPlatformHot("boss")).thenReturn(true);
+        when(hotFetcher.fetchPlatformCommHot("boss")).thenReturn(
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of()));
+        h.syncService.setCommFetcher(hotFetcher);
+        PlaywrightManager pm = mock(PlaywrightManager.class);
+        when(pm.isAnyPlatformLoggingIn()).thenReturn(false);
+        when(pm.isUserActiveInControlledBrowser()).thenReturn(true);
+
+        var scheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(h.syncService);
+        ReflectionTestUtils.setField(scheduler, "playwrightManager", pm);
+        try {
+            boolean immediate = scheduler.triggerOnPageOpenAsync();
+            assertFalse(immediate, "用户活跃时不应立即抢占执行");
+            assertTrue(scheduler.hasDeferredPageOpenSync(), "用户活跃时应标记存在顺延排队中的进页补拉");
+            @SuppressWarnings("unchecked")
+            Map<String, ?> pending = (Map<String, ?>) ReflectionTestUtils.getField(scheduler, "pendingAfterScan");
+            assertNotNull(pending);
+            assertTrue(pending.containsKey("__PAGE_OPEN__"), "进页自动补拉遇用户活跃时应排队顺延而非直接丢弃");
+
+            // 验证控制器正确向前端暴露 deferred=true 与 deferredPageOpen=true，确保页面等待顺延同步完成后自动刷新
+            var controller = new OfferIntelController(null, null, null, null, h.syncService);
+            ReflectionTestUtils.setField(controller, "commAutoSyncScheduler", scheduler);
+            var triggerResp = controller.triggerCommAutoSyncOnPageOpen();
+            assertEquals(true, triggerResp.getBody().get("deferred"));
+            assertEquals(false, triggerResp.getBody().get("triggered"));
+            var statusResp = controller.getCommSyncStatus(true);
+            assertEquals(true, statusResp.getBody().get("deferredPageOpen"));
+        } finally {
+            ReflectionTestUtils.invokeMethod(scheduler, "shutdown");
+        }
     }
 
     private static Response response(String url, String body) {

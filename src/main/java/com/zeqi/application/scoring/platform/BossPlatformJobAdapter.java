@@ -122,10 +122,14 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
 
     @Override
     public boolean markDelivered(Long id) {
-        BossJobDataEntity row = bossService.getBossJobById(id);
-        if (row == null) return false;
-        bossService.updateDeliveryStatus(row.getEncryptId(), row.getEncryptUserId(), "已投递");
-        return true;
+        if (id == null) return false;
+        return bossService.updateDeliveryStatusById(id, "已投递");
+    }
+
+    @Override
+    public boolean unmarkDelivered(Long id) {
+        if (id == null) return false;
+        return bossService.updateDeliveryStatusById(id, "未投递");
     }
 
     @Override

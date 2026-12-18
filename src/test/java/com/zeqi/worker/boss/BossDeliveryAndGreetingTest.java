@@ -1,0 +1,486 @@
+package com.zeqi.worker.boss;
+
+import com.microsoft.playwright.BrowserContext;
+import com.microsoft.playwright.Locator;
+import com.microsoft.playwright.Page;
+import com.zeqi.application.controller.BossConfigController;
+import com.zeqi.application.entity.BossConfigEntity;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.scoring.dto.JobTrackModels;
+import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
+import com.zeqi.application.scoring.entity.JobApplicationTrackerEntity;
+import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
+import com.zeqi.application.scoring.service.ApplicationTrackerService;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.service.BossResumeImageService;
+import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ConfigService;
+import com.zeqi.application.service.PlatformRiskCooldown;
+import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.scheduler.BossMonitorScheduler;
+import com.zeqi.worker.service.BossJobService;
+import com.zeqi.worker.utils.DeliveryBlock;
+import com.zeqi.worker.utils.PlaywrightUtil;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.sqlite.SQLiteDataSource;
+
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class BossDeliveryAndGreetingTest {
+
+    @Test
+    void detectsStoppedHiringAndMarksJobClosedWithoutFailure() {
+        BossService bossService = mock(BossService.class);
+        Boss boss = new Boss(bossService, null, null);
+        BossConfig config = new BossConfig();
+        config.setSayHi("您好，期待沟通");
+        boss.setConfig(config);
+
+        Page listing = mock(Page.class);
+        Page detail = mock(Page.class);
+        BrowserContext context = mock(BrowserContext.class);
+        Locator statusNodes = mock(Locator.class);
+        when(listing.context()).thenReturn(context);
+        when(context.newPage()).thenReturn(detail);
+        when(detail.url()).thenReturn("https://www.zhipin.com/job_detail/closed123.html");
+        when(detail.locator(contains(".job-status"))).thenReturn(statusNodes);
+        when(statusNodes.count()).thenReturn(1);
+        when(statusNodes.nth(0)).thenReturn(statusNodes);
+        when(statusNodes.isVisible()).thenReturn(true);
+        when(statusNodes.textContent()).thenReturn("该职位已停止招聘");
+        when(bossService.markBossJobClosedWithoutTouchingUpdatedAt(42L)).thenReturn(true);
+        boss.setPage(listing);
+
+        BossJobDataEntity job = new BossJobDataEntity();
+        job.setId(42L);
+        job.setEncryptId("closed123");
+        job.setCompanyName("示例科技");
+        job.setJobName("产品经理");
+
+        try (var ignored = mockStatic(PlaywrightUtil.class);
+             var navigators = mockConstruction(BossChatNavigator.class)) {
+            Boss.SingleDeliverResult result = boss.deliverSingleJobWithResult(job, "您好", false, false, null, null, null);
+            assertFalse(result.success());
+            assertTrue(result.skipped());
+            assertTrue(result.jobClosed());
+            assertEquals(DeliveryBlock.NONE, result.block());
+            assertTrue(result.message().contains("已自动标记为已关闭"));
+            verify(bossService).markBossJobClosedWithoutTouchingUpdatedAt(42L);
+            verify(bossService, never()).updateDeliveryStatus(anyString(), any(), anyString());
+            verify(detail).close();
+            verify(navigators.constructed().getFirst()).close();
+        }
+
+        // 当本地停招状态回写失败时，文案应诚实区分“已跳过但本地未写完”，不得误报“已自动标记为已关闭”
+        BossService failBossService = mock(BossService.class);
+        when(failBossService.markBossJobClosedWithoutTouchingUpdatedAt(42L)).thenReturn(false);
+        Boss failBoss = new Boss(failBossService, null, null);
+        failBoss.setConfig(config);
+        failBoss.setPage(listing);
+        try (var ignored = mockStatic(PlaywrightUtil.class);
+             var navigators = mockConstruction(BossChatNavigator.class)) {
+            Boss.SingleDeliverResult failResult = failBoss.deliverSingleJobWithResult(job, "您好", false, false, null, null, null);
+            assertTrue(failResult.jobClosed());
+            assertTrue(failResult.skipped());
+            assertTrue(failResult.message().contains("本地状态回写未完成"),
+                    "本地回写失败时不应提示已自动标记为已关闭: " + failResult.message());
+            assertFalse(failResult.message().contains("已自动标记为已关闭"));
+        }
+    }
+
+    @Test
+    void recognizesClosedDetailJsonPayloads() {
+        assertTrue(Boss.isBossDetailJsonClosed("{\"code\":0,\"zpData\":{\"jobInfo\":{\"invalidStatus\":1,\"jobStatus\":1}}}"));
+        assertTrue(Boss.isBossDetailJsonClosed("{\"code\":0,\"zpData\":{\"jobInfo\":{\"invalidStatus\":0,\"jobStatus\":0}}}"));
+        assertFalse(Boss.isBossDetailJsonClosed("{\"code\":0,\"zpData\":{\"jobInfo\":{\"invalidStatus\":0,\"jobStatus\":1}}}"));
+        assertFalse(Boss.isBossDetailJsonClosed("{\"code\":37,\"zpData\":{}}"));
+        assertTrue(Boss.isClosedJobText("Oops! 您访问的页面不存在～ 将于5秒后自动跳转首页"));
+        assertTrue(Boss.isClosedJobText("该职位已暂停招聘"));
+        assertFalse(Boss.isClosedJobText("立即沟通"));
+    }
+
+    @Test
+    void bossJobServiceSurfacesImageResumeWarningAndRecordsResumeSentStatus() {
+        PlaywrightManager pm = mock(PlaywrightManager.class);
+        ConfigService configService = mock(ConfigService.class);
+        BossService bossService = mock(BossService.class);
+        PlatformRiskCooldown cooldown = mock(PlatformRiskCooldown.class);
+        Boss bossMock = mock(Boss.class);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<Boss> bossProvider = mock(ObjectProvider.class);
+        when(bossProvider.getObject()).thenReturn(bossMock);
+
+        ApplicationTrackerService trackerService = mock(ApplicationTrackerService.class);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<ApplicationTrackerService> trackerProvider = mock(ObjectProvider.class);
+        when(trackerProvider.getIfAvailable()).thenReturn(trackerService);
+
+        BossJobService jobService = new BossJobService(pm, configService, bossService, cooldown, bossProvider, null, null);
+        ReflectionTestUtils.setField(jobService, "applicationTrackerServiceProvider", trackerProvider);
+
+        BossJobDataEntity entity = new BossJobDataEntity();
+        entity.setId(7L);
+        entity.setEncryptId("enc7");
+        entity.setCompanyName("栖木科技");
+        entity.setJobName("运营经理");
+        entity.setDeliveryStatus("未投递");
+
+        when(bossService.getBossJobById(7L)).thenReturn(entity);
+        when(pm.getBossPage()).thenReturn(mock(Page.class));
+        when(pm.isLoggedIn("boss")).thenReturn(true);
+        when(configService.getBossConfig()).thenReturn(new BossConfig());
+        when(pm.callTrackingLoginExpiry(eq("boss"), any(), any())).thenAnswer(inv -> {
+            java.util.concurrent.Callable<?> task = inv.getArgument(1);
+            return task.call();
+        });
+
+        // 场景 1：招呼语发出但图片简历未找到上传入口 -> 显式告警，记 NOT_SENT
+        when(bossMock.deliverSingleJobWithResult(eq(entity), any(), eq(true), any(), any(), any(), any()))
+                .thenReturn(new Boss.SingleDeliverResult(true, false, DeliveryBlock.NONE, null, false, false,
+                        Boss.ImageResumeOutcome.FAILED));
+        Map<String, Object> warnRes = jobService.deliverSingleJob(7L, "您好", true, false);
+        assertEquals(true, warnRes.get("success"));
+        assertEquals(true, warnRes.get("imageResumeWarning"));
+        assertEquals("FAILED", warnRes.get("imageResumeStatus"));
+        assertTrue(String.valueOf(warnRes.get("message")).contains("手动补发图片简历"));
+        verify(trackerService).ensureAppliedForBossJob(entity, ApplicationTrackerService.RESUME_NOT_SENT);
+
+        // 场景 1b：图片简历已提交文件但未确认回执（UNCONFIRMED）-> 显式提醒核对勿重发，持久化为图简待核对（UNCONFIRMED）
+        when(bossMock.deliverSingleJobWithResult(eq(entity), any(), eq(true), any(), any(), any(), any()))
+                .thenReturn(new Boss.SingleDeliverResult(true, false, DeliveryBlock.NONE, null, false, false,
+                        Boss.ImageResumeOutcome.UNCONFIRMED));
+        Map<String, Object> unconfirmedRes = jobService.deliverSingleJob(7L, "您好", true, false);
+        assertEquals(true, unconfirmedRes.get("success"));
+        assertEquals(true, unconfirmedRes.get("imageResumeWarning"));
+        assertEquals("UNCONFIRMED", unconfirmedRes.get("imageResumeStatus"));
+        assertTrue(String.valueOf(unconfirmedRes.get("message")).contains("避免重复发送"));
+        verify(trackerService).ensureAppliedForBossJob(entity, ApplicationTrackerService.RESUME_UNCONFIRMED);
+
+        // 场景 2：岗位已停止招聘 -> 标 jobClosed + skipped，不写成「投递失败」
+        when(bossMock.deliverSingleJobWithResult(eq(entity), any(), eq(false), any(), any(), any(), any()))
+                .thenReturn(new Boss.SingleDeliverResult(false, false, DeliveryBlock.NONE,
+                        "Boss 直聘显示该岗位已停止招聘或已下线，已自动标记为已关闭", true, true,
+                        Boss.ImageResumeOutcome.NOT_REQUESTED));
+        Map<String, Object> closedRes = jobService.deliverSingleJob(7L, "您好", false, false);
+        assertEquals(false, closedRes.get("success"));
+        assertEquals(true, closedRes.get("jobClosed"));
+        assertEquals(true, closedRes.get("skipped"));
+        assertEquals("CLOSED_CONFIRMED", closedRes.get("observationStatus"));
+        assertEquals("未投递", closedRes.get("deliveryStatus"));
+
+        // 场景 3：图片简历发送成功 -> 无告警，记 IMAGE_SENT
+        when(bossMock.deliverSingleJobWithResult(eq(entity), any(), eq(true), any(), any(), any(), any()))
+                .thenReturn(new Boss.SingleDeliverResult(true, false, DeliveryBlock.NONE, null, false, false,
+                        Boss.ImageResumeOutcome.SENT));
+        Map<String, Object> sentRes = jobService.deliverSingleJob(7L, "您好", true, false);
+        assertEquals(true, sentRes.get("success"));
+        assertEquals(false, sentRes.get("imageResumeWarning"));
+        assertEquals("SENT", sentRes.get("imageResumeStatus"));
+        assertTrue(String.valueOf(sentRes.get("message")).contains("已附带图片简历"));
+        verify(trackerService).ensureAppliedForBossJob(entity, ApplicationTrackerService.RESUME_IMAGE_SENT);
+    }
+
+    @Test
+    void trackerTracksResumeSentStatusAndUsesChatFirstLabels(@TempDir Path tempDir) throws Exception {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("tracker_resume_status.db"));
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE job_application_tracker (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        platform TEXT NOT NULL,
+                        job_key TEXT NOT NULL,
+                        source_row_id INTEGER,
+                        company_name TEXT,
+                        job_name TEXT,
+                        stage TEXT NOT NULL DEFAULT 'APPLIED',
+                        interview_round TEXT,
+                        next_action_at TEXT,
+                        salary_notes TEXT,
+                        user_notes TEXT,
+                        applied_at TEXT,
+                        stage_updated_at TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+        }
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        boolean hasCol = false;
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("PRAGMA table_info('job_application_tracker')")) {
+            while (rs.next()) {
+                if ("resume_sent_status".equals(rs.getString("name"))) hasCol = true;
+            }
+        }
+        assertTrue(hasCol, "应自动补齐 resume_sent_status 列");
+
+        assertEquals("已打招呼", ApplicationTrackerService.stageLabel("boss", ApplicationTrackerService.STAGE_APPLIED));
+        assertEquals("已打招呼", ApplicationTrackerService.stageLabel("liepin", ApplicationTrackerService.STAGE_APPLIED));
+        assertEquals("已投递", ApplicationTrackerService.stageLabel("zhilian", ApplicationTrackerService.STAGE_APPLIED));
+        assertEquals("已沟通", ApplicationTrackerService.stageLabel("boss", ApplicationTrackerService.STAGE_REPLIED));
+        assertEquals("未发简历", ApplicationTrackerService.resumeSentLabel(ApplicationTrackerService.RESUME_NOT_SENT));
+        assertEquals("图简待核对", ApplicationTrackerService.resumeSentLabel(ApplicationTrackerService.RESUME_UNCONFIRMED));
+        assertEquals("含图简", ApplicationTrackerService.resumeSentLabel(ApplicationTrackerService.RESUME_IMAGE_SENT));
+        assertEquals("已发简历", ApplicationTrackerService.resumeSentLabel(ApplicationTrackerService.RESUME_SENT));
+        assertTrue(ApplicationTrackerService.resumeSentRank(ApplicationTrackerService.RESUME_NOT_SENT)
+                < ApplicationTrackerService.resumeSentRank(ApplicationTrackerService.RESUME_UNCONFIRMED));
+        assertTrue(ApplicationTrackerService.resumeSentRank(ApplicationTrackerService.RESUME_UNCONFIRMED)
+                < ApplicationTrackerService.resumeSentRank(ApplicationTrackerService.RESUME_IMAGE_SENT));
+        assertEquals(ApplicationTrackerService.RESUME_SENT, ApplicationTrackerService.defaultResumeSentStatusForPlatform("zhilian"));
+        assertNull(ApplicationTrackerService.defaultResumeSentStatusForPlatform("boss"));
+
+        // 验证自动入轨单向升级 resume_sent_status 且不降级
+        JobApplicationTrackerMapper mapper = mock(JobApplicationTrackerMapper.class);
+        AtomicReference<JobApplicationTrackerEntity> stored = new AtomicReference<>();
+        when(mapper.selectOne(any())).thenAnswer(inv -> stored.get());
+        when(mapper.insert(any(JobApplicationTrackerEntity.class))).thenAnswer(inv -> {
+            JobApplicationTrackerEntity e = inv.getArgument(0);
+            e.setId(1L);
+            stored.set(e);
+            return 1;
+        });
+        when(mapper.update(isNull(), any())).thenReturn(1);
+
+        ApplicationTrackerService svc = new ApplicationTrackerService(mapper, null, null);
+        BossJobDataEntity bossJob = new BossJobDataEntity();
+        bossJob.setId(10L);
+        bossJob.setEncryptId("boss_key_1");
+        bossJob.setCompanyName("测试公司");
+        bossJob.setJobName("前端工程师");
+
+        ApplicationTrackerDto first = svc.ensureAppliedForBossJob(bossJob, ApplicationTrackerService.RESUME_NOT_SENT);
+        assertEquals("已打招呼", first.getStageLabel());
+        assertEquals("NOT_SENT", first.getResumeSentStatus());
+        assertEquals("未发简历", first.getResumeSentLabel());
+
+        ApplicationTrackerDto pendingCheck = svc.ensureAppliedForBossJob(bossJob, ApplicationTrackerService.RESUME_UNCONFIRMED);
+        assertEquals("UNCONFIRMED", pendingCheck.getResumeSentStatus());
+        assertEquals("图简待核对", pendingCheck.getResumeSentLabel());
+
+        ApplicationTrackerDto upgraded = svc.ensureAppliedForBossJob(bossJob, ApplicationTrackerService.RESUME_IMAGE_SENT);
+        assertEquals("IMAGE_SENT", upgraded.getResumeSentStatus());
+        assertEquals("含图简", upgraded.getResumeSentLabel());
+
+        // 再次仅文字或待核对绝不降级已发送的图简状态
+        ApplicationTrackerDto keptAfterNotSent = svc.ensureAppliedForBossJob(bossJob, ApplicationTrackerService.RESUME_NOT_SENT);
+        assertEquals("IMAGE_SENT", keptAfterNotSent.getResumeSentStatus());
+        ApplicationTrackerDto keptAfterUnconfirmed = svc.ensureAppliedForBossJob(bossJob, ApplicationTrackerService.RESUME_UNCONFIRMED);
+        assertEquals("IMAGE_SENT", keptAfterUnconfirmed.getResumeSentStatus());
+    }
+
+    @Test
+    void bossConfigControllerSavesGlobalOrTrackDefaultSayHiSafely() {
+        BossService bossService = mock(BossService.class);
+        BossResumeImageService imgService = mock(BossResumeImageService.class);
+        BossMonitorScheduler scheduler = mock(BossMonitorScheduler.class);
+        JobTrackService trackService = mock(JobTrackService.class);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<JobTrackService> trackProvider = mock(ObjectProvider.class);
+        when(trackProvider.getIfAvailable()).thenReturn(trackService);
+
+        BossConfigController controller = new BossConfigController(bossService, imgService, scheduler);
+        ReflectionTestUtils.setField(controller, "jobTrackServiceProvider", trackProvider);
+
+        // 1. 空白拦截
+        var bad = controller.saveDefaultSayHi(Map.of("sayHi", "   "));
+        assertEquals(HttpStatus.BAD_REQUEST, bad.getStatusCode());
+
+        // 2. 全局默认保存：仅写入 sayHi，不碰其他字段，且不重置风控暂停（resetRiskPause=false）
+        var globalResp = controller.saveDefaultSayHi(Map.of("sayHi", "您好，我有 5 年相关经验，方便进一步沟通吗？", "scope", "global"));
+        assertEquals(HttpStatus.OK, globalResp.getStatusCode());
+        ArgumentCaptor<BossConfigEntity> cfgCaptor = ArgumentCaptor.forClass(BossConfigEntity.class);
+        verify(bossService).saveOrUpdateFirstSelective(cfgCaptor.capture());
+        assertEquals("您好，我有 5 年相关经验，方便进一步沟通吗？", cfgCaptor.getValue().getSayHi());
+        assertNull(cfgCaptor.getValue().getAutoGreet());
+        verify(scheduler).onConfigUpdated(false);
+        verify(scheduler, never()).onConfigUpdated();
+
+        // 3. 方向专属保存
+        JobTrackModels.JobTrackDto updatedTrack = JobTrackModels.JobTrackDto.builder()
+                .id(3L).name("产品经理").sayHiOverride("您好，关注贵司产品岗").build();
+        when(trackService.updateTrack(eq(3L), any())).thenReturn(updatedTrack);
+        var trackResp = controller.saveDefaultSayHi(Map.of("sayHi", "您好，关注贵司产品岗", "scope", "track", "trackId", 3));
+        assertEquals(HttpStatus.OK, trackResp.getStatusCode());
+        assertEquals("track", trackResp.getBody().get("scope"));
+        assertTrue(String.valueOf(trackResp.getBody().get("message")).contains("产品经理"));
+    }
+
+    @Test
+    void sendImageResumeNeverSubmitsFileTwiceWhenReceiptTimesOut(@TempDir Path tempDir) throws Exception {
+        java.nio.file.Path fakePng = tempDir.resolve("resume.png");
+        java.nio.file.Files.write(fakePng, new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47});
+
+        BossService bossService = mock(BossService.class);
+        BossResumeImageService imgService = mock(BossResumeImageService.class);
+        when(imgService.getCurrentImagePath()).thenReturn(Optional.of(fakePng));
+
+        Boss boss = new Boss(bossService, null, null);
+        ReflectionTestUtils.setField(boss, "bossResumeImageService", imgService);
+
+        Page chatPage = mock(Page.class);
+        com.microsoft.playwright.Frame frame = mock(com.microsoft.playwright.Frame.class);
+        Locator uploadInput = mock(Locator.class);
+        when(chatPage.isClosed()).thenReturn(false);
+        when(chatPage.url()).thenReturn("https://www.zhipin.com/web/geek/chat");
+        when(chatPage.frames()).thenReturn(List.of(frame));
+        when(frame.isDetached()).thenReturn(false);
+        when(frame.locator(anyString())).thenReturn(uploadInput);
+        when(chatPage.locator(anyString())).thenReturn(uploadInput);
+        when(uploadInput.count()).thenReturn(1);
+        when(uploadInput.first()).thenReturn(uploadInput);
+        String emptyBaseline = "{\"imageCount\":0,\"totalOwnCount\":1,\"totalMessageCount\":1,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":false,\"lastImageKey\":\"\",\"lastImageHistorical\":false,\"imageKeys\":[]}";
+        java.util.concurrent.atomic.AtomicBoolean submitted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicReference<String> afterSubmitState = new AtomicReference<>(emptyBaseline);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> submitted.get() ? afterSubmitState.get() : emptyBaseline);
+        doAnswer(inv -> {
+            submitted.set(true);
+            throw new RuntimeException("detached frame after submit");
+        }).when(uploadInput).setInputFiles(any(java.nio.file.Path.class));
+
+        // 1. 首次提交抛异常且未出现新图片 -> 返回 UNCONFIRMED，且绝不二次调用 setInputFiles
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome outcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, outcome);
+            verify(uploadInput, times(1)).setInputFiles(any(java.nio.file.Path.class));
+        }
+
+        // 2. 提交抛异常但聊天页新图片气泡标红失败（failed=true）-> 必须返回 FAILED，绝不误判 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":true,\"status\":\"发送失败\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:new-fail\",\"lastImageHistorical\":false,\"imageKeys\":[\"id:new-fail\"]}");
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome failedOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.FAILED, failedOutcome);
+            verify(uploadInput, times(1)).setInputFiles(any(java.nio.file.Path.class));
+        }
+
+        // 3. 提交抛异常但新图片仍在上传（sending=true），等待超时未完成 -> 必须返回 UNCONFIRMED，绝不误判 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":true,\"failed\":false,\"status\":\"上传中\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:new-sending\",\"lastImageHistorical\":false,\"imageKeys\":[\"id:new-sending\"]}");
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome stillSendingOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, stillSendingOutcome);
+            verify(uploadInput, times(1)).setInputFiles(any(java.nio.file.Path.class));
+        }
+
+        // 4. 新增图片位于历史位置（lastOwnIsImage=false）或带历史标记 -> 绝不能误判为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        doAnswer(inv -> {
+            submitted.set(true);
+            return null;
+        }).when(uploadInput).setInputFiles(any(java.nio.file.Path.class));
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":false,\"lastImageKey\":\"id:old-hist\",\"lastImageHistorical\":true,\"imageKeys\":[\"id:old-hist\"]}");
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome histOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, histOutcome, "历史聊天图片绝不能误判为本次发送成功");
+            verify(uploadInput, times(1)).setInputFiles(any(java.nio.file.Path.class));
+        }
+    }
+
+    @Test
+    void bossUnmarkDeliveredUpdatesOnlyExactPrimaryKeyRow(@TempDir Path tempDir) throws Exception {
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("boss_unmark_pk.db").toAbsolutePath().toString().replace('\\', '/'));
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE boss_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        encrypt_id TEXT,
+                        encrypt_user_id TEXT,
+                        company_name TEXT,
+                        job_name TEXT,
+                        delivery_status TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            stmt.execute("INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, delivery_status) VALUES (1, 'jobA', NULL, '甲公司', '运营', '已投递')");
+            stmt.execute("INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, delivery_status) VALUES (2, 'jobA', 'hr2', '甲公司', '运营', '已投递')");
+            stmt.execute("INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, delivery_status) VALUES (3, NULL, NULL, '乙公司', '产品', '已投递')");
+        }
+        var cfg = new com.baomidou.mybatisplus.core.MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.setEnvironment(new org.apache.ibatis.mapping.Environment("boss-pk-test",
+                new org.mybatis.spring.transaction.SpringManagedTransactionFactory(), ds));
+        cfg.addMapper(com.zeqi.application.mapper.BossJobDataMapper.class);
+        var sqlSession = new org.mybatis.spring.SqlSessionTemplate(
+                new com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder().build(cfg));
+        var jobMapper = sqlSession.getMapper(com.zeqi.application.mapper.BossJobDataMapper.class);
+
+        BossService realBossService = new BossService(null, null, null, null, jobMapper, ds);
+        var adapter = new com.zeqi.application.scoring.platform.BossPlatformJobAdapter(realBossService);
+        var jdbc = new org.springframework.jdbc.core.JdbcTemplate(ds);
+
+        assertTrue(adapter.unmarkDelivered(1L), "按主键撤销缺少 encrypt_user_id 的记录应成功");
+        assertEquals("未投递", jdbc.queryForObject("SELECT delivery_status FROM boss_data WHERE id = 1", String.class));
+        assertEquals("已投递", jdbc.queryForObject("SELECT delivery_status FROM boss_data WHERE id = 2", String.class),
+                "同 encrypt_id 的另一位招聘者岗位绝不能被误改");
+
+        assertTrue(adapter.unmarkDelivered(3L), "按主键撤销缺少 encrypt_id 的记录也应精确成功");
+        assertEquals("未投递", jdbc.queryForObject("SELECT delivery_status FROM boss_data WHERE id = 3", String.class));
+
+        assertFalse(adapter.unmarkDelivered(9999L), "不存在的主键应如实返回 false");
+    }
+
+    @Test
+    void unmarkDeliveredResetsBossStatusAndRespectsTrackerProgressGuard() {
+        var adapter = mock(com.zeqi.application.scoring.platform.PlatformJobAdapter.class);
+        when(adapter.platform()).thenReturn("boss");
+        when(adapter.unmarkDelivered(99L)).thenReturn(true);
+        when(adapter.unmarkDelivered(100L)).thenReturn(true);
+        var registry = new com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry(List.of(adapter));
+        ApplicationTrackerService trackerService = mock(ApplicationTrackerService.class);
+        when(trackerService.cleanupTrackerForDeliveryUndo("boss", 99L))
+                .thenReturn(ApplicationTrackerService.UndoTrackerOutcome.DELETED);
+        when(trackerService.cleanupTrackerForDeliveryUndo("boss", 100L))
+                .thenReturn(ApplicationTrackerService.UndoTrackerOutcome.PRESERVED_HAS_PROGRESS);
+
+        var controller = new com.zeqi.application.scoring.controller.ScoringController(
+                null, null, null, null, null, null, null, null, null, null, null, null, null,
+                trackerService, registry
+        );
+        // 1. 纯误触空跟进记录 -> 同步清理
+        var resp = controller.unmarkPlatformJobDelivered("boss", 99L);
+        assertEquals(HttpStatus.OK, resp.getStatusCode());
+        assertEquals(true, resp.getBody().get("success"));
+        assertEquals("未投递", resp.getBody().get("deliveryStatus"));
+        assertEquals(true, resp.getBody().get("trackerRemoved"));
+        assertEquals(false, resp.getBody().get("trackerPreserved"));
+        assertTrue(String.valueOf(resp.getBody().get("message")).contains("已打招呼"));
+        verify(adapter).unmarkDelivered(99L);
+        verify(trackerService).cleanupTrackerForDeliveryUndo("boss", 99L);
+        verify(trackerService, never()).removeJobTracker(anyString(), anyLong());
+
+        // 2. 已有面试阶段或笔记的岗位 -> 仅撤销投递标记，保留投后档案并明确告知
+        var preservedResp = controller.unmarkPlatformJobDelivered("boss", 100L);
+        assertEquals(HttpStatus.OK, preservedResp.getStatusCode());
+        assertEquals(true, preservedResp.getBody().get("success"));
+        assertEquals(false, preservedResp.getBody().get("trackerRemoved"));
+        assertEquals(true, preservedResp.getBody().get("trackerPreserved"));
+        assertTrue(String.valueOf(preservedResp.getBody().get("message")).contains("已为你保留投后档案"));
+    }
+}

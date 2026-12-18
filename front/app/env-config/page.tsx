@@ -1219,6 +1219,18 @@ export default function EnvConfig() {
               </div>
             </CardHeader>
             <CardContent className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-teal-500/25 bg-teal-500/[0.05] px-3.5 py-2.5 text-xs text-foreground/90 leading-5">
+                <span>
+                  <strong className="font-semibold text-foreground">这里配置的是「AI 提示词指令模板」</strong>
+                  （交给大模型按岗位 JD 动态改写，不是原样发送的固定开场白）。若只想固定发送同一段话术，请关闭右上角开关，并前往维护固定默认底稿：
+                </span>
+                <Link
+                  href="/boss?tab=config&focus=sayHi"
+                  className="shrink-0 font-semibold text-teal-700 dark:text-teal-300 hover:underline underline-offset-2"
+                >
+                  Boss 平台配置 · 默认打招呼语 →
+                </Link>
+              </div>
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Label htmlFor="introduce">备用背景介绍</Label>

@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState, useSyncExternalStore } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { CalendarClock, ChevronDown, ChevronUp, Loader2, Mic, Save, Trash2 } from "lucide-react"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
@@ -16,6 +16,8 @@ export type ApplicationStage =
   | "REJECTED"
   | "WITHDRAWN"
 
+export type ResumeSentStatus = "NOT_SENT" | "UNCONFIRMED" | "IMAGE_SENT" | "RESUME_SENT"
+
 export type ApplicationTracker = {
   id?: number
   platform?: string
@@ -26,6 +28,8 @@ export type ApplicationTracker = {
   salary?: string
   stage: ApplicationStage | string
   stageLabel?: string
+  resumeSentStatus?: ResumeSentStatus | string | null
+  resumeSentLabel?: string | null
   interviewRound?: string | null
   nextActionAt?: string | null
   salaryNotes?: string | null
@@ -34,6 +38,58 @@ export type ApplicationTracker = {
   appliedAt?: string | null
   stageUpdatedAt?: string | null
   updatedAt?: string | null
+}
+
+export const RESUME_SENT_OPTIONS: Array<{
+  key: ResumeSentStatus
+  label: string
+  chipCls: string
+  activeCls: string
+}> = [
+  {
+    key: "NOT_SENT",
+    label: "未发简历",
+    chipCls: "border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300",
+    activeCls: "border-amber-600 bg-amber-600 text-white",
+  },
+  {
+    key: "IMAGE_SENT",
+    label: "含图简",
+    chipCls: "border-teal-500/35 bg-teal-500/12 text-teal-700 dark:text-teal-300",
+    activeCls: "border-teal-600 bg-teal-600 text-white",
+  },
+  {
+    key: "RESUME_SENT",
+    label: "已发简历",
+    chipCls: "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
+    activeCls: "border-emerald-600 bg-emerald-600 text-white",
+  },
+]
+
+export function isChatFirstPlatform(platform?: string | null): boolean {
+  const p = (platform || "").trim().toLowerCase()
+  return p === "boss" || p === "liepin"
+}
+
+const UNCONFIRMED_RESUME_META = {
+  key: "UNCONFIRMED" as ResumeSentStatus,
+  label: "图简待核对",
+  chipCls: "border-orange-500/40 bg-orange-500/12 text-orange-800 dark:text-orange-300",
+  activeCls: "border-orange-600 bg-orange-600 text-white",
+}
+
+export function resumeSentBadgeMeta(status?: string | null) {
+  const key = (status || "").trim().toUpperCase()
+  if (key === "UNCONFIRMED") return UNCONFIRMED_RESUME_META
+  return RESUME_SENT_OPTIONS.find((item) => item.key === key) || null
+}
+
+export function trackerStageLabel(stage?: string | null, platform?: string | null): string {
+  const upper = (stage || "").trim().toUpperCase()
+  if (upper === "APPLIED" && isChatFirstPlatform(platform)) {
+    return "已打招呼"
+  }
+  return trackerStageMeta(stage).label
 }
 
 export const TRACKER_STAGES: Array<{
@@ -143,6 +199,7 @@ export default function ApplicationTrackerBar({
   const [pickingStage, setPickingStage] = useState(false)
   const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false)
   const [stage, setStage] = useState<ApplicationStage>((tracker?.stage as ApplicationStage) || "APPLIED")
+  const [resumeSentStatus, setResumeSentStatus] = useState<string>(tracker?.resumeSentStatus || "")
   const [interviewRound, setInterviewRound] = useState(tracker?.interviewRound || "")
   const [nextActionAt, setNextActionAt] = useState(tracker?.nextActionAt || "")
   const [salaryNotes, setSalaryNotes] = useState(tracker?.salaryNotes || "")
@@ -150,47 +207,92 @@ export default function ApplicationTrackerBar({
   const pendingKey = trackerPendingKey(platform, jobId)
   const saving = useSyncExternalStore(subscribeToTrackerWrites, () => pendingTrackerJobs.has(pendingKey), () => false)
   const [errorText, setErrorText] = useState<string | null>(null)
-  const syncSignature = JSON.stringify([platform, jobId, tracker?.stage, tracker?.interviewRound,
+  const syncSignature = JSON.stringify([platform, jobId, tracker?.stage, tracker?.resumeSentStatus, tracker?.interviewRound,
     tracker?.nextActionAt, tracker?.salaryNotes, tracker?.userNotes])
+  const nextServerSnapshot = {
+    targetKey: pendingKey,
+    stage: ((tracker?.stage as ApplicationStage) || "APPLIED") as ApplicationStage,
+    resumeSentStatus: tracker?.resumeSentStatus || "",
+    interviewRound: tracker?.interviewRound || "",
+    nextActionAt: tracker?.nextActionAt || "",
+    salaryNotes: tracker?.salaryNotes || "",
+    userNotes: tracker?.userNotes || "",
+  }
+  const prevSyncedRef = useRef(nextServerSnapshot)
 
   useEffect(() => {
-    setStage((tracker?.stage as ApplicationStage) || "APPLIED")
-    setInterviewRound(tracker?.interviewRound || "")
-    setNextActionAt(tracker?.nextActionAt || "")
-    setSalaryNotes(tracker?.salaryNotes || "")
-    setUserNotes(tracker?.userNotes || "")
-    setErrorText(null)
-    // 仅在 platform、jobId 或服务端持久化字段真正变更时同步，避免轮询/SSE 新建对象引用覆盖正在输入的草稿
+    const prev = prevSyncedRef.current
+    const switchedJob = prev.targetKey !== nextServerSnapshot.targetKey
+    if (switchedJob || prev.stage !== nextServerSnapshot.stage) {
+      setStage(nextServerSnapshot.stage)
+    }
+    if (switchedJob || prev.resumeSentStatus !== nextServerSnapshot.resumeSentStatus) {
+      setResumeSentStatus(nextServerSnapshot.resumeSentStatus)
+    }
+    if (switchedJob || prev.interviewRound !== nextServerSnapshot.interviewRound) {
+      setInterviewRound(nextServerSnapshot.interviewRound)
+    }
+    if (switchedJob || prev.nextActionAt !== nextServerSnapshot.nextActionAt) {
+      setNextActionAt(nextServerSnapshot.nextActionAt)
+    }
+    if (switchedJob || prev.salaryNotes !== nextServerSnapshot.salaryNotes) {
+      setSalaryNotes(nextServerSnapshot.salaryNotes)
+    }
+    if (switchedJob || prev.userNotes !== nextServerSnapshot.userNotes) {
+      setUserNotes(nextServerSnapshot.userNotes)
+    }
+    if (switchedJob) {
+      setErrorText(null)
+    }
+    prevSyncedRef.current = nextServerSnapshot
+    // 仅在切换岗位或对应服务端持久化字段真正变更时更新该字段，避免单字段快捷操作（如点击「含图简」）覆盖未保存的本地草稿
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncSignature])
 
-  const submitTracker = async (overrideStage?: ApplicationStage) => {
+  const submitTracker = async (overrideStage?: ApplicationStage, overrideResumeSent?: string) => {
     const targetPlatform = platform
     const targetJobId = jobId
     if (pendingTrackerJobs.has(trackerPendingKey(targetPlatform, targetJobId))) return
+    const resumeOnly = overrideResumeSent !== undefined && overrideStage === undefined
     const targetStage = overrideStage || stage
+    const nextResumeSent = overrideResumeSent !== undefined ? overrideResumeSent : resumeSentStatus
     try {
       setTrackerWritePending(targetPlatform, targetJobId, true)
       setErrorText(null)
-      const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/jobs/${targetJobId}/tracker`, {
+      const payload: Record<string, string> = resumeOnly
+        ? { resumeSentStatus: nextResumeSent }
+        : {
+            stage: targetStage,
+            interviewRound: interviewRound.trim(),
+            nextActionAt: nextActionAt.trim(),
+            salaryNotes: salaryNotes.trim(),
+            userNotes: userNotes.trim(),
+            ...(overrideResumeSent !== undefined ? { resumeSentStatus: nextResumeSent } : {}),
+          }
+      const query = resumeOnly ? "?allowResurrect=false" : ""
+      const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/jobs/${targetJobId}/tracker${query}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          stage: targetStage,
-          interviewRound: interviewRound.trim(),
-          nextActionAt: nextActionAt.trim(),
-          salaryNotes: salaryNotes.trim(),
-          userNotes: userNotes.trim(),
-        }),
+        body: JSON.stringify(payload),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
         setErrorText(data.message || "更新投后跟进状态失败")
         return
       }
-      setStage(targetStage)
+      if (!resumeOnly) {
+        setStage(targetStage)
+      } else if (data.tracker?.stage) {
+        setStage(data.tracker.stage as ApplicationStage)
+      }
+      if (overrideResumeSent !== undefined) {
+        setResumeSentStatus(nextResumeSent)
+      }
       setPickingStage(false)
-      onChanged?.(targetJobId, data.tracker || null, data.message || "已更新投后跟进")
+      const fallbackMsg = overrideResumeSent !== undefined
+        ? `已更新简历状态为「${resumeSentBadgeMeta(nextResumeSent)?.label || "未标注"}」`
+        : "已更新投后跟进"
+      onChanged?.(targetJobId, data.tracker || null, overrideResumeSent !== undefined ? fallbackMsg : (data.message || fallbackMsg))
     } catch {
       setErrorText("更新投后跟进失败，请检查后端连接")
     } finally {
@@ -258,9 +360,27 @@ export default function ApplicationTrackerBar({
                   trackerStageMeta(tracker.stage).activeCls
                 }`}
               >
-                <span>{tracker.stageLabel || trackerStageMeta(tracker.stage).label}</span>
+                <span>{tracker.stageLabel || trackerStageLabel(tracker.stage, platform)}</span>
                 {pickingStage ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
               </button>
+              {isChatFirstPlatform(platform) && (() => {
+                const badge = resumeSentBadgeMeta(tracker.resumeSentStatus)
+                return (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => setPickingStage((v) => !v)}
+                    title="点击切换「未发简历 / 含图简 / 已发简历」标记"
+                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-opacity hover:opacity-85 cursor-pointer ${
+                      badge
+                        ? badge.chipCls
+                        : "border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] text-muted-foreground"
+                    }`}
+                  >
+                    {badge ? badge.label : "简历待标"}
+                  </button>
+                )
+              })()}
               <button
                 type="button"
                 disabled={saving}
@@ -279,7 +399,7 @@ export default function ApplicationTrackerBar({
                 onClick={() => void submitTracker("APPLIED")}
                 className="rounded-full border border-teal-500/35 bg-teal-500/10 px-2 py-0.5 text-[10.5px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/20 transition-colors cursor-pointer disabled:opacity-60"
               >
-                + 标记已投
+                {isChatFirstPlatform(platform) ? "+ 标记已打招呼" : "+ 标记已投"}
               </button>
               <button
                 type="button"
@@ -321,25 +441,50 @@ export default function ApplicationTrackerBar({
 
       {/* 按需展开全部 7 个漏斗阶段，平时单行零压迫感 */}
       {(pickingStage || expanded) && (
-        <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/60 dark:border-white/10">
-          {TRACKER_STAGES.map((s) => {
-            const isActive = Boolean(tracker) && tracker?.stage === s.key
-            return (
-              <button
-                key={s.key}
-                type="button"
-                disabled={saving}
-                onClick={() => void submitTracker(s.key)}
-                className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
-                  isActive
-                    ? s.activeCls
-                    : "border-slate-200 dark:border-white/10 bg-white dark:bg-[#171d29] text-slate-600 dark:text-slate-300 hover:border-violet-400/60 hover:text-foreground"
-                }`}
-              >
-                {s.label}
-              </button>
-            )
-          })}
+        <div className="space-y-1.5 pt-1 border-t border-slate-200/60 dark:border-white/10">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {TRACKER_STAGES.map((s) => {
+              const isActive = Boolean(tracker) && tracker?.stage === s.key
+              return (
+                <button
+                  key={s.key}
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void submitTracker(s.key)}
+                  className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                    isActive
+                      ? s.activeCls
+                      : "border-slate-200 dark:border-white/10 bg-white dark:bg-[#171d29] text-slate-600 dark:text-slate-300 hover:border-violet-400/60 hover:text-foreground"
+                  }`}
+                >
+                  {trackerStageLabel(s.key, platform)}
+                </button>
+              )
+            })}
+          </div>
+          {isChatFirstPlatform(platform) && Boolean(tracker) && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+              <span className="text-muted-foreground">简历送达：</span>
+              {RESUME_SENT_OPTIONS.map((opt) => {
+                const isActive = (tracker?.resumeSentStatus || "").toUpperCase() === opt.key
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void submitTracker(undefined, opt.key)}
+                    className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                      isActive
+                        ? opt.activeCls
+                        : "border-slate-200 dark:border-white/10 bg-white dark:bg-[#171d29] text-slate-600 dark:text-slate-300 hover:border-teal-400/60 hover:text-foreground"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
 

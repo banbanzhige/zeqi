@@ -153,6 +153,22 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public boolean unmarkDelivered(Long id) {
+        if (dataSource == null || id == null) return false;
+        String now = LocalDateTime.now().toString();
+        String sql = "UPDATE wpin_data SET delivery_status = '未投递', delivered_at = NULL, delivered_at_unknown = 0, updated_at = ? WHERE id = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, now);
+            ps.setLong(2, id);
+            return ps.executeUpdate() > 0;
+        } catch (Exception e) {
+            log.warn("撤销外聘网岗位已投递状态失败 (id={}): {}", id, e.getMessage());
+            return false;
+        }
+    }
+
+    @Override
     public boolean attachTrackId(Long id, Long trackId) {
         return SqlPlatformTableHelper.attachTrackId(dataSource, "wpin_data", "id", id, trackId);
     }

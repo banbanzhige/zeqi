@@ -438,9 +438,11 @@ public class OfferIntelController {
                     .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
         }
         boolean triggered = commAutoSyncScheduler != null && commAutoSyncScheduler.triggerOnPageOpenAsync();
+        boolean deferred = !triggered && commAutoSyncScheduler != null && commAutoSyncScheduler.hasDeferredPageOpenSync();
         return ResponseEntity.ok(Map.of(
                 "success", true,
                 "triggered", triggered,
+                "deferred", deferred,
                 "syncRunning", platformCommSyncService.isSyncRunning()
         ));
     }
@@ -479,8 +481,13 @@ public class OfferIntelController {
                     .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
         }
         boolean autoSyncRunning = commAutoSyncScheduler != null && commAutoSyncScheduler.isAutoSyncRunning();
+        boolean deferredPageOpen = commAutoSyncScheduler != null && commAutoSyncScheduler.hasDeferredPageOpenSync();
         if (runningOnly) {
-            return ResponseEntity.ok(Map.of("success", true, "autoSyncRunning", autoSyncRunning));
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "autoSyncRunning", autoSyncRunning,
+                    "deferredPageOpen", deferredPageOpen
+            ));
         }
         try {
             List<PlatformCommSyncStateDto> states = platformCommSyncService.loadSyncStates();
@@ -491,6 +498,7 @@ public class OfferIntelController {
                     "syncRunning", platformCommSyncService.isSyncRunning(),
                     "platformStates", states,
                     "autoSyncRunning", autoSyncRunning,
+                    "deferredPageOpen", deferredPageOpen,
                     "pendingItems", pending,
                     "totalUnreadCount", unread
             ));
@@ -778,8 +786,9 @@ public class OfferIntelController {
             String nextActionAt = body != null ? body.get("nextActionAt") : null;
             String salaryNotes = body != null ? body.get("salaryNotes") : null;
             String userNotes = body != null ? body.get("userNotes") : null;
+            String resumeSentStatus = body != null ? body.get("resumeSentStatus") : null;
             var dto = applicationTrackerService.updateTrackerById(
-                    trackerId, stage, interviewRound, nextActionAt, salaryNotes, userNotes);
+                    trackerId, stage, interviewRound, nextActionAt, salaryNotes, userNotes, resumeSentStatus);
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "tracker", dto,

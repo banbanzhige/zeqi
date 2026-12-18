@@ -610,6 +610,44 @@ function ExplorePageContent() {
     }
   }
 
+  const handleDrawerUnmarkDelivered = async (job: BossJob) => {
+    if (deliveringId != null) return
+    const targetPlatform = drawerPlatform
+    setDeliveringId(job.id)
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/jobs/${job.id}/unmark-delivered`, {
+        method: 'POST',
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setDrawerJob((prev) =>
+          prev && prev.id === job.id && activeDrawerRef.current?.platform === targetPlatform
+            ? { ...prev, deliveryStatus: '未投递', tracker: data.trackerRemoved ? null : prev.tracker }
+            : prev
+        )
+        setSearchResult((prev) =>
+          prev
+            ? {
+                ...prev,
+                items: prev.items.map((x) =>
+                  x.platform === targetPlatform &&
+                  (x.localRowId === job.id || (Boolean(job.jobKey) && x.jobKey === job.jobKey))
+                    ? { ...x, localDeliveryStatus: '未投递' }
+                    : x
+                ),
+              }
+            : prev
+        )
+        setNotice({ success: true, text: data.message || '已撤销标记并恢复为未投递' })
+        setStarsRefreshTick((t) => t + 1)
+      } else {
+        setNotice({ success: false, text: data.message || '撤销标记失败' })
+      }
+    } finally {
+      setDeliveringId(null)
+    }
+  }
+
   const handleDrawerToggleStar = async (
     target: BossJob,
     nextStarred: boolean,
@@ -1726,6 +1764,7 @@ function ExplorePageContent() {
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         onMarkDelivered={(target) => void handleDrawerMarkDelivered(target)}
+        onUnmarkDelivered={(target) => void handleDrawerUnmarkDelivered(target)}
         originalJobUrl={drawerJob?.jobUrl}
         fetchingOriginalJd={fetchingOriginalJd}
         originalJdError={originalJdError}

@@ -408,6 +408,8 @@ public final class Phase3Models {
         private String salary;
         private String stage;
         private String stageLabel;
+        private String resumeSentStatus;
+        private String resumeSentLabel;
         private String interviewRound;
         private String nextActionAt;
         private String salaryNotes;

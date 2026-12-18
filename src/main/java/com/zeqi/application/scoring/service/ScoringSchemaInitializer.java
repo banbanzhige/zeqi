@@ -832,21 +832,25 @@ public class ScoringSchemaInitializer {
                     applied_at TEXT,
                     stage_updated_at TEXT,
                     removed_at TEXT,
+                    resume_sent_status TEXT,
                     created_at TEXT,
                     updated_at TEXT
                 )
                 """);
         boolean hasRemovedAt = false;
         boolean hasTrackerTrackId = false;
+        boolean hasResumeSentStatus = false;
         try (ResultSet rs = stmt.executeQuery("PRAGMA table_info('job_application_tracker')")) {
             while (rs.next()) {
                 String col = rs.getString("name");
                 if ("removed_at".equals(col)) hasRemovedAt = true;
                 if ("track_id".equals(col)) hasTrackerTrackId = true;
+                if ("resume_sent_status".equals(col)) hasResumeSentStatus = true;
             }
         }
         if (!hasRemovedAt) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN removed_at TEXT");
         if (!hasTrackerTrackId) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN track_id INTEGER");
+        if (!hasResumeSentStatus) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN resume_sent_status TEXT");
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_app_tracker_platform_key ON job_application_tracker(platform, job_key)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_app_tracker_stage ON job_application_tracker(platform, stage, updated_at DESC)");
     }

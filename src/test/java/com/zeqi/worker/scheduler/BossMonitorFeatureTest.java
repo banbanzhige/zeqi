@@ -35,7 +35,10 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -425,5 +428,62 @@ class BossMonitorFeatureTest {
 
         verify(pm).ensureLoggedInOrWake("boss");
         assertTrue(scanStarted.await(3, TimeUnit.SECONDS), "重启后存在已保存会话时，定时监控应自动唤醒并执行扫描");
+    }
+
+    @Test
+    void scheduledTickDefersWhenUserIsActiveInControlledBrowser() {
+        ConfigService configService = mock(ConfigService.class);
+        BossConfig cfg = new BossConfig();
+        cfg.setMonitorEnabled(true);
+        cfg.setMonitorActiveHours("00:00-23:59");
+        cfg.setMonitorIntervalMinutes(10);
+        when(configService.getBossConfig()).thenReturn(cfg);
+
+        BossService bossService = mock(BossService.class);
+        BossJobService jobService = mock(BossJobService.class);
+        when(jobService.isRunning()).thenReturn(false);
+
+        PlaywrightManager pm = mock(PlaywrightManager.class);
+        when(pm.isUserActiveInControlledBrowser()).thenReturn(true);
+
+        BossMonitorScheduler scheduler = new BossMonitorScheduler(configService, bossService, jobService, pm);
+        scheduler.setNextScanAtForTest(LocalDateTime.now().minusSeconds(5));
+
+        scheduler.tick();
+
+        verify(pm, never()).ensureLoggedInOrWake("boss");
+        verify(jobService, never()).executeMonitorScan(any(), anyString());
+        assertTrue(String.valueOf(scheduler.getStatusSnapshot().get("lastMessage")).contains("顺延"));
+    }
+
+    @Test
+    void autoCommSyncDefersWhenAvoidInterruptingUserEnabledAndBrowserFocused() {
+        var commSyncService = mock(com.zeqi.application.scoring.service.PlatformCommSyncService.class);
+        var cfg = com.zeqi.application.scoring.dto.M3DecisionModels.CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true)
+                .syncOnPageOpen(true)
+                .periodicEnabled(true)
+                .intervalMinutes(15)
+                .activeHours("00:00-23:59")
+                .avoidInterruptingUser(true)
+                .build();
+        when(commSyncService.loadAutoSyncConfig()).thenReturn(cfg);
+        when(commSyncService.isSyncRunning()).thenReturn(false);
+        when(commSyncService.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of("boss"));
+
+        PlaywrightManager pm = mock(PlaywrightManager.class);
+        when(pm.isUserActiveInControlledBrowser()).thenReturn(true);
+
+        PlatformCommAutoSyncScheduler autoSync = new PlatformCommAutoSyncScheduler(commSyncService);
+        ReflectionTestUtils.setField(autoSync, "playwrightManager", pm);
+
+        assertFalse(autoSync.triggerOnPageOpenAsync(), "不打扰模式开启且用户正在操作招聘浏览器时，进页补拉应自动顺延");
+        autoSync.periodicTick();
+        verify(commSyncService, never()).syncPlatformsQuietAuto(any(), anyInt(), anyString());
+
+        // 关闭不打扰模式后允许继续触发
+        cfg.setAvoidInterruptingUser(false);
+        assertTrue(autoSync.triggerOnPageOpenAsync(), "关闭不打扰模式后应正常触发后台静默补拉");
+        autoSync.shutdown();
     }
 }

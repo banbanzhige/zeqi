@@ -25,12 +25,19 @@ final class BossChatNavigator implements AutoCloseable {
     record Chat(Page page, Locator input, boolean repeat) {}
 
     private final Page origin;
+    private final List<Page> trackedOrigins = new ArrayList<>();
     private final List<Page> popups = new ArrayList<>();
     private final Consumer<Page> popupListener = popups::add;
 
     BossChatNavigator(Page origin) {
         this.origin = origin;
-        origin.onPopup(popupListener);
+        trackPopups(origin);
+    }
+
+    void trackPopups(Page target) {
+        if (target == null || trackedOrigins.contains(target)) return;
+        trackedOrigins.add(target);
+        target.onPopup(popupListener);
     }
 
     Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
@@ -101,11 +108,13 @@ final class BossChatNavigator implements AutoCloseable {
         return null;
     }
 
-    private Locator findConfirmation(Page page) {
+    static Locator findConfirmation(Page page) {
+        if (page == null || page.isClosed()) return null;
         Locator greetConfirm = page.locator(GREET_CONFIRM);
-        if (greetConfirm.count() == 1 && greetConfirm.isVisible()
+        if (greetConfirm != null && greetConfirm.count() == 1 && greetConfirm.isVisible()
                 && "继续沟通".equals(greetConfirm.textContent().trim())) return greetConfirm;
         Locator stays = page.locator(STAY);
+        if (stays == null) return null;
         for (int i = 0; i < stays.count(); i++) {
             Locator container = stays.nth(i).locator(CONFIRM_CONTAINER);
             Locator confirm = container.getByText("继续沟通", new Locator.GetByTextOptions().setExact(true));
@@ -120,7 +129,12 @@ final class BossChatNavigator implements AutoCloseable {
 
     @Override
     public void close() {
-        origin.offPopup(popupListener);
+        for (Page tracked : trackedOrigins) {
+            try {
+                tracked.offPopup(popupListener);
+            } catch (PlaywrightException ignored) {
+            }
+        }
         // 只清理由当前岗位点击产生的新窗口，不影响其他招聘平台标签页。
         for (Page popup : popups) closePage(popup);
         closePage(origin);

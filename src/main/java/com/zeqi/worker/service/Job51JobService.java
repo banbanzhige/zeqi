@@ -180,6 +180,8 @@ public class Job51JobService implements JobPlatformService {
 
         LocalDateTime startedAt = null;
         boolean enteredTaskBody = false;
+        Page ephemeralScheduledPage = null;
+        boolean keepScheduledPageOpen = false;
         try {
             activeProgressCallback = cb;
             runningSince = System.currentTimeMillis();
@@ -194,9 +196,21 @@ public class Job51JobService implements JobPlatformService {
             cb.accept(JobProgressMessage.info(PLAYWRIGHT_PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensurePlatformReady(PLAYWRIGHT_PLATFORM);
 
-            Page page = playwrightManager.getJob51Page();
+            boolean isScheduled = "SCHEDULED".equalsIgnoreCase(triggerSource);
+            if (isScheduled && !playwrightManager.isLoggedIn(PLAYWRIGHT_PLATFORM)) {
+                cb.accept(JobProgressMessage.error(PLAYWRIGHT_PLATFORM, "请先登录 51job"));
+                return null;
+            }
+            Page page = isScheduled
+                    ? playwrightManager.preservePlatformPageIfUserBrowsing(PLAYWRIGHT_PLATFORM)
+                    : playwrightManager.getJob51Page();
+            if (isScheduled) {
+                ephemeralScheduledPage = page;
+            }
             if (page == null) {
-                cb.accept(JobProgressMessage.error(PLAYWRIGHT_PLATFORM, "51job 页面未初始化"));
+                cb.accept(isScheduled
+                        ? JobProgressMessage.warning(PLAYWRIGHT_PLATFORM, "未能创建不抢焦点的后台标签页，为避免打断当前浏览，本轮定时扫描已顺延")
+                        : JobProgressMessage.error(PLAYWRIGHT_PLATFORM, "51job 页面未初始化"));
                 return null;
             }
             if (!playwrightManager.isLoggedIn(PLAYWRIGHT_PLATFORM)) {
@@ -369,6 +383,7 @@ public class Job51JobService implements JobPlatformService {
                 summary = anyRes ? new Job51.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, failedKw, lastErr, Map.copyOf(trackNewJobs), hitLoginExpired) : null;
             }
             if (summary != null && summary.hitSecurityVerify()) {
+                keepScheduledPageOpen = true;
                 platformRiskCooldown.recordPause(SCORING_PLATFORM, Instant.now());
             } else if (summary != null && !summary.hitLoginExpired()) {
                 playwrightManager.trySyncRotatedCookies(PLAYWRIGHT_PLATFORM, "scan completed");
@@ -509,6 +524,11 @@ public class Job51JobService implements JobPlatformService {
             currentProgressTotal = null;
             if (monitorCoordinator != null) {
                 monitorCoordinator.setActiveTrack(SCORING_PLATFORM, null, null);
+            }
+            if (ephemeralScheduledPage != null) {
+                try {
+                    playwrightManager.releaseScheduledBackgroundScanPage(PLAYWRIGHT_PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
+                } catch (Exception ignored) {}
             }
             try {
                 playwrightManager.resume51jobMonitoring();

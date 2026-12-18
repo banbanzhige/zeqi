@@ -2100,6 +2100,21 @@ public class BossService {
         bossJobDataMapper.update(update, uw);
     }
 
+    /**
+     * 按数据库主键精确更新 Boss 岗位投递状态，避免缺少 encrypt_user_id 时误改同岗位其他招聘者记录，
+     * 或缺少 encrypt_id 时静默跳过。
+     */
+    public boolean updateDeliveryStatusById(Long rowId, String status) {
+        if (rowId == null || status == null || status.isBlank()) return false;
+        BossJobDataEntity update = new BossJobDataEntity();
+        update.setDeliveryStatus(status);
+        update.setUpdatedAt(LocalDateTime.now());
+        com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<BossJobDataEntity> uw =
+                new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
+        uw.eq("id", rowId);
+        return bossJobDataMapper.update(update, uw) > 0;
+    }
+
     // ==================== 投递分析（Dashboard）相关方法 ====================
 
     /**

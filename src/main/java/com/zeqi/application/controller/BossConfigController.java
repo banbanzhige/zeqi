@@ -233,6 +233,91 @@ public class BossConfigController {
   }
 
     /**
+     * T-48：快捷保存默认固定打招呼语（仅更新 Boss 全局默认 sayHi 或指定求职方向的专属 sayHiOverride，绝不触碰其他配置字段）。
+     */
+    @PutMapping("/say-hi")
+    public ResponseEntity<Map<String, Object>> saveDefaultSayHi(@RequestBody(required = false) Map<String, Object> body) {
+        String rawSayHi = body != null && body.get("sayHi") != null ? String.valueOf(body.get("sayHi")) : "";
+        String cleaned = rawSayHi.replaceAll("[\\p{Cntrl}&&[^\\r\\n\\t]]", "").trim();
+        if (cleaned.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "默认打招呼语不能为空"
+            ));
+        }
+        if (cleaned.length() > 500) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "默认打招呼语最多支持 500 字，当前为 " + cleaned.length() + " 字"
+            ));
+        }
+
+        String scope = body != null && body.get("scope") != null
+                ? String.valueOf(body.get("scope")).trim().toLowerCase(java.util.Locale.ROOT)
+                : "global";
+        Long trackId = null;
+        if (body != null && body.get("trackId") != null) {
+            try {
+                long parsed = Long.parseLong(String.valueOf(body.get("trackId")).trim());
+                if (parsed > 0) trackId = parsed;
+            } catch (NumberFormatException ignore) {
+            }
+        }
+
+        if ("track".equals(scope)) {
+            if (trackId == null) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "success", false,
+                        "message", "保存方向专属话术需要指定有效的求职方向"
+                ));
+            }
+            JobTrackService trackSvc = jobTrackServiceProvider != null ? jobTrackServiceProvider.getIfAvailable() : null;
+            if (trackSvc == null) {
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
+                        "success", false,
+                        "message", "求职方向服务暂不可用"
+                ));
+            }
+            try {
+                var req = com.zeqi.application.scoring.dto.JobTrackModels.UpdateJobTrackRequest.builder()
+                        .sayHiOverride(cleaned)
+                        .build();
+                var updated = trackSvc.updateTrack(trackId, req);
+                String trackName = updated != null && updated.getName() != null ? updated.getName() : ("方向 #" + trackId);
+                Map<String, Object> resp = new HashMap<>();
+                resp.put("success", true);
+                resp.put("scope", "track");
+                resp.put("trackId", trackId);
+                resp.put("trackName", trackName);
+                resp.put("sayHi", cleaned);
+                resp.put("message", "已设为「" + trackName + "」方向的默认打招呼语，下次弹窗将自动载入");
+                return ResponseEntity.ok(resp);
+            } catch (java.util.NoSuchElementException e) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                        "success", false,
+                        "message", e.getMessage() != null ? e.getMessage() : "未找到对应的求职方向"
+                ));
+            } catch (IllegalArgumentException e) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "success", false,
+                        "message", e.getMessage()
+                ));
+            }
+        }
+
+        BossConfigEntity partial = new BossConfigEntity();
+        partial.setSayHi(cleaned);
+        bossService.saveOrUpdateFirstSelective(partial);
+        bossMonitorScheduler.onConfigUpdated(false);
+        Map<String, Object> resp = new HashMap<>();
+        resp.put("success", true);
+        resp.put("scope", "global");
+        resp.put("sayHi", cleaned);
+        resp.put("message", "已设为 Boss 全局默认打招呼语，下次弹窗将自动载入");
+        return ResponseEntity.ok(resp);
+    }
+
+    /**
      * 将关键词字符串标准化为 JSON 字符串列表。
      * 支持输入形式：
      * 1) 逗号分隔："大模型, Python, Golang"

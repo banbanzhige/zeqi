@@ -23,6 +23,7 @@ export type CommAutoSyncConfig = {
   periodicEnabled: boolean
   intervalMinutes: number
   activeHours: string
+  avoidInterruptingUser?: boolean
   lastAutoSyncAt?: string | null
   lastAutoSyncMessage?: string | null
 }

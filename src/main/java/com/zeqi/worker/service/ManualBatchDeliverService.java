@@ -93,8 +93,14 @@ public class ManualBatchDeliverService {
             String companyName,
             String salary,
             String status,
-            String message
-    ) {}
+            String message,
+            String imageResumeStatus,
+            boolean imageResumeWarning
+    ) {
+        public BatchDeliverItemStatus(Long jobId, String jobName, String companyName, String salary, String status, String message) {
+            this(jobId, jobName, companyName, salary, status, message, null, false);
+        }
+    }
 
     public record BatchDeliverSnapshot(
             String runId,
@@ -112,12 +118,28 @@ public class ManualBatchDeliverService {
             boolean stopRequested,
             String startedAt,
             String finishedAt,
-            List<BatchDeliverItemStatus> items
+            List<BatchDeliverItemStatus> items,
+            int imageSentCount,
+            int imageUnconfirmedCount,
+            int imageFailedCount
     ) {
+        public BatchDeliverSnapshot(
+                String runId, String platform, String state, int total, int processed,
+                int successCount, int failedCount, int skippedCount,
+                Long currentJobId, String currentJobName, boolean waitingNext,
+                String circuitBreakReason, boolean stopRequested, String startedAt, String finishedAt,
+                List<BatchDeliverItemStatus> items
+        ) {
+            this(runId, platform, state, total, processed, successCount, failedCount, skippedCount,
+                    currentJobId, currentJobName, waitingNext, circuitBreakReason, stopRequested,
+                    startedAt, finishedAt, items, 0, 0, 0);
+        }
+
         public static BatchDeliverSnapshot idle(String platform) {
             return new BatchDeliverSnapshot(
                     null, platform, "IDLE", 0, 0, 0, 0, 0,
-                    null, null, false, null, false, null, null, List.of()
+                    null, null, false, null, false, null, null, List.of(),
+                    0, 0, 0
             );
         }
     }
@@ -126,6 +148,8 @@ public class ManualBatchDeliverService {
         final BatchDeliverItemRequest request;
         volatile String status = "PENDING";
         volatile String message;
+        volatile String imageResumeStatus;
+        volatile boolean imageResumeWarning;
 
         MutableItem(BatchDeliverItemRequest request) {
             this.request = request;
@@ -138,7 +162,9 @@ public class ManualBatchDeliverService {
                     request.companyName(),
                     request.salary(),
                     status,
-                    message
+                    message,
+                    imageResumeStatus,
+                    imageResumeWarning
             );
         }
     }
@@ -168,6 +194,9 @@ public class ManualBatchDeliverService {
             int failed = 0;
             int skipped = 0;
             int processed = 0;
+            int imageSent = 0;
+            int imageUnconfirmed = 0;
+            int imageFailed = 0;
             List<BatchDeliverItemStatus> itemSnapshots = new ArrayList<>(items.size());
             for (MutableItem item : items) {
                 BatchDeliverItemStatus snap = item.toSnapshot();
@@ -176,6 +205,13 @@ public class ManualBatchDeliverService {
                     case "SUCCESS" -> {
                         success++;
                         processed++;
+                        if ("SENT".equalsIgnoreCase(snap.imageResumeStatus())) {
+                            imageSent++;
+                        } else if ("UNCONFIRMED".equalsIgnoreCase(snap.imageResumeStatus())) {
+                            imageUnconfirmed++;
+                        } else if ("FAILED".equalsIgnoreCase(snap.imageResumeStatus())) {
+                            imageFailed++;
+                        }
                     }
                     case "FAILED", "UNCONFIRMED" -> {
                         failed++;
@@ -205,7 +241,10 @@ public class ManualBatchDeliverService {
                     stopRequested.get(),
                     startedAt,
                     finishedAt,
-                    List.copyOf(itemSnapshots)
+                    List.copyOf(itemSnapshots),
+                    imageSent,
+                    imageUnconfirmed,
+                    imageFailed
             );
         }
     }
@@ -510,6 +549,10 @@ public class ManualBatchDeliverService {
 
                     item.message = msg;
                     item.status = nonFailureSkipped ? "SKIPPED" : ok ? "SUCCESS" : unconfirmed ? "UNCONFIRMED" : "FAILED";
+                    item.imageResumeStatus = (ok && !nonFailureSkipped && res != null && res.get("imageResumeStatus") != null)
+                            ? String.valueOf(res.get("imageResumeStatus")).trim()
+                            : null;
+                    item.imageResumeWarning = ok && !nonFailureSkipped && flag(res, "imageResumeWarning");
                     recordItemProgress(run, i, "BATCH_ITEM_" + item.status,
                             TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
                     if (ok || nonFailureSkipped) {

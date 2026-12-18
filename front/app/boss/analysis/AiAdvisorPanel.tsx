@@ -416,7 +416,7 @@ export default function AiAdvisorPanel({
   const [greetingEdit, setGreetingEdit] = useState<{ key: string; text: string } | null>(null)
   const draftGreeting = greetingEdit?.key === reportScope.key ? greetingEdit.text : report?.tailoredGreeting || ""
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
-  const [notice, setNotice] = useState<{ success: boolean; text: string; privacyText?: string } | null>(null)
+  const [notice, setNotice] = useState<{ success: boolean; tone?: "success" | "warn" | "error"; text: string; privacyText?: string } | null>(null)
 
   const [savingPolicy, setSavingPolicy] = useState(false)
   const [enqueuingEligible, setEnqueuingEligible] = useState(false)
@@ -1399,14 +1399,21 @@ export default function AiAdvisorPanel({
       })
       const data = await res.json().catch(() => ({}))
       const success = res.ok && Boolean(data.success)
+      const imageWarning = Boolean(data.imageResumeWarning)
+      const jobClosed = Boolean(data.jobClosed)
+      const skipped = Boolean(data.skipped)
       const text = data.message || (success ? "打招呼发送成功" : "打招呼发送失败")
-      setNotice({ success, text })
-      if (success) {
+      setNotice({
+        success: success && !imageWarning,
+        tone: imageWarning || jobClosed || skipped ? "warn" : success ? "success" : "error",
+        text,
+      })
+      if (success || jobClosed || skipped) {
         setGreetingModalJob(null)
         onDataMutated?.()
         await loadPool(true)
       }
-      return success ? null : text
+      return success || jobClosed || skipped ? null : text
     } catch {
       const text = "发送打招呼请求失败，请检查后端与 Boss 登录态"
       setNotice({ success: false, text })
@@ -1548,7 +1555,9 @@ export default function AiAdvisorPanel({
         {notice && (
           <div
             className={`rounded-xl border px-3 py-2 text-xs flex items-center justify-between gap-2 ${
-              notice.success
+              notice.tone === "warn"
+                ? "border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                : notice.success
                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
                 : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
             }`}

@@ -857,13 +857,20 @@ export default function HomeOverviewPage() {
       })
       const body = await res.json().catch(() => ({}))
       const success = res.ok && Boolean(body.success)
+      const imageWarning = Boolean(body.imageResumeWarning)
+      const jobClosed = Boolean(body.jobClosed)
+      const skipped = Boolean(body.skipped)
       const text = body.message || (success ? `已向「${job.jobName}」打招呼` : '打招呼失败')
-      setActionNotice({ success, text })
-      if (success) {
+      setActionNotice({
+        success: success && !imageWarning,
+        tone: imageWarning || jobClosed || skipped ? 'info' : success ? 'success' : 'error',
+        text,
+      })
+      if (success || jobClosed || skipped) {
         setGreetingModalJob(null)
       }
       await fetchOverview(true)
-      return success ? null : text
+      return success || jobClosed || skipped ? null : text
     } catch {
       const text = '请求打招呼接口失败'
       setActionNotice({ success: false, text })

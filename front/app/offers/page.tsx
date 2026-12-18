@@ -23,7 +23,17 @@ import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { OFFERS_BADGE_REFRESH_EVENT, notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
 import CommReplyAdvisorModal, { type CommReplySnapshotRef } from './components/CommReplyAdvisorModal'
-import { trackerStageMeta, TRACKER_STAGES, type ApplicationStage, type ApplicationTracker } from '@/app/boss/analysis/ApplicationTrackerBar'
+import {
+  isChatFirstPlatform,
+  RESUME_SENT_OPTIONS,
+  resumeSentBadgeMeta,
+  trackerStageLabel,
+  trackerStageMeta,
+  TRACKER_STAGES,
+  type ApplicationStage,
+  type ApplicationTracker,
+  type ResumeSentStatus,
+} from '@/app/boss/analysis/ApplicationTrackerBar'
 import JobIntelPanel, { type ScoreDiff } from '@/app/boss/analysis/JobIntelPanel'
 import NegotiationCard from '@/app/boss/analysis/NegotiationCard'
 import Radar10DimChart, { type RadarCompareSeries } from '@/app/boss/analysis/Radar10DimChart'
@@ -138,6 +148,8 @@ type WorkspaceItem = {
   listedSalary?: string
   stage?: string | null
   stageLabel?: string
+  resumeSentStatus?: string | null
+  resumeSentLabel?: string | null
   interviewRound?: string | null
   nextActionAt?: string | null
   salaryNotes?: string | null
@@ -200,6 +212,7 @@ type OfferRef = {
 }
 type TrackerChanges = {
   stage?: ApplicationStage
+  resumeSentStatus?: ResumeSentStatus
   interviewRound?: string
   nextActionAt?: string
   salaryNotes?: string
@@ -471,6 +484,7 @@ function OffersWorkbenchInner() {
     periodicEnabled: true,
     intervalMinutes: 60,
     activeHours: '08:00-23:00',
+    avoidInterruptingUser: true,
     lastAutoSyncAt: null,
     lastAutoSyncMessage: null,
   })
@@ -817,14 +831,18 @@ function OffersWorkbenchInner() {
     const runQuietAutoTrigger = async () => {
       try {
         pageOpenAutoSyncRequest.current ??= fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/trigger`, { method: 'POST' })
-          .then(async (res) => res.ok && Boolean((await res.json()).triggered))
+          .then(async (res) => {
+            if (!res.ok) return false
+            const data = await res.json().catch(() => ({}))
+            return Boolean(data.triggered || data.deferred)
+          })
         if (!(await pageOpenAutoSyncRequest.current) || cancelled) return
         for (let i = 0; !cancelled; i++) {
           await new Promise((resolve) => window.setTimeout(resolve, i < 30 ? 2500 : 10000))
           if (cancelled) return
           const res = await fetch(`${API_BASE}/api/scoring/offers/comm/status?runningOnly=true`, { cache: 'no-store' })
           const data = await res.json().catch(() => ({}))
-          if (res.ok && data.autoSyncRunning === false) break
+          if (res.ok && data.autoSyncRunning === false && data.deferredPageOpen !== true) break
         }
         if (cancelled) return
         await Promise.all([loadWorkspace(), loadCommFeed(), loadAutoSyncConfig()])
@@ -1765,8 +1783,16 @@ function OffersWorkbenchInner() {
                         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className={`rounded-full border px-2 py-0.2 text-[10.5px] font-medium ${stMeta.chipCls}`}>
-                              {item.stageLabel || stMeta.label}
+                              {item.stageLabel || trackerStageLabel(item.stage, item.platform)}
                             </span>
+                            {isChatFirstPlatform(item.platform) && (() => {
+                              const rBadge = resumeSentBadgeMeta(item.resumeSentStatus || item.tracker?.resumeSentStatus)
+                              return rBadge ? (
+                                <span className={`rounded-full border px-1.5 py-0.2 text-[10px] font-medium ${rBadge.chipCls}`}>
+                                  {rBadge.label}
+                                </span>
+                              ) : null
+                            })()}
                             {item.intelCount > 0 && (
                               <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.2 text-muted-foreground tabular-nums">
                                 <MessageSquarePlus className="h-3 w-3 text-primary" />
@@ -1988,7 +2014,7 @@ function OffersWorkbenchInner() {
                                       : 'border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#171d29] text-slate-600 dark:text-slate-300 hover:border-primary/40 hover:text-foreground'
                                   }`}
                                 >
-                                  {s.label}
+                                  {trackerStageLabel(s.key, selectedItem.platform)}
                                 </button>
                               )
                             })}
@@ -2007,6 +2033,39 @@ function OffersWorkbenchInner() {
                             </span>
                           </button>
                         </div>
+
+                        {isChatFirstPlatform(selectedItem.platform) && selectedItem.tracked && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-200/60 dark:border-white/10 text-[11px]">
+                            <span className="text-muted-foreground">简历送达：</span>
+                            {RESUME_SENT_OPTIONS.map((opt) => {
+                              const currentResume = (selectedItem.resumeSentStatus || selectedItem.tracker?.resumeSentStatus || '').toUpperCase()
+                              const isCurrent = currentResume === opt.key
+                              return (
+                                <button
+                                  key={opt.key}
+                                  type="button"
+                                  disabled={stageUpdating}
+                                  onClick={() => {
+                                    if (!isCurrent) {
+                                      void updateJobStageOrSchedule(
+                                        selectedItem,
+                                        { resumeSentStatus: opt.key },
+                                        `已更新简历状态为「${opt.label}」`
+                                      )
+                                    }
+                                  }}
+                                  className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                                    isCurrent
+                                      ? `${opt.chipCls} ring-1 ring-inset ring-current/25 font-semibold`
+                                      : 'border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#171d29] text-slate-600 dark:text-slate-300 hover:border-teal-400/60 hover:text-foreground'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
 
                         {editingSchedule && (
                           <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/60 dark:border-white/10">

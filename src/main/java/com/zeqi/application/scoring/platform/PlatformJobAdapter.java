@@ -136,6 +136,11 @@ public interface PlatformJobAdapter {
     /** 标记岗位为已投递（人工确认原链投递或站内直投成功后调用） */
     boolean markDelivered(Long id);
 
+    /** 撤销已投递/已打招呼标记，恢复为「未投递」（供误触手动标记后回退） */
+    default boolean unmarkDelivered(Long id) {
+        return false;
+    }
+
     /** 增量附加求职方向归属（仅更新 track_ids_json，严禁改动 updated_at 与投递状态） */
     default boolean attachTrackId(Long id, Long trackId) {
         return false;

@@ -75,7 +75,13 @@ import BossJobDetailDrawer, {
 } from "./BossJobDetailDrawer"
 import type { AnalysisTask, QueueSummary } from "./AiDeepReportPanel"
 import { enqueueAnalysisGroups, isActiveAnalysisTask, jobTrackKey, mergeAnalysisTasks } from "@/lib/analysis-tasks"
-import { type ApplicationTracker, trackerStageMeta } from "./ApplicationTrackerBar"
+import {
+  type ApplicationTracker,
+  isChatFirstPlatform,
+  resumeSentBadgeMeta,
+  trackerStageLabel,
+  trackerStageMeta,
+} from "./ApplicationTrackerBar"
 import { API_BASE } from "@/lib/api"
 import { useCommuteOriginStore, type CommuteOriginSummary } from "@/lib/commute-origin"
 import { CommuteOriginQuickDialog } from "@/app/components/CommuteOriginField"
@@ -422,6 +428,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [batchProcessing, setBatchProcessing] = useState(false)
   const [actionNotice, setActionNotice] = useState<{
     success: boolean
+    tone?: "success" | "warn" | "error"
     text: string
     privacyText?: string
     undoIds?: number[]
@@ -1680,9 +1687,16 @@ const AnalysisContent = memo(function AnalysisContent({
       })
       const data = await res.json().catch(() => ({}))
       const success = res.ok && Boolean(data.success)
+      const jobClosed = Boolean(data.jobClosed)
+      const imageResumeWarning = Boolean(data.imageResumeWarning)
+      const skipped = Boolean(data.skipped)
       const text = data.message || (success ? "打招呼成功" : "打招呼失败")
-      setActionNotice({ success, text })
-      if (success) {
+      setActionNotice({
+        success,
+        tone: imageResumeWarning || jobClosed || skipped ? "warn" : success ? "success" : "error",
+        text,
+      })
+      if (success || jobClosed) {
         setGreetingModalJob(null)
       }
       if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
@@ -1691,7 +1705,7 @@ const AnalysisContent = memo(function AnalysisContent({
         handleOpenJobDetailById(job.id)
       }
       onDataMutated?.()
-      return success ? null : text
+      return success || jobClosed ? null : text
     } catch {
       const text = "请求打招呼接口失败，请确认后端运行正常"
       setActionNotice({ success: false, text })
@@ -1809,6 +1823,39 @@ const AnalysisContent = memo(function AnalysisContent({
       }
     } catch {
       setActionNotice({ success: false, text: "标记已投递失败，请检查后端连接" })
+    } finally {
+      setDeliveringId(null)
+    }
+  }
+
+  // 撤销手动标记的「已打招呼 / 已投递」，恢复为未投递并移出投后追踪
+  const handleUnmarkDeliveredManual = async (job: { id: number }) => {
+    if (deliveringId != null) return
+    const doneLabel = platform === "soe"
+      ? "已网申"
+      : isChatFirstPlatform(platform)
+      ? "已打招呼"
+      : platformDesc.deliverDoneLabel
+    try {
+      setDeliveringId(job.id)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${job.id}/unmark-delivered`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data.success)
+      setActionNotice({
+        success: ok,
+        text: data.message || (ok ? `已撤销「${doneLabel}」标记并恢复为未投递` : `撤销${doneLabel}失败`),
+      })
+      if (ok) {
+        if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+        if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
+        if (externalDrawerJob && externalDrawerJob.id === job.id) {
+          void handleOpenJobDetailById(job.id)
+        }
+        onDataMutated?.()
+      }
+    } catch {
+      setActionNotice({ success: false, text: `撤销${doneLabel}失败，请检查后端连接` })
     } finally {
       setDeliveringId(null)
     }
@@ -2800,7 +2847,9 @@ const AnalysisContent = memo(function AnalysisContent({
       {actionNotice && (
         <div
           className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
-            actionNotice.success
+            actionNotice.tone === "warn"
+              ? "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+              : actionNotice.success
               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
               : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300"
           }`}
@@ -4711,19 +4760,29 @@ const AnalysisContent = memo(function AnalysisContent({
 
                           {/* 8. 投递状态 & 投后跟进阶段 */}
                           <td className="w-[78px] min-w-[78px] px-1.5 py-3 align-middle text-center whitespace-nowrap overflow-hidden">
-                            {it.tracker ? (
+                            {it.tracker ? (() => {
+                              const stageText = it.tracker.stageLabel || trackerStageLabel(it.tracker.stage, platform)
+                              const resumeBadge = isChatFirstPlatform(platform)
+                                ? resumeSentBadgeMeta(it.tracker.resumeSentStatus)
+                                : null
+                              return (
                               <Tooltip
                                 content={
                                   <div className="space-y-0.5 text-left">
                                     <div className="font-semibold text-white">
-                                      投后跟进：{it.tracker.stageLabel || trackerStageMeta(it.tracker.stage).label}
+                                      投后跟进：{stageText}
                                     </div>
+                                    {resumeBadge && (
+                                      <div>简历送达：{resumeBadge.label}</div>
+                                    )}
                                     {it.tracker.interviewRound && <div>轮次：{it.tracker.interviewRound}</div>}
                                     {it.tracker.nextActionAt && <div>节点：{it.tracker.nextActionAt}</div>}
                                     {it.tracker.salaryNotes && (
                                       <div>谈薪：{privacyMode ? "已隐私隐藏" : it.tracker.salaryNotes}</div>
                                     )}
-                                    <div className="text-[11px] text-slate-300 pt-0.5">点击编辑投后跟进与复盘笔记</div>
+                                    <div className="text-[11px] text-slate-300 pt-0.5">
+                                      {isChatFirstPlatform(platform) ? "点击编辑阶段、补标已发简历或复盘笔记" : "点击编辑投后跟进与复盘笔记"}
+                                    </div>
                                   </div>
                                 }
                               >
@@ -4740,16 +4799,24 @@ const AnalysisContent = memo(function AnalysisContent({
                                       trackerStageMeta(it.tracker.stage).chipCls
                                     }`}
                                   >
-                                    {it.tracker.stageLabel || trackerStageMeta(it.tracker.stage).label}
+                                    {stageText}
                                   </span>
-                                  {(it.tracker.interviewRound || it.tracker.nextActionAt) && (
+                                  {resumeBadge && (
+                                    <span
+                                      className={`inline-flex items-center rounded-full border px-1.5 py-0 text-[9.5px] font-medium whitespace-nowrap ${resumeBadge.chipCls}`}
+                                    >
+                                      {resumeBadge.label}
+                                    </span>
+                                  )}
+                                  {!resumeBadge && (it.tracker.interviewRound || it.tracker.nextActionAt) && (
                                     <span className="max-w-[68px] truncate text-[10px] text-muted-foreground tabular-nums">
                                       {it.tracker.interviewRound || it.tracker.nextActionAt}
                                     </span>
                                   )}
                                 </button>
                               </Tooltip>
-                            ) : (
+                              )
+                            })() : (
                               <span className={badgeClass("delivery", it.deliveryStatus)}>
                                 {it.deliveryStatus || "未投递"}
                               </span>
@@ -5381,7 +5448,60 @@ const AnalysisContent = memo(function AnalysisContent({
                   }}
                   className="w-full text-left rounded-lg px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
                 >
-                  标记已投递（手动投完同步）
+                  {isChatFirstPlatform(platform) ? "标记已打招呼（手动聊完同步）" : "标记已投递（手动投完同步）"}
+                </button>
+              )}
+            {(rowMenu.job.deliveryStatus || "").includes("已投递") && (
+              <button
+                type="button"
+                disabled={deliveringId != null}
+                onClick={() => {
+                  const target = rowMenu.job
+                  setRowMenu(null)
+                  void handleUnmarkDeliveredManual(target)
+                }}
+                className="w-full text-left rounded-lg px-2.5 py-1.5 text-amber-700 dark:text-amber-300 hover:bg-amber-500/10"
+              >
+                {platform === "soe"
+                  ? "撤销已网申（恢复未投递）"
+                  : isChatFirstPlatform(platform)
+                  ? "撤销已打招呼（恢复未投递）"
+                  : "撤销已投递（恢复未投递）"}
+              </button>
+            )}
+            {isChatFirstPlatform(platform) &&
+              rowMenu.job.tracker &&
+              (rowMenu.job.tracker.resumeSentStatus || "").toUpperCase() !== "RESUME_SENT" && (
+                <button
+                  type="button"
+                  disabled={deliveringId != null}
+                  onClick={async () => {
+                    const target = rowMenu.job
+                    setRowMenu(null)
+                    try {
+                      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${target.id}/tracker?allowResurrect=false`, {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ resumeSentStatus: "RESUME_SENT" }),
+                      })
+                      const data = await res.json().catch(() => ({}))
+                      if (res.ok && data.success) {
+                        setActionNotice({ success: true, text: "已标记为「已发简历」" })
+                        if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+                        if (externalDrawerJob && externalDrawerJob.id === target.id) {
+                          handleOpenJobDetailById(target.id)
+                        }
+                        onDataMutated?.()
+                      } else {
+                        setActionNotice({ success: false, text: data.message || "标记已发简历失败" })
+                      }
+                    } catch {
+                      setActionNotice({ success: false, text: "标记已发简历失败，请检查后端连接" })
+                    }
+                  }}
+                  className="w-full text-left rounded-lg px-2.5 py-1.5 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10"
+                >
+                  标记已发简历（聊天补发后同步）
                 </button>
               )}
             <div className="my-1 border-t border-slate-100 dark:border-white/10" />
@@ -5471,6 +5591,7 @@ const AnalysisContent = memo(function AnalysisContent({
         blacklistingCompany={blacklistingCompany}
         onDeliver={handleDeliverSingle}
         onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
+        onUnmarkDelivered={(target) => void handleUnmarkDeliveredManual(target)}
         fetchingOriginalJd={drawerJob != null && fetchingOriginalJdId === drawerJob.id}
         originalJdError={
           originalJdError && drawerJob && originalJdError.jobId === drawerJob.id && originalJdError.platform === platform

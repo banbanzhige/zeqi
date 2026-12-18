@@ -63,12 +63,34 @@ import static com.zeqi.worker.boss.Locators.*;
 @RequiredArgsConstructor
 public class Boss {
 
-    public record SingleDeliverResult(boolean success, boolean unconfirmed, DeliveryBlock block, String message) {}
+    public enum ImageResumeOutcome {
+        NOT_REQUESTED,
+        SENT,
+        UNCONFIRMED,
+        FAILED,
+        NO_IMAGE_CONFIGURED
+    }
+
+    public record SingleDeliverResult(
+            boolean success,
+            boolean unconfirmed,
+            DeliveryBlock block,
+            String message,
+            boolean skipped,
+            boolean jobClosed,
+            ImageResumeOutcome imageResumeOutcome
+    ) {
+        public SingleDeliverResult(boolean success, boolean unconfirmed, DeliveryBlock block, String message) {
+            this(success, unconfirmed, block, message, false, false, ImageResumeOutcome.NOT_REQUESTED);
+        }
+    }
 
     private static final SingleDeliverResult NOT_SENT = new SingleDeliverResult(false, false, DeliveryBlock.NONE, null);
     private static final Pattern SEND_LIMIT_NOTICE = Pattern.compile(
             "(?:沟通|打招呼|发送消息|发消息)[^\\n]{0,20}(?:上限|次数已用完|次数已用尽|过于频繁|太频繁)"
                     + "|(?:今日|今天)[^\\n]{0,16}(?:已达上限|达到上限|次数用完)");
+    private static final Pattern CLOSED_JOB_NOTICE = Pattern.compile(
+            "停止招聘|已停止招聘|已暂停招聘|暂停招聘|职位已关闭|岗位已关闭|该职位已下线|该岗位已下线|职位已下线|岗位已下线|职位不存在|岗位不存在|您访问的页面不存在|页面不存在|职位已失效|岗位已失效|招聘已结束|已关闭");
 
     @Setter
     private Page page;
@@ -340,7 +362,12 @@ public class Boss {
     private int detailClickedCount = 0;
     private int changeDetectedCount = 0;
     private AtomicInteger securityVerifyHitsInRun = new AtomicInteger();
+    private final Map<Long, ImageResumeOutcome> deliveredImageOutcomes = new ConcurrentHashMap<>();
     private String activeCursorScope = null;
+
+    public Map<Long, ImageResumeOutcome> getDeliveredImageOutcomes() {
+        return Collections.unmodifiableMap(deliveredImageOutcomes);
+    }
     private int activeCardCursorIndex = 0;
     private boolean hitSecurityVerify = false;
     private volatile boolean hitLoginExpired = false;
@@ -376,6 +403,7 @@ public class Boss {
     // 通过 Lombok @RequiredArgsConstructor 使用构造器注入 bossService 与 aiService
 
     public void prepare() {
+        deliveredImageOutcomes.clear();
         // 调整 boss_data 表结构：将 encrypt_id、encrypt_user_id 前置
         try { bossService.ensureBossDataColumnOrder(); } catch (Throwable ignore) {}
         // 从数据库加载黑名单
@@ -2841,6 +2869,12 @@ public class Boss {
             hitLoginExpired = true;
             warnIfSecurityCheck(keyword);
         }
+        if (delivery.success() && observedJob != null && observedJob.getId() != null) {
+            deliveredImageOutcomes.put(
+                    observedJob.getId(),
+                    delivery.imageResumeOutcome() != null ? delivery.imageResumeOutcome() : ImageResumeOutcome.NOT_REQUESTED
+            );
+        }
         return delivery.success();
     }
 
@@ -2877,15 +2911,34 @@ public class Boss {
         }
         // 2. 在新窗口打开详情页
         Page detailPage = page.context().newPage();
+        AtomicBoolean detailJsonClosed = new AtomicBoolean(false);
+        try {
+            detailPage.onResponse(resp -> {
+                try {
+                    if (resp == null || resp.status() != 200) return;
+                    String url = resp.url();
+                    if (url != null && url.contains("/wapi/zpgeek/job/detail.json")) {
+                        String body = resp.text();
+                        if (isBossDetailJsonClosed(body)) {
+                            detailJsonClosed.set(true);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            });
+        } catch (Throwable ignored) {}
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
             if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
             detailPage.navigate(detailUrl);
             PlaywrightUtil.sleep(1);
             DeliveryBlock block = detectDeliveryBlock(detailPage);
             if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+            if (detailJsonClosed.get() || detectClosedJob(detailPage)) {
+                return markJobClosedAndSkip(jobId, detailPage, job);
+            }
 
             // 3. 根据开关（或本次手动确认覆盖项）决定是否允许对已沟通过的Boss再次发送消息
             Locator chatBtn = detailPage.locator("a.btn-startchat, a.op-btn-chat");
+            Locator chosenChatBtn = null;
             boolean foundChatBtn = false;
             boolean repeatChat = false;
             String repeatMessage = null;
@@ -2895,17 +2948,30 @@ public class Boss {
                     try { detailPage.close(); } catch (Exception ignore) {}
                     return NOT_SENT;
                 }
-                if (chatBtn.count() > 0) {
-                    String buttonText = chatBtn.first().textContent();
+                if (detailJsonClosed.get()) {
+                    return markJobClosedAndSkip(jobId, detailPage, job);
+                }
+                Locator visibleChat = findVisibleChatButton(detailPage);
+                Locator candidateBtn = visibleChat != null
+                        ? visibleChat
+                        : (chatBtn != null && chatBtn.count() > 0 ? chatBtn.first() : null);
+                if (candidateBtn != null) {
+                    String buttonText = candidateBtn.textContent();
+                    if (isClosedJobText(buttonText) && (visibleChat != null || isLocatorVisibleSafely(candidateBtn))) {
+                        return markJobClosedAndSkip(jobId, detailPage, job);
+                    }
                     if (buttonText != null && buttonText.contains("继续沟通")
                             && !effectiveAllowRepeatChat) {
                         log.info("已关闭重复沟通，跳过已沟通Boss | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
                         try { detailPage.close(); } catch (Exception ignore) {}
-                        return NOT_SENT;
+                        return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
+                                "该 Boss 已沟通过，未开启「遇继续沟通仍发送」，本次已跳过", true, false,
+                                ImageResumeOutcome.NOT_REQUESTED);
                     }
                     if (buttonText != null && (buttonText.contains("立即沟通")
                             || (buttonText.contains("继续沟通") && effectiveAllowRepeatChat))) {
                         foundChatBtn = true;
+                        chosenChatBtn = candidateBtn;
                         repeatChat = buttonText.contains("继续沟通");
                         break;
                     }
@@ -2915,6 +2981,9 @@ public class Boss {
             if (!foundChatBtn) {
                 block = detectDeliveryBlock(detailPage);
                 if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                if (detailJsonClosed.get() || detectClosedJob(detailPage)) {
+                    return markJobClosedAndSkip(jobId, detailPage, job);
+                }
                 log.warn("未找到可用的沟通按钮，跳过岗位: {}", job.getJobName());
                 try { detailPage.close(); } catch (Exception ignore) {}
                 return NOT_SENT;
@@ -2927,8 +2996,35 @@ public class Boss {
                     return NOT_SENT;
                 }
             }
-            BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat, effectiveAllowRepeatChat,
-                    () -> hitLoginExpired || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())),
+            final Page originDetailPage = detailPage;
+            final long[] lastPostClickClosedCheckNs = { System.nanoTime() };
+            final AtomicBoolean closedDetectedDuringOpen = new AtomicBoolean(false);
+            BossChatNavigator.Chat chat = navigator.open(chosenChatBtn != null ? chosenChatBtn : chatBtn.first(),
+                    repeatChat, effectiveAllowRepeatChat,
+                    () -> {
+                        if (hitLoginExpired || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                            return true;
+                        }
+                        if (detailJsonClosed.get()) {
+                            closedDetectedDuringOpen.set(true);
+                            return true;
+                        }
+                        long nowNs = System.nanoTime();
+                        if (nowNs - lastPostClickClosedCheckNs[0] >= 300_000_000L) {
+                            lastPostClickClosedCheckNs[0] = nowNs;
+                            if (detectClosedJob(originDetailPage)) {
+                                closedDetectedDuringOpen.set(true);
+                                return true;
+                            }
+                            for (Page popup : navigator.openedPopups()) {
+                                if (detectClosedJob(popup)) {
+                                    closedDetectedDuringOpen.set(true);
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    },
                     20_000);
             if (chat == null) {
                 block = detectDeliveryBlock(detailPage);
@@ -2936,6 +3032,14 @@ public class Boss {
                 for (Page popup : navigator.openedPopups()) {
                     block = detectDeliveryBlock(popup);
                     if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                }
+                if (closedDetectedDuringOpen.get() || detailJsonClosed.get() || detectClosedJob(detailPage)) {
+                    return markJobClosedAndSkip(jobId, detailPage, job);
+                }
+                for (Page popup : navigator.openedPopups()) {
+                    if (detectClosedJob(popup)) {
+                        return markJobClosedAndSkip(jobId, detailPage, job);
+                    }
                 }
                 return NOT_SENT;
             }
@@ -3014,13 +3118,20 @@ public class Boss {
             }
 
             // 8. 发送图片简历（优先使用本次解析简历包自带图片简历，支持单次覆盖与未来多线程隔离）
-            boolean imgResume = false;
+            ImageResumeOutcome imageOutcome = ImageResumeOutcome.NOT_REQUESTED;
             if (sendSuccess && effectiveSendImgResume && !hitLoginExpired
                     && (shouldStopCallback == null || !Boolean.TRUE.equals(shouldStopCallback.get()))) {
-                imgResume = sendImageResume(detailPage, resumeSnapshot, confirmedImage);
+                imageOutcome = sendImageResume(detailPage, navigator, resumeSnapshot, confirmedImage);
             }
 
-            log.info("投递完成 | 公司：{} | 岗位：{} | 薪资：{} | 招呼语：{} | 图片简历：{}", job.getCompanyName(), job.getJobName(), job.getSalary(), message, imgResume ? "已发送" : "未发送");
+            String imgLogLabel = switch (imageOutcome) {
+                case SENT -> "已发送";
+                case UNCONFIRMED -> "已提交待核对";
+                case FAILED -> "发送失败";
+                case NO_IMAGE_CONFIGURED -> "未配置图片";
+                case NOT_REQUESTED -> "未启用";
+            };
+            log.info("投递完成 | 公司：{} | 岗位：{} | 薪资：{} | 招呼语：{} | 图片简历：{}", job.getCompanyName(), job.getJobName(), job.getSalary(), message, imgLogLabel);
 
             // 9. 关闭新打开的详情页
             try { detailPage.close(); } catch (Exception ignore) {}
@@ -3050,8 +3161,112 @@ public class Boss {
                     log.warn("更新投递状态为投递失败异常：{}", e.getMessage());
                 }
             }
-            return sendSuccess ? new SingleDeliverResult(true, false, DeliveryBlock.NONE, null) : NOT_SENT;
+            return sendSuccess
+                    ? new SingleDeliverResult(true, false, DeliveryBlock.NONE, null, false, false, imageOutcome)
+                    : NOT_SENT;
         }
+    }
+
+    static boolean isClosedJobText(String text) {
+        return text != null && !text.isBlank() && CLOSED_JOB_NOTICE.matcher(text).find();
+    }
+
+    static boolean isBossDetailJsonClosed(String json) {
+        if (json == null || json.isBlank()) return false;
+        try {
+            JSONObject root = new JSONObject(json);
+            if (root.optInt("code", -1) != 0) return false;
+            JSONObject jobInfo = root.optJSONObject("zpData") != null
+                    ? root.optJSONObject("zpData").optJSONObject("jobInfo") : null;
+            if (jobInfo == null) return false;
+            return jobInfo.optInt("invalidStatus", 0) == 1 || jobInfo.optInt("jobStatus", 1) == 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isLocatorVisibleSafely(Locator node) {
+        try {
+            return node != null && node.isVisible();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    static boolean detectClosedJob(Page targetPage) {
+        try {
+            if (targetPage == null || targetPage.isClosed()) return false;
+            // 1. 先检查可见的停招弹窗/提示条/404 错误页（点击“立即沟通”后才弹出的停招提示优先于背景按钮）
+            Locator noticeNodes = targetPage.locator(
+                    ".error-content, .toast, .dialog-wrap, .boss-dialog, .dialog-con, .boss-popup__content, "
+                            + ".el-message, [role='dialog'], [role='alert']"
+            );
+            if (noticeNodes != null && noticeNodes.count() > 0) {
+                int count = Math.min(noticeNodes.count(), 6);
+                for (int i = 0; i < count; i++) {
+                    Locator node = noticeNodes.nth(i);
+                    if (!isLocatorVisibleSafely(node)) continue;
+                    String txt = node.textContent();
+                    if (isClosedJobText(txt)) {
+                        return true;
+                    }
+                }
+            }
+            // 2. 检查当前岗位主区域的可见状态节点与沟通按钮；忽略 display:none 等隐藏节点，
+            //    且当页面存在可见的“立即沟通 / 继续沟通”按钮时不因残留静态文案误判停招。
+            Locator statusNodes = targetPage.locator(
+                    ".job-status, .job-op .btn-startchat, .job-banner .status, .job-primary a.btn-startchat, "
+                            + "a.btn-startchat, a.op-btn-chat"
+            );
+            if (statusNodes != null && statusNodes.count() > 0) {
+                boolean foundVisibleClosed = false;
+                boolean foundVisibleActiveChat = false;
+                int count = Math.min(statusNodes.count(), 8);
+                for (int i = 0; i < count; i++) {
+                    Locator node = statusNodes.nth(i);
+                    if (!isLocatorVisibleSafely(node)) continue;
+                    String txt = node.textContent();
+                    if (isClosedJobText(txt)) {
+                        foundVisibleClosed = true;
+                    } else if (txt != null && (txt.contains("立即沟通") || txt.contains("继续沟通"))) {
+                        foundVisibleActiveChat = true;
+                    }
+                }
+                if (foundVisibleClosed && !foundVisibleActiveChat) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException error) {
+            log.debug("检查 Boss 岗位停招状态失败：{}", error.getMessage());
+        }
+        return false;
+    }
+
+    private SingleDeliverResult markJobClosedAndSkip(Long jobId, Page detailPage, Job job) {
+        boolean markedClosed = false;
+        if (jobId != null && bossService != null) {
+            try {
+                markedClosed = bossService.markBossJobClosedWithoutTouchingUpdatedAt(jobId);
+            } catch (Exception e) {
+                log.warn("回写 Boss 停招状态失败 (jobId={})：{}", jobId, e.getMessage());
+            }
+        }
+        String closedMsg = markedClosed
+                ? "Boss 直聘显示该岗位已停止招聘或已下线，已自动标记为已关闭"
+                : "Boss 直聘显示该岗位已停止招聘或已下线，已跳过发送（本地状态回写未完成，请稍后刷新核对）";
+        log.info("{} | 公司：{} | 岗位：{}",
+                markedClosed ? "Boss 岗位已停止招聘或下线，已自动标记为已关闭" : "Boss 岗位已停止招聘或下线，已跳过发送（本地状态回写未完成）",
+                job != null ? job.getCompanyName() : "", job != null ? job.getJobName() : "");
+        try { detailPage.close(); } catch (Exception ignore) {}
+        return new SingleDeliverResult(
+                false,
+                false,
+                DeliveryBlock.NONE,
+                closedMsg,
+                true,
+                true,
+                ImageResumeOutcome.NOT_REQUESTED
+        );
     }
 
     static DeliveryBlock detectDeliveryBlock(Page targetPage) {
@@ -3194,7 +3409,14 @@ public class Boss {
                 effectiveTrackId != null && effectiveTrackId > 0 ? String.valueOf(effectiveTrackId) : null));
     }
 
-    private boolean sendImageResume(Page page, ResumeResolutionService.ResolvedResumeSnapshot snapshot, byte[] confirmedImage) {
+    private record ImageUploadTarget(Page page, Locator input) {}
+
+    private ImageResumeOutcome sendImageResume(
+            Page page,
+            BossChatNavigator navigator,
+            ResumeResolutionService.ResolvedResumeSnapshot snapshot,
+            byte[] confirmedImage
+    ) {
         try {
             Optional<java.nio.file.Path> resumeImage;
             if (snapshot != null) {
@@ -3204,64 +3426,129 @@ public class Boss {
             }
             if (resumeImage.isEmpty()) {
                 log.warn("当前所选简历未配置图片简历，跳过图片发送；请先在「简历中心」生成或上传图片简历");
-                return false;
+                return ImageResumeOutcome.NO_IMAGE_CONFIGURED;
             }
             java.nio.file.Path imagePath = resumeImage.get();
 
-            Locator imageInput = prepareImageUploadInput(page);
-            if (imageInput == null) {
+            // 仅在尚未找到上传控件时重试定位一次；一旦调用 setInputFiles 提交文件，绝不自动二次提交，防止向同一 HR 重复发送两份图片简历。
+            ImageUploadTarget target = null;
+            for (int locateAttempt = 1; locateAttempt <= 2; locateAttempt++) {
+                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                    return ImageResumeOutcome.FAILED;
+                }
+                target = prepareImageUploadInput(page, navigator);
+                if (target != null) break;
+                if (locateAttempt == 1) {
+                    log.warn("首次未找到图片上传控件，等待 1 秒后重试定位，页面：{}", safePageUrl(page));
+                    PlaywrightUtil.sleep(1);
+                }
+            }
+            if (target == null) {
                 log.error("发送图片简历失败：当前聊天层和重新进入的完整聊天页中均未找到图片上传控件，页面：{}",
                         safePageUrl(page));
-                return false;
+                return ImageResumeOutcome.FAILED;
             }
 
-            // 必须在完整聊天页就绪后再记录基线；否则重新进入聊天时加载出的历史图片会被误判为本次发送。
-            JSONObject beforeState = readOwnImageMessageState(page);
-            int imageMessageCountBefore = beforeState.optInt("imageCount", 0);
+            Page targetPage = target.page();
+            // 必须等待聊天历史容器就绪并稳定后再记录基线；否则异步延迟加载的历史聊天图片会被误判为本次发送成功。
+            JSONObject beforeState = waitForChatHistoryBaseline(targetPage);
+            Set<String> beforeImageKeys = extractImageKeys(beforeState);
 
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) return false;
-            if (confirmedImage != null) {
-                String mimeType = Objects.requireNonNullElse(Files.probeContentType(imagePath), "application/octet-stream");
-                imageInput.setInputFiles(new FilePayload(imagePath.getFileName().toString(), mimeType, confirmedImage));
-            } else {
-                imageInput.setInputFiles(imagePath);
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                return ImageResumeOutcome.FAILED;
             }
-            log.info("已选择图片简历，等待 Boss 确认发送：{}", imagePath.getFileName());
+            AtomicBoolean observedUploadRequest = new AtomicBoolean(false);
+            Consumer<com.microsoft.playwright.Request> uploadRequestWatcher = req -> {
+                try {
+                    String method = req != null ? req.method() : null;
+                    if ("POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method)) {
+                        observedUploadRequest.set(true);
+                    }
+                } catch (Throwable ignored) {}
+            };
+            try {
+                targetPage.onRequest(uploadRequestWatcher);
+            } catch (Throwable ignored) {}
+            try {
+                try {
+                    if (confirmedImage != null) {
+                        String mimeType = Objects.requireNonNullElse(Files.probeContentType(imagePath), "application/octet-stream");
+                        target.input().setInputFiles(new FilePayload(imagePath.getFileName().toString(), mimeType, confirmedImage));
+                    } else {
+                        target.input().setInputFiles(imagePath);
+                    }
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
+                } catch (Throwable uploadErr) {
+                    log.warn("提交图片简历后遇到页面切换或控件异常，不自动重试上传以避免重复发送：{}", uploadErr.getMessage());
+                    if (!targetPage.isClosed()) {
+                        JSONObject afterErr = readOwnImageMessageState(targetPage);
+                        if (isCandidateNewTailImage(beforeState, beforeImageKeys, afterErr, false, observedUploadRequest.get())) {
+                            if (afterErr.optBoolean("failed", false)) {
+                                log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}",
+                                        imagePath.getFileName(), afterErr.optString("status", ""));
+                                return ImageResumeOutcome.FAILED;
+                            }
+                            return waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
+                                    observedUploadRequest, imagePath.getFileName().toString());
+                        }
+                    }
+                    return ImageResumeOutcome.UNCONFIRMED;
+                }
+                log.info("已选择图片简历，等待 Boss 确认发送：{}", imagePath.getFileName());
 
-            // 必须等到聊天记录中出现新的本人图片消息，并且上传/发送状态已经结束。
-            // 这一步完成前不能关闭详情页，否则大图片或网络较慢时上传会被中断。
-            return waitForImageMessageSent(page, imageMessageCountBefore, imagePath.getFileName().toString());
+                // 必须等到聊天记录中出现新的本人尾部图片消息，并且上传/发送状态已经结束。
+                // 这一步完成前不能关闭详情页，否则大图片或网络较慢时上传会被中断。
+                ImageResumeOutcome receipt = waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
+                        observedUploadRequest, imagePath.getFileName().toString());
+                if (receipt == ImageResumeOutcome.UNCONFIRMED) {
+                    log.warn("图片简历已提交但未在等待窗口内观察到发送回执，不再自动重复上传（避免发重）：{}", imagePath.getFileName());
+                }
+                return receipt;
+            } finally {
+                try {
+                    targetPage.offRequest(uploadRequestWatcher);
+                } catch (Throwable ignored) {}
+            }
         } catch (SecurityVerifyPausedException e) {
             throw e;
         } catch (Throwable e) {
             log.error("发送图片简历失败：{}", e.getMessage(), e);
-            return false;
+            return ImageResumeOutcome.FAILED;
         }
     }
 
     /**
-     * 获取可用的图片上传控件。
+     * 获取可用的图片上传控件及所在页面。
      * <p>
      * Boss 第一次“立即沟通”有时只打开简化打招呼层，发完文字后该层不会提供图片按钮。
-     * 此时关闭简化层并重新点击“继续沟通”，等待完整聊天 DOM；不等待 URL，避免导航期间
-     * Patchright 持有旧 frame 而出现 Object doesn't exist: frame@...。
+     * 此时关闭简化层并重新点击“继续沟通”，兼容当前页导航、新弹窗标签页与「继续沟通」二次确认弹框，
+     * 等待完整聊天 DOM；不等待 URL，避免导航期间 Patchright 持有旧 frame 而出现 Object doesn't exist: frame@...。
      */
-    private Locator prepareImageUploadInput(Page page) {
-        Locator currentInput = waitForImageUploadInput(page, 2);
-        if (currentInput != null) {
+    private ImageUploadTarget prepareImageUploadInput(Page page, BossChatNavigator navigator) {
+        ImageUploadTarget currentTarget = waitForImageUploadTarget(page, navigator, 4, false);
+        if (currentTarget != null) {
             log.info("当前聊天层已找到图片上传控件");
-            return currentInput;
+            return currentTarget;
         }
 
         log.info("当前打招呼层没有图片上传控件，尝试重新进入完整聊天页面");
         closeLightweightChatPanel(page);
 
-        Locator chatButton = findVisibleChatButton(page);
+        Locator chatButton = null;
+        for (int waitSec = 0; waitSec < 3; waitSec++) {
+            chatButton = findVisibleChatButton(page);
+            if (chatButton != null) break;
+            PlaywrightUtil.sleep(1);
+        }
         if (chatButton == null) {
             log.warn("重新进入完整聊天失败：未找到【继续沟通/立即沟通】按钮，页面：{}", safePageUrl(page));
             return null;
         }
 
+        if (navigator != null) {
+            navigator.trackPopups(page);
+        }
         try {
             String buttonText = Optional.ofNullable(chatButton.textContent()).orElse("").trim();
             chatButton.click(new Locator.ClickOptions().setTimeout(10_000));
@@ -3273,11 +3560,69 @@ public class Boss {
             log.debug("点击沟通按钮时页面发生切换，将继续检查新聊天页面：{}", clickError.getMessage());
         }
 
-        Locator reopenedInput = waitForImageUploadInput(page, 15);
-        if (reopenedInput != null) {
+        ImageUploadTarget reopenedTarget = waitForImageUploadTarget(page, navigator, 15, true);
+        if (reopenedTarget != null) {
             log.info("重新进入完整聊天页面后已找到图片上传控件");
         }
-        return reopenedInput;
+        return reopenedTarget;
+    }
+
+    private ImageUploadTarget waitForImageUploadTarget(
+            Page page,
+            BossChatNavigator navigator,
+            int timeoutSeconds,
+            boolean handleConfirmDialog
+    ) {
+        boolean confirmClicked = false;
+        long confirmDeadlineNs = System.nanoTime() + 2_500_000_000L;
+        for (int second = 0; second < timeoutSeconds; second++) {
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                return null;
+            }
+            List<Page> candidates = collectChatCandidatePages(page, navigator);
+            if (candidates.isEmpty()) {
+                return null;
+            }
+            for (Page candidate : candidates) {
+                if (handleConfirmDialog && !confirmClicked && System.nanoTime() < confirmDeadlineNs) {
+                    try {
+                        Locator confirmBtn = BossChatNavigator.findConfirmation(candidate);
+                        if (confirmBtn != null) {
+                            confirmClicked = true;
+                            confirmBtn.click(new Locator.ClickOptions().setTimeout(2_000));
+                            log.info("重新进入完整聊天时已点击确认框【继续沟通】");
+                            continue;
+                        }
+                    } catch (SecurityVerifyPausedException e) {
+                        throw e;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                Locator input = findAttachedImageUploadInput(candidate);
+                if (input != null) {
+                    return new ImageUploadTarget(candidate, input);
+                }
+            }
+            PlaywrightUtil.sleep(1);
+        }
+        return null;
+    }
+
+    private List<Page> collectChatCandidatePages(Page page, BossChatNavigator navigator) {
+        List<Page> candidates = new ArrayList<>();
+        if (navigator != null) {
+            List<Page> popups = navigator.openedPopups();
+            for (int i = popups.size() - 1; i >= 0; i--) {
+                Page popup = popups.get(i);
+                if (popup != null && !popup.isClosed() && !candidates.contains(popup)) {
+                    candidates.add(popup);
+                }
+            }
+        }
+        if (page != null && !page.isClosed() && !candidates.contains(page)) {
+            candidates.add(page);
+        }
+        return candidates;
     }
 
     private void closeLightweightChatPanel(Page page) {
@@ -3314,21 +3659,6 @@ public class Boss {
             throw e;
         } catch (Throwable findError) {
             log.debug("查找沟通按钮失败：{}", findError.getMessage());
-        }
-        return null;
-    }
-
-    /** 每轮都重新创建 Locator，以适应点击沟通按钮后发生的主 frame 替换。 */
-    private Locator waitForImageUploadInput(Page page, int timeoutSeconds) {
-        for (int second = 0; second < timeoutSeconds; second++) {
-            if (page.isClosed()) {
-                return null;
-            }
-            Locator input = findAttachedImageUploadInput(page);
-            if (input != null) {
-                return input;
-            }
-            PlaywrightUtil.sleep(1);
         }
         return null;
     }
@@ -3382,36 +3712,212 @@ public class Boss {
         }
     }
 
+    private static final long IMAGE_BASELINE_POLL_MS = 300L;
+    private static final int IMAGE_BASELINE_MAX_POLLS = 8;
+    private static final int IMAGE_BASELINE_EMPTY_STABLE_POLLS = 6;
+
     /**
-     * 等待图片真正进入本人消息列表，而不是仅确认文件已选择。
+     * 在选择图片文件前等待聊天记录容器就绪并稳定，避免异步拉取的历史聊天图片在上传之后才渲染、被误判为本次新发成功。
      */
-    private boolean waitForImageMessageSent(Page page, int imageMessageCountBefore, String filename) {
+    private JSONObject waitForChatHistoryBaseline(Page page) {
+        JSONObject latest = readOwnImageMessageState(page);
+        String prevSig = null;
+        int stableWithMessages = 0;
+        int emptyRootPolls = 0;
+        for (int poll = 0; poll < IMAGE_BASELINE_MAX_POLLS; poll++) {
+            if (page == null || page.isClosed()
+                    || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                break;
+            }
+            if (poll > 0) {
+                PlaywrightUtil.sleepMs(IMAGE_BASELINE_POLL_MS);
+                latest = readOwnImageMessageState(page);
+            }
+            boolean rootFound = latest.optBoolean("rootFound", false);
+            int totalMsg = latest.optInt("totalMessageCount", 0);
+            int totalOwn = latest.optInt("totalOwnCount", 0);
+            int imgCount = latest.optInt("imageCount", 0);
+            String lastKey = latest.optString("lastImageKey", "");
+            String sig = rootFound + "|" + totalMsg + "|" + totalOwn + "|" + imgCount + "|" + lastKey;
+            if (rootFound) {
+                if (totalMsg > 0 || totalOwn > 0 || imgCount > 0) {
+                    emptyRootPolls = 0;
+                    if (sig.equals(prevSig)) {
+                        stableWithMessages++;
+                        if (stableWithMessages >= 2) {
+                            break;
+                        }
+                    } else {
+                        stableWithMessages = 1;
+                    }
+                } else {
+                    stableWithMessages = 0;
+                    emptyRootPolls++;
+                    // 空列表多等几轮（约 1.5s），把异步历史记录拉取吸收进基线
+                    if (emptyRootPolls >= IMAGE_BASELINE_EMPTY_STABLE_POLLS) {
+                        break;
+                    }
+                }
+            } else {
+                stableWithMessages = 0;
+                emptyRootPolls = 0;
+            }
+            prevSig = sig;
+        }
+        return latest;
+    }
+
+    private static Set<String> extractImageKeys(JSONObject state) {
+        Set<String> keys = new HashSet<>();
+        if (state == null) return keys;
+        org.json.JSONArray arr = state.optJSONArray("imageKeys");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String k = arr.optString(i, "");
+                if (!k.isBlank()) keys.add(k);
+            }
+        }
+        String lastKey = state.optString("lastImageKey", "");
+        if (!lastKey.isBlank()) keys.add(lastKey);
+        return keys;
+    }
+
+    private static boolean isCandidateNewTailImage(
+            JSONObject beforeState,
+            Set<String> beforeKeys,
+            JSONObject currentState,
+            boolean observedSendingTransition
+    ) {
+        return isCandidateNewTailImage(beforeState, beforeKeys, currentState, observedSendingTransition, false);
+    }
+
+    private static boolean isCandidateNewTailImage(
+            JSONObject beforeState,
+            Set<String> beforeKeys,
+            JSONObject currentState,
+            boolean observedSendingTransition,
+            boolean observedUploadRequest
+    ) {
+        if (currentState == null || !currentState.optBoolean("rootFound", false)) {
+            return false;
+        }
+        int beforeCount = beforeState != null ? beforeState.optInt("imageCount", 0) : 0;
+        int currentCount = currentState.optInt("imageCount", 0);
+        if (currentCount <= beforeCount) {
+            return false;
+        }
+        // 明确带有历史标记或往日时间戳的图片气泡绝不能算本次新发
+        if (currentState.optBoolean("lastImageHistorical", false)) {
+            return false;
+        }
+        // 新发图片必须位于本人消息尾部（若后面已有本人文字消息，说明该图片是更早的历史消息）
+        if (currentState.has("lastOwnIsImage") && !currentState.optBoolean("lastOwnIsImage", false)) {
+            return false;
+        }
+        // 若新增图片是顶部翻页插入的历史消息，末尾图片指纹与基线一致 -> 拒判为新发
+        String lastKey = currentState.optString("lastImageKey", "");
+        if (!lastKey.isBlank() && beforeKeys != null && !beforeKeys.isEmpty() && beforeKeys.contains(lastKey)) {
+            return false;
+        }
+        // 上传前聊天历史完全为空（慢网络下历史可能仍在拉取）：
+        // 必须至少具备一项客观上传/时序证据（发起过 POST/PUT 上传请求、观察到上传中态、尾部图上方已有本人文字消息或本地 blob:/data: 预览），
+        // 避免慢网络下 2~10 秒后延迟渲染出的孤立历史图片被误判为本次发送成功。
+        int beforeTotalMsg = beforeState != null ? beforeState.optInt("totalMessageCount", 0) : 0;
+        boolean emptyBaseline = beforeState != null
+                && beforeState.has("totalMessageCount")
+                && beforeTotalMsg == 0;
+        if (emptyBaseline) {
+            boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
+            boolean hasOwnTextBefore = currentState.optBoolean("hasOwnTextBeforeLastImage", false);
+            if (!observedSendingTransition && !observedUploadRequest && !hasOwnTextBefore && !hasLocalPreview) {
+                return false;
+            }
+            int currentTotalMsg = currentState.optInt("totalMessageCount", 0);
+            if (!observedSendingTransition && !observedUploadRequest && currentTotalMsg >= 2) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static String formatSanitizedImageStateForLog(JSONObject state) {
+        if (state == null) return "无法读取";
+        return String.format(
+                "rootFound=%s, imageCount=%d, totalOwnCount=%d, totalMessageCount=%d, sending=%s, failed=%s, lastOwnIsImage=%s, status=%s",
+                state.optBoolean("rootFound", false),
+                state.optInt("imageCount", 0),
+                state.optInt("totalOwnCount", 0),
+                state.optInt("totalMessageCount", 0),
+                state.optBoolean("sending", false),
+                state.optBoolean("failed", false),
+                state.optBoolean("lastOwnIsImage", false),
+                state.optString("status", "")
+        );
+    }
+
+    /**
+     * 等待图片真正进入本人消息列表尾部，而不是仅确认文件已选择；
+     * 统一区分明确成功（SENT）、页面明确标错（FAILED）与超时/关页/无法排除历史记录（UNCONFIRMED）。
+     */
+    private ImageResumeOutcome waitForImageMessageSent(
+            Page page,
+            JSONObject initialBaseline,
+            Set<String> initialBeforeKeys,
+            AtomicBoolean observedUploadRequest,
+            String filename
+    ) {
+        JSONObject baseline = initialBaseline != null ? initialBaseline : new JSONObject();
+        Set<String> beforeKeys = initialBeforeKeys != null ? new HashSet<>(initialBeforeKeys) : new HashSet<>();
+        boolean baselineHadRoot = baseline.optBoolean("rootFound", false);
+        boolean observedSendingTransition = false;
         JSONObject lastState = null;
         int stableSeconds = 0;
         for (int second = 1; second <= IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
             if (page.isClosed()) {
-                log.error("图片简历发送确认失败：聊天页面已关闭，文件：{}", filename);
-                return false;
+                log.warn("图片简历发送回执未确认：聊天页面在等待期间关闭，文件：{}", filename);
+                return ImageResumeOutcome.UNCONFIRMED;
             }
 
             try {
                 lastState = readOwnImageMessageState(page);
-                int currentCount = lastState.optInt("imageCount", 0);
+                boolean rootFound = lastState.optBoolean("rootFound", false);
                 boolean failed = lastState.optBoolean("failed", false);
                 boolean sending = lastState.optBoolean("sending", false);
                 String status = lastState.optString("status", "");
 
-                if (currentCount > imageMessageCountBefore && failed) {
-                    log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}", filename, status);
-                    return false;
+                if (sending) {
+                    observedSendingTransition = true;
                 }
-                if (currentCount > imageMessageCountBefore && !sending) {
+                // 上传前聊天容器尚未挂载，若此时首次挂载就已带非上传中历史图片，无法区分是否为历史记录，将其吸收为基线而非误判成功
+                if (!baselineHadRoot && rootFound) {
+                    baselineHadRoot = true;
+                    if (!sending && !failed && lastState.optInt("imageCount", 0) > 0) {
+                        baseline = lastState;
+                        beforeKeys = extractImageKeys(lastState);
+                        stableSeconds = 0;
+                        PlaywrightUtil.sleep(1);
+                        continue;
+                    }
+                }
+
+                boolean hasNewTailImage = isCandidateNewTailImage(
+                        baseline,
+                        beforeKeys,
+                        lastState,
+                        observedSendingTransition,
+                        observedUploadRequest != null && observedUploadRequest.get()
+                );
+                if (hasNewTailImage && failed) {
+                    log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}", filename, status);
+                    return ImageResumeOutcome.FAILED;
+                }
+                if (hasNewTailImage && !sending) {
                     stableSeconds++;
                     // 新图片消息连续稳定三秒后再关闭页面，避免刚插入的临时消息仍在后台上传。
                     if (stableSeconds >= 3) {
-                        log.info("图片简历已出现在本人聊天记录中，确认发送完成，文件：{}，状态：{}",
+                        log.info("图片简历已出现在本人聊天记录尾部，确认发送完成，文件：{}，状态：{}",
                                 filename, status);
-                        return true;
+                        return ImageResumeOutcome.SENT;
                     }
                 } else {
                     stableSeconds = 0;
@@ -3425,16 +3931,17 @@ public class Boss {
             PlaywrightUtil.sleep(1);
         }
 
-        log.error("图片简历已选择，但{}秒内没有确认出现在本人聊天记录中，按发送失败处理。文件：{}，最后状态：{}",
+        log.warn("图片简历已选择，但{}秒内没有确认出现在本人聊天记录尾部，标记为待核对。文件：{}，脱敏状态：{}",
                 IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS,
                 filename,
-                lastState != null ? lastState.toString() : "无法读取");
-        return false;
+                formatSanitizedImageStateForLog(lastState));
+        return ImageResumeOutcome.UNCONFIRMED;
     }
 
     /**
-     * 读取 Boss 聊天区本人图片消息的数量及最后一条图片消息状态。
+     * 读取 Boss 聊天区本人图片消息的数量、页面内不可逆哈希指纹、尾部位置及发送状态。
      * item-myself 是本人消息，item-friend 是招聘者消息；只检查 message-content，避免把头像误判为图片消息。
+     * 所有图片地址与消息标识均在页面端哈希，绝不回传原始 URL 或签名参数。
      */
     private JSONObject readOwnImageMessageState(Page page) {
         String probeScript = """
@@ -3442,22 +3949,106 @@ public class Boss {
                   const root = document.querySelector('.chat-message .im-list')
                     || document.querySelector('.chat-record');
                   if (!root) {
-                    return JSON.stringify({ imageCount: 0, sending: false, failed: false, status: '', rootFound: false });
+                    return JSON.stringify({
+                      imageCount: 0, totalOwnCount: 0, totalMessageCount: 0,
+                      sending: false, failed: false, status: '', rootFound: false,
+                      lastOwnIsImage: false, lastImageKey: '', lastImageHistorical: false,
+                      lastImageLocalPreview: false, hasOwnTextBeforeLastImage: false, imageKeys: []
+                    });
                   }
 
-                  const ownMessages = Array.from(root.querySelectorAll('li.message-item.item-myself'));
-                  const imageMessages = ownMessages.filter(item => {
+                  const hashText = (str) => {
+                    let h1 = 0x811c9dc5;
+                    let h2 = 0x9e3779b9;
+                    for (let i = 0; i < str.length; i++) {
+                      const c = str.charCodeAt(i);
+                      h1 = Math.imul(h1 ^ c, 16777619);
+                      h2 = Math.imul(h2 ^ (c + i), 2246822507);
+                    }
+                    return ((h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0'));
+                  };
+                  const allMessages = Array.from(root.querySelectorAll('li.message-item'));
+                  const ownMessages = allMessages.filter(item => item.classList.contains('item-myself'));
+                  const isImageItem = (item) => {
                     const content = item.querySelector('.message-content');
                     if (!content) return false;
                     return Boolean(content.querySelector(
                       'img, [class*="image-content"], [class*="message-image"], [class*="message-img"], ' +
                       '[class*="picture"], [style*="background-image"]'
                     ));
+                  };
+                  const readImageSrc = (item) => {
+                    const img = item.querySelector('.message-content img');
+                    return img ? (img.getAttribute('src') || img.currentSrc || '').trim() : '';
+                  };
+                  const keyOfImage = (item, idx) => {
+                    const id = item.getAttribute('data-mid')
+                      || item.getAttribute('data-msg-id')
+                      || item.getAttribute('data-id')
+                      || (item.dataset ? (item.dataset.mid || item.dataset.msgId || item.dataset.id) : '')
+                      || item.id
+                      || '';
+                    if (id) return 'id:' + hashText(String(id).trim());
+                    const src = readImageSrc(item);
+                    const bgEl = !src ? item.querySelector('.message-content [style*="background-image"]') : null;
+                    const bg = bgEl ? (bgEl.getAttribute('style') || '').trim() : '';
+                    if (src) return 'h:' + hashText(src) + ':' + src.length;
+                    if (bg) return 'b:' + hashText(bg) + ':' + bg.length;
+                    return 'idx:' + idx;
+                  };
+                  const isHistoricalItem = (item) => {
+                    const attrHist = (item.getAttribute('data-history') || '').toLowerCase();
+                    if (attrHist === 'true' || attrHist === '1') return true;
+                    const cls = typeof item.className === 'string' ? item.className.toLowerCase() : '';
+                    if (/\\bhistory\\b|msg-history|old-message/.test(cls)) return true;
+                    const timeEl = item.querySelector('.time, .message-time, .msg-time');
+                    const timeTxt = timeEl ? (timeEl.textContent || '').trim() : '';
+                    if (timeTxt && /(昨天|前天|星期|周[一二三四五六日天]|\\d{4}[-/.年]\\d{1,2}|\\d{1,2}[月\\/-]\\d{1,2})/.test(timeTxt)) {
+                      return true;
+                    }
+                    return false;
+                  };
+
+                  const imageMessages = [];
+                  const imageKeys = [];
+                  let lastImageOwnIdx = -1;
+                  ownMessages.forEach((item, idx) => {
+                    if (isImageItem(item)) {
+                      imageMessages.push(item);
+                      imageKeys.push(keyOfImage(item, idx));
+                      lastImageOwnIdx = idx;
+                    }
                   });
 
+                  const lastOwn = ownMessages.length > 0 ? ownMessages[ownMessages.length - 1] : null;
+                  const lastOwnIsImage = Boolean(lastOwn && isImageItem(lastOwn));
                   const last = imageMessages.length > 0 ? imageMessages[imageMessages.length - 1] : null;
                   if (!last) {
-                    return JSON.stringify({ imageCount: 0, sending: false, failed: false, status: '', rootFound: true });
+                    return JSON.stringify({
+                      imageCount: 0,
+                      totalOwnCount: ownMessages.length,
+                      totalMessageCount: allMessages.length,
+                      sending: false,
+                      failed: false,
+                      status: '',
+                      rootFound: true,
+                      lastOwnIsImage: false,
+                      lastImageKey: '',
+                      lastImageHistorical: false,
+                      lastImageLocalPreview: false,
+                      hasOwnTextBeforeLastImage: false,
+                      imageKeys: []
+                    });
+                  }
+
+                  const lastSrc = readImageSrc(last);
+                  const lastImageLocalPreview = Boolean(lastSrc && /^(blob:|data:image\\/)/i.test(lastSrc));
+                  let hasOwnTextBeforeLastImage = false;
+                  for (let j = 0; j < lastImageOwnIdx; j++) {
+                    if (!isImageItem(ownMessages[j])) {
+                      hasOwnTextBeforeLastImage = true;
+                      break;
+                    }
                   }
 
                   const statusEl = last.querySelector('.message-status');
@@ -3474,10 +4065,18 @@ public class Boss {
 
                   return JSON.stringify({
                     imageCount: imageMessages.length,
+                    totalOwnCount: ownMessages.length,
+                    totalMessageCount: allMessages.length,
                     sending,
                     failed,
                     status,
-                    rootFound: true
+                    rootFound: true,
+                    lastOwnIsImage,
+                    lastImageKey: imageKeys[imageKeys.length - 1] || '',
+                    lastImageHistorical: isHistoricalItem(last),
+                    lastImageLocalPreview,
+                    hasOwnTextBeforeLastImage,
+                    imageKeys
                   });
                 }
                 """;
@@ -3506,10 +4105,16 @@ public class Boss {
         }
         return new JSONObject()
                 .put("imageCount", 0)
+                .put("totalOwnCount", 0)
+                .put("totalMessageCount", 0)
                 .put("sending", false)
                 .put("failed", false)
                 .put("status", "")
-                .put("rootFound", false);
+                .put("rootFound", false)
+                .put("lastOwnIsImage", false)
+                .put("lastImageKey", "")
+                .put("lastImageHistorical", false)
+                .put("imageKeys", new org.json.JSONArray());
     }
 
     /**

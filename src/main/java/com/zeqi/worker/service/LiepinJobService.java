@@ -181,6 +181,8 @@ public class LiepinJobService implements JobPlatformService {
 
         LocalDateTime startedAt = null;
         boolean enteredTaskBody = false;
+        Page ephemeralScheduledPage = null;
+        boolean keepScheduledPageOpen = false;
         try {
             activeProgressCallback = cb;
             runningSince = System.currentTimeMillis();
@@ -195,9 +197,21 @@ public class LiepinJobService implements JobPlatformService {
             cb.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensurePlatformReady(PLATFORM);
 
-            Page page = playwrightManager.getLiepinPage();
+            boolean isScheduled = "SCHEDULED".equalsIgnoreCase(triggerSource);
+            if (isScheduled && !playwrightManager.isLoggedIn(PLATFORM)) {
+                cb.accept(JobProgressMessage.error(PLATFORM, "请先登录猎聘"));
+                return null;
+            }
+            Page page = isScheduled
+                    ? playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM)
+                    : playwrightManager.getLiepinPage();
+            if (isScheduled) {
+                ephemeralScheduledPage = page;
+            }
             if (page == null) {
-                cb.accept(JobProgressMessage.error(PLATFORM, "猎聘页面未初始化"));
+                cb.accept(isScheduled
+                        ? JobProgressMessage.warning(PLATFORM, "未能创建不抢焦点的后台标签页，为避免打断当前浏览，本轮定时扫描已顺延")
+                        : JobProgressMessage.error(PLATFORM, "猎聘页面未初始化"));
                 return null;
             }
             if (!playwrightManager.isLoggedIn(PLATFORM)) {
@@ -367,6 +381,7 @@ public class LiepinJobService implements JobPlatformService {
                 summary = anyRes ? new Liepin.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, Map.copyOf(trackNewJobs), hitLoginExpired) : null;
             }
             if (summary != null && summary.hitSecurityVerify()) {
+                keepScheduledPageOpen = true;
                 platformRiskCooldown.recordPause(PLATFORM, Instant.now());
             } else if (summary != null && !summary.hitLoginExpired()) {
                 playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
@@ -489,6 +504,11 @@ public class LiepinJobService implements JobPlatformService {
             currentProgressTotal = null;
             if (monitorCoordinator != null) {
                 monitorCoordinator.setActiveTrack(PLATFORM, null, null);
+            }
+            if (ephemeralScheduledPage != null) {
+                try {
+                    playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
+                } catch (Exception ignored) {}
             }
             try {
                 playwrightManager.resumeLiepinMonitoring();

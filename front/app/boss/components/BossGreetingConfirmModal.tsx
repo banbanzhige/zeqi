@@ -4,12 +4,16 @@ import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import Link from "next/link"
 import { Button } from "@/components/ui/button"
+import { Tooltip } from "@/components/ui/tooltip"
 import { API_BASE } from "@/lib/api"
 import { fetchBossResumePreview, type BossResumePreview, type BossResumeSelection } from "../resume-preview"
 import {
   AlertTriangle,
+  BookmarkCheck,
+  ChevronDown,
   FileText,
   Image as ImageIcon,
+  Info,
   Loader2,
   RotateCcw,
   Send,
@@ -75,8 +79,13 @@ export default function BossGreetingConfirmModal({
   const [selectedResumeId, setSelectedResumeId] = useState<number | null>(null)
   const [sendImgResume, setSendImgResume] = useState(false)
   const [allowRepeatChat, setAllowRepeatChat] = useState(false)
-  const [globalAiEnabled, setGlobalAiEnabled] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
+  const [savingDefault, setSavingDefault] = useState(false)
+  const [saveMenuOpen, setSaveMenuOpen] = useState(false)
+  const [activeTrackName, setActiveTrackName] = useState<string | null>(null)
+  const [globalSayHi, setGlobalSayHi] = useState("")
+  const [trackSayHiOverride, setTrackSayHiOverride] = useState("")
+  const saveMenuRef = useRef<HTMLDivElement | null>(null)
   const sessionRef = useRef(0)
   const editRevision = useRef(0)
   const resumeRevision = useRef(0)
@@ -93,6 +102,10 @@ export default function BossGreetingConfirmModal({
     setResumePreview(null)
     setSendImgResume(false)
     setPreviewLoading(false)
+    setSaveMenuOpen(false)
+    setActiveTrackName(null)
+    setGlobalSayHi("")
+    setTrackSayHiOverride("")
     const revision = editRevision.current
 
     const init = async () => {
@@ -100,11 +113,17 @@ export default function BossGreetingConfirmModal({
       setAiNote(null)
       setTailoredSayHi("")
       try {
-        const trackQs = trackId != null && trackId > 0 ? `?trackId=${trackId}` : ""
-        const [cfgRes, reportRes, previewRes] = await Promise.allSettled([
+        const effectiveTrackId = trackId != null && trackId > 0
+          ? trackId
+          : (job.bestTrackId != null && job.bestTrackId > 0 ? job.bestTrackId : null)
+        const trackQs = effectiveTrackId != null ? `?trackId=${effectiveTrackId}` : ""
+        const [cfgRes, reportRes, previewRes, trackRes] = await Promise.allSettled([
           fetch(`${API_BASE}/api/boss/config`).then((r) => (r.ok ? r.json() : null)),
           fetch(`${API_BASE}/api/scoring/boss/jobs/${job.id}/ai-report${trackQs}`).then((r) => (r.ok ? r.json() : null)),
-          fetchBossResumePreview({ jobId: job.id, resumeId: null, trackId }),
+          fetchBossResumePreview({ jobId: job.id, resumeId: null, trackId: effectiveTrackId }),
+          effectiveTrackId != null
+            ? fetch(`${API_BASE}/api/tracks/${effectiveTrackId}`).then((r) => (r.ok ? r.json() : null))
+            : Promise.resolve(null),
         ])
         if (cancelled) return
 
@@ -113,19 +132,24 @@ export default function BossGreetingConfirmModal({
         const serverResumes: ModalResumeOption[] = Array.isArray(rawCfg?.resumes) ? rawCfg.resumes : []
         const resolved = previewRes.status === "fulfilled" ? previewRes.value : null
         const reportPayload = reportRes.status === "fulfilled" && reportRes.value ? reportRes.value : null
+        const trackPayload = trackRes.status === "fulfilled" && trackRes.value?.track ? trackRes.value.track : null
 
+        const cfgSayHi = typeof cfg.sayHi === "string" ? cfg.sayHi.trim() : ""
+        const trackOverride = typeof trackPayload?.sayHiOverride === "string" ? trackPayload.sayHiOverride.trim() : ""
         const directGreeting = resolved?.directGreetingText?.trim() || ""
         const isJobTailored = resolved?.source === "JOB_TAILORED"
-        const sayHi = directGreeting || (typeof cfg.sayHi === "string" ? cfg.sayHi.trim() : "")
+        const sayHi = directGreeting || trackOverride || cfgSayHi
         const tailored =
           (reportPayload?.report?.evaluated || reportPayload?.hasReport) &&
           typeof reportPayload?.report?.tailoredGreeting === "string"
             ? reportPayload.report.tailoredGreeting.trim()
             : ""
 
+        setGlobalSayHi(cfgSayHi)
+        setTrackSayHiOverride(trackOverride)
+        setActiveTrackName(typeof trackPayload?.name === "string" && trackPayload.name.trim() ? trackPayload.name.trim() : null)
         setDefaultSayHi(sayHi)
         setTailoredSayHi(tailored)
-        setGlobalAiEnabled(Number(cfg.enableAi ?? cfg.enableAI ?? 0) === 1)
         setResumes(serverResumes)
 
         setResumePreview(resolved)
@@ -179,7 +203,66 @@ export default function BossGreetingConfirmModal({
     }
   }, [job, sending, onClose])
 
+  // 点击外部收起「设为默认话术」菜单
+  useEffect(() => {
+    if (!saveMenuOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (saveMenuRef.current && !saveMenuRef.current.contains(e.target as Node)) {
+        setSaveMenuOpen(false)
+      }
+    }
+    document.addEventListener("mousedown", onDown)
+    return () => document.removeEventListener("mousedown", onDown)
+  }, [saveMenuOpen])
+
   if (!job || typeof document === "undefined") return null
+
+  const resolvedTrackId =
+    resumePreview?.selection?.trackId ??
+    (trackId != null && trackId > 0 ? trackId : job.bestTrackId != null && job.bestTrackId > 0 ? job.bestTrackId : null)
+
+  const handleSaveAsDefault = async (scope: "global" | "track") => {
+    const text = message.trim()
+    if (!text || savingDefault || sending) return
+    if (scope === "track" && !resolvedTrackId) return
+    setSaveMenuOpen(false)
+    setSavingDefault(true)
+    setAiNote(null)
+    try {
+      const res = await fetch(`${API_BASE}/api/boss/config/say-hi`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sayHi: text,
+          scope,
+          ...(scope === "track" && resolvedTrackId ? { trackId: resolvedTrackId } : {}),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) {
+        setAiNote({ type: "error", text: data.message || "保存默认打招呼语失败，请稍后重试。" })
+        return
+      }
+      if (scope === "track") {
+        setTrackSayHiOverride(text)
+      } else {
+        setGlobalSayHi(text)
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("zeqi:boss-sayhi-updated", { detail: { sayHi: text } }))
+        }
+      }
+      setDefaultSayHi(text)
+      setSourceTag("default")
+      setAiNote({
+        type: "info",
+        text: data.message || (scope === "track" ? "已设为当前求职方向专属默认话术" : "已设为 Boss 全局默认打招呼语"),
+      })
+    } catch {
+      setAiNote({ type: "error", text: "保存默认打招呼语失败，请检查后端连接。" })
+    } finally {
+      setSavingDefault(false)
+    }
+  }
 
   const selectResume = async (resumeId: number | null) => {
     const session = sessionRef.current
@@ -381,6 +464,68 @@ export default function BossGreetingConfirmModal({
                   用默认底稿
                 </button>
               )}
+              {message.trim().length > 0 && (
+                <div className="relative" ref={saveMenuRef}>
+                  {resolvedTrackId ? (
+                    <button
+                      type="button"
+                      disabled={loadingDraft || generatingAi || sending || savingDefault}
+                      onClick={() => setSaveMenuOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/15 transition-colors disabled:opacity-50"
+                    >
+                      {savingDefault ? <Loader2 className="h-3 w-3 animate-spin" /> : <BookmarkCheck className="h-3 w-3" />}
+                      <span>设为默认话术</span>
+                      <ChevronDown className="h-3 w-3" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={loadingDraft || generatingAi || sending || savingDefault || message.trim() === globalSayHi}
+                      onClick={() => void handleSaveAsDefault("global")}
+                      className="inline-flex items-center gap-1 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2 py-1 text-[11px] font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/15 transition-colors disabled:opacity-50"
+                    >
+                      {savingDefault ? <Loader2 className="h-3 w-3 animate-spin" /> : <BookmarkCheck className="h-3 w-3" />}
+                      <span>{message.trim() === globalSayHi ? "已是默认话术" : "设为默认话术"}</span>
+                    </button>
+                  )}
+                  {saveMenuOpen && resolvedTrackId && (
+                    <div className="absolute right-0 top-8 z-50 w-64 rounded-xl border border-[#d7e0ec] dark:border-white/15 bg-white dark:bg-[#171d29] shadow-xl p-1.5 space-y-1 text-left">
+                      <button
+                        type="button"
+                        disabled={savingDefault}
+                        onClick={() => void handleSaveAsDefault("global")}
+                        className="w-full rounded-lg px-2.5 py-2 text-left hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
+                      >
+                        <div className="text-[11.5px] font-semibold text-foreground">
+                          存为 Boss 全局默认话术
+                          {message.trim() === globalSayHi && (
+                            <span className="ml-1.5 text-[10px] font-normal text-teal-600 dark:text-teal-400">当前一致</span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] text-muted-foreground mt-0.5">
+                          所有 Boss 岗位未配专属语时自动载入
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingDefault}
+                        onClick={() => void handleSaveAsDefault("track")}
+                        className="w-full rounded-lg px-2.5 py-2 text-left hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
+                      >
+                        <div className="text-[11.5px] font-semibold text-foreground truncate">
+                          存为「{activeTrackName || "当前方向"}」专属话术
+                          {message.trim() === trackSayHiOverride && (
+                            <span className="ml-1.5 text-[10px] font-normal text-teal-600 dark:text-teal-400">当前一致</span>
+                          )}
+                        </div>
+                        <div className="text-[10.5px] text-muted-foreground mt-0.5">
+                          仅本方向生效，优先于全局默认底稿
+                        </div>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
               <Button
                 type="button"
                 size="sm"
@@ -413,7 +558,24 @@ export default function BossGreetingConfirmModal({
               className="flex w-full rounded-xl border border-[#cbd5e1] dark:border-white/[0.16] bg-[#f8fafc] focus:bg-white dark:bg-[#0d111a] px-3.5 py-2.5 text-sm leading-6 text-foreground placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#00BEBD]/30 focus:border-[#00BEBD] transition-colors"
             />
             <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-              <span>所见即所发：确认后将直接发送上方这段文本，不会再后台偷偷改写</span>
+              <Tooltip
+                openOnClick
+                maxWidth={340}
+                content={
+                  <div className="space-y-1 text-[11.5px] leading-5">
+                    <div>· 所见即所发：确认后直接发送上方原文，不会在后台改写。</div>
+                    <div>· 防连发建议：若只想发这一句，建议在 Boss 直聘 App / 网页端关闭自带的「自动打招呼语」。</div>
+                  </div>
+                }
+              >
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+                >
+                  <Info className="h-3.5 w-3.5 text-slate-400" />
+                  <span>发送说明</span>
+                </button>
+              </Tooltip>
               <span className="tabular-nums">{message.trim().length} 字</span>
             </div>
           </div>
@@ -523,11 +685,16 @@ export default function BossGreetingConfirmModal({
         {/* 底栏 */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc]/80 dark:bg-[#101520] px-5 py-3">
           <Link
-            href="/env-config?tab=ai-policy"
-            onClick={onClose}
-            className="text-[11.5px] text-muted-foreground hover:text-foreground transition-colors"
+            href="/boss?tab=config&focus=sayHi"
+            onClick={() => {
+              onClose()
+              if (typeof window !== "undefined") {
+                window.dispatchEvent(new CustomEvent("zeqi:focus-boss-sayhi"))
+              }
+            }}
+            className="text-[11.5px] font-medium text-teal-700 dark:text-teal-300 hover:underline underline-offset-2 transition-colors"
           >
-            {globalAiEnabled ? "已启全局 AI 模板 · 去调整 →" : "去设置页配置 AI 话术模板 →"}
+            修改默认固定话术 →
           </Link>
           <div className="flex items-center gap-2">
             {sendError && <span role="alert" className="max-w-xs text-xs text-rose-700 dark:text-rose-300">{sendError}</span>}

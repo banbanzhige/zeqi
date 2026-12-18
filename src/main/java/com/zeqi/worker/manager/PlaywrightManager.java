@@ -4290,11 +4290,12 @@ public class PlaywrightManager {
 
     /**
      * 在已登录的共享浏览器上下文中，以独立临时标签页执行只读任务（执行完毕自动关闭临时页，绝不干扰主采集页）。
+     * 优先以 CDP 后台标签页打开，避免抢占用户当前阅读/聊天的页面焦点。
      */
     public <T> T callWithReadOnlyTab(String platform, java.util.function.Function<Page, T> action) {
         String key = normalizePlatform(platform);
         ensurePlatformReady(key);
-        return callOnPlaywright(() -> withTemporaryReadOnlyPage(key, action));
+        return callOnPlaywright(() -> withTemporaryReadOnlyPage(key, action, true));
     }
 
     /**
@@ -4307,7 +4308,7 @@ public class PlaywrightManager {
             if (context == null || browserClosed) {
                 throw new IllegalStateException("抓岗浏览器上下文未就绪");
             }
-            Page tempPage = context.newPage();
+            Page tempPage = createBackgroundTabOrFallback("免登录受控采集临时页");
             try {
                 return action.apply(tempPage);
             } finally {
@@ -4316,32 +4317,395 @@ public class PlaywrightManager {
         });
     }
 
-    /** 自动任务只使用当前打开且已登录的会话。 */
+    /** 自动任务只使用当前打开且已登录的会话，且仅使用不抢焦点的 CDP 后台临时页（不可用时放弃本轮而非回退前台页）。 */
     public <T> Optional<T> callWithHotReadOnlyTab(String platform, java.util.function.Function<Page, T> action) {
         String key = normalizePlatform(platform);
         return callOnPlaywright(() -> {
             if (!isPlatformReady(key) || !isLoggedIn(key)) return Optional.empty();
-            return Optional.ofNullable(withTemporaryReadOnlyPage(key, action));
+            return Optional.ofNullable(withTemporaryReadOnlyPage(key, action, true, false));
         });
     }
 
-    private <T> T withTemporaryReadOnlyPage(String key, java.util.function.Function<Page, T> action) {
+    /**
+     * 在不新建标签页、不跳转页面的前提下，于已在线热态平台页上执行只读 JS/fetch 操作（完全零焦点打断）。
+     */
+    public <T> Optional<T> callWithHotPlatformPage(String platform, java.util.function.Function<Page, T> action) {
+        String key = normalizePlatform(platform);
+        return callOnPlaywright(() -> {
+            if (!isPlatformReady(key) || !isLoggedIn(key)) return Optional.empty();
+            Page current = getPlatformPage(key);
+            if (current == null || current.isClosed()) return Optional.empty();
+            return Optional.ofNullable(action.apply(current));
+        });
+    }
+
+    private static final long ACTIVE_DRAFT_WINDOW_MS = 180_000L;
+    private volatile String lastObservedDraftSignature;
+    private volatile long lastObservedDraftChangedAtMs;
+
+    /**
+     * 检查用户当前是否正在受控招聘浏览器可见页中编辑聊天/表单草稿（仅只读探测，绝不注入脚本或修改 DOM）。
+     * 注意：Playwright/Patchright 会默认开启 {@code Emulation.setFocusEmulationEnabled(true)} 且
+     * {@code page.evaluate} 自带 {@code userGesture=true}，导致 {@code document.hasFocus()} 与
+     * {@code navigator.userActivation.isActive} 在窗口处于后台时仍会误报 true；
+     * 因此仅在可见页（{@code visibilityState === 'visible'}）探测正在编辑的非空未发送草稿指纹
+     * （纯哈希摘要，绝不读取或记录正文），且未变动草稿超过 3 分钟后自动放行，避免后台自动同步永久饿死。
+     * 若浏览器未启动或 Playwright 线程正忙则直接返回 false，不排队阻塞调度线程。
+     */
+    public boolean isUserActiveInControlledBrowser() {
+        if (!isInitialized() || isPlaywrightBusy()) {
+            return false;
+        }
+        try {
+            Future<Boolean> probe = submitPlaywrightTask(this::probeAnyPageFocusedOnPlaywrightThread, true);
+            if (probe == null) {
+                return false;
+            }
+            return Boolean.TRUE.equals(probe.get(2, TimeUnit.SECONDS));
+        } catch (Exception e) {
+            log.debug("探测受控浏览器用户活跃状态失败（按非活跃处理）: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean probeAnyPageFocusedOnPlaywrightThread() {
+        if (context == null || browserClosed) {
+            return false;
+        }
+        List<Page> pages;
+        try {
+            pages = context.pages();
+        } catch (Exception e) {
+            return false;
+        }
+        if (pages == null || pages.isEmpty()) {
+            return false;
+        }
+        String observedDraftSig = null;
+        for (Page p : pages) {
+            if (p == null) continue;
+            try {
+                if (p.isClosed()) continue;
+                Object state = p.evaluate("""
+                    () => {
+                      if (document.visibilityState !== 'visible') return '';
+                      const el = document.activeElement;
+                      if (el) {
+                        const tag = (el.tagName || '').toUpperCase();
+                        const inputType = tag === 'INPUT' ? ((el.type || 'text').toLowerCase()) : '';
+                        const isTextInput = tag === 'INPUT'
+                          && !el.disabled
+                          && !el.readOnly
+                          && (inputType === '' || inputType === 'text' || inputType === 'search'
+                              || inputType === 'email' || inputType === 'tel' || inputType === 'url');
+                        const editable = el.isContentEditable || tag === 'TEXTAREA' || isTextInput;
+                        if (editable) {
+                          const raw = el.isContentEditable ? (el.innerText || el.textContent || '') : (el.value || '');
+                          const trimmed = raw.trim();
+                          if (trimmed.length > 0) {
+                            let h = 0;
+                            for (let i = 0; i < trimmed.length; i++) {
+                              h = ((h << 5) - h + trimmed.charCodeAt(i)) | 0;
+                            }
+                            return 'DRAFT:' + tag + ':' + trimmed.length + ':' + h;
+                          }
+                        }
+                      }
+                      return '';
+                    }
+                    """);
+                if (state instanceof String s && s.startsWith("DRAFT:")) {
+                    observedDraftSig = s;
+                    break;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        if (observedDraftSig != null) {
+            long now = System.currentTimeMillis();
+            if (!observedDraftSig.equals(lastObservedDraftSignature)) {
+                lastObservedDraftSignature = observedDraftSig;
+                lastObservedDraftChangedAtMs = now;
+                log.debug("探测到受控浏览器可见页存在正在编辑的未发送草稿，暂判为用户活跃");
+                return true;
+            }
+            if (now - lastObservedDraftChangedAtMs <= ACTIVE_DRAFT_WINDOW_MS) {
+                log.debug("受控浏览器可见页仍有近期编辑草稿，暂缓打扰");
+                return true;
+            }
+            return false;
+        }
+        lastObservedDraftSignature = null;
+        lastObservedDraftChangedAtMs = 0L;
+        return false;
+    }
+
+    /**
+     * 定时监控扫描开始前分配独立的临时后台标签页，彻底不触碰用户当前正在使用的任何平台标签页
+     * （不覆盖 bossPage / zhilianPage / liepinPage / job51Page，绝不打断用户浏览或聊天）；
+     * 扫描结束后由调用方通过 {@link #releaseScheduledBackgroundScanPage} 在 finally 中关闭（触发滑块验证时保留供用户处理），
+     * 平时标签栏不残留多余后台扫描页，彻底消除用户误切入旧扫描页后被下一轮打断的风险；
+     * 若无法通过 CDP 创建真正的后台标签页，则返回 null 让本轮定时扫描顺延，绝不回退到可能抢焦点的前台新页。
+     */
+    public Page preservePlatformPageIfUserBrowsing(String platform) {
+        String key = normalizePlatform(platform);
+        if (!isPlatformReady(key)) {
+            return getPlatformPage(key);
+        }
+        return callOnPlaywright(() -> preservePlatformPageOnPlaywrightThread(key));
+    }
+
+    private Page preservePlatformPageOnPlaywrightThread(String key) {
+        Page current = getPlatformPage(key);
+        if (current == null || current.isClosed() || context == null || browserClosed) {
+            return current;
+        }
+        String currentUrl = safePageUrl(current);
+        Page ephemeralScanPage = createBackgroundTab(key + "定时监控临时后台页", false);
+        if (ephemeralScanPage == null) {
+            log.warn("未能创建不抢焦点的 {} 临时后台扫描页，已保留当前标签页（{}）并放弃本轮定时巡检以避免打断浏览",
+                    key, stripUrlQuery(currentUrl));
+            return null;
+        }
+        ephemeralScanPage.setDefaultTimeout(DEFAULT_TIMEOUT);
+        log.info("已保留用户当前 {} 标签页（{}），并启用独立临时后台页执行本轮定时巡检",
+                key, stripUrlQuery(currentUrl));
+        return ephemeralScanPage;
+    }
+
+    /**
+     * 定时监控扫描结束后的后台临时页清理：
+     * - 若本轮触发安全验证（keepOpenForUserAction=true）则保留该页方便用户手动完成验证；
+     * - 否则关闭临时后台页（双保险：绝不关闭当前平台主标签页，也绝不关闭已被用户切往聊天/详情/简历的页面）。
+     */
+    public void releaseScheduledBackgroundScanPage(String platform, Page scanPage, boolean keepOpenForUserAction) {
+        if (scanPage == null) return;
+        String key = normalizePlatform(platform);
+        if (keepOpenForUserAction) {
+            log.info("定时巡检触发安全验证，已保留 {} 后台扫描页供用户手动核对处理", key);
+            return;
+        }
+        try {
+            callOnPlaywright(() -> {
+                releaseScheduledBackgroundScanPageOnPlaywrightThread(key, scanPage);
+                return null;
+            });
+        } catch (Exception e) {
+            log.debug("清理 {} 定时监控临时后台页异常（忽略）: {}", key, e.getMessage());
+        }
+    }
+
+    private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
+        if (scanPage == null || scanPage.isClosed()) return;
+        if (scanPage == getPlatformPage(key)) return;
+        if (isInteractiveUserPageUrl(key, safePageUrl(scanPage))) {
+            log.info("检测到 {} 临时后台页已切至用户交互页面，保留该页不自动关闭", key);
+            return;
+        }
+        closeQuietly(scanPage, key + "定时监控临时后台页");
+    }
+
+    static boolean isInteractiveUserPageUrl(String platform, String rawUrl) {
+        if (platform == null || rawUrl == null || rawUrl.isBlank()) {
+            return false;
+        }
+        String url = rawUrl.toLowerCase(Locale.ROOT);
+        return switch (platform) {
+            case "boss" -> url.contains("/web/geek/chat")
+                    || url.contains("/job_detail/")
+                    || url.contains("/web/geek/resume")
+                    || url.contains("/web/geek/account");
+            case "zhilian" -> url.contains("i.zhaopin.com/im")
+                    || url.contains("i.zhaopin.com/schedule")
+                    || url.contains("i.zhaopin.com/resume")
+                    || url.contains("/jobdetail/");
+            case "liepin" -> url.contains("/chat")
+                    || url.contains("/job/")
+                    || url.contains("/resume");
+            case "51job" -> url.contains("/pc/my/")
+                    || url.contains("/resume")
+                    || url.contains("/jobdetail");
+            default -> false;
+        };
+    }
+
+    private <T> T withTemporaryReadOnlyPage(String key, java.util.function.Function<Page, T> action, boolean background) {
+        return withTemporaryReadOnlyPage(key, action, background, true);
+    }
+
+    private <T> T withTemporaryReadOnlyPage(
+            String key,
+            java.util.function.Function<Page, T> action,
+            boolean background,
+            boolean allowForegroundFallback
+    ) {
         if (context == null || browserClosed) {
             throw new IllegalStateException("抓岗浏览器上下文未就绪");
         }
-        Page tempPage = context.newPage();
+        Page tempPage = background
+                ? createBackgroundTab(key + "只读进展同步临时页", allowForegroundFallback)
+                : context.newPage();
+        if (tempPage == null) {
+            return null;
+        }
         try {
             return action.apply(tempPage);
         } finally {
             closeQuietly(tempPage, key + "只读进展同步临时页");
-            Page loginPage = resolvePreferredForegroundPage();
-            if (loginPage != null) {
+            if (!background || allowForegroundFallback) {
+                Page loginPage = resolvePreferredForegroundPage();
+                if (loginPage != null) {
+                    try {
+                        loginPage.bringToFront();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private Page findAnyOpenPageOnPlaywrightThread() {
+        if (context == null || browserClosed) return null;
+        try {
+            List<Page> pages = context.pages();
+            if (pages == null) return null;
+            for (Page p : pages) {
+                if (p != null && !p.isClosed()) {
+                    return p;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * 优先通过 Chromium CDP {@code Target.createTarget(background=true)} 创建真正的后台标签页，
+     * 不切换当前激活标签页、不将受控浏览器窗口拉到前台；严格按 CDP {@code targetId} 核验页面归属，
+     * 绝不误接管或关闭用户并发新开的标签页；当 {@code allowForegroundFallback} 为 true 时不可用可回退 {@code context.newPage()}，
+     * 为 false 时严格返回 null 以防定时/后台任务抢占前台焦点。
+     */
+    private Page createBackgroundTabOrFallback(String label) {
+        return createBackgroundTab(label, true);
+    }
+
+    private Page createBackgroundTab(String label, boolean allowForegroundFallback) {
+        Page anchor = findAnyOpenPageOnPlaywrightThread();
+        if (anchor != null) {
+            CDPSession cdp = null;
+            String createdTargetId = null;
+            List<Page> observedNewPages = Collections.synchronizedList(new ArrayList<>());
+            Consumer<Page> onPage = p -> {
+                if (p != null) {
+                    observedNewPages.add(p);
+                }
+            };
+            try {
+                List<Page> existingPages = context.pages();
+                Set<Page> before = existingPages != null ? new HashSet<>(existingPages) : Collections.emptySet();
+                context.onPage(onPage);
+                cdp = context.newCDPSession(anchor);
+                com.google.gson.JsonObject params = new com.google.gson.JsonObject();
+                params.addProperty("url", "about:blank");
+                params.addProperty("background", true);
+                com.google.gson.JsonObject resp = cdp.send("Target.createTarget", params);
+                if (resp != null && resp.has("targetId")) {
+                    createdTargetId = resp.get("targetId").getAsString();
+                }
+                Page matchedPage = null;
+                if (createdTargetId != null && !createdTargetId.isBlank()) {
+                    Set<Page> rejectedCandidates = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1500);
+                    while (matchedPage == null && System.nanoTime() < deadline) {
+                        List<Page> candidates = new ArrayList<>();
+                        synchronized (observedNewPages) {
+                            candidates.addAll(observedNewPages);
+                        }
+                        List<Page> nowPages = context.pages();
+                        if (nowPages != null) {
+                            for (Page p : nowPages) {
+                                if (p != null && !before.contains(p) && !candidates.contains(p)) {
+                                    candidates.add(p);
+                                }
+                            }
+                        }
+                        for (Page candidate : candidates) {
+                            if (candidate == null || candidate.isClosed() || before.contains(candidate)
+                                    || rejectedCandidates.contains(candidate)) {
+                                continue;
+                            }
+                            if (matchesCdpTargetId(candidate, createdTargetId)) {
+                                matchedPage = candidate;
+                                break;
+                            }
+                            rejectedCandidates.add(candidate);
+                        }
+                        if (matchedPage != null) break;
+                        try {
+                            anchor.waitForTimeout(50);
+                        } catch (Exception ignored) {
+                            break;
+                        }
+                    }
+                }
+                if (matchedPage != null && !matchedPage.isClosed()) {
+                    log.debug("已创建后台静默标签页执行 {}（不抢焦点）", label);
+                    return matchedPage;
+                }
+                if (createdTargetId != null && !createdTargetId.isBlank()) {
+                    try {
+                        com.google.gson.JsonObject closeParams = new com.google.gson.JsonObject();
+                        closeParams.addProperty("targetId", createdTargetId);
+                        cdp.send("Target.closeTarget", closeParams);
+                    } catch (Exception ignored) {
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("创建后台静默标签页失败 ({}): {}", label, e.getMessage());
+            } finally {
                 try {
-                    loginPage.bringToFront();
+                    context.offPage(onPage);
+                } catch (Exception ignored) {
+                }
+                if (cdp != null) {
+                    try {
+                        cdp.detach();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        if (!allowForegroundFallback) {
+            log.warn("无法创建不抢焦点的后台标签页（{}），为避免打断用户当前页面已放弃回退前台新页", label);
+            return null;
+        }
+        return context.newPage();
+    }
+
+    private boolean matchesCdpTargetId(Page candidate, String expectedTargetId) {
+        if (candidate == null || candidate.isClosed() || expectedTargetId == null || expectedTargetId.isBlank()) {
+            return false;
+        }
+        CDPSession probe = null;
+        try {
+            probe = context.newCDPSession(candidate);
+            com.google.gson.JsonObject resp = probe.send("Target.getTargetInfo");
+            if (resp != null && resp.has("targetInfo")) {
+                com.google.gson.JsonObject info = resp.getAsJsonObject("targetInfo");
+                if (info != null && info.has("targetId")) {
+                    return expectedTargetId.equals(info.get("targetId").getAsString());
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (probe != null) {
+                try {
+                    probe.detach();
                 } catch (Exception ignored) {
                 }
             }
         }
+        return false;
     }
 
     private Page resolvePreferredForegroundPage() {

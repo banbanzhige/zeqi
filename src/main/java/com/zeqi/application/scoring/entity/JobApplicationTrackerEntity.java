@@ -60,6 +60,9 @@ public class JobApplicationTrackerEntity {
     @TableField("track_id")
     private Long trackId; // 投递归属的求职岗位轨道 ID（可选）
 
+    @TableField("resume_sent_status")
+    private String resumeSentStatus; // NOT_SENT / IMAGE_SENT / RESUME_SENT（可选）
+
     @TableField("created_at")
     private LocalDateTime createdAt;
 

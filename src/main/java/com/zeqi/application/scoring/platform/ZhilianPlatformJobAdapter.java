@@ -131,6 +131,11 @@ public class ZhilianPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public boolean unmarkDelivered(Long id) {
+        return SqlPlatformTableHelper.unmarkDelivered(dataSource, "zhilian_data", "id", id, false);
+    }
+
+    @Override
     public boolean attachTrackId(Long id, Long trackId) {
         return SqlPlatformTableHelper.attachTrackId(dataSource, "zhilian_data", "id", id, trackId);
     }

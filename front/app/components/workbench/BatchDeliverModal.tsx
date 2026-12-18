@@ -38,6 +38,8 @@ export type BatchDeliverItemStatusDto = {
   salary?: string | null
   status: "PENDING" | "SENDING" | "SUCCESS" | "UNCONFIRMED" | "FAILED" | "SKIPPED"
   message?: string | null
+  imageResumeStatus?: string | null
+  imageResumeWarning?: boolean
 }
 
 export type BatchDeliverSnapshot = {
@@ -49,6 +51,9 @@ export type BatchDeliverSnapshot = {
   successCount: number
   failedCount: number
   skippedCount: number
+  imageSentCount?: number
+  imageUnconfirmedCount?: number
+  imageFailedCount?: number
   currentJobId?: number | null
   currentJobName?: string | null
   waitingNext: boolean
@@ -634,8 +639,19 @@ function BatchDeliverDialogContent({
                         : "本批后台串行投递已结束"}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2.5 text-[11.5px] tabular-nums">
-                    <span className="text-emerald-700 dark:text-emerald-300 font-medium">成功 {snapshot.successCount}</span>
+                  <div className="flex flex-wrap items-center gap-2.5 text-[11.5px] tabular-nums">
+                    <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                      {platform === "boss" ? `打招呼成功 ${snapshot.successCount}` : `成功 ${snapshot.successCount}`}
+                    </span>
+                    {(snapshot.imageSentCount ?? 0) > 0 && (
+                      <span className="text-teal-700 dark:text-teal-300 font-medium">图简已发 {snapshot.imageSentCount}</span>
+                    )}
+                    {(snapshot.imageUnconfirmedCount ?? 0) > 0 && (
+                      <span className="text-amber-700 dark:text-amber-300 font-medium">图简待核对 {snapshot.imageUnconfirmedCount}</span>
+                    )}
+                    {(snapshot.imageFailedCount ?? 0) > 0 && (
+                      <span className="text-orange-700 dark:text-orange-300 font-medium">图简失败 {snapshot.imageFailedCount}</span>
+                    )}
                     {snapshot.failedCount > 0 && (
                       <span className="text-rose-700 dark:text-rose-300 font-medium">失败/待核对 {snapshot.failedCount}</span>
                     )}
@@ -669,7 +685,9 @@ function BatchDeliverDialogContent({
                   <div
                     key={item.jobId}
                     className={`rounded-xl border px-3.5 py-2.5 transition-colors ${
-                      item.status === "SUCCESS"
+                      item.status === "SUCCESS" && item.imageResumeWarning
+                        ? "border-amber-500/40 bg-amber-500/[0.08]"
+                        : item.status === "SUCCESS"
                         ? "border-emerald-500/35 bg-emerald-500/[0.06]"
                         : item.status === "FAILED" || item.status === "UNCONFIRMED"
                         ? "border-rose-500/35 bg-rose-500/[0.06]"
@@ -682,6 +700,8 @@ function BatchDeliverDialogContent({
                       <span className="mt-0.5 shrink-0">
                         {item.status === "SENDING" ? (
                           <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                        ) : item.status === "SUCCESS" && item.imageResumeWarning ? (
+                          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
                         ) : item.status === "SUCCESS" ? (
                           <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                         ) : item.status === "FAILED" || item.status === "UNCONFIRMED" ? (
@@ -709,7 +729,9 @@ function BatchDeliverDialogContent({
                         {item.message && (
                           <p
                             className={`text-[11px] leading-4 ${
-                              item.status === "SUCCESS"
+                              item.status === "SUCCESS" && item.imageResumeWarning
+                                ? "text-amber-800 dark:text-amber-200"
+                                : item.status === "SUCCESS"
                                 ? "text-emerald-700 dark:text-emerald-300"
                                 : item.status === "FAILED" || item.status === "UNCONFIRMED"
                                 ? "text-rose-700 dark:text-rose-300"

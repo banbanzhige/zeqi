@@ -252,6 +252,8 @@ public class OfferDecisionService {
                     ? tr.getUpdatedAt().format(TS_FMT)
                     : (!logs.isEmpty() ? logs.get(logs.size() - 1).getUpdatedAt() : null);
 
+            String resumeSentStatus = tr != null ? ApplicationTrackerService.normalizeResumeSentStatus(tr.getResumeSentStatus()) : null;
+            String resumeSentLabel = ApplicationTrackerService.resumeSentLabel(resumeSentStatus);
             ApplicationTrackerDto trackerDto = tr != null ? ApplicationTrackerDto.builder()
                     .id(tr.getId())
                     .platform(p)
@@ -263,7 +265,9 @@ public class OfferDecisionService {
                             ? job.getSalary()
                             : (latestComm != null && isNonBlank(latestComm.getSalaryText()) ? latestComm.getSalaryText() : null))
                     .stage(stage)
-                    .stageLabel(ApplicationTrackerService.stageLabel(stage))
+                    .stageLabel(ApplicationTrackerService.stageLabel(p, stage))
+                    .resumeSentStatus(resumeSentStatus)
+                    .resumeSentLabel(resumeSentLabel)
                     .interviewRound(tr.getInterviewRound())
                     .nextActionAt(tr.getNextActionAt())
                     .salaryNotes(tr.getSalaryNotes())
@@ -286,7 +290,9 @@ public class OfferDecisionService {
                             ? job.getSalary()
                             : (latestComm != null && isNonBlank(latestComm.getSalaryText()) ? latestComm.getSalaryText() : ""))
                     .stage(stage)
-                    .stageLabel(stage != null ? ApplicationTrackerService.stageLabel(stage) : "已有情报（未入轨）")
+                    .stageLabel(stage != null ? ApplicationTrackerService.stageLabel(p, stage) : "已有情报（未入轨）")
+                    .resumeSentStatus(resumeSentStatus)
+                    .resumeSentLabel(resumeSentLabel)
                     .interviewRound(tr != null ? tr.getInterviewRound() : null)
                     .nextActionAt(tr != null ? tr.getNextActionAt() : null)
                     .salaryNotes(tr != null ? tr.getSalaryNotes() : null)

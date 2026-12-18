@@ -680,6 +680,23 @@ public final class SqlPlatformTableHelper {
         }
     }
 
+    static boolean unmarkDelivered(DataSource dataSource, String table, String pkCol, Long id, boolean hasDeliveredFlag) {
+        if (dataSource == null || id == null) return false;
+        String now = LocalDateTime.now().toString();
+        String sql = hasDeliveredFlag
+                ? "UPDATE " + table + " SET delivered = 0, delivery_status = '未投递', delivered_at = NULL, delivered_at_unknown = 0, update_time = ? WHERE " + pkCol + " = ?"
+                : "UPDATE " + table + " SET delivery_status = '未投递', delivered_at = NULL, delivered_at_unknown = 0, update_time = ? WHERE " + pkCol + " = ?";
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, now);
+            ps.setLong(2, id);
+            return ps.executeUpdate() > 0;
+        } catch (Exception e) {
+            log.warn("撤销 {} 已投递状态失败 ({}={}): {}", table, pkCol, id, e.getMessage());
+            return false;
+        }
+    }
+
     static String resolveDeliveryStatus(String deliveryStatus, Integer deliveredFlag) {
         String trimmed = deliveryStatus != null ? deliveryStatus.trim() : "";
         // 兼容旧版猎聘/51job 仅写入 delivered=1 而未更新新增默认列 delivery_status='未投递' 的情况

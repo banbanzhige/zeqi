@@ -405,6 +405,8 @@ public final class M3DecisionModels {
         private String listedSalary;
         private String stage;
         private String stageLabel;
+        private String resumeSentStatus;
+        private String resumeSentLabel;
         private String interviewRound;
         private String nextActionAt;
         private String salaryNotes;
@@ -565,13 +567,21 @@ public final class M3DecisionModels {
         /** 自动定时拉取活跃时段（默认 08:00-23:00，避开深夜） */
         @Builder.Default
         private String activeHours = "08:00-23:00";
+        /** 不打扰模式：检测到用户正在操作受控招聘浏览器时自动顺延，空闲后静默后台拉取（默认开启） */
+        @Builder.Default
+        private boolean avoidInterruptingUser = true;
         private String lastAutoSyncAt;
         private String lastAutoSyncMessage;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record CommAutoSyncConfigPatch(Boolean syncAfterScan, Boolean syncOnPageOpen, Boolean periodicEnabled,
-                                          Integer intervalMinutes, String activeHours) {}
+                                          Integer intervalMinutes, String activeHours, Boolean avoidInterruptingUser) {
+        public CommAutoSyncConfigPatch(Boolean syncAfterScan, Boolean syncOnPageOpen, Boolean periodicEnabled,
+                                       Integer intervalMinutes, String activeHours) {
+            this(syncAfterScan, syncOnPageOpen, periodicEnabled, intervalMinutes, activeHours, null);
+        }
+    }
 
     /**
      * 待认领动态批量忽略请求。

@@ -912,7 +912,51 @@ public class ScoringController {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", ok);
         resp.put("tracker", tracker);
-        resp.put("message", ok ? "已标记为已投递并加入投后追踪" : "标记失败：未找到对应岗位");
+        boolean chatFirst = ScoringModels.PLATFORM_BOSS.equals(normPlatform)
+                || ScoringModels.PLATFORM_LIEPIN.equals(normPlatform);
+        String doneLabel = ScoringModels.PLATFORM_SOE.equals(normPlatform) ? "已网申"
+                : chatFirst ? "已打招呼" : "已投递";
+        resp.put("message", ok ? ("已标记为" + doneLabel + "并加入投后追踪") : "标记失败：未找到对应岗位");
+        return ok ? ResponseEntity.ok(resp) : ResponseEntity.badRequest().body(resp);
+    }
+
+    /**
+     * 撤销单个岗位的「已投递 / 已打招呼」标记并恢复为未投递，同时移出投后追踪（用于误触手动标记后回退）
+     */
+    @PostMapping("/" + PLATFORM_REGEX + "/jobs/{id}/unmark-delivered")
+    public ResponseEntity<Map<String, Object>> unmarkPlatformJobDelivered(
+            @PathVariable("platform") String platform,
+            @PathVariable Long id
+    ) {
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        PlatformJobAdapter adapter = adapterRegistry.getRequired(normPlatform);
+        boolean ok = adapter.unmarkDelivered(id);
+        ApplicationTrackerService.UndoTrackerOutcome trackerOutcome = ApplicationTrackerService.UndoTrackerOutcome.NOT_FOUND;
+        if (ok) {
+            if (applicationTrackerService != null) {
+                trackerOutcome = applicationTrackerService.cleanupTrackerForDeliveryUndo(normPlatform, id);
+            }
+            if (pendingQueueCountService != null) pendingQueueCountService.invalidate(normPlatform);
+        }
+        boolean trackerRemoved = trackerOutcome == ApplicationTrackerService.UndoTrackerOutcome.DELETED;
+        boolean trackerPreserved = trackerOutcome == ApplicationTrackerService.UndoTrackerOutcome.PRESERVED_HAS_PROGRESS;
+        boolean chatFirst = ScoringModels.PLATFORM_BOSS.equals(normPlatform)
+                || ScoringModels.PLATFORM_LIEPIN.equals(normPlatform);
+        String doneLabel = ScoringModels.PLATFORM_SOE.equals(normPlatform) ? "已网申"
+                : chatFirst ? "已打招呼" : "已投递";
+        String suffix = trackerRemoved
+                ? "（已同步移出投后跟进）"
+                : trackerPreserved
+                ? "；该岗位已有面试进展、跟进笔记或简历发送记录，已为你保留投后档案"
+                : "";
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", ok);
+        resp.put("deliveryStatus", ok ? "未投递" : null);
+        resp.put("trackerRemoved", trackerRemoved);
+        resp.put("trackerPreserved", trackerPreserved);
+        resp.put("message", ok
+                ? ("已撤销「" + doneLabel + "」标记并恢复为未投递" + suffix)
+                : "撤销失败：未找到对应岗位");
         return ok ? ResponseEntity.ok(resp) : ResponseEntity.badRequest().body(resp);
     }
 
@@ -1672,8 +1716,9 @@ public class ScoringController {
             String nextActionAt = body != null ? body.get("nextActionAt") : null;
             String salaryNotes = body != null ? body.get("salaryNotes") : null;
             String userNotes = body != null ? body.get("userNotes") : null;
+            String resumeSentStatus = body != null ? body.get("resumeSentStatus") : null;
             ApplicationTrackerDto dto = applicationTrackerService.upsertJobTracker(
-                    platform, id, stage, interviewRound, nextActionAt, salaryNotes, userNotes, allowResurrect);
+                    platform, id, stage, interviewRound, nextActionAt, salaryNotes, userNotes, allowResurrect, resumeSentStatus);
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.normalizePlatform(platform));
             resp.put("success", true);
             resp.put("tracker", dto);

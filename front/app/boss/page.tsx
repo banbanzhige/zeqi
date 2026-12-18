@@ -225,6 +225,7 @@ export default function BossPage() {
   const [openingLogin, setOpeningLogin] = useState(false)
   // 融合顶栏中间 4 态紧凑分段：数据洞察 / 岗位列表 / AI 参谋（独立深度研判与备战工作台）/ 平台配置
   const [activeView, setActiveView] = useState<'charts' | 'jobs' | 'advisor' | 'config'>('charts')
+  const [highlightSayHi, setHighlightSayHi] = useState(false)
   const [jobSort, setJobSort] = useState<JobListSort>('score')
   const [advisorFocusJobId, setAdvisorFocusJobId] = useState<number | null>(null)
   const [jobsFocusJobId, setJobsFocusJobId] = useState<number | null>(null)
@@ -267,6 +268,10 @@ export default function BossPage() {
     const tab = params.get('tab')
     if (tab === 'charts' || tab === 'jobs' || tab === 'advisor' || tab === 'config') {
       setActiveView(tab)
+    }
+    if (params.get('focus') === 'sayHi') {
+      setActiveView('config')
+      setHighlightSayHi(true)
     }
     const trackIdParam = params.get('trackId')
     if (trackIdParam) {
@@ -315,6 +320,41 @@ export default function BossPage() {
       setDataRefreshSeq((n) => n + 1)
     }
   }, [])
+
+  useEffect(() => {
+    const onFocusSayHi = () => {
+      setActiveView('config')
+      setHighlightSayHi(true)
+    }
+    const onSayHiUpdated = (evt: Event) => {
+      const nextSayHi = (evt as CustomEvent<{ sayHi?: string }>).detail?.sayHi
+      if (typeof nextSayHi === 'string' && nextSayHi.trim()) {
+        setConfig((prev) => ({ ...prev, sayHi: nextSayHi.trim() }))
+      }
+    }
+    window.addEventListener('zeqi:focus-boss-sayhi', onFocusSayHi)
+    window.addEventListener('zeqi:boss-sayhi-updated', onSayHiUpdated)
+    return () => {
+      window.removeEventListener('zeqi:focus-boss-sayhi', onFocusSayHi)
+      window.removeEventListener('zeqi:boss-sayhi-updated', onSayHiUpdated)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!highlightSayHi || activeView !== 'config') return
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById('sayHi')
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        el.focus()
+      }
+    }, 180)
+    const clearTimer = window.setTimeout(() => setHighlightSayHi(false), 2600)
+    return () => {
+      window.clearTimeout(timer)
+      window.clearTimeout(clearTimer)
+    }
+  }, [highlightSayHi, activeView])
 
   const handleNavigateFromChartsToJobs = useCallback((intent: { location?: string; keyword?: string; grades?: string[]; filters?: BossFilterState; observationFilter?: "DEFAULT" | "ALL" }) => {
     if (intent.filters || intent.keyword !== undefined || intent.location !== undefined) {
@@ -2656,21 +2696,38 @@ export default function BossPage() {
                     </div>
                   )}
 
-                  <div className="space-y-1.5 rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] p-4">
-                    <div className="flex h-5 items-center gap-1.5">
-                      <Label htmlFor="sayHi" className="text-sm font-medium">
-                        默认打招呼语
-                      </Label>
-                      <InfoTip content="作为 AI 改写参考底稿；未开启 AI 或接口异常时作兜底话术直接发送。" />
+                  <div
+                    className={`space-y-1.5 rounded-xl border p-4 transition-all ${
+                      highlightSayHi
+                        ? 'border-teal-500 ring-2 ring-teal-500/25 bg-teal-50/40 dark:bg-teal-950/20'
+                        : 'border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex h-5 items-center gap-1.5">
+                        <Label htmlFor="sayHi" className="text-sm font-medium">
+                          默认打招呼语（固定底稿）
+                        </Label>
+                        <InfoTip content="固定默认话术直接在这里填写保存；关闭上方「AI 自动改写」时会原样发送这段内容。如开启 AI 自动改写，则作为参考底稿与异常兜底话术。" />
+                      </div>
+                      <Link
+                        href="/env-config?tab=ai-policy"
+                        className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+                      >
+                        想用 AI 动态改写？去配提示词模板 →
+                      </Link>
                     </div>
                     <textarea
                       id="sayHi"
                       rows={3}
                       value={config.sayHi ?? ''}
                       onChange={event => setConfig(prev => ({ ...prev, sayHi: event.target.value }))}
-                      placeholder="请输入你的自我介绍和求职意向"
+                      placeholder="请输入你的固定打招呼自我介绍与求职意向（支持直接原样发送）"
                       className="flex w-full rounded-xl border border-[#cbd5e1] dark:border-white/[0.16] bg-white dark:bg-[#0d111a] px-3.5 py-2.5 text-sm leading-6 text-foreground placeholder:text-slate-400 dark:placeholder:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/25 focus-visible:border-blue-500/70 privacy-mask-strong"
                     />
+                    <p className="text-[11px] leading-4.5 text-muted-foreground">
+                      建议在 Boss 直聘 App / 网页端关闭平台自带的「自动打招呼语」，避免择栖发送后又触发平台默认语导致连发两条开场白。
+                    </p>
                   </div>
 
                   <div className="grid gap-4 rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-white/[0.03] p-4 md:grid-cols-[minmax(0,1fr)_220px]">

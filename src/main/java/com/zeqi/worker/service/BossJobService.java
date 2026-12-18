@@ -237,6 +237,8 @@ public class BossJobService implements JobPlatformService {
 
         LocalDateTime startedAt = null;
         boolean enteredRunning = false;
+        Page ephemeralScheduledPage = null;
+        boolean keepScheduledPageOpen = false;
         try {
             currentTaskMode = mode.name();
             currentTriggerSource = triggerSource;
@@ -246,9 +248,21 @@ public class BossJobService implements JobPlatformService {
             cb.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensurePlatformReady(PLATFORM);
 
-            Page page = playwrightManager.getBossPage();
+            boolean isScheduled = "SCHEDULED".equalsIgnoreCase(triggerSource);
+            if (isScheduled && !playwrightManager.isLoggedIn(PLATFORM)) {
+                cb.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
+                return null;
+            }
+            Page page = isScheduled
+                    ? playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM)
+                    : playwrightManager.getBossPage();
+            if (isScheduled) {
+                ephemeralScheduledPage = page;
+            }
             if (page == null) {
-                cb.accept(JobProgressMessage.error(PLATFORM, "Boss页面未初始化"));
+                cb.accept(isScheduled
+                        ? JobProgressMessage.warning(PLATFORM, "未能创建不抢焦点的后台标签页，为避免打断当前浏览，本轮定时扫描已顺延")
+                        : JobProgressMessage.error(PLATFORM, "Boss页面未初始化"));
                 return null;
             }
 
@@ -335,6 +349,7 @@ public class BossJobService implements JobPlatformService {
             Boss.RunSummary summary;
             var securityVerifyHitsInRun = new AtomicInteger();
             Map<Long, List<Long>> trackNewJobs = new java.util.LinkedHashMap<>();
+            Map<Long, Boss.ImageResumeOutcome> deliveredImageOutcomes = new java.util.LinkedHashMap<>();
             List<com.zeqi.application.scoring.entity.JobTrackEntity> executedTracks = new ArrayList<>();
 
             var expectSvc = expectationServiceProvider != null ? expectationServiceProvider.getIfAvailable() : null;
@@ -364,6 +379,7 @@ public class BossJobService implements JobPlatformService {
                 boss.prepare();
                 summary = playwrightManager.callTrackingLoginExpiry(PLATFORM,
                     () -> boss.executeWithSummary(securityVerifyHitsInRun), Boss.RunSummary::hitLoginExpired);
+                deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
             } else {
                 Map<Long, Integer> detailBudgets = allocateTrackDetailBudgets(executionTracks, effectivePerRunDetail);
                 List<JobTrackEntity> tracksWithDetailBudget = new ArrayList<>();
@@ -431,6 +447,7 @@ public class BossJobService implements JobPlatformService {
 
                     Boss.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLATFORM,
                             () -> boss.executeWithSummary(securityVerifyHitsInRun), Boss.RunSummary::hitLoginExpired);
+                    deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
                     executedTracks.add(track);
                     // 无详情配额的轨道仍执行快扫，下轮优先获得完整的首卡点击预算。
                     if (trackDetailLimit == 0) {
@@ -487,6 +504,7 @@ public class BossJobService implements JobPlatformService {
             }
             boolean wasStopped = shouldStop();
             if (summary != null && summary.hitSecurityVerify()) {
+                keepScheduledPageOpen = true;
                 platformRiskCooldown.recordPause(PLATFORM, Instant.now());
             } else if (summary != null && !summary.hitLoginExpired()) {
                 playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
@@ -495,7 +513,14 @@ public class BossJobService implements JobPlatformService {
             if (summary != null && summary.deliveredCount() > 0 && applicationTrackerServiceProvider != null) {
                 try {
                     var trackerSvc = applicationTrackerServiceProvider.getIfAvailable();
-                    if (trackerSvc != null) trackerSvc.syncDeliveredBossJobsToTracker();
+                    if (trackerSvc != null) {
+                        for (Map.Entry<Long, Boss.ImageResumeOutcome> entry : deliveredImageOutcomes.entrySet()) {
+                            BossJobDataEntity deliveredRow = bossService.getBossJobById(entry.getKey());
+                            if (deliveredRow == null) continue;
+                            trackerSvc.ensureAppliedForBossJob(deliveredRow, resolveResumeSentStatusForOutcome(entry.getValue()));
+                        }
+                        trackerSvc.syncDeliveredBossJobsToTracker();
+                    }
                 } catch (Exception trackErr) {
                     log.warn("扫描后同步投后跟进失败: {}", trackErr.getMessage());
                 }
@@ -654,6 +679,11 @@ public class BossJobService implements JobPlatformService {
             if (monitorCoordinator != null) {
                 monitorCoordinator.setActiveTrack(PLATFORM, null, null);
             }
+            if (ephemeralScheduledPage != null) {
+                try {
+                    playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
+                } catch (Exception ignored) {}
+            }
             try {
                 playwrightManager.resumeBossMonitoring();
             } catch (Exception ignored) {}
@@ -770,26 +800,65 @@ public class BossJobService implements JobPlatformService {
                     () -> boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
                             resumeId, trackId, expectedResume), resultValue -> resultValue.block().loginExpired());
             boolean ok = delivery.success();
+            Boss.ImageResumeOutcome imageOutcome = delivery.imageResumeOutcome() != null
+                    ? delivery.imageResumeOutcome() : Boss.ImageResumeOutcome.NOT_REQUESTED;
+            boolean imageResumeWarning = ok && (imageOutcome == Boss.ImageResumeOutcome.FAILED
+                    || imageOutcome == Boss.ImageResumeOutcome.UNCONFIRMED);
             if (ok && applicationTrackerServiceProvider != null) {
                 try {
                     var trackerSvc = applicationTrackerServiceProvider.getIfAvailable();
-                    if (trackerSvc != null) trackerSvc.ensureAppliedForBossJob(entity);
+                    if (trackerSvc != null) {
+                        trackerSvc.ensureAppliedForBossJob(entity, resolveResumeSentStatusForOutcome(imageOutcome));
+                    }
                 } catch (Exception trackErr) {
                     log.debug("自动同步投后漏斗记录失败（不影响打招呼结果）: {}", trackErr.getMessage());
                 }
             }
             result.put("success", ok);
+            result.put("skipped", delivery.skipped());
+            result.put("jobClosed", delivery.jobClosed());
             result.put("loginExpired", delivery.block().loginExpired());
             result.put("riskPaused", delivery.block().riskPaused());
             result.put("unconfirmed", delivery.unconfirmed());
             result.put("usedCustomGreeting", sanitizedCustom != null);
-            result.put("deliveryStatus", ok ? "已投递" : delivery.unconfirmed() ? "待核对" : "投递失败");
-            result.put("message", ok
-                    ? (sanitizedCustom != null
-                            ? "已使用确认后的开场白向【" + safe(entity.getCompanyName()) + " - " + safe(entity.getJobName()) + "】打招呼"
-                            : "已向【" + safe(entity.getCompanyName()) + " - " + safe(entity.getJobName()) + "】发送打招呼消息")
-                    : delivery.message() != null ? delivery.message()
-                    : "打招呼未成功（可能该 Boss 已沟通过且未勾选允许继续沟通，或页面按钮不可用，请查看日志）");
+            result.put("imageResumeStatus", imageOutcome.name());
+            result.put("imageResumeWarning", imageResumeWarning);
+            if (delivery.jobClosed()) {
+                boolean localClosedMarked = delivery.message() == null || !delivery.message().contains("回写未完成");
+                if (localClosedMarked) {
+                    result.put("observationStatus", BossService.OBS_CLOSED_CONFIRMED);
+                }
+                result.put("localClosedMarked", localClosedMarked);
+                result.put("deliveryStatus", entity.getDeliveryStatus() != null ? entity.getDeliveryStatus() : "未投递");
+            } else if (delivery.skipped()) {
+                result.put("deliveryStatus", entity.getDeliveryStatus() != null ? entity.getDeliveryStatus() : "未投递");
+            } else {
+                result.put("deliveryStatus", ok ? "已投递" : delivery.unconfirmed() ? "待核对" : "投递失败");
+            }
+            String targetLabel = "【" + safe(entity.getCompanyName()) + " - " + safe(entity.getJobName()) + "】";
+            String message;
+            if (ok) {
+                if (imageOutcome == Boss.ImageResumeOutcome.UNCONFIRMED) {
+                    message = "招呼语已向" + targetLabel + "发出，图片简历已尝试上传但暂未确认回执，请到 Boss 聊天页核对，避免重复发送";
+                } else if (imageOutcome == Boss.ImageResumeOutcome.FAILED) {
+                    message = "招呼语已向" + targetLabel + "发出，但图片简历发送失败，请到 Boss 聊天页手动补发图片简历";
+                } else if (imageOutcome == Boss.ImageResumeOutcome.SENT) {
+                    message = (sanitizedCustom != null
+                            ? "已使用确认后的开场白向" + targetLabel + "打招呼（已附带图片简历）"
+                            : "已向" + targetLabel + "发送打招呼消息（已附带图片简历）");
+                } else if (imageOutcome == Boss.ImageResumeOutcome.NO_IMAGE_CONFIGURED) {
+                    message = "已向" + targetLabel + "发送打招呼消息（所选简历未配置图片，仅发送文字）";
+                } else {
+                    message = sanitizedCustom != null
+                            ? "已使用确认后的开场白向" + targetLabel + "打招呼"
+                            : "已向" + targetLabel + "发送打招呼消息";
+                }
+            } else if (delivery.message() != null && !delivery.message().isBlank()) {
+                message = delivery.message();
+            } else {
+                message = "打招呼未成功（可能该 Boss 已沟通过且未勾选允许继续沟通，或页面按钮不可用，请查看日志）";
+            }
+            result.put("message", message);
             return result;
         } catch (IllegalArgumentException e) {
             result.put("success", false);
@@ -862,6 +931,17 @@ public class BossJobService implements JobPlatformService {
             md.append("\n> 还有 ").append(jobs.size() - maxShow).append(" 个新岗位，请打开管理后台「投递分析」查看。");
         }
         Bot.sendMarkdownMessage(md.toString());
+    }
+
+    static String resolveResumeSentStatusForOutcome(Boss.ImageResumeOutcome outcome) {
+        if (outcome == Boss.ImageResumeOutcome.SENT) {
+            return com.zeqi.application.scoring.service.ApplicationTrackerService.RESUME_IMAGE_SENT;
+        }
+        if (outcome == Boss.ImageResumeOutcome.UNCONFIRMED) {
+            // 已提交文件但未观察到明确回执：持久化为「图简待核对」（UNCONFIRMED），避免仍显示「未发简历」诱导用户重复补发
+            return com.zeqi.application.scoring.service.ApplicationTrackerService.RESUME_UNCONFIRMED;
+        }
+        return com.zeqi.application.scoring.service.ApplicationTrackerService.RESUME_NOT_SENT;
     }
 
     private static String safe(String s) {

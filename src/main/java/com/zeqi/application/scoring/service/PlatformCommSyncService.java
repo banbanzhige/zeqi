@@ -108,6 +108,7 @@ public class PlatformCommSyncService {
     public static final String CFG_AUTO_SYNC_PERIODIC = "OFFERS_AUTO_SYNC_PERIODIC";
     public static final String CFG_AUTO_SYNC_INTERVAL_MIN = "OFFERS_AUTO_SYNC_INTERVAL_MIN";
     public static final String CFG_AUTO_SYNC_ACTIVE_HOURS = "OFFERS_AUTO_SYNC_ACTIVE_HOURS";
+    public static final String CFG_AUTO_SYNC_AVOID_INTERRUPT = "OFFERS_AUTO_SYNC_AVOID_INTERRUPT";
 
     private static final Pattern STRONG_SPAM_OUTREACH_PATTERN = Pattern.compile(
             "不露脸.{0,12}主播|兼职日结|日结兼职|刷单.{0,8}(?:返利|佣金|日结)|零基础.{0,10}包吃住.{0,6}培训"
@@ -216,6 +217,7 @@ public class PlatformCommSyncService {
                     .periodicEnabled(c.isPeriodicEnabled())
                     .intervalMinutes(clampIntervalMinutes(c.getIntervalMinutes()))
                     .activeHours(firstNonBlank(c.getActiveHours(), "08:00-23:00"))
+                    .avoidInterruptingUser(c.isAvoidInterruptingUser())
                     .lastAutoSyncAt(lastAutoSyncAt != null ? lastAutoSyncAt.format(TS_FMT) : null)
                     .lastAutoSyncMessage(lastAutoSyncMessage)
                     .build();
@@ -225,12 +227,14 @@ public class PlatformCommSyncService {
         boolean periodic = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_PERIODIC), true);
         int intervalMin = clampIntervalMinutes(parseIntConfig(configService.getConfigValue(CFG_AUTO_SYNC_INTERVAL_MIN), 60));
         String activeHours = firstNonBlank(configService.getConfigValue(CFG_AUTO_SYNC_ACTIVE_HOURS), "08:00-23:00");
+        boolean avoidInterrupt = parseBoolConfig(configService.getConfigValue(CFG_AUTO_SYNC_AVOID_INTERRUPT), true);
         return CommAutoSyncConfigDto.builder()
                 .syncAfterScan(afterScan)
                 .syncOnPageOpen(onOpen)
                 .periodicEnabled(periodic)
                 .intervalMinutes(intervalMin)
                 .activeHours(activeHours)
+                .avoidInterruptingUser(avoidInterrupt)
                 .lastAutoSyncAt(lastAutoSyncAt != null ? lastAutoSyncAt.format(TS_FMT) : null)
                 .lastAutoSyncMessage(lastAutoSyncMessage)
                 .build();
@@ -241,7 +245,8 @@ public class PlatformCommSyncService {
      */
     public CommAutoSyncConfigDto saveAutoSyncConfig(CommAutoSyncConfigDto req) {
         return patchAutoSyncConfig(req == null ? null : new CommAutoSyncConfigPatch(req.isSyncAfterScan(),
-                req.isSyncOnPageOpen(), req.isPeriodicEnabled(), req.getIntervalMinutes(), req.getActiveHours()));
+                req.isSyncOnPageOpen(), req.isPeriodicEnabled(), req.getIntervalMinutes(), req.getActiveHours(),
+                req.isAvoidInterruptingUser()));
     }
 
     public synchronized CommAutoSyncConfigDto patchAutoSyncConfig(CommAutoSyncConfigPatch req) {
@@ -253,6 +258,8 @@ public class PlatformCommSyncService {
         int intervalMin = clampIntervalMinutes(req.intervalMinutes() != null && req.intervalMinutes() > 0
                 ? req.intervalMinutes() : current.getIntervalMinutes());
         String activeHours = normalizeActiveHours(firstNonBlank(req.activeHours(), current.getActiveHours(), "08:00-23:00"));
+        boolean avoidInterrupt = req.avoidInterruptingUser() != null
+                ? req.avoidInterruptingUser() : current.isAvoidInterruptingUser();
 
         if (configService != null) {
             if (req.syncAfterScan() != null) configService.updateConfig(CFG_AUTO_SYNC_AFTER_SCAN, String.valueOf(afterScan));
@@ -260,6 +267,7 @@ public class PlatformCommSyncService {
             if (req.periodicEnabled() != null) configService.updateConfig(CFG_AUTO_SYNC_PERIODIC, String.valueOf(periodic));
             if (req.intervalMinutes() != null) configService.updateConfig(CFG_AUTO_SYNC_INTERVAL_MIN, String.valueOf(intervalMin));
             if (req.activeHours() != null) configService.updateConfig(CFG_AUTO_SYNC_ACTIVE_HOURS, activeHours);
+            if (req.avoidInterruptingUser() != null) configService.updateConfig(CFG_AUTO_SYNC_AVOID_INTERRUPT, String.valueOf(avoidInterrupt));
         } else {
             inMemoryAutoConfigFallback = CommAutoSyncConfigDto.builder()
                     .syncAfterScan(afterScan)
@@ -267,6 +275,7 @@ public class PlatformCommSyncService {
                     .periodicEnabled(periodic)
                     .intervalMinutes(intervalMin)
                     .activeHours(activeHours)
+                    .avoidInterruptingUser(avoidInterrupt)
                     .build();
         }
         return loadAutoSyncConfig();

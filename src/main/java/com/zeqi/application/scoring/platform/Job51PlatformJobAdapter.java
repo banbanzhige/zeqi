@@ -130,6 +130,11 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public boolean unmarkDelivered(Long id) {
+        return SqlPlatformTableHelper.unmarkDelivered(dataSource, "job51_data", "job_id", id, true);
+    }
+
+    @Override
     public boolean attachTrackId(Long id, Long trackId) {
         return SqlPlatformTableHelper.attachTrackId(dataSource, "job51_data", "job_id", id, trackId);
     }

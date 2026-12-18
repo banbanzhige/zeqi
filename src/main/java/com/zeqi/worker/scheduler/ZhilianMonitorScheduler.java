@@ -135,6 +135,13 @@ public class ZhilianMonitorScheduler {
             }
         }
 
+        if (playwrightManager != null && playwrightManager.isUserActiveInControlledBrowser()) {
+            lastMessage = "检测到你正在招聘浏览器中操作，已顺延本轮智联定时监控（2 分钟后重试）";
+            nextScanAt = now.plusMinutes(2);
+            log.debug("智联定时监控避让活跃浏览器操作，顺延至 {}", nextScanAt.format(DT_FMT));
+            return;
+        }
+
         boolean ready;
         try {
             ready = playwrightManager.ensureLoggedInOrWake(PLATFORM);

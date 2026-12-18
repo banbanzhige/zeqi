@@ -120,8 +120,130 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     public FetchedCommBatch fetchPlatformCommHot(String rawPlatform) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (playwrightManager == null) return FetchedCommBatch.error(platform, "浏览器管理器未就绪");
+        if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
+            Optional<FetchedCommBatch> zeroTab = playwrightManager.callWithHotPlatformPage(
+                    toManagerPlatformKey(platform), this::tryFetchBossCommInPlace);
+            if (zeroTab.isPresent()) {
+                return zeroTab.get();
+            }
+        }
         return playwrightManager.callWithHotReadOnlyTab(toManagerPlatformKey(platform), page -> fetchCommInTab(platform, page))
                 .orElseGet(() -> FetchedCommBatch.skippedNotLoggedIn(platform, "平台会话未在线，已跳过"));
+    }
+
+    /**
+     * Boss 热态零开页只读快路径：当 bossPage 已停留在 www.zhipin.com 正常页面时，
+     * 直接复用同源会话发起只读 fetch，无需新建标签页、零跳转、零焦点打断；
+     * 若接口未返回有效列表或遇风控/跳登，返回 null 由调用方平滑回退后台临时页流程。
+     */
+    private FetchedCommBatch tryFetchBossCommInPlace(Page page) {
+        try {
+            if (page == null || page.isClosed()) return null;
+            String url = safeUrl(page);
+            if (!isAllowedDetailUrl(ScoringModels.PLATFORM_BOSS, url)
+                    || !url.toLowerCase(Locale.ROOT).startsWith("https://www.zhipin.com/")
+                    || isBossLoginOrVerify(page)) {
+                log.debug("Boss 零开页只读快路径跳过（当前页非 www.zhipin.com 正常态: url={}）",
+                        DiagnosticLogSanitizer.stripUrlQuery(url));
+                return null;
+            }
+            Object rawFriend = page.evaluate("""
+                async () => {
+                  const controller = new AbortController();
+                  const deadline = setTimeout(() => controller.abort(), 5000);
+                  try {
+                    const r = await fetch('/wapi/zprelation/friend/getGeekFriendList.json?page=1', {
+                      credentials: 'include', signal: controller.signal
+                    });
+                    const text = await r.text().catch(() => '');
+                    return { ok: r.ok, status: r.status, text };
+                  } catch (e) { return { ok: false, status: -1, text: String(e) }; }
+                  finally { clearTimeout(deadline); }
+                }
+                """);
+            String friendJson = null;
+            if (rawFriend instanceof String s) {
+                friendJson = s;
+            } else if (rawFriend instanceof Map<?, ?> m) {
+                boolean ok = Boolean.TRUE.equals(m.get("ok"));
+                Object status = m.get("status");
+                Object textObj = m.get("text");
+                String txt = textObj != null ? String.valueOf(textObj) : "";
+                if (!ok || !txt.startsWith("{")) {
+                    log.debug("Boss 零开页快路径接口未返回有效 JSON（status={}, json={}, length={}），回退后台临时页",
+                            status, txt.startsWith("{"), txt.length());
+                    return null;
+                }
+                friendJson = txt;
+            }
+            if (friendJson == null || !friendJson.startsWith("{")) {
+                return null;
+            }
+            List<String> friendListPayloads = new ArrayList<>();
+            captureListPayload(friendListPayloads, friendJson, PlaywrightPlatformCommFetcher::bossFriendArray);
+            if (friendListPayloads.isEmpty()) {
+                Integer apiCode = extractJsonCodeForLog(friendJson);
+                log.debug("Boss 零开页快路径未命中好友列表结构（code={}, length={}），回退后台临时页",
+                        apiCode, friendJson.length());
+                return null;
+            }
+
+            Set<String> interviewBossIds = new HashSet<>();
+            try {
+                Object labelJson = page.evaluate("""
+                    async () => {
+                      const controller = new AbortController();
+                      const deadline = setTimeout(() => controller.abort(), 5000);
+                      try {
+                        for (const path of [
+                          '/wapi/zprelation/friend/geekFilterByLabel?labelId=4',
+                          '/wapi/zprelation/friend/geekFilterByLabel.json?labelId=4'
+                        ]) {
+                          const r = await fetch(path, { credentials: 'include', signal: controller.signal });
+                          if (r.ok) {
+                            const txt = await r.text().catch(() => '');
+                            if (txt.startsWith('{')) return txt;
+                          }
+                        }
+                        return '';
+                      } catch (e) { return ''; }
+                      finally { clearTimeout(deadline); }
+                    }
+                    """);
+                if (labelJson instanceof String s && s.startsWith("{")) {
+                    collectBossInterviewIds(s, interviewBossIds);
+                }
+            } catch (Exception ignored) {
+            }
+
+            Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
+            for (String payload : friendListPayloads) {
+                for (FetchedCommItem item : parseBossFriendListJson(payload, interviewBossIds)) {
+                    mergeItem(merged, item);
+                }
+            }
+            if (merged.isEmpty() && !confirmedEmpty(friendListPayloads, PlaywrightPlatformCommFetcher::bossFriendArray)) {
+                return null;
+            }
+            int unreadTotal = merged.values().stream().mapToInt(FetchedCommItem::unreadCount).sum();
+            log.debug("Boss 零开页只读快路径命中，共读取 {} 条动态（未读 {}），零新建标签页、零焦点打断",
+                    merged.size(), unreadTotal);
+            return new FetchedCommBatch(ScoringModels.PLATFORM_BOSS, STATUS_SUCCESS,
+                    "Boss直聘静默同步成功", unreadTotal, new ArrayList<>(merged.values()));
+        } catch (Exception e) {
+            log.debug("Boss 零开页只读快路径未命中，回退后台临时页: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private static Integer extractJsonCodeForLog(String json) {
+        if (json == null || !json.startsWith("{")) return null;
+        try {
+            JsonNode root = MAPPER.readTree(json);
+            return root.has("code") && root.get("code").isInt() ? root.get("code").asInt() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private FetchedCommBatch fetchCommInTab(String platform, Page page) {
@@ -309,7 +431,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               };
               const bodyText = (document.body?.innerText || '').slice(0, 600);
               const jobStatus = txt('.job-status, .job-op .btn-startchat, .error-content');
-              const closed = /职位已关闭|岗位已关闭|该职位已下线|职位不存在|已停止招聘|停止招聘/.test(jobStatus + ' ' + bodyText);
+              const closed = /职位已关闭|岗位已关闭|该职位已下线|该岗位已下线|职位不存在|岗位不存在|您访问的页面不存在|页面不存在|已停止招聘|停止招聘|已暂停招聘|暂停招聘|职位已失效|岗位已失效/.test(jobStatus + ' ' + bodyText);
               const labels = Array.from(document.querySelectorAll('.job-keyword-list li, .job-tags span'))
                 .map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
               const compMeta = Array.from(document.querySelectorAll('.sider-company p'))
@@ -333,6 +455,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               };
             }
             """);
+        if (dom == null || dom.isEmpty() || isBlank(strVal(dom.get("jobDescription")))) {
+            log.debug("Boss 单岗详情 DOM 未含 JD（url={}, apiCount={}, closed={}）",
+                    DiagnosticLogSanitizer.stripUrlQuery(landedUrl), apiPayloads.size(),
+                    dom != null ? dom.get("closed") : null);
+        }
         return parseSingleJobDetailDom(ScoringModels.PLATFORM_BOSS, dom, safeUrl(page), externalJobKey);
     }
 
@@ -644,6 +771,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 String url = resp.url();
                 if (!isAllowedDetailUrl(ScoringModels.PLATFORM_BOSS, url)) return;
                 if (url.contains("/wapi/zprelation/friend/getGeekFriendList")) {
+                    log.debug("Boss 后台临时页捕获好友列表接口: {}", DiagnosticLogSanitizer.stripUrlQuery(url));
                     captureListPayload(friendListPayloads, resp.text(), PlaywrightPlatformCommFetcher::bossFriendArray);
                 } else if (url.contains("/wapi/zprelation/friend/geekFilterByLabel") && url.contains("labelId=4")) {
                     collectBossInterviewIds(resp.text(), interviewBossIds);

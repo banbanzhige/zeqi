@@ -386,4 +386,36 @@ class ManualBatchDeliverServiceTest {
             svc.shutdown();
         }
     }
+
+    @Test
+    void tracksBossImageResumeBreakdownIndependentlyWithoutTrippingCircuitBreaker() throws Exception {
+        ManualBatchDeliverService svc = service("boss",
+                (platform, item) -> {
+                    if (item.jobId() == 1L) {
+                        return Map.of("success", true, "imageResumeStatus", "SENT", "imageResumeWarning", false, "message", "文字与图片均已发送");
+                    }
+                    if (item.jobId() == 2L) {
+                        return Map.of("success", true, "imageResumeStatus", "UNCONFIRMED", "imageResumeWarning", true, "message", "图片已提交待核对");
+                    }
+                    return Map.of("success", true, "imageResumeStatus", "FAILED", "imageResumeWarning", true, "message", "图片发送失败，请手动补发");
+                },
+                platform -> 10, ms -> {}, 0, 0
+        );
+        try {
+            svc.startBatch("boss", List.of(bossItem(1), bossItem(2), bossItem(3)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "boss");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(3, done.successCount(), "3 条文字打招呼均已发出，不应触发失败熔断");
+            assertEquals(1, done.imageSentCount());
+            assertEquals(1, done.imageUnconfirmedCount());
+            assertEquals(1, done.imageFailedCount());
+            assertFalse(done.items().get(0).imageResumeWarning());
+            assertTrue(done.items().get(1).imageResumeWarning());
+            assertEquals("UNCONFIRMED", done.items().get(1).imageResumeStatus());
+            assertTrue(done.items().get(2).imageResumeWarning());
+            assertEquals("FAILED", done.items().get(2).imageResumeStatus());
+        } finally {
+            svc.shutdown();
+        }
+    }
 }
