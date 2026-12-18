@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.3',
+  version: process.env.APP_VERSION || '1.2.4',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,44 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.4',
+    date: '2026-12-19',
+    title: '不打扰后台同步、简历状态筛选、跨城快速复制方向、收藏 JD 自动补抓与 NAS Docker 部署',
+    summary:
+      '新增后台同步不打扰避让与顺延轻提示、简历发送状态拆分与「待补发简历」一键筛选、单城快速复制求职方向及 NAS / Linux 单卷 Docker 部署方案；清空出厂默认黑名单并让红线排雷直接展示命中词与修改入口；同步优化 Boss 图片简历防重发与停招识别、平台收藏 JD 补抓上限与持久化保底额度，修复跨城期望误合并、面试与 Offer 抽屉双弹串岗及智联 HTML 标签残留。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '简历发送状态拆分与「待补发简历」快捷筛选：在 Boss 岗位列表与「面试与 Offer」清晰区分「未发/待标」「图简待核对」「含图简」「已发简历」，支持一键筛选待补发岗位，并支持误标已投递一键撤销且自动保留已有面试进度、复盘笔记与有效简历发送记录',
+      },
+      {
+        category: 'feat',
+        text: '后台同步不打扰模式与顺延轻提示：定时增量扫岗与沟通进展同步改用独立后台工作页，检测到正在浏览岗位、搜索输入或聊天打字时自动避让顺延，空闲后自动补拉并展示状态轻提示，不再刷新或跳走当前页面',
+      },
+      {
+        category: 'feat',
+        text: '单城快速复制求职方向：在「求职方向与偏好」支持一键将现有方向复制到其他城市，换城自动清空旧商圈并智能替换城市后缀，可顺手微调关键词、薪资区间与母版简历并带未保存保护；同步补齐 Boss 防错城自动打招呼、关键词搜索关闭提醒与海外外聘网引导',
+      },
+      {
+        category: 'feat',
+        text: '打招呼确认框快捷保存默认话术与 NAS Docker 部署：发消息前支持直接把开场白保存为全局默认或当前方向专属话术（不误解风控保护）；新增 NAS / Linux 单卷 Docker 化部署方案（感谢 @newma-wcis 贡献 PR #22）',
+      },
+      {
+        category: 'improve',
+        text: '黑名单清理与红线命中词透明化：清空新装出厂默认黑名单并为老用户未改动的出厂 7 条提供一次性温和清理（保留手动维护的黑名单）；红线排雷原因直接显示具体命中词并在岗位详情抽屉提供直达修改入口，同步支持含括号公司名隐私遮蔽与外发 AI 前剥离命中词明细',
+      },
+      {
+        category: 'improve',
+        text: 'Boss 图片简历防重发、停招识别与收藏 JD 自动补抓：适配完整聊天页、简化层二次确认与弹窗聊天入口，禁止超时后重复上传图片简历，未确认回执保守标为「图简待核对」，批量打招呼拆分统计文字与图片送达；同步自动识别停招岗位，拉高收藏同步补抓上限、持久化每日收藏保底额度并支持打开缺正文收藏岗抽屉风控护栏下自动补拉',
+      },
+      {
+        category: 'fix',
+        text: '跨城期望误合并、抽屉双弹串岗与智联 HTML 清洗：修复同步同岗位不同城市平台期望被误合并及原站改城迁移历史岗位问题；修复「面试与 Offer」详情抽屉重复弹出与慢网切换串岗；统一对智联历史及新抓取岗位做单次 HTML 清洗、分隔表格文本并防止空 HTML 容器覆盖已有有效 JD',
+      },
+    ],
+  },
   {
     version: '1.2.3',
     date: '2026-12-17',
