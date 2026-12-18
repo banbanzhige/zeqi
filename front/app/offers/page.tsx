@@ -421,6 +421,7 @@ function OffersWorkbenchInner() {
       : 'comm'
   )
   const [stageFilter, setStageFilter] = useState<string>('ALL')
+  const [resumeFilter, setResumeFilter] = useState<'ALL' | 'NOT_SENT' | 'UNCONFIRMED' | 'IMAGE_SENT' | 'RESUME_SENT'>('ALL')
   const [loading, setLoading] = useState(true)
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
@@ -490,6 +491,8 @@ function OffersWorkbenchInner() {
   })
   const [savingAutoSync, setSavingAutoSync] = useState(false)
   const [autoSyncConfigReady, setAutoSyncConfigReady] = useState(false)
+  const [autoSyncDeferredHint, setAutoSyncDeferredHint] = useState<string | null>(null)
+  const [hasDeferredAutoSync, setHasDeferredAutoSync] = useState(false)
   const autoSyncConfigSeq = useRef(0)
   const autoSyncSavingRef = useRef(false)
   const pageOpenAutoSyncRequest = useRef<Promise<boolean> | null>(null)
@@ -649,10 +652,44 @@ function OffersWorkbenchInner() {
     }
   }, [])
 
+  const effectiveFollowResumeStatus = (item: WorkspaceItem): string => {
+    const raw = (item.resumeSentStatus || item.tracker?.resumeSentStatus || '').trim().toUpperCase()
+    if (raw) return raw
+    return isChatFirstPlatform(item.platform) ? 'NOT_SENT' : ''
+  }
+
+  const hasChatFirstFollowItems = useMemo(() => {
+    if (!workspace) return false
+    return workspace.items.some((item) => isChatFirstPlatform(item.platform))
+  }, [workspace])
+
+  const resumeFilterCounts = useMemo(() => {
+    const counts = { NOT_SENT: 0, UNCONFIRMED: 0, IMAGE_SENT: 0, RESUME_SENT: 0 }
+    if (!workspace) return counts
+    for (const item of workspace.items) {
+      const status = effectiveFollowResumeStatus(item)
+      if (status === 'NOT_SENT') counts.NOT_SENT++
+      else if (status === 'UNCONFIRMED') counts.UNCONFIRMED++
+      else if (status === 'IMAGE_SENT') counts.IMAGE_SENT++
+      else if (status === 'RESUME_SENT') counts.RESUME_SENT++
+    }
+    return counts
+  }, [workspace])
+
+  const filteredFollowItems = useMemo(() => {
+    if (!workspace) return []
+    if (resumeFilter === 'ALL') return workspace.items
+    return workspace.items.filter((item) => effectiveFollowResumeStatus(item) === resumeFilter)
+  }, [workspace, resumeFilter])
+
   const selectedItem = useMemo(() => {
-    if (!workspace || !selectedKey) return null
-    return workspace.items.find((i) => offerKey(i) === selectedKey) || null
-  }, [workspace, selectedKey])
+    if (!filteredFollowItems.length) return null
+    if (selectedKey) {
+      const found = filteredFollowItems.find((i) => offerKey(i) === selectedKey)
+      if (found) return found
+    }
+    return filteredFollowItems[0] || null
+  }, [filteredFollowItems, selectedKey])
 
   // 切换选中岗位时同步面试节点与库外笔记草稿并关闭编辑态
   useEffect(() => {
@@ -804,6 +841,8 @@ function OffersWorkbenchInner() {
         urgentCommCount: data.urgentCommCount ?? data.totalUnreadCount ?? 0,
         syncRunning: Boolean(data.syncRunning),
       })
+      setHasDeferredAutoSync(Boolean(data.hasDeferredSync))
+      setAutoSyncDeferredHint(typeof data.deferredHint === 'string' && data.deferredHint ? data.deferredHint : null)
       setSelectedPendingIds((prev) => {
         const validIds = new Set(items.map((i) => i.id))
         return prev.filter((id) => validIds.has(id))
@@ -834,6 +873,10 @@ function OffersWorkbenchInner() {
           .then(async (res) => {
             if (!res.ok) return false
             const data = await res.json().catch(() => ({}))
+            if (!cancelled) {
+              setHasDeferredAutoSync(Boolean(data.hasDeferredSync || data.deferred))
+              setAutoSyncDeferredHint(typeof data.deferredHint === 'string' && data.deferredHint ? data.deferredHint : null)
+            }
             return Boolean(data.triggered || data.deferred)
           })
         if (!(await pageOpenAutoSyncRequest.current) || cancelled) return
@@ -842,6 +885,10 @@ function OffersWorkbenchInner() {
           if (cancelled) return
           const res = await fetch(`${API_BASE}/api/scoring/offers/comm/status?runningOnly=true`, { cache: 'no-store' })
           const data = await res.json().catch(() => ({}))
+          if (res.ok && !cancelled) {
+            setHasDeferredAutoSync(Boolean(data.hasDeferredSync || data.deferredPageOpen))
+            setAutoSyncDeferredHint(typeof data.deferredHint === 'string' && data.deferredHint ? data.deferredHint : null)
+          }
           if (res.ok && data.autoSyncRunning === false && data.deferredPageOpen !== true) break
         }
         if (cancelled) return
@@ -1532,6 +1579,8 @@ function OffersWorkbenchInner() {
                 config={autoSyncConfig}
                 saving={savingAutoSync}
                 ready={autoSyncConfigReady}
+                deferredHint={autoSyncDeferredHint}
+                hasDeferredSync={hasDeferredAutoSync}
                 onReload={() => void loadAutoSyncConfig()}
                 onSave={handleSaveAutoSyncConfig}
               />
@@ -1570,6 +1619,23 @@ function OffersWorkbenchInner() {
           )
         }
       />
+
+      {autoSyncDeferredHint && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.08] px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <span>{autoSyncDeferredHint}</span>
+          <button
+            type="button"
+            onClick={() => setAutoSyncDeferredHint(null)}
+            className="opacity-70 hover:opacity-100 shrink-0"
+            aria-label="收起顺延提示"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div
@@ -1644,37 +1710,89 @@ function OffersWorkbenchInner() {
             </div>
           </div>
 
+          {(hasChatFirstFollowItems || resumeFilter !== 'ALL') && (
+            <div className="flex flex-wrap items-center gap-1.5 px-0.5 text-[11.5px]">
+              <span className="text-muted-foreground mr-0.5">简历送达：</span>
+              {(
+                [
+                  { key: 'ALL', label: '全部', count: workspace?.items.length ?? 0, activeCls: 'border-primary/45 bg-primary/12 text-primary font-semibold' },
+                  { key: 'NOT_SENT', label: '未发简历', count: resumeFilterCounts.NOT_SENT, activeCls: 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold' },
+                  { key: 'UNCONFIRMED', label: '图简待核对', count: resumeFilterCounts.UNCONFIRMED, activeCls: 'border-orange-500 bg-orange-500/15 text-orange-900 dark:text-orange-200 font-semibold' },
+                  { key: 'IMAGE_SENT', label: '含图简', count: resumeFilterCounts.IMAGE_SENT, activeCls: 'border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 font-semibold' },
+                  { key: 'RESUME_SENT', label: '已发简历', count: resumeFilterCounts.RESUME_SENT, activeCls: 'border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 font-semibold' },
+                ] as const
+              )
+                .filter((opt) => opt.key === 'ALL' || opt.count > 0 || resumeFilter === opt.key)
+                .map((opt) => {
+                  const active = resumeFilter === opt.key
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setResumeFilter(opt.key)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition-colors cursor-pointer ${
+                        active
+                          ? opt.activeCls
+                          : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      <span className="text-[10.5px] tabular-nums opacity-80">{opt.count}</span>
+                    </button>
+                  )
+                })}
+            </div>
+          )}
+
           {loading && !workspace ? (
             <Card className="py-14 text-center text-xs text-muted-foreground">正在加载跨平台跟进与情报档案...</Card>
-          ) : !workspace || workspace.items.length === 0 ? (
+          ) : !workspace || filteredFollowItems.length === 0 ? (
             <Card className="p-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="space-y-1">
-                  <div className="text-sm font-semibold text-foreground">当前筛选下暂无跟进岗位</div>
+                  <div className="text-sm font-semibold text-foreground">
+                    {resumeFilter !== 'ALL' ? '当前简历状态筛选下暂无跟进岗位' : '当前筛选下暂无跟进岗位'}
+                  </div>
                   <div className="text-xs text-muted-foreground">
-                    你可以切到「平台动态」只读同步已登录平台的 HR 回复与邀面试并一键纳入，或直接从 4 平台岗位库挑选机会。
+                    {resumeFilter !== 'ALL'
+                      ? '可切回「全部」查看该阶段下的所有跟进岗位。'
+                      : '你可以切到「平台动态」只读同步已登录平台的 HR 回复与邀面试并一键纳入，或直接从 4 平台岗位库挑选机会。'}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 max-w-full">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setMainTab('comm')}
-                    className="h-8 px-3 text-xs border-primary/40 text-primary"
-                  >
-                    <Inbox className="mr-1 h-3.5 w-3.5" />
-                    查看平台动态{pendingCommCount > 0 ? `（${pendingCommCount}）` : ''}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => openPicker('follow')}
-                    className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
-                  >
-                    <Plus className="mr-1 h-3.5 w-3.5" />
-                    从岗位库添加跟进
-                  </Button>
+                  {resumeFilter !== 'ALL' ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setResumeFilter('ALL')}
+                      className="h-8 px-3 text-xs border-primary/40 text-primary"
+                    >
+                      查看全部简历状态
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setMainTab('comm')}
+                        className="h-8 px-3 text-xs border-primary/40 text-primary"
+                      >
+                        <Inbox className="mr-1 h-3.5 w-3.5" />
+                        查看平台动态{pendingCommCount > 0 ? `（${pendingCommCount}）` : ''}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => openPicker('follow')}
+                        className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                      >
+                        <Plus className="mr-1 h-3.5 w-3.5" />
+                        从岗位库添加跟进
+                      </Button>
+                    </>
+                  )}
                 </div>
               </div>
             </Card>
@@ -1684,7 +1802,7 @@ function OffersWorkbenchInner() {
               <div className="lg:col-span-4 space-y-3 min-w-0">
               <Card className="overflow-hidden">
                 <div className="divide-y divide-slate-100 dark:divide-white/[0.07] max-h-[74vh] overflow-y-auto">
-                  {workspace.items.map((item) => {
+                  {filteredFollowItems.map((item) => {
                     const key = offerKey(item)
                     const active = key === selectedKey
                     const inCompare = item.jobId != null && compareRefs.some((r) => offerKey(r) === offerKey(item))

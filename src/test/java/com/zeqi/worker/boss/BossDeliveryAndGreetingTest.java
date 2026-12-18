@@ -483,4 +483,34 @@ class BossDeliveryAndGreetingTest {
         assertEquals(true, preservedResp.getBody().get("trackerPreserved"));
         assertTrue(String.valueOf(preservedResp.getBody().get("message")).contains("已为你保留投后档案"));
     }
+
+    @Test
+    void recommendationTrackerFilterSeparatesPendingAndUnconfirmedResumeStatuses() {
+        var unmarked = ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_APPLIED).resumeSentStatus(null).build();
+        var notSent = ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_APPLIED).resumeSentStatus(ApplicationTrackerService.RESUME_NOT_SENT).build();
+        var unconfirmed = ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_APPLIED).resumeSentStatus(ApplicationTrackerService.RESUME_UNCONFIRMED).build();
+        var imgSent = ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_REPLIED).resumeSentStatus(ApplicationTrackerService.RESUME_IMAGE_SENT).build();
+        var resumeSent = ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_INTERVIEWING).resumeSentStatus(ApplicationTrackerService.RESUME_SENT).build();
+        var rejected = ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_REJECTED).resumeSentStatus(ApplicationTrackerService.RESUME_NOT_SENT).build();
+
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", unmarked, "RESUME_NOT_SENT"));
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", notSent, "RESUME_NOT_SENT"));
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", unconfirmed, "RESUME_NOT_SENT"),
+                "「未发简历」与「图简待核对」筛选必须严格分离");
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", rejected, "RESUME_NOT_SENT"));
+
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", unconfirmed, "RESUME_UNCONFIRMED"));
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", notSent, "RESUME_UNCONFIRMED"));
+
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", imgSent, "RESUME_IMAGE_SENT"));
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
+                com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", resumeSent, "RESUME_SENT"));
+    }
 }

@@ -452,7 +452,11 @@ public class BossMonitorScheduler {
         lastMessage = "正在执行增量快扫...";
         CompletableFuture.runAsync(() -> {
             BossConfig config = configService.getBossConfig();
+            java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
             Consumer<JobProgressMessage> callback = pm -> {
+                if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
+                    deferredSkipMsg.set(pm.getMessage());
+                }
                 if (progressListener != null) {
                     progressListener.accept(pm);
                 } else if (defaultProgressBroadcaster != null) {
@@ -519,7 +523,8 @@ public class BossMonitorScheduler {
                     commAutoSyncScheduler.notifyScanCompleted("boss");
                 }
             } else {
-                lastMessage = "本轮扫描未返回结果（可能未登录或被跳过）";
+                String deferred = deferredSkipMsg.get();
+                lastMessage = deferred != null ? deferred : "本轮扫描未返回结果（可能未登录或被跳过）";
             }
 
             if (Boolean.TRUE.equals(config.getMonitorEnabled())) {

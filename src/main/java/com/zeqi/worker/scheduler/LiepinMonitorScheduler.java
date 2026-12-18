@@ -135,6 +135,13 @@ public class LiepinMonitorScheduler {
             }
         }
 
+        if (playwrightManager != null && playwrightManager.isUserActiveInControlledBrowser()) {
+            lastMessage = "检测到你正在招聘浏览器中操作，已顺延本轮猎聘定时监控（2 分钟后重试）";
+            nextScanAt = now.plusMinutes(2);
+            log.debug("猎聘定时监控避让活跃浏览器操作，顺延至 {}", nextScanAt.format(DT_FMT));
+            return;
+        }
+
         boolean ready;
         try {
             ready = playwrightManager.ensureLoggedInOrWake(PLATFORM);
@@ -430,7 +437,11 @@ public class LiepinMonitorScheduler {
         lastMessage = "正在执行猎聘增量快扫...";
         CompletableFuture.runAsync(() -> {
             LiepinConfig config = configService.getLiepinConfig();
+            java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
             Consumer<JobProgressMessage> callback = pm -> {
+                if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
+                    deferredSkipMsg.set(pm.getMessage());
+                }
                 if (progressListener != null) {
                     progressListener.accept(pm);
                 } else if (defaultProgressBroadcaster != null) {
@@ -502,7 +513,8 @@ public class LiepinMonitorScheduler {
                     commAutoSyncScheduler.notifyScanCompleted(PLATFORM);
                 }
             } else {
-                lastMessage = "本轮猎聘扫描未返回结果（可能未登录或浏览器正忙）";
+                String deferred = deferredSkipMsg.get();
+                lastMessage = deferred != null ? deferred : "本轮猎聘扫描未返回结果（可能未登录或浏览器正忙）";
             }
 
             if (Boolean.TRUE.equals(config.getMonitorEnabled())) {

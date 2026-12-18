@@ -20,11 +20,21 @@ type Props = {
   config: CommAutoSyncConfig
   saving: boolean
   ready: boolean
+  deferredHint?: string | null
+  hasDeferredSync?: boolean
   onReload: () => void
   onSave: (patch: Partial<CommAutoSyncConfig>) => Promise<void> | void
 }
 
-export default function CommAutoSyncPopover({ config, saving, ready, onReload, onSave }: Props) {
+export default function CommAutoSyncPopover({
+  config,
+  saving,
+  ready,
+  deferredHint,
+  hasDeferredSync = false,
+  onReload,
+  onSave,
+}: Props) {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
 
@@ -63,11 +73,15 @@ export default function CommAutoSyncPopover({ config, saving, ready, onReload, o
       >
         <span
           className={`h-2 w-2 rounded-full shrink-0 ${
-            anyEnabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+            hasDeferredSync
+              ? 'bg-amber-500'
+              : anyEnabled
+              ? 'bg-emerald-500'
+              : 'bg-slate-300 dark:bg-slate-600'
           }`}
         />
         <Clock className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-        <span>自动拉取</span>
+        <span>{hasDeferredSync ? '自动拉取 · 已顺延' : '自动拉取'}</span>
         {saving && <Loader2 className="h-3 w-3 animate-spin text-primary" />}
       </button>
 
@@ -197,6 +211,12 @@ export default function CommAutoSyncPopover({ config, saving, ready, onReload, o
                   )
                 })}
               </div>
+            </div>
+          )}
+
+          {deferredHint && (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[11px] leading-4 text-amber-900 dark:text-amber-200">
+              {deferredHint}
             </div>
           )}
 

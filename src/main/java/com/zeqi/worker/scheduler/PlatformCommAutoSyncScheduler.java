@@ -44,6 +44,9 @@ public class PlatformCommAutoSyncScheduler {
     });
     private final ConcurrentHashMap<String, ScheduledFuture<?>> pendingAfterScan = new ConcurrentHashMap<>();
     private final AtomicBoolean autoTaskActive = new AtomicBoolean(false);
+    private volatile long lastDeferredAtMs = 0L;
+    private volatile String lastDeferredTrigger = null;
+    private static final long DEFERRED_HINT_TTL_MS = 180_000L;
 
     @PreDestroy
     void shutdown() {
@@ -89,6 +92,7 @@ public class PlatformCommAutoSyncScheduler {
                             CommAutoSyncConfigDto current = commSyncService.loadAutoSyncConfig();
                             if (current.isSyncAfterScan()) {
                                 if (shouldDeferForUserActivity(current)) {
+                                    recordDeferral("扫岗顺手同步");
                                     if (attempt < MAX_DEFER_ATTEMPTS) {
                                         shouldRetry = true;
                                         log.debug("[offers-auto-sync] 扫岗后同步 {} 遇用户活跃，将在 {} 秒后重排（第 {}/{} 次延后）",
@@ -139,6 +143,7 @@ public class PlatformCommAutoSyncScheduler {
                             CommAutoSyncConfigDto current = commSyncService.loadAutoSyncConfig();
                             if (current.isSyncOnPageOpen() && !isBrowserBusyOrFrozen()) {
                                 if (shouldDeferForUserActivity(current)) {
+                                    recordDeferral("进页自动补拉");
                                     if (attempt < MAX_DEFER_ATTEMPTS) {
                                         shouldRetry = true;
                                         log.debug("[offers-auto-sync] 进页自动补拉遇用户活跃，将在 {} 秒后重排（第 {}/{} 次延后）",
@@ -183,6 +188,7 @@ public class PlatformCommAutoSyncScheduler {
         if (shouldDeferForUserActivity(cfg)) {
             List<String> pendingEligible = commSyncService.findEligibleAutoSyncPlatforms(null, cfg.getIntervalMinutes());
             if (!pendingEligible.isEmpty()) {
+                recordDeferral("进页自动补拉");
                 scheduleDeferredPageOpenSync(1, DEFER_RETRY_DELAY_SECONDS);
             }
             return false;
@@ -215,7 +221,14 @@ public class PlatformCommAutoSyncScheduler {
         CommAutoSyncConfigDto cfg = commSyncService.loadAutoSyncConfig();
         if (!cfg.isPeriodicEnabled()) return;
         if (!PlatformMonitorCoordinator.isWithinActiveHours(cfg.getActiveHours(), LocalTime.now())) return;
-        if (isBrowserBusyOrFrozen() || shouldDeferForUserActivity(cfg)) return;
+        if (isBrowserBusyOrFrozen()) return;
+        if (shouldDeferForUserActivity(cfg)) {
+            List<String> eligibleWhileActive = commSyncService.findEligibleAutoSyncPlatforms(null, cfg.getIntervalMinutes());
+            if (!eligibleWhileActive.isEmpty()) {
+                recordDeferral("后台定时拉取");
+            }
+            return;
+        }
 
         List<String> eligible = commSyncService.findEligibleAutoSyncPlatforms(null, cfg.getIntervalMinutes());
         if (eligible.isEmpty()) return;
@@ -237,6 +250,39 @@ public class PlatformCommAutoSyncScheduler {
     public boolean hasDeferredPageOpenSync() {
         ScheduledFuture<?> pending = pendingAfterScan.get(PAGE_OPEN_DEFER_KEY);
         return pending != null && !pending.isDone() && !pending.isCancelled();
+    }
+
+    public boolean hasAnyDeferredSync() {
+        for (ScheduledFuture<?> future : pendingAfterScan.values()) {
+            if (future != null && !future.isDone() && !future.isCancelled()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 当不打扰模式正在顺延后台沟通进展同步（或 3 分钟内刚因用户活跃顺延且尚未完成补拉）时，返回简明人话提示。
+     */
+    public String getDeferredHint() {
+        boolean pending = hasAnyDeferredSync();
+        long deferredAt = lastDeferredAtMs;
+        boolean recentlyDeferred = deferredAt > 0L && (System.currentTimeMillis() - deferredAt) <= DEFERRED_HINT_TTL_MS;
+        if (!pending && !recentlyDeferred) {
+            return null;
+        }
+        String kind = lastDeferredTrigger != null && !lastDeferredTrigger.isBlank() ? lastDeferredTrigger : "自动拉取";
+        return "检测到你正在招聘浏览器中编辑或浏览，本轮沟通进展同步（" + kind + "）已顺延，空闲后将自动补拉";
+    }
+
+    private void recordDeferral(String triggerLabel) {
+        lastDeferredTrigger = triggerLabel;
+        lastDeferredAtMs = System.currentTimeMillis();
+    }
+
+    private void clearDeferralHint() {
+        lastDeferredAtMs = 0L;
+        lastDeferredTrigger = null;
     }
 
     private boolean isBrowserBusyOrFrozen() {
@@ -264,6 +310,7 @@ public class PlatformCommAutoSyncScheduler {
             if (playwrightManager != null
                     && (playwrightManager.isAnyPlatformLoggingIn()
                     || (avoidInterruptingUser && playwrightManager.isUserActiveInControlledBrowser()))) {
+                recordDeferral(triggerLabel);
                 log.debug("自动同步 {} 进展已顺延（用户正在操作受控招聘浏览器）", platform);
                 return;
             }
@@ -278,6 +325,7 @@ public class PlatformCommAutoSyncScheduler {
                 }
                 var res = commSyncService.syncPlatformsQuietAuto(List.of(platform), minIntervalMinutes, triggerLabel);
                 if (res != null && res.getSyncedPlatformsCount() > 0) {
+                    clearDeferralHint();
                     log.info("[offers-auto-sync] {} -> {}", triggerLabel, res.getSummaryMessage());
                 }
             } catch (Exception e) {

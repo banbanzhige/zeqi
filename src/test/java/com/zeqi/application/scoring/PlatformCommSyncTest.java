@@ -1811,8 +1811,13 @@ class PlatformCommSyncTest {
             var triggerResp = controller.triggerCommAutoSyncOnPageOpen();
             assertEquals(true, triggerResp.getBody().get("deferred"));
             assertEquals(false, triggerResp.getBody().get("triggered"));
+            assertEquals(true, triggerResp.getBody().get("hasDeferredSync"));
+            assertTrue(String.valueOf(triggerResp.getBody().get("deferredHint")).contains("已顺延"),
+                    "顺延排队时应返回清晰可读的避让顺延轻提示");
             var statusResp = controller.getCommSyncStatus(true);
             assertEquals(true, statusResp.getBody().get("deferredPageOpen"));
+            assertEquals(true, statusResp.getBody().get("hasDeferredSync"));
+            assertTrue(String.valueOf(statusResp.getBody().get("deferredHint")).contains("已顺延"));
         } finally {
             ReflectionTestUtils.invokeMethod(scheduler, "shutdown");
         }

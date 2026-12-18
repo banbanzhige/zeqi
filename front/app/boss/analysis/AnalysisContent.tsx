@@ -112,6 +112,10 @@ type PagedResult = {
   trackedCount?: number
   interviewingCount?: number
   offerCount?: number
+  resumeNotSentCount?: number
+  resumeUnconfirmedCount?: number
+  resumeImageSentCount?: number
+  resumeSentCount?: number
   rescoringInProgress?: boolean
   pendingScoreCount?: number
   sourceKeywordCounts?: Array<{ name: string; count: number }>
@@ -459,7 +463,9 @@ const AnalysisContent = memo(function AnalysisContent({
   const [freshOnly, setFreshOnly] = useState(false)
   const [changedOnly, setChangedOnly] = useState(false)
   const [aiAnalyzedOnly, setAiAnalyzedOnly] = useState(false)
-  const [trackerFilter, setTrackerFilter] = useState<"" | "TRACKED" | "INTERVIEW" | "OFFER">("")
+  const [trackerFilter, setTrackerFilter] = useState<
+    "" | "TRACKED" | "INTERVIEW" | "OFFER" | "RESUME_NOT_SENT" | "RESUME_UNCONFIRMED" | "RESUME_IMAGE_SENT" | "RESUME_SENT"
+  >("")
   const [gradeCounts, setGradeCounts] = useState<Record<string, number>>({})
   const [unseenCount, setUnseenCount] = useState(0)
   const [ignoredCount, setIgnoredCount] = useState(0)
@@ -467,6 +473,10 @@ const AnalysisContent = memo(function AnalysisContent({
   const [trackedCount, setTrackedCount] = useState(0)
   const [interviewingCount, setInterviewingCount] = useState(0)
   const [offerCount, setOfferCount] = useState(0)
+  const [resumeNotSentCount, setResumeNotSentCount] = useState(0)
+  const [resumeUnconfirmedCount, setResumeUnconfirmedCount] = useState(0)
+  const [resumeImageSentCount, setResumeImageSentCount] = useState(0)
+  const [resumeSentCount, setResumeSentCount] = useState(0)
   const [rescoringInProgress, setRescoringInProgress] = useState(false)
   const [pendingScoreCount, setPendingScoreCount] = useState(0)
   const [appliedChartFilters, setAppliedChartFilters] = useState<BossFilterState>(filters ?? DEFAULT_BOSS_FILTER)
@@ -953,6 +963,10 @@ const AnalysisContent = memo(function AnalysisContent({
       setTrackedCount(data.trackedCount || 0)
       setInterviewingCount(data.interviewingCount || 0)
       setOfferCount(data.offerCount || 0)
+      setResumeNotSentCount(data.resumeNotSentCount || 0)
+      setResumeUnconfirmedCount(data.resumeUnconfirmedCount || 0)
+      setResumeImageSentCount(data.resumeImageSentCount || 0)
+      setResumeSentCount(data.resumeSentCount || 0)
       setRescoringInProgress(Boolean(data.rescoringInProgress))
       setPendingScoreCount(data.pendingScoreCount || 0)
       if (Array.isArray(data.sourceKeywordCounts)) {
@@ -2293,7 +2307,9 @@ const AnalysisContent = memo(function AnalysisContent({
     }))
   }
 
-  const toggleTrackerFilter = (target: "TRACKED" | "INTERVIEW" | "OFFER") => {
+  const toggleTrackerFilter = (
+    target: "TRACKED" | "INTERVIEW" | "OFFER" | "RESUME_NOT_SENT" | "RESUME_UNCONFIRMED" | "RESUME_IMAGE_SENT" | "RESUME_SENT"
+  ) => {
     const next = trackerFilter === target ? "" : target
     setTrackerFilter(next)
     if (next && statuses.length === 1 && statuses[0] === "未投递") {
@@ -3287,6 +3303,56 @@ const AnalysisContent = memo(function AnalysisContent({
                       }`}
                     >
                       {trackerFilter === "OFFER" ? "✓ " : ""}Offer ({offerCount})
+                    </button>
+                  )}
+
+                  {isChatFirstPlatform(platform) && (resumeNotSentCount > 0 || trackerFilter === "RESUME_NOT_SENT") && (
+                    <button
+                      type="button"
+                      onClick={() => toggleTrackerFilter("RESUME_NOT_SENT")}
+                      title="仅看已打招呼但尚未补发简历的跟进岗位"
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
+                        trackerFilter === "RESUME_NOT_SENT"
+                          ? "border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                          : "border-amber-500/30 bg-amber-500/[0.06] text-amber-800 dark:text-amber-300 hover:bg-amber-500/12"
+                      }`}
+                    >
+                      {trackerFilter === "RESUME_NOT_SENT" ? "✓ " : ""}未发简历 ({resumeNotSentCount})
+                    </button>
+                  )}
+
+                  {isChatFirstPlatform(platform) && (resumeUnconfirmedCount > 0 || trackerFilter === "RESUME_UNCONFIRMED") && (
+                    <button
+                      type="button"
+                      onClick={() => toggleTrackerFilter("RESUME_UNCONFIRMED")}
+                      title="图片简历已尝试上传但未观察到回执，请到聊天页核对后再确认状态"
+                      className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
+                        trackerFilter === "RESUME_UNCONFIRMED"
+                          ? "border-orange-500 bg-orange-500/15 text-orange-900 dark:text-orange-200"
+                          : "border-orange-500/35 bg-orange-500/[0.06] text-orange-800 dark:text-orange-300 hover:bg-orange-500/12"
+                      }`}
+                    >
+                      {trackerFilter === "RESUME_UNCONFIRMED" ? "✓ " : ""}图简待核对 ({resumeUnconfirmedCount})
+                    </button>
+                  )}
+
+                  {isChatFirstPlatform(platform) && trackerFilter === "RESUME_IMAGE_SENT" && (
+                    <button
+                      type="button"
+                      onClick={() => toggleTrackerFilter("RESUME_IMAGE_SENT")}
+                      className="rounded-full px-2.5 py-1 text-xs font-medium border border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 transition-colors cursor-pointer"
+                    >
+                      ✓ 含图简 ({resumeImageSentCount})
+                    </button>
+                  )}
+
+                  {isChatFirstPlatform(platform) && trackerFilter === "RESUME_SENT" && (
+                    <button
+                      type="button"
+                      onClick={() => toggleTrackerFilter("RESUME_SENT")}
+                      className="rounded-full px-2.5 py-1 text-xs font-medium border border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 transition-colors cursor-pointer"
+                    >
+                      ✓ 已发简历 ({resumeSentCount})
                     </button>
                   )}
 
@@ -5366,6 +5432,32 @@ const AnalysisContent = memo(function AnalysisContent({
                 />
                 <span>待面试 (0)</span>
               </label>
+            )}
+            {isChatFirstPlatform(platform) && (
+              <div className="mt-1 pt-1 border-t border-slate-100 dark:border-white/10 space-y-0.5">
+                <div className="px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">简历送达状态</div>
+                {(
+                  [
+                    { key: "RESUME_NOT_SENT", label: `未发简历 (${resumeNotSentCount})`, accent: "accent-amber-600" },
+                    { key: "RESUME_UNCONFIRMED", label: `图简待核对 (${resumeUnconfirmedCount})`, accent: "accent-orange-600" },
+                    { key: "RESUME_IMAGE_SENT", label: `含图简 (${resumeImageSentCount})`, accent: "accent-teal-600" },
+                    { key: "RESUME_SENT", label: `已发简历 (${resumeSentCount})`, accent: "accent-emerald-600" },
+                  ] as const
+                ).map((opt) => (
+                  <label key={opt.key} className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={trackerFilter === opt.key}
+                      onChange={() => {
+                        toggleTrackerFilter(opt.key)
+                        setShowMoreQuickMenu(false)
+                      }}
+                      className={`h-3.5 w-3.5 ${opt.accent}`}
+                    />
+                    <span>{opt.label}</span>
+                  </label>
+                ))}
+              </div>
             )}
           </div>,
           document.body

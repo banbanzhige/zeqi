@@ -477,6 +477,10 @@ public final class ScoringModels {
         private long trackedCount;
         private long interviewingCount;
         private long offerCount;
+        private long resumeNotSentCount;
+        private long resumeUnconfirmedCount;
+        private long resumeImageSentCount;
+        private long resumeSentCount;
         private boolean rescoringInProgress;
         private long pendingScoreCount;
         private List<MarketInsightModels.NameCount> sourceKeywordCounts;

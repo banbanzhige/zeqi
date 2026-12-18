@@ -437,7 +437,11 @@ public class ZhilianMonitorScheduler {
         lastMessage = "正在执行智联增量快扫...";
         CompletableFuture.runAsync(() -> {
             ZhilianConfig config = configService.getZhilianConfig();
+            java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
             Consumer<JobProgressMessage> callback = pm -> {
+                if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
+                    deferredSkipMsg.set(pm.getMessage());
+                }
                 if (progressListener != null) {
                     progressListener.accept(pm);
                 } else if (defaultProgressBroadcaster != null) {
@@ -509,7 +513,8 @@ public class ZhilianMonitorScheduler {
                     commAutoSyncScheduler.notifyScanCompleted(PLATFORM);
                 }
             } else {
-                lastMessage = "本轮智联扫描未返回结果（可能未登录或浏览器正忙）";
+                String deferred = deferredSkipMsg.get();
+                lastMessage = deferred != null ? deferred : "本轮智联扫描未返回结果（可能未登录或浏览器正忙）";
             }
 
             if (Boolean.TRUE.equals(config.getMonitorEnabled())) {

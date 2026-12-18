@@ -633,6 +633,10 @@ public class BossRecommendationService {
         long trackedCount = 0L;
         long interviewingCount = 0L;
         long offerCount = 0L;
+        long resumeNotSentCount = 0L;
+        long resumeUnconfirmedCount = 0L;
+        long resumeImageSentCount = 0L;
+        long resumeSentCount = 0L;
 
         // 基础属性筛选后的集合（先按行业/薪资/地点等过滤，来源胶囊计数放在观测视角与红线过滤之后以保证与列表总数 100% 口径一致）
         List<BossJobDataEntity> baseFilteredJobs = new ArrayList<>();
@@ -757,8 +761,20 @@ public class BossRecommendationService {
 
             if (tracker != null) {
                 String st = tracker.getStage() != null ? tracker.getStage().toUpperCase(Locale.ROOT) : "";
-                if (ApplicationTrackerService.ACTIVE_STAGES.contains(st) || ApplicationTrackerService.STAGE_OFFER.equals(st)) {
+                boolean isTrackedActive = ApplicationTrackerService.ACTIVE_STAGES.contains(st)
+                        || ApplicationTrackerService.STAGE_OFFER.equals(st);
+                if (isTrackedActive) {
                     trackedCount++;
+                    String rs = ApplicationTrackerService.normalizeResumeSentStatus(tracker.getResumeSentStatus());
+                    if (ApplicationTrackerService.RESUME_UNCONFIRMED.equals(rs)) {
+                        resumeUnconfirmedCount++;
+                    } else if (ApplicationTrackerService.RESUME_IMAGE_SENT.equals(rs)) {
+                        resumeImageSentCount++;
+                    } else if (ApplicationTrackerService.RESUME_SENT.equals(rs)) {
+                        resumeSentCount++;
+                    } else {
+                        resumeNotSentCount++;
+                    }
                 }
                 if (ApplicationTrackerService.INTERVIEW_STAGES.contains(st)) {
                     interviewingCount++;
@@ -928,6 +944,10 @@ public class BossRecommendationService {
                 .trackedCount(trackedCount)
                 .interviewingCount(interviewingCount)
                 .offerCount(offerCount)
+                .resumeNotSentCount(resumeNotSentCount)
+                .resumeUnconfirmedCount(resumeUnconfirmedCount)
+                .resumeImageSentCount(resumeImageSentCount)
+                .resumeSentCount(resumeSentCount)
                 .rescoringInProgress(rescoringInProgress)
                 .pendingScoreCount(pendingScoreCount)
                 .sourceKeywordCounts(sourceKeywordCounts)
@@ -943,11 +963,21 @@ public class BossRecommendationService {
     ) {
         if (tracker == null || tracker.getStage() == null) return false;
         String stage = tracker.getStage().trim().toUpperCase(Locale.ROOT);
+        boolean activeOrOffer = ApplicationTrackerService.ACTIVE_STAGES.contains(stage)
+                || ApplicationTrackerService.STAGE_OFFER.equals(stage);
+        String resumeStatus = ApplicationTrackerService.normalizeResumeSentStatus(tracker.getResumeSentStatus());
         return switch (filter) {
-            case "TRACKED" -> ApplicationTrackerService.ACTIVE_STAGES.contains(stage)
-                    || ApplicationTrackerService.STAGE_OFFER.equals(stage);
+            case "TRACKED" -> activeOrOffer;
             case "INTERVIEW" -> ApplicationTrackerService.INTERVIEW_STAGES.contains(stage);
             case "OFFER" -> ApplicationTrackerService.STAGE_OFFER.equals(stage);
+            case "RESUME_NOT_SENT" -> activeOrOffer
+                    && (resumeStatus == null || ApplicationTrackerService.RESUME_NOT_SENT.equals(resumeStatus));
+            case "RESUME_UNCONFIRMED" -> activeOrOffer
+                    && ApplicationTrackerService.RESUME_UNCONFIRMED.equals(resumeStatus);
+            case "RESUME_IMAGE_SENT" -> activeOrOffer
+                    && ApplicationTrackerService.RESUME_IMAGE_SENT.equals(resumeStatus);
+            case "RESUME_SENT" -> activeOrOffer
+                    && ApplicationTrackerService.RESUME_SENT.equals(resumeStatus);
             default -> filter.equals(stage);
         };
     }

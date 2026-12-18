@@ -439,12 +439,15 @@ public class OfferIntelController {
         }
         boolean triggered = commAutoSyncScheduler != null && commAutoSyncScheduler.triggerOnPageOpenAsync();
         boolean deferred = !triggered && commAutoSyncScheduler != null && commAutoSyncScheduler.hasDeferredPageOpenSync();
-        return ResponseEntity.ok(Map.of(
-                "success", true,
-                "triggered", triggered,
-                "deferred", deferred,
-                "syncRunning", platformCommSyncService.isSyncRunning()
-        ));
+        String deferredHint = commAutoSyncScheduler != null ? commAutoSyncScheduler.getDeferredHint() : null;
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", true);
+        resp.put("triggered", triggered);
+        resp.put("deferred", deferred);
+        resp.put("hasDeferredSync", commAutoSyncScheduler != null && commAutoSyncScheduler.hasAnyDeferredSync());
+        if (deferredHint != null) resp.put("deferredHint", deferredHint);
+        resp.put("syncRunning", platformCommSyncService.isSyncRunning());
+        return ResponseEntity.ok(resp);
     }
 
     @PostMapping("/offers/comm/snapshots/batch-dismiss")
@@ -482,26 +485,32 @@ public class OfferIntelController {
         }
         boolean autoSyncRunning = commAutoSyncScheduler != null && commAutoSyncScheduler.isAutoSyncRunning();
         boolean deferredPageOpen = commAutoSyncScheduler != null && commAutoSyncScheduler.hasDeferredPageOpenSync();
+        boolean hasDeferredSync = commAutoSyncScheduler != null && commAutoSyncScheduler.hasAnyDeferredSync();
+        String deferredHint = commAutoSyncScheduler != null ? commAutoSyncScheduler.getDeferredHint() : null;
         if (runningOnly) {
-            return ResponseEntity.ok(Map.of(
-                    "success", true,
-                    "autoSyncRunning", autoSyncRunning,
-                    "deferredPageOpen", deferredPageOpen
-            ));
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("autoSyncRunning", autoSyncRunning);
+            resp.put("deferredPageOpen", deferredPageOpen);
+            resp.put("hasDeferredSync", hasDeferredSync);
+            if (deferredHint != null) resp.put("deferredHint", deferredHint);
+            return ResponseEntity.ok(resp);
         }
         try {
             List<PlatformCommSyncStateDto> states = platformCommSyncService.loadSyncStates();
             List<PlatformCommSnapshotDto> pending = platformCommSyncService.loadPendingInboxItems();
             int unread = states.stream().mapToInt(PlatformCommSyncStateDto::getUnreadTotal).sum();
-            return ResponseEntity.ok(Map.of(
-                    "success", true,
-                    "syncRunning", platformCommSyncService.isSyncRunning(),
-                    "platformStates", states,
-                    "autoSyncRunning", autoSyncRunning,
-                    "deferredPageOpen", deferredPageOpen,
-                    "pendingItems", pending,
-                    "totalUnreadCount", unread
-            ));
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("syncRunning", platformCommSyncService.isSyncRunning());
+            resp.put("platformStates", states);
+            resp.put("autoSyncRunning", autoSyncRunning);
+            resp.put("deferredPageOpen", deferredPageOpen);
+            resp.put("hasDeferredSync", hasDeferredSync);
+            if (deferredHint != null) resp.put("deferredHint", deferredHint);
+            resp.put("pendingItems", pending);
+            resp.put("totalUnreadCount", unread);
+            return ResponseEntity.ok(resp);
         } catch (Exception e) {
             log.error("读取跨平台沟通同步状态失败", e);
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取同步状态失败"));
@@ -525,6 +534,10 @@ public class OfferIntelController {
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("syncRunning", platformCommSyncService.isSyncRunning());
+            resp.put("autoSyncRunning", commAutoSyncScheduler != null && commAutoSyncScheduler.isAutoSyncRunning());
+            resp.put("hasDeferredSync", commAutoSyncScheduler != null && commAutoSyncScheduler.hasAnyDeferredSync());
+            String deferredHint = commAutoSyncScheduler != null ? commAutoSyncScheduler.getDeferredHint() : null;
+            if (deferredHint != null) resp.put("deferredHint", deferredHint);
             resp.put("platformStates", states);
             resp.put("items", feed.items());
             resp.put("statusCounts", feed.statusCounts());
