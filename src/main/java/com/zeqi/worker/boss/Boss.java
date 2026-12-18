@@ -3816,23 +3816,14 @@ public class Boss {
         if (!lastKey.isBlank() && beforeKeys != null && !beforeKeys.isEmpty() && beforeKeys.contains(lastKey)) {
             return false;
         }
-        // 上传前聊天历史完全为空（慢网络下历史可能仍在拉取）：
-        // 必须至少具备一项客观上传/时序证据（发起过 POST/PUT 上传请求、观察到上传中态、尾部图上方已有本人文字消息或本地 blob:/data: 预览），
-        // 避免慢网络下 2~10 秒后延迟渲染出的孤立历史图片被误判为本次发送成功。
-        int beforeTotalMsg = beforeState != null ? beforeState.optInt("totalMessageCount", 0) : 0;
-        boolean emptyBaseline = beforeState != null
-                && beforeState.has("totalMessageCount")
-                && beforeTotalMsg == 0;
-        if (emptyBaseline) {
-            boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
-            boolean hasOwnTextBefore = currentState.optBoolean("hasOwnTextBeforeLastImage", false);
-            if (!observedSendingTransition && !observedUploadRequest && !hasOwnTextBefore && !hasLocalPreview) {
-                return false;
-            }
-            int currentTotalMsg = currentState.optInt("totalMessageCount", 0);
-            if (!observedSendingTransition && !observedUploadRequest && currentTotalMsg >= 2) {
-                return false;
-            }
+        // 无论上传前聊天记录是否为空（哪怕已有 HR 消息或历史消息），只要不是明确标红的失败气泡，
+        // 均必须具备客观的本次上传证据（合法上传请求、观察到上传中态、或本地 blob:/data: 预览），
+        // 绝不能仅凭延迟到达的历史图片误判为本次发送成功。
+        boolean isFailedBubble = currentState.optBoolean("failed", false);
+        boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
+        boolean hasUploadEvidence = observedSendingTransition || observedUploadRequest || hasLocalPreview;
+        if (!isFailedBubble && !hasUploadEvidence) {
+            return false;
         }
         return true;
     }
@@ -3840,8 +3831,11 @@ public class Boss {
     private static final Pattern NON_UPLOAD_TELEMETRY_URL = Pattern.compile(
             "(?i)(?:/|^|[._-])(heartbeat|ping|beacon|log|logs|metric|metrics|report|track|stat|stats|collect|analytics|trace|telemetry)(?:[/?#._-]|$)"
     );
-    private static final Pattern IMAGE_UPLOAD_URL = Pattern.compile(
-            "(?i)(upload|sendimg|sendimage|send-img|chat/send|im/send|image|img|pic|picture|file|media|oss|cos|cdn)"
+    private static final Pattern IMAGE_UPLOAD_PATH = Pattern.compile(
+            "(?i)(?:^|[/_.-])(?:upload|sendimg|sendimage|send-img|send_img|chatphoto|chat_photo|chat-photo|image|img|picture|media)(?:[/_.-]|$)"
+                    + "|(?:^|[/_.-])(?:chat)?upload(?:img|image|file|pic|photo|media)(?:[/_.-]|$)"
+                    + "|(?:^|[/_.-])(?:chat)?(?:img|image|photo|pic|file)upload(?:[/_.-]|$)"
+                    + "|/(?:chat|im)/send(?:[/?#._-]|$)"
     );
 
     static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req) {
@@ -3853,7 +3847,8 @@ public class Boss {
             }
             String url = Objects.toString(req.url(), "");
             String urlNoQuery = url.split("[?#]", 2)[0];
-            if (!urlNoQuery.isBlank() && NON_UPLOAD_TELEMETRY_URL.matcher(urlNoQuery).find()) {
+            String pathOnly = extractUrlPath(urlNoQuery);
+            if (!pathOnly.isBlank() && NON_UPLOAD_TELEMETRY_URL.matcher(pathOnly).find()) {
                 return false;
             }
             Map<String, String> headers = req.headers();
@@ -3869,10 +3864,20 @@ public class Boss {
                     }
                 }
             }
-            return !urlNoQuery.isBlank() && IMAGE_UPLOAD_URL.matcher(urlNoQuery).find();
+            return !pathOnly.isBlank() && IMAGE_UPLOAD_PATH.matcher(pathOnly).find();
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static String extractUrlPath(String urlNoQuery) {
+        if (urlNoQuery == null || urlNoQuery.isBlank()) return "";
+        int schemeIdx = urlNoQuery.indexOf("://");
+        if (schemeIdx >= 0) {
+            int slashIdx = urlNoQuery.indexOf('/', schemeIdx + 3);
+            return slashIdx >= 0 ? urlNoQuery.substring(slashIdx) : "";
+        }
+        return urlNoQuery;
     }
 
     static String formatSanitizedImageStateForLog(JSONObject state) {

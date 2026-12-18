@@ -200,23 +200,40 @@ class BossRealBrowserIntegrationTest {
             ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", fakeBossJobs);
             assertFalse(fakeBossJobs.isClosed(), "双保险绝不能误关当前平台主标签页");
 
-            // 边界 2：若用户在扫描期间切入临时后台页并正在输入搜索关键词，释放时必须保留不关；清空后正常关闭
-            Page activeTypingScanTab = ReflectionTestUtils.invokeMethod(pm, "preservePlatformPageOnPlaywrightThread", "boss");
-            assertNotNull(activeTypingScanTab);
-            activeTypingScanTab.navigate("https://www.zhipin.com/web/geek/jobs?query=rust");
-            activeTypingScanTab.waitForTimeout(150);
-            activeTypingScanTab.evaluate("""
+            // P2-2 回归：扫描器自己往临时后台页的 <input> 搜索框填写关键词后，任务结束必须正常关闭，绝不能泄漏僵尸标签页；
+            // 仅当页内存在用户聊天草稿框（textarea/contentEditable）或切到交互页时才保留。
+            Page scannerInputTab = ReflectionTestUtils.invokeMethod(pm, "preservePlatformPageOnPlaywrightThread", "boss");
+            assertNotNull(scannerInputTab);
+            scannerInputTab.navigate("https://www.zhipin.com/web/geek/jobs?query=rust");
+            scannerInputTab.waitForTimeout(150);
+            scannerInputTab.evaluate("""
                 () => {
                   const inp = document.getElementById('search-input');
                   inp.value = 'Rust 后端';
                   inp.focus();
                 }
                 """);
-            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", activeTypingScanTab);
-            assertFalse(activeTypingScanTab.isClosed(), "用户已在临时扫描页聚焦输入关键词时，任务结束绝不能强行关闭该页");
-            activeTypingScanTab.evaluate("() => { const inp = document.getElementById('search-input'); inp.value = ''; inp.blur(); }");
-            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", activeTypingScanTab);
-            assertTrue(activeTypingScanTab.isClosed(), "用户结束输入后临时扫描页应能正常关闭");
+            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", scannerInputTab);
+            assertTrue(scannerInputTab.isClosed(), "扫描器自身填写的 <input> 搜索词绝不能阻止临时后台页关闭（防止标签页泄漏）");
+
+            Page chatDraftTab = ReflectionTestUtils.invokeMethod(pm, "preservePlatformPageOnPlaywrightThread", "boss");
+            assertNotNull(chatDraftTab);
+            chatDraftTab.navigate("https://www.zhipin.com/web/geek/jobs?query=draft");
+            chatDraftTab.waitForTimeout(150);
+            chatDraftTab.evaluate("""
+                () => {
+                  const ta = document.createElement('textarea');
+                  ta.id = 'draft-box';
+                  ta.value = '用户正在写聊天草稿';
+                  document.body.appendChild(ta);
+                  ta.focus();
+                }
+                """);
+            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", chatDraftTab);
+            assertFalse(chatDraftTab.isClosed(), "用户正在编辑 textarea 聊天草稿时应保留该页");
+            chatDraftTab.evaluate("() => { const ta = document.getElementById('draft-box'); ta.value = ''; ta.blur(); }");
+            ReflectionTestUtils.invokeMethod(pm, "releaseScheduledBackgroundScanPageOnPlaywrightThread", "boss", chatDraftTab);
+            assertTrue(chatDraftTab.isClosed(), "清空草稿后临时后台页应能正常关闭");
 
             // 验证搜索框 <input type="text"> 正在输入关键词时也能被识别为用户活跃
             fakeBossJobs.evaluate("""
@@ -606,11 +623,40 @@ class BossRealBrowserIntegrationTest {
                 when(telemetryReq.headers()).thenReturn(Map.of("content-type", "application/json"));
                 assertFalse(Boss.isLikelyImageUploadRequest(telemetryReq), "普通业务 JSON POST 绝不能被误判为图片上传");
 
+                Request profileViewReq = mock(Request.class);
+                when(profileViewReq.method()).thenReturn("POST");
+                when(profileViewReq.url()).thenReturn("https://www.zhipin.com/api/profile/view");
+                when(profileViewReq.headers()).thenReturn(Map.of("content-type", "application/json"));
+                assertFalse(Boss.isLikelyImageUploadRequest(profileViewReq), "profile 路径绝不能因包含 file 子串误判为图片上传");
+
+                Request bossStatusReq = mock(Request.class);
+                when(bossStatusReq.method()).thenReturn("POST");
+                when(bossStatusReq.url()).thenReturn("https://www.zhipin.com/wapi/zpgeek/boss/status");
+                when(bossStatusReq.headers()).thenReturn(Map.of("content-type", "application/json"));
+                assertFalse(Boss.isLikelyImageUploadRequest(bossStatusReq), "boss 路径绝不能因包含 oss 子串误判为图片上传");
+
                 Request realUploadReq = mock(Request.class);
                 when(realUploadReq.method()).thenReturn("POST");
                 when(realUploadReq.url()).thenReturn("https://www.zhipin.com/wapi/zpupload/image/upload");
                 when(realUploadReq.headers()).thenReturn(Map.of("content-type", "multipart/form-data; boundary=----abc"));
                 assertTrue(Boss.isLikelyImageUploadRequest(realUploadReq), "multipart 图片上传 POST 必须被准确识别");
+
+                Request camelUploadReq = mock(Request.class);
+                when(camelUploadReq.method()).thenReturn("POST");
+                when(camelUploadReq.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/uploadImage.json");
+                when(camelUploadReq.headers()).thenReturn(Map.of("content-type", "application/json"));
+                assertTrue(Boss.isLikelyImageUploadRequest(camelUploadReq), "驼峰命名 uploadImage.json 上传接口应被准确识别");
+
+                // P1 回归：即使上传前聊天区已有一条 HR 消息（非空基线），若无客观上传证据，延迟历史图片同样绝不能误判为 SENT
+                org.json.JSONObject hrMsgBaseline = new org.json.JSONObject()
+                        .put("rootFound", true)
+                        .put("imageCount", 0)
+                        .put("totalOwnCount", 0)
+                        .put("totalMessageCount", 1);
+                Boolean nonEmptyWithoutUpload = ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",
+                        hrMsgBaseline, Set.of(), slowAfter, false, false);
+                assertEquals(Boolean.FALSE, nonEmptyWithoutUpload,
+                        "已有 HR 消息但无客观上传证据时，延迟历史图片仍不得误判为本次发送成功");
 
                 // 对照：若确实观察到真实图片上传请求，则正常确认
                 Boolean slowIsNewWithUpload = ReflectionTestUtils.invokeMethod(Boss.class, "isCandidateNewTailImage",

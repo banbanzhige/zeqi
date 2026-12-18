@@ -1825,6 +1825,27 @@ class PlatformCommSyncTest {
             assertEquals(true, statusResp.getBody().get("deferredPageOpen"));
             assertEquals(true, statusResp.getBody().get("hasDeferredSync"));
             assertTrue(String.valueOf(statusResp.getBody().get("deferredHint")).contains("已顺延"));
+
+            // P2-1 回归：入队检查时用户非活跃，但异步执行期用户开始操作 -> 执行期触发避让后必须自动重排重试队列，不能丢任务
+            PlaywrightManager racePm = mock(PlaywrightManager.class);
+            when(racePm.isAnyPlatformLoggingIn()).thenReturn(false);
+            when(racePm.isUserActiveInControlledBrowser()).thenReturn(false, true);
+            var raceScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(h.syncService);
+            ReflectionTestUtils.setField(raceScheduler, "playwrightManager", racePm);
+            try {
+                boolean submitted = raceScheduler.triggerOnPageOpenAsync();
+                assertTrue(submitted, "入队瞬间用户非活跃时应正常提交异步任务");
+                long deadline = System.currentTimeMillis() + 3_000L;
+                while (System.currentTimeMillis() < deadline && !raceScheduler.hasDeferredPageOpenSync()) {
+                    Thread.sleep(25L);
+                }
+                assertTrue(raceScheduler.hasDeferredPageOpenSync(),
+                        "执行期才检测到用户活跃时，必须重新排入顺延重试队列，不能空留顺延提示却丢弃同步任务");
+                assertTrue(raceScheduler.hasAnyDeferredSync());
+                assertNotNull(raceScheduler.getDeferredHint());
+            } finally {
+                ReflectionTestUtils.invokeMethod(raceScheduler, "shutdown");
+            }
         } finally {
             ReflectionTestUtils.invokeMethod(scheduler, "shutdown");
         }

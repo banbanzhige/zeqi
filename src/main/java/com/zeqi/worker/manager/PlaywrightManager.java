@@ -4498,14 +4498,18 @@ public class PlaywrightManager {
     private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
         if (scanPage == null || scanPage.isClosed()) return;
         if (scanPage == getPlatformPage(key)) return;
-        if (isInteractiveUserPageUrl(key, safePageUrl(scanPage)) || hasActiveUserInputOnPage(scanPage)) {
-            log.info("检测到 {} 临时后台页正处于用户交互或输入状态，保留该页不自动关闭", key);
+        if (isInteractiveUserPageUrl(key, safePageUrl(scanPage)) || hasActiveChatDraftOnPage(scanPage)) {
+            log.info("检测到 {} 临时后台页正处于用户交互页面或聊天编辑状态，保留该页不自动关闭", key);
             return;
         }
         closeQuietly(scanPage, key + "定时监控临时后台页");
     }
 
-    private boolean hasActiveUserInputOnPage(Page page) {
+    /**
+     * 仅检查聊天/富文本草稿框（textarea / contentEditable），故意不拦截普通搜索框 &lt;input&gt;，
+     * 避免扫描器自己填写搜索关键词后被误判为用户输入而导致临时后台页长期残留泄漏。
+     */
+    private boolean hasActiveChatDraftOnPage(Page page) {
         if (page == null) return false;
         try {
             if (page.isClosed()) return false;
@@ -4514,13 +4518,7 @@ public class PlaywrightManager {
                   const el = document.activeElement;
                   if (!el) return false;
                   const tag = (el.tagName || '').toUpperCase();
-                  const inputType = tag === 'INPUT' ? ((el.type || 'text').toLowerCase()) : '';
-                  const isTextInput = tag === 'INPUT'
-                    && !el.disabled
-                    && !el.readOnly
-                    && (inputType === '' || inputType === 'text' || inputType === 'search'
-                        || inputType === 'email' || inputType === 'tel' || inputType === 'url');
-                  const editable = el.isContentEditable || tag === 'TEXTAREA' || isTextInput;
+                  const editable = el.isContentEditable || tag === 'TEXTAREA';
                   if (!editable) return false;
                   const raw = el.isContentEditable ? (el.innerText || el.textContent || '') : (el.value || '');
                   return raw.trim().length > 0;

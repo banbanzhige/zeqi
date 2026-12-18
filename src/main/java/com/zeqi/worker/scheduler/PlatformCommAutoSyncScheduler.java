@@ -111,7 +111,14 @@ public class PlatformCommAutoSyncScheduler {
                                 } else {
                                     boolean deferredInside = runQuietSyncSafely(List.of(platform), current.getIntervalMinutes(), "扫岗顺手同步",
                                             current.isAvoidInterruptingUser());
-                                    if (!deferredInside && deferredKeys.isEmpty()) {
+                                    if (deferredInside) {
+                                        deferredNow = true;
+                                        if (attempt < MAX_DEFER_ATTEMPTS) {
+                                            shouldRetry = true;
+                                        } else if (deferredKeys.isEmpty()) {
+                                            clearDeferralHint();
+                                        }
+                                    } else if (deferredKeys.isEmpty()) {
                                         clearDeferralHint();
                                     }
                                 }
@@ -180,7 +187,14 @@ public class PlatformCommAutoSyncScheduler {
                                         deferredInside = runQuietSyncSafely(eligible, current.getIntervalMinutes(), "进页自动补拉",
                                                 current.isAvoidInterruptingUser());
                                     }
-                                    if (!deferredInside && deferredKeys.isEmpty()) {
+                                    if (deferredInside) {
+                                        deferredNow = true;
+                                        if (attempt < MAX_DEFER_ATTEMPTS) {
+                                            shouldRetry = true;
+                                        } else if (deferredKeys.isEmpty()) {
+                                            clearDeferralHint();
+                                        }
+                                    } else if (deferredKeys.isEmpty()) {
                                         clearDeferralHint();
                                     }
                                 }
@@ -235,13 +249,17 @@ public class PlatformCommAutoSyncScheduler {
         }
 
         executor.submit(() -> {
+            boolean deferredInside = false;
             try {
-                boolean deferredInside = runQuietSyncSafely(eligible, cfg.getIntervalMinutes(), "进页自动补拉", cfg.isAvoidInterruptingUser());
+                deferredInside = runQuietSyncSafely(eligible, cfg.getIntervalMinutes(), "进页自动补拉", cfg.isAvoidInterruptingUser());
                 if (!deferredInside && deferredKeys.isEmpty()) {
                     clearDeferralHint();
                 }
             } finally {
                 autoTaskActive.set(false);
+            }
+            if (deferredInside) {
+                scheduleDeferredPageOpenSync(1, DEFER_RETRY_DELAY_SECONDS);
             }
         });
         return true;
