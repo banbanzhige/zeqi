@@ -4100,9 +4100,10 @@ public class Boss {
         boolean observedSendingTransition = false;
         boolean observedLocalPreviewBubble = false;
         String localPreviewMsgId = "";
-        int localPreviewOwnCount = -1;
-        int localPreviewImageCount = -1;
+        String localPreviewDomId = "";
         boolean observedPreviewToRemote = false;
+        String verifiedRemoteMsgId = "";
+        String verifiedRemoteDomId = "";
         JSONObject lastState = null;
         int stableSeconds = 0;
         for (int second = 1; second <= IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
@@ -4139,35 +4140,60 @@ public class Boss {
                 }
 
                 boolean structuralTail = hasStructuralNewTailImage(baseline, beforeKeys, lastState);
+                String currentMsgId = lastState.optString("lastImageMsgId", "");
+                String currentDomId = lastState.optString("lastImageDomId", "");
                 if (!structuralTail) {
-                    // 本地预览气泡若已消失（被撤回/移除），立即重置状态，防止后续异步加载出的历史图冒充该预览完成上传
+                    // 本地预览或已确认远端气泡一旦消失，立即清空证据与稳定计数，防止后续异步加载出的历史图冒充
                     observedLocalPreviewBubble = false;
                     localPreviewMsgId = "";
-                    localPreviewOwnCount = -1;
-                    localPreviewImageCount = -1;
+                    localPreviewDomId = "";
+                    observedPreviewToRemote = false;
+                    verifiedRemoteMsgId = "";
+                    verifiedRemoteDomId = "";
+                    stableSeconds = 0;
                 } else if (lastState.optBoolean("lastImageLocalPreview", false)) {
+                    if (observedPreviewToRemote) {
+                        observedPreviewToRemote = false;
+                        verifiedRemoteMsgId = "";
+                        verifiedRemoteDomId = "";
+                        stableSeconds = 0;
+                    }
                     observedLocalPreviewBubble = true;
-                    localPreviewMsgId = lastState.optString("lastImageMsgId", "");
-                    localPreviewOwnCount = lastState.optInt("totalOwnCount", -1);
-                    localPreviewImageCount = lastState.optInt("imageCount", -1);
+                    localPreviewMsgId = currentMsgId;
+                    localPreviewDomId = currentDomId;
+                } else if (observedPreviewToRemote) {
+                    boolean stillSameVerifiedMessage = lastState.optBoolean("lastImageRemoteUrl", false)
+                            && isSameImageMessageIdentity(verifiedRemoteMsgId, verifiedRemoteDomId, currentMsgId, currentDomId);
+                    if (!stillSameVerifiedMessage) {
+                        // 已转为远端地址的预览气泡若被其他历史图片接替，立即重置证据与稳定计数
+                        observedPreviewToRemote = false;
+                        verifiedRemoteMsgId = "";
+                        verifiedRemoteDomId = "";
+                        observedLocalPreviewBubble = false;
+                        localPreviewMsgId = "";
+                        localPreviewDomId = "";
+                        stableSeconds = 0;
+                    }
                 } else if (observedLocalPreviewBubble && lastState.optBoolean("lastImageRemoteUrl", false)) {
-                    String currentMsgId = lastState.optString("lastImageMsgId", "");
-                    int currentOwnCount = lastState.optInt("totalOwnCount", -1);
-                    int currentImageCount = lastState.optInt("imageCount", -1);
-                    boolean sameMessage = (!localPreviewMsgId.isBlank() && !currentMsgId.isBlank())
-                            ? localPreviewMsgId.equals(currentMsgId)
-                            : (localPreviewMsgId.isBlank() && currentMsgId.isBlank()
-                                && currentOwnCount == localPreviewOwnCount
-                                && currentImageCount == localPreviewImageCount);
-                    if (sameMessage) {
-                        // 同一条新气泡先出现本地 blob:/data: 预览、后被平台原地替换为有效远端 http(s) 图片地址，证明本次上传已完成
+                    if (isSameImageMessageIdentity(localPreviewMsgId, localPreviewDomId, currentMsgId, currentDomId)) {
+                        // 同一条新气泡（优先比对消息 ID，无 ID 时比对同一 DOM 节点）先出现本地预览、后被平台原地替换为有效远端图片地址
                         observedPreviewToRemote = true;
+                        verifiedRemoteMsgId = currentMsgId;
+                        verifiedRemoteDomId = currentDomId;
                     } else {
                         observedLocalPreviewBubble = false;
                         localPreviewMsgId = "";
-                        localPreviewOwnCount = -1;
-                        localPreviewImageCount = -1;
+                        localPreviewDomId = "";
+                        observedPreviewToRemote = false;
+                        verifiedRemoteMsgId = "";
+                        verifiedRemoteDomId = "";
+                        stableSeconds = 0;
                     }
+                } else if (observedLocalPreviewBubble) {
+                    observedLocalPreviewBubble = false;
+                    localPreviewMsgId = "";
+                    localPreviewDomId = "";
+                    stableSeconds = 0;
                 }
 
                 boolean uploadOk = observedUploadSuccess != null && observedUploadSuccess.get();
@@ -4237,11 +4263,26 @@ public class Boss {
                     return JSON.stringify({
                       imageCount: 0, totalOwnCount: 0, totalMessageCount: 0,
                       sending: false, failed: false, status: '', rootFound: false,
-                      lastOwnIsImage: false, lastImageKey: '', lastImageMsgId: '',
+                      lastOwnIsImage: false, lastImageKey: '', lastImageMsgId: '', lastImageDomId: '',
                       lastImageHistorical: false, lastImageLocalPreview: false,
                       lastImageRemoteUrl: false, hasOwnTextBeforeLastImage: false, imageKeys: []
                     });
                   }
+
+                  const domNodeIdOf = (item) => {
+                    if (!item) return '';
+                    if (!window.__zeqiImgDomMap) {
+                      window.__zeqiImgDomMap = new WeakMap();
+                      window.__zeqiImgDomSeq = 0;
+                    }
+                    let tok = window.__zeqiImgDomMap.get(item);
+                    if (!tok) {
+                      window.__zeqiImgDomSeq = (window.__zeqiImgDomSeq || 0) + 1;
+                      tok = 'dom:' + window.__zeqiImgDomSeq;
+                      window.__zeqiImgDomMap.set(item, tok);
+                    }
+                    return tok;
+                  };
 
                   const hashText = (str) => {
                     let h1 = 0x811c9dc5;
@@ -4338,6 +4379,7 @@ public class Boss {
                       lastOwnIsImage: false,
                       lastImageKey: '',
                       lastImageMsgId: '',
+                      lastImageDomId: '',
                       lastImageHistorical: false,
                       lastImageLocalPreview: false,
                       lastImageRemoteUrl: false,
@@ -4350,6 +4392,7 @@ public class Boss {
                   const lastImageLocalPreview = Boolean(lastSrc && /^(blob:|data:image\\/)/i.test(lastSrc));
                   const lastImageRemoteUrl = Boolean(lastSrc && /^https?:\\/\\//i.test(lastSrc));
                   const lastImageMsgId = msgIdOfItem(last);
+                  const lastImageDomId = domNodeIdOf(last);
                   let hasOwnTextBeforeLastImage = false;
                   for (let j = 0; j < lastImageOwnIdx; j++) {
                     if (!isImageItem(ownMessages[j])) {
@@ -4381,6 +4424,7 @@ public class Boss {
                     lastOwnIsImage,
                     lastImageKey: imageKeys[imageKeys.length - 1] || '',
                     lastImageMsgId,
+                    lastImageDomId,
                     lastImageHistorical: isHistoricalItem(last),
                     lastImageLocalPreview,
                     lastImageRemoteUrl,
@@ -4422,8 +4466,22 @@ public class Boss {
                 .put("rootFound", false)
                 .put("lastOwnIsImage", false)
                 .put("lastImageKey", "")
+                .put("lastImageMsgId", "")
+                .put("lastImageDomId", "")
                 .put("lastImageHistorical", false)
                 .put("imageKeys", new org.json.JSONArray());
+    }
+
+    static boolean isSameImageMessageIdentity(String prevMsgId, String prevDomId, String curMsgId, String curDomId) {
+        boolean prevHasId = prevMsgId != null && !prevMsgId.isBlank();
+        boolean curHasId = curMsgId != null && !curMsgId.isBlank();
+        if (prevHasId && curHasId) {
+            return prevMsgId.equals(curMsgId);
+        }
+        if (!prevHasId && !curHasId) {
+            return prevDomId != null && !prevDomId.isBlank() && prevDomId.equals(curDomId);
+        }
+        return false;
     }
 
     /**

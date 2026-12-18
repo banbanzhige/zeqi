@@ -774,9 +774,10 @@ public class ZhilianService {
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(id);
         boolean hasDetailPayload = false;
-        if (nonBlank(jobDescription)) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
+        boolean hasValidJobDescription = nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(jobDescription));
+        if (hasValidJobDescription) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
         if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
-        if (nonBlank(introduce)) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
+        if (nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(introduce))) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
         if (nonBlank(hrName)) { upd.setHrName(hrName.trim()); hasDetailPayload = true; }
         if (nonBlank(hrTitle)) { upd.setHrTitle(hrTitle.trim()); hasDetailPayload = true; }
         if (nonBlank(jobLabels)) {
@@ -805,7 +806,9 @@ public class ZhilianService {
         }
         zhilianJobDataMapper.updateById(upd);
 
-        if (jobChangeLogService != null && existing != null && nonBlank(existing.getJobDescription()) && nonBlank(jobDescription)) {
+        if (jobChangeLogService != null && existing != null
+                && nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(existing.getJobDescription()))
+                && hasValidJobDescription) {
             try {
                 ZhilianJobDataEntity after = zhilianJobDataMapper.selectById(id);
                 if (after != null) {
@@ -959,7 +962,7 @@ public class ZhilianService {
         upd.setId(rowId);
         boolean changed = false;
         if (nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(detail.jobDescription()))
-                && !nonBlank(existing.getJobDescription())) {
+                && !nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(existing.getJobDescription()))) {
             upd.setJobDescription(detail.jobDescription().trim());
             upd.setLastDetailFetchedAt(now);
             changed = true;

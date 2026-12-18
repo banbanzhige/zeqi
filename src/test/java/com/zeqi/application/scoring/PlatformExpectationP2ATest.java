@@ -508,6 +508,16 @@ class PlatformExpectationP2ATest {
                     "同日重启后收藏保底额度必须从 SQLite 续接，绝不能重新获得 60 次");
             assertTrue(afterRestart.reserveFavoriteDetailAttempt("boss", testDay.plusDays(1), 150, () -> false),
                     "跨日后 SQLite 中的收藏保底额度应自动开启新一轮计数");
+
+            // P2-3 回归：生产环境存在 DataSource 但发生 SQLite 写锁异常时必须 fail-closed，绝不回退内存计数白送 60 次
+            javax.sql.DataSource brokenDs = mock(javax.sql.DataSource.class);
+            when(brokenDs.getConnection()).thenThrow(new java.sql.SQLException("database is locked"));
+            PlatformExpectationService lockedSvc = new PlatformExpectationService(
+                    mock(PlatformExpectationBindingMapper.class),
+                    mock(PlatformExpectationSyncStateMapper.class));
+            lockedSvc.setDataSourceForTesting(brokenDs);
+            assertFalse(lockedSvc.reserveFavoriteDetailAttempt("boss", testDay, 150, () -> false),
+                    "SQLite 写入异常时必须 fail-closed 跳过本次扣减，绝不能回退到空内存计数器超限放行");
         } finally {
             java.nio.file.Files.deleteIfExists(sqliteFile);
         }

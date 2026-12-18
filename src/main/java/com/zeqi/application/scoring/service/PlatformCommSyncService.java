@@ -1179,10 +1179,6 @@ public class PlatformCommSyncService {
             if (platformRiskCooldown != null && platformRiskCooldown.isActive(platform, Instant.now())) {
                 return LocalJobJdFetchResult.skippedAuto("RISK_COOLDOWN", "平台正处于风控冷却保护期，已自动跳过补拉");
             }
-            if (monitorCoordinator != null
-                    && (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.getActiveBrowserPlatform() != null)) {
-                return LocalJobJdFetchResult.skippedAuto("BROWSER_BUSY", "浏览器当前正在执行其他任务，已自动跳过补拉");
-            }
             if (!commFetcher.isPlatformHot(platform)) {
                 return LocalJobJdFetchResult.skippedAuto("NOT_ONLINE", "平台当前未在线，已自动跳过补拉");
             }
@@ -1200,7 +1196,14 @@ public class PlatformCommSyncService {
             }
             throw new SyncInProgressException();
         }
+        boolean acquiredBrowserSlot = false;
         try {
+            if (autoTriggered && monitorCoordinator != null) {
+                if (!monitorCoordinator.tryAcquireBrowserSlot(platform)) {
+                    return LocalJobJdFetchResult.skippedAuto("BROWSER_BUSY", "浏览器当前正在执行其他任务或维护操作，已自动跳过补拉");
+                }
+                acquiredBrowserSlot = true;
+            }
             if (autoTriggered && platformExpectationService != null
                     && !platformExpectationService.reserveDetailAttemptForAutoFavoriteJd(platform)) {
                 return LocalJobJdFetchResult.skippedAuto("QUOTA_EXHAUSTED", "今日详情与收藏保底配额已用完，已自动跳过补拉");
@@ -1266,6 +1269,9 @@ public class PlatformCommSyncService {
                     ? bossRecommendationService.getRecommendationById(platform, rowId, trackId) : null;
             return new LocalJobJdFetchResult(false, true, rescoredCount, "已补拉原岗完整 JD 并更新评分", refreshed);
         } finally {
+            if (acquiredBrowserSlot && monitorCoordinator != null) {
+                monitorCoordinator.releaseBrowserSlot(platform);
+            }
             detailFetchRunning.set(false);
         }
     }

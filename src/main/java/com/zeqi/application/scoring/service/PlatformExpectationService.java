@@ -1300,6 +1300,7 @@ public class PlatformExpectationService {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         if (dataSource != null) {
             String dbKey = "fav_reserved:" + normPlatform + ":" + effectiveDay;
+            ScoringWriteLock.LOCK.lock();
             try {
                 int updated = new JdbcTemplate(dataSource).update("""
                         INSERT INTO boss_detail_budget (day, attempts) VALUES (?, 1)
@@ -1307,7 +1308,10 @@ public class PlatformExpectationService {
                         """, dbKey, effectiveReservedQuota);
                 return updated == 1;
             } catch (Exception ex) {
-                log.debug("持久化收藏保底额度失败，回退内存计数: {}", ex.getMessage());
+                log.warn("持久化收藏保底额度失败，为保护账号安全本次跳过扣减: platform={}, err={}", normPlatform, ex.getMessage());
+                return false;
+            } finally {
+                ScoringWriteLock.LOCK.unlock();
             }
         }
         String daySuffix = ":" + effectiveDay;

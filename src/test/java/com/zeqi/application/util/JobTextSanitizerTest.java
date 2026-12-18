@@ -87,4 +87,30 @@ class JobTextSanitizerTest {
         fetchedRow.setJobDescription(validDetail.jobDescription());
         assertEquals("熟悉 <div> 排查。", ZhilianPlatformJobAdapter.toCanonical(fetchedRow).getJobDescription());
     }
+
+    @Test
+    void zhilianUpdateDetailFieldsNeverOverwritesValidJdWithEmptyHtmlContainer() {
+        var configMapper = org.mockito.Mockito.mock(com.zeqi.application.mapper.ZhilianConfigMapper.class);
+        var optionMapper = org.mockito.Mockito.mock(com.zeqi.application.mapper.ZhilianOptionMapper.class);
+        var jobMapper = org.mockito.Mockito.mock(com.zeqi.application.mapper.ZhilianJobDataMapper.class);
+        var service = new com.zeqi.application.service.ZhilianService(configMapper, optionMapper, jobMapper, null);
+
+        ZhilianJobDataEntity existing = new ZhilianJobDataEntity();
+        existing.setId(42L);
+        existing.setJobId("CC999999");
+        existing.setJobDescription("<p>原有有效岗位职责描述，要求熟悉 Linux 与容器化</p>");
+        existing.setIntroduce("<p>原有公司简介</p>");
+        org.mockito.Mockito.when(jobMapper.selectById(42L)).thenReturn(existing);
+
+        // 新抓回空 HTML 占位容器 -> 绝不能覆盖已有有效 JD，也不应误标为已核验活跃
+        service.updateDetailFields(42L, "<div>&nbsp;<br/></div>", null, "<p>&nbsp;</p>",
+                null, null, null, null, null, null);
+
+        var captor = org.mockito.ArgumentCaptor.forClass(ZhilianJobDataEntity.class);
+        org.mockito.Mockito.verify(jobMapper).updateById(captor.capture());
+        ZhilianJobDataEntity upd = captor.getValue();
+        assertNull(upd.getJobDescription(), "空 HTML 容器绝不能覆盖已有有效岗位描述");
+        assertNull(upd.getIntroduce(), "空 HTML 容器绝不能覆盖已有有效公司简介");
+        assertNull(upd.getLastVerifiedActiveAt(), "仅有空 HTML 占位时不应将岗位误标为已核验活跃");
+    }
 }

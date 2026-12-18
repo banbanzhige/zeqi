@@ -1870,7 +1870,7 @@ class PlatformCommSyncTest {
         PlatformExpectationService expSvc = mock(PlatformExpectationService.class);
         when(expSvc.reserveDetailAttemptForAutoFavoriteJd("boss")).thenReturn(true);
         ReflectionTestUtils.setField(h.syncService, "platformExpectationService", expSvc);
-        com.zeqi.worker.scheduler.PlatformMonitorCoordinator coord = mock(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.class);
+        com.zeqi.worker.scheduler.PlatformMonitorCoordinator coord = new com.zeqi.worker.scheduler.PlatformMonitorCoordinator();
         ReflectionTestUtils.setField(h.syncService, "monitorCoordinator", coord);
 
         // 1. 平台处于风控冷却期 -> autoTriggered=true 必须直接静默跳过，绝不调用 commFetcher
@@ -1880,36 +1880,49 @@ class PlatformCommSyncTest {
         assertEquals("RISK_COOLDOWN", riskSkipped.skipReason());
         verifyNoInteractions(mockFetcher);
 
-        // 2. 解除冷却后，若浏览器忙碌 -> 跳过
+        // 2. 解除冷却后，若浏览器抓取槽位或浏览器维护锁被占用 -> 原子获取槽位失败跳过，且不扣配额
         cooldown.clear("boss");
-        when(coord.getActiveBrowserPlatform()).thenReturn("boss");
+        assertTrue(coord.tryAcquireBrowserSlot("zhilian"));
         var busySkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
         assertTrue(busySkipped.autoSkipped());
         assertEquals("BROWSER_BUSY", busySkipped.skipReason());
+        coord.releaseBrowserSlot("zhilian");
+
+        assertTrue(coord.tryAcquireBrowserMaintenanceLock());
+        var maintSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
+        assertTrue(maintSkipped.autoSkipped());
+        assertEquals("BROWSER_BUSY", maintSkipped.skipReason());
+        coord.releaseBrowserMaintenanceLock();
         verify(mockFetcher, never()).fetchSingleJobDetail(anyString(), any(), any());
+        verify(expSvc, never()).reserveDetailAttemptForAutoFavoriteJd(anyString());
 
         // 3. 浏览器空闲但平台未在线 -> 跳过
-        when(coord.getActiveBrowserPlatform()).thenReturn(null);
         when(mockFetcher.isPlatformHot("boss")).thenReturn(false);
         var offlineSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
         assertTrue(offlineSkipped.autoSkipped());
         assertEquals("NOT_ONLINE", offlineSkipped.skipReason());
         verify(mockFetcher, never()).fetchSingleJobDetail(anyString(), any(), any());
 
-        // 4. 在线但配额已耗尽 -> 跳过
+        // 4. 在线但配额已耗尽 -> 跳过，且释放已占浏览器槽位
         when(mockFetcher.isPlatformHot("boss")).thenReturn(true);
         when(expSvc.reserveDetailAttemptForAutoFavoriteJd("boss")).thenReturn(false);
         var quotaSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
         assertTrue(quotaSkipped.autoSkipped());
         assertEquals("QUOTA_EXHAUSTED", quotaSkipped.skipReason());
+        assertNull(coord.getActiveBrowserPlatform(), "配额不足跳过后必须释放浏览器槽位");
         verify(mockFetcher, never()).fetchSingleJobDetail(anyString(), any(), any());
 
-        // 5. 自动补拉命中安全验证时应自动落盘风控冷却，后续自动补拉即便换页/重开也会被拦截
+        // 5. 自动补拉执行期间必须持有浏览器槽位，命中安全验证时落盘冷却并在 finally 释放槽位
         when(expSvc.reserveDetailAttemptForAutoFavoriteJd("boss")).thenReturn(true);
-        when(mockFetcher.fetchSingleJobDetail(eq("boss"), any(), any()))
-                .thenReturn(FetchedJobDetail.riskPaused("命中滑块安全验证"));
+        AtomicReference<String> slotDuringFetch = new AtomicReference<>();
+        when(mockFetcher.fetchSingleJobDetail(eq("boss"), any(), any())).thenAnswer(inv -> {
+            slotDuringFetch.set(coord.getActiveBrowserPlatform());
+            return FetchedJobDetail.riskPaused("命中滑块安全验证");
+        });
         assertThrows(PlatformCommSyncService.PlatformAccessBlockedException.class,
                 () -> h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true));
+        assertEquals("boss", slotDuringFetch.get(), "自动补拉访问浏览器期间必须持有浏览器互斥槽位");
+        assertNull(coord.getActiveBrowserPlatform(), "自动补拉异常退出后也必须释放浏览器互斥槽位");
         assertTrue(cooldown.isActive("boss", java.time.Instant.now()), "命中风控暂停后必须落盘平台冷却期");
         var afterRiskSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
         assertTrue(afterRiskSkipped.autoSkipped());

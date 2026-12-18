@@ -461,15 +461,78 @@ class BossDeliveryAndGreetingTest {
             if (!submitted.get()) return emptyBaseline;
             int tick = pollTick.incrementAndGet();
             if (tick == 1) {
-                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:msg-same\",\"lastImageMsgId\":\"id:msg-same\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"id:msg-same\"]}";
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:msg-same\",\"lastImageMsgId\":\"id:msg-same\",\"lastImageDomId\":\"dom:1\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"id:msg-same\"]}";
             }
-            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:msg-same\",\"lastImageMsgId\":\"id:msg-same\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:msg-same\"]}";
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:msg-same\",\"lastImageMsgId\":\"id:msg-same\",\"lastImageDomId\":\"dom:1\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:msg-same\"]}";
         });
         try (var ignored = mockStatic(PlaywrightUtil.class)) {
             Boss.ImageResumeOutcome sameIdOutcome = ReflectionTestUtils.invokeMethod(
                     boss, "sendImageResume", chatPage, null, null, null);
             assertEquals(Boss.ImageResumeOutcome.SENT, sameIdOutcome,
                     "同一消息 ID 由本地预览切换为有效远端地址时应正常确认为 SENT");
+        }
+
+        // 9. 无消息 ID 时本地预览（dom:1）被不同 DOM 节点的历史图片（dom:2）原位替代，即便消息数与图片数不变 -> 绝不误判为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:blob1:20\",\"lastImageMsgId\":\"\",\"lastImageDomId\":\"dom:1\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"h:blob1:20\"]}";
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:hist2:25\",\"lastImageMsgId\":\"\",\"lastImageDomId\":\"dom:2\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"h:hist2:25\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome noIdDiffDomOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, noIdDiffDomOutcome,
+                    "无消息 ID 时不同 DOM 节点替代本地预览，绝不能误判为 SENT");
+        }
+
+        // 10. 同一预览转为远端地址后在稳定窗口内消失并被另一条历史图片接替 -> 必须重置发送证据和稳定计数，返回 UNCONFIRMED
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:blob3:20\",\"lastImageMsgId\":\"\",\"lastImageDomId\":\"dom:1\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"h:blob3:20\"]}";
+            }
+            if (tick == 2) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:remote3:25\",\"lastImageMsgId\":\"\",\"lastImageDomId\":\"dom:1\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"h:remote3:25\"]}";
+            }
+            if (tick == 3) {
+                return emptyBaseline; // 气泡消失
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:hist4:25\",\"lastImageMsgId\":\"\",\"lastImageDomId\":\"dom:9\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"h:hist4:25\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome replacedAfterRemoteOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, replacedAfterRemoteOutcome,
+                    "预览转远端后若气泡消失或被不同历史图接替，必须清空证据并返回 UNCONFIRMED");
+        }
+
+        // 11. 对照：无消息 ID 但同一 DOM 节点（dom:1）原地从本地预览转为远端地址并稳定 3 秒 -> 正常确认为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:blob5:20\",\"lastImageMsgId\":\"\",\"lastImageDomId\":\"dom:7\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"h:blob5:20\"]}";
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:remote5:25\",\"lastImageMsgId\":\"\",\"lastImageDomId\":\"dom:7\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"h:remote5:25\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome sameDomOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.SENT, sameDomOutcome,
+                    "无消息 ID 但同一 DOM 节点原地切换为有效远端地址并稳定时应正常确认为 SENT");
         }
     }
 
