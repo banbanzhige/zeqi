@@ -4099,6 +4099,9 @@ public class Boss {
         boolean baselineHadRoot = baseline.optBoolean("rootFound", false);
         boolean observedSendingTransition = false;
         boolean observedLocalPreviewBubble = false;
+        String localPreviewMsgId = "";
+        int localPreviewOwnCount = -1;
+        int localPreviewImageCount = -1;
         boolean observedPreviewToRemote = false;
         JSONObject lastState = null;
         int stableSeconds = 0;
@@ -4135,12 +4138,35 @@ public class Boss {
                     }
                 }
 
-                if (hasStructuralNewTailImage(baseline, beforeKeys, lastState)) {
-                    if (lastState.optBoolean("lastImageLocalPreview", false)) {
-                        observedLocalPreviewBubble = true;
-                    } else if (observedLocalPreviewBubble) {
-                        // 同一新气泡先出现本地 blob:/data: 预览、后被平台替换为远端图片 URL，证明本次上传已完成
+                boolean structuralTail = hasStructuralNewTailImage(baseline, beforeKeys, lastState);
+                if (!structuralTail) {
+                    // 本地预览气泡若已消失（被撤回/移除），立即重置状态，防止后续异步加载出的历史图冒充该预览完成上传
+                    observedLocalPreviewBubble = false;
+                    localPreviewMsgId = "";
+                    localPreviewOwnCount = -1;
+                    localPreviewImageCount = -1;
+                } else if (lastState.optBoolean("lastImageLocalPreview", false)) {
+                    observedLocalPreviewBubble = true;
+                    localPreviewMsgId = lastState.optString("lastImageMsgId", "");
+                    localPreviewOwnCount = lastState.optInt("totalOwnCount", -1);
+                    localPreviewImageCount = lastState.optInt("imageCount", -1);
+                } else if (observedLocalPreviewBubble && lastState.optBoolean("lastImageRemoteUrl", false)) {
+                    String currentMsgId = lastState.optString("lastImageMsgId", "");
+                    int currentOwnCount = lastState.optInt("totalOwnCount", -1);
+                    int currentImageCount = lastState.optInt("imageCount", -1);
+                    boolean sameMessage = (!localPreviewMsgId.isBlank() && !currentMsgId.isBlank())
+                            ? localPreviewMsgId.equals(currentMsgId)
+                            : (localPreviewMsgId.isBlank() && currentMsgId.isBlank()
+                                && currentOwnCount == localPreviewOwnCount
+                                && currentImageCount == localPreviewImageCount);
+                    if (sameMessage) {
+                        // 同一条新气泡先出现本地 blob:/data: 预览、后被平台原地替换为有效远端 http(s) 图片地址，证明本次上传已完成
                         observedPreviewToRemote = true;
+                    } else {
+                        observedLocalPreviewBubble = false;
+                        localPreviewMsgId = "";
+                        localPreviewOwnCount = -1;
+                        localPreviewImageCount = -1;
                     }
                 }
 
@@ -4211,8 +4237,9 @@ public class Boss {
                     return JSON.stringify({
                       imageCount: 0, totalOwnCount: 0, totalMessageCount: 0,
                       sending: false, failed: false, status: '', rootFound: false,
-                      lastOwnIsImage: false, lastImageKey: '', lastImageHistorical: false,
-                      lastImageLocalPreview: false, hasOwnTextBeforeLastImage: false, imageKeys: []
+                      lastOwnIsImage: false, lastImageKey: '', lastImageMsgId: '',
+                      lastImageHistorical: false, lastImageLocalPreview: false,
+                      lastImageRemoteUrl: false, hasOwnTextBeforeLastImage: false, imageKeys: []
                     });
                   }
 
@@ -4252,14 +4279,18 @@ public class Boss {
                     const img = findContentImage(findContent(item));
                     return img ? (img.getAttribute('src') || img.currentSrc || '').trim() : '';
                   };
-                  const keyOfImage = (item, idx) => {
+                  const msgIdOfItem = (item) => {
                     const id = item.getAttribute('data-mid')
                       || item.getAttribute('data-msg-id')
                       || item.getAttribute('data-id')
                       || (item.dataset ? (item.dataset.mid || item.dataset.msgId || item.dataset.id) : '')
                       || item.id
                       || '';
-                    if (id) return 'id:' + hashText(String(id).trim());
+                    return id ? ('id:' + hashText(String(id).trim())) : '';
+                  };
+                  const keyOfImage = (item, idx) => {
+                    const hashedId = msgIdOfItem(item);
+                    if (hashedId) return hashedId;
                     const src = readImageSrc(item);
                     const content = findContent(item);
                     const bgEl = !src && content ? content.querySelector('[style*="background-image"]') : null;
@@ -4306,8 +4337,10 @@ public class Boss {
                       rootFound: true,
                       lastOwnIsImage: false,
                       lastImageKey: '',
+                      lastImageMsgId: '',
                       lastImageHistorical: false,
                       lastImageLocalPreview: false,
+                      lastImageRemoteUrl: false,
                       hasOwnTextBeforeLastImage: false,
                       imageKeys: []
                     });
@@ -4315,6 +4348,8 @@ public class Boss {
 
                   const lastSrc = readImageSrc(last);
                   const lastImageLocalPreview = Boolean(lastSrc && /^(blob:|data:image\\/)/i.test(lastSrc));
+                  const lastImageRemoteUrl = Boolean(lastSrc && /^https?:\\/\\//i.test(lastSrc));
+                  const lastImageMsgId = msgIdOfItem(last);
                   let hasOwnTextBeforeLastImage = false;
                   for (let j = 0; j < lastImageOwnIdx; j++) {
                     if (!isImageItem(ownMessages[j])) {
@@ -4345,8 +4380,10 @@ public class Boss {
                     rootFound: true,
                     lastOwnIsImage,
                     lastImageKey: imageKeys[imageKeys.length - 1] || '',
+                    lastImageMsgId,
                     lastImageHistorical: isHistoricalItem(last),
                     lastImageLocalPreview,
+                    lastImageRemoteUrl,
                     hasOwnTextBeforeLastImage,
                     imageKeys
                   });

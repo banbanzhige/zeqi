@@ -24,8 +24,14 @@ public final class JobTextSanitizer {
             "div|li|tr|h[1-6]|section|article|header|footer|blockquote|pre|hr|br|dt|dd|ul|ol|table|thead|tbody";
     private static final String BLOCK_ALL_TAGS = BLOCK_MULTI_TAGS + "|p";
     private static final String INLINE_MULTI_TAGS =
-            "span|strong|em|del|ins|small|big|sub|sup|font|img|label|code|mark|abbr|cite|time|figure|figcaption|caption|col|colgroup|td|th|center|nobr|wbr|o:p";
+            "span|strong|em|del|ins|small|big|sub|sup|font|img|label|code|mark|abbr|cite|time|figure|figcaption|caption|col|colgroup|center|nobr|wbr|o:p";
     private static final String INLINE_ALL_TAGS = INLINE_MULTI_TAGS + "|a|b|i|u|s";
+    private static final Pattern TABLE_CELL_OPEN_TAG = Pattern.compile(
+            "(?is)<\\s*(?:td|th)(?=[\\s/>])" + HTML_ATTRS
+    );
+    private static final Pattern TABLE_CELL_CLOSE_TAG = Pattern.compile(
+            "(?is)<\\s*/\\s*(?:td|th)\\s*>"
+    );
 
     private static final Pattern BLOCK_OPEN_TAG = Pattern.compile(
             "(?is)(?:<\\s*(?:" + BLOCK_MULTI_TAGS + ")|<p)(?=[\\s/>])" + HTML_ATTRS
@@ -61,6 +67,8 @@ public final class JobTextSanitizer {
             text = HTML_COMMENT.matcher(text).replaceAll("");
             text = BLOCK_CLOSE_TAG.matcher(text).replaceAll("\n");
             text = BLOCK_OPEN_TAG.matcher(text).replaceAll("\n");
+            text = TABLE_CELL_CLOSE_TAG.matcher(text).replaceAll(" ");
+            text = TABLE_CELL_OPEN_TAG.matcher(text).replaceAll(" ");
             text = INLINE_CLOSE_TAG.matcher(text).replaceAll("");
             text = INLINE_OPEN_TAG.matcher(text).replaceAll("");
         }

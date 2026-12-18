@@ -1851,6 +1851,80 @@ class PlatformCommSyncTest {
         }
     }
 
+    @Test
+    void autoFetchLocalJobJdEnforcesRiskCooldownOnlineBusyAndQuotaGuards(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("comm-sync-test.db").toAbsolutePath().toString().replace('\\', '/'));
+        BossJobDataEntity job = sampleJob(801L, "boss", "fav_auto_1", "风控测试公司", "运维工程师", "15-20K");
+        job.setEncryptUserId("hr_1");
+        job.setJobUrl("https://www.zhipin.com/job_detail/fav_auto_1.html");
+        h.registerPlatformJobs("boss", job);
+
+        PlatformCommFetcher mockFetcher = mock(PlatformCommFetcher.class);
+        when(mockFetcher.isPlatformHot("boss")).thenReturn(true);
+        h.syncService.setCommFetcher(mockFetcher);
+
+        PlatformRiskCooldown cooldown = new PlatformRiskCooldown(ds);
+        ReflectionTestUtils.setField(h.syncService, "platformRiskCooldown", cooldown);
+        PlatformExpectationService expSvc = mock(PlatformExpectationService.class);
+        when(expSvc.reserveDetailAttemptForAutoFavoriteJd("boss")).thenReturn(true);
+        ReflectionTestUtils.setField(h.syncService, "platformExpectationService", expSvc);
+        com.zeqi.worker.scheduler.PlatformMonitorCoordinator coord = mock(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.class);
+        ReflectionTestUtils.setField(h.syncService, "monitorCoordinator", coord);
+
+        // 1. 平台处于风控冷却期 -> autoTriggered=true 必须直接静默跳过，绝不调用 commFetcher
+        cooldown.recordPause("boss", java.time.Instant.now());
+        var riskSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
+        assertTrue(riskSkipped.autoSkipped());
+        assertEquals("RISK_COOLDOWN", riskSkipped.skipReason());
+        verifyNoInteractions(mockFetcher);
+
+        // 2. 解除冷却后，若浏览器忙碌 -> 跳过
+        cooldown.clear("boss");
+        when(coord.getActiveBrowserPlatform()).thenReturn("boss");
+        var busySkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
+        assertTrue(busySkipped.autoSkipped());
+        assertEquals("BROWSER_BUSY", busySkipped.skipReason());
+        verify(mockFetcher, never()).fetchSingleJobDetail(anyString(), any(), any());
+
+        // 3. 浏览器空闲但平台未在线 -> 跳过
+        when(coord.getActiveBrowserPlatform()).thenReturn(null);
+        when(mockFetcher.isPlatformHot("boss")).thenReturn(false);
+        var offlineSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
+        assertTrue(offlineSkipped.autoSkipped());
+        assertEquals("NOT_ONLINE", offlineSkipped.skipReason());
+        verify(mockFetcher, never()).fetchSingleJobDetail(anyString(), any(), any());
+
+        // 4. 在线但配额已耗尽 -> 跳过
+        when(mockFetcher.isPlatformHot("boss")).thenReturn(true);
+        when(expSvc.reserveDetailAttemptForAutoFavoriteJd("boss")).thenReturn(false);
+        var quotaSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
+        assertTrue(quotaSkipped.autoSkipped());
+        assertEquals("QUOTA_EXHAUSTED", quotaSkipped.skipReason());
+        verify(mockFetcher, never()).fetchSingleJobDetail(anyString(), any(), any());
+
+        // 5. 自动补拉命中安全验证时应自动落盘风控冷却，后续自动补拉即便换页/重开也会被拦截
+        when(expSvc.reserveDetailAttemptForAutoFavoriteJd("boss")).thenReturn(true);
+        when(mockFetcher.fetchSingleJobDetail(eq("boss"), any(), any()))
+                .thenReturn(FetchedJobDetail.riskPaused("命中滑块安全验证"));
+        assertThrows(PlatformCommSyncService.PlatformAccessBlockedException.class,
+                () -> h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true));
+        assertTrue(cooldown.isActive("boss", java.time.Instant.now()), "命中风控暂停后必须落盘平台冷却期");
+        var afterRiskSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
+        assertTrue(afterRiskSkipped.autoSkipped());
+        assertEquals("RISK_COOLDOWN", afterRiskSkipped.skipReason());
+        verify(mockFetcher, times(1)).fetchSingleJobDetail(eq("boss"), any(), any());
+
+        // 6. 对照：手动点击（autoTriggered=false）仍允许用户按需拉取
+        when(mockFetcher.fetchSingleJobDetail(eq("boss"), any(), any()))
+                .thenReturn(detail("fav_auto_1", "hr_1", "https://www.zhipin.com/job_detail/fav_auto_1.html"));
+        var manualRes = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, false);
+        assertFalse(manualRes.autoSkipped());
+        assertTrue(manualRes.fetched());
+        verify(mockFetcher, times(2)).fetchSingleJobDetail(eq("boss"), any(), any());
+    }
+
     private static Response response(String url, String body) {
         Response response = mock(Response.class);
         when(response.status()).thenReturn(200);

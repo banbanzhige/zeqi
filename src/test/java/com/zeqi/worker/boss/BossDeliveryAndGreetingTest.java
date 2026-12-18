@@ -404,12 +404,72 @@ class BossDeliveryAndGreetingTest {
         // 5. 仅出现本地 blob: 预览（0 次上传成功响应、无失败标红） -> 必须保持 UNCONFIRMED，绝不误判为 SENT
         clearInvocations(uploadInput);
         submitted.set(false);
-        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:blobonly:30\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"imageKeys\":[\"h:blobonly:30\"]}");
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:blobonly:30\",\"lastImageMsgId\":\"id:p1\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"h:blobonly:30\"]}");
         try (var ignored = mockStatic(PlaywrightUtil.class)) {
             Boss.ImageResumeOutcome localPreviewOutcome = ReflectionTestUtils.invokeMethod(
                     boss, "sendImageResume", chatPage, null, null, null);
             assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, localPreviewOutcome, "仅有本地 blob: 预览且无真实上传成功响应时，绝不能误判为 SENT");
             verify(uploadInput, times(1)).setInputFiles(any(java.nio.file.Path.class));
+        }
+
+        // 6. P1-2 回归：本地预览气泡消失后加载出另一条不同消息 ID 的历史图片（0 次上传请求） -> 绝不能误判为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        java.util.concurrent.atomic.AtomicInteger pollTick = new java.util.concurrent.atomic.AtomicInteger(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:preview-1\",\"lastImageMsgId\":\"id:preview-1\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"id:preview-1\"]}";
+            }
+            if (tick == 2) {
+                return emptyBaseline; // 本地预览消失
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:hist-9\",\"lastImageMsgId\":\"id:hist-9\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:hist-9\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome swappedOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, swappedOutcome,
+                    "本地预览消失后出现另一条不同消息 ID 的历史图片，绝不能误判为 SENT");
+        }
+
+        // 7. P1-2 回归：本地预览未消失但被不同消息 ID 替代（或非远端空地址） -> 仍必须保持 UNCONFIRMED
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:preview-2\",\"lastImageMsgId\":\"id:preview-2\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"id:preview-2\"]}";
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:hist-other\",\"lastImageMsgId\":\"id:hist-other\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:hist-other\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome diffIdOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, diffIdOutcome,
+                    "不同消息 ID 替换本地预览时绝不能误判为 SENT");
+        }
+
+        // 8. P1-2 对照：同一消息 ID 由本地 blob: 预览原地转为有效远端 https:// 地址 -> 正常确认为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:msg-same\",\"lastImageMsgId\":\"id:msg-same\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"id:msg-same\"]}";
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:msg-same\",\"lastImageMsgId\":\"id:msg-same\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:msg-same\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome sameIdOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.SENT, sameIdOutcome,
+                    "同一消息 ID 由本地预览切换为有效远端地址时应正常确认为 SENT");
         }
     }
 

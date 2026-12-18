@@ -14,19 +14,19 @@ import static org.junit.jupiter.api.Assertions.*;
 class JobTextSanitizerTest {
 
     @Test
-    void cleansZhilianHtmlTagsAndMalformedClosingTagsWhilePreservingParagraphs() {
+    void cleansZhilianHtmlTagsMalformedClosingTagsAndTablesWhilePreservingParagraphs() {
         String raw = "<div> 需要有xxx经验，具备xxx能力。< /div>"
                 + "<p class=\"desc\">1. 熟悉 Linux<br/>2. 熟悉&nbsp;Docker &amp; K8s</p>"
                 + "<ul><li><b>加粗要求</b>：支持 7x24 值守</li></ul>"
+                + "<table><tr><th>岗位</th><th>技能</th></tr><tr><td>运维</td><td>Linux</td></tr></table>"
                 + "<style>.x{color:red}</style><script>alert(1)</script><!-- comment -->";
 
         String cleaned = JobTextSanitizer.cleanRichText(raw);
 
         assertEquals(
-                "需要有xxx经验，具备xxx能力。\n\n1. 熟悉 Linux\n2. 熟悉 Docker & K8s\n\n加粗要求：支持 7x24 值守",
+                "需要有xxx经验，具备xxx能力。\n\n1. 熟悉 Linux\n2. 熟悉 Docker & K8s\n\n加粗要求：支持 7x24 值守\n\n岗位 技能\n\n运维 Linux",
                 cleaned
         );
-        // 幂等性校验
         assertEquals(cleaned, JobTextSanitizer.cleanRichText(cleaned));
     }
 
@@ -37,11 +37,13 @@ class JobTextSanitizerTest {
     }
 
     @Test
-    void zhilianInitialStateDetailAndHistoricalAdapterReadPathBothCleanHtml() {
+    void singlePassZhilianPipelinePreservesEscapedHtmlTagsAndCleansLegacyDbRows() {
+        // P2-5 回归：原文含转义 HTML 标签示例（如前端岗位 JD 写「熟悉 &lt;span&gt;、&lt;div&gt; 标签」），
+        // 经 parseDetailInitialState -> 存储 -> ZhilianPlatformJobAdapter.toCanonical 全链路仅清洗一次，绝不因二次清洗丢字
         String initialStateJson = """
                 {
                   "detailedPosition": {
-                    "description": "<div> 负责核心系统运维< /div><p>熟悉&nbsp;Linux<br>与容器化</p>"
+                    "description": "<div> 负责前端页面开发，熟悉 &lt;span&gt;、&lt;div&gt; 标签< /div><p>熟悉&nbsp;Linux<br>与容器化</p>"
                   },
                   "detailedCompany": {
                     "companyDescription": "<p>专注企业级云服务</p>"
@@ -50,32 +52,39 @@ class JobTextSanitizerTest {
                 """;
         ZhiLian.ZhilianDetailDraft draft = ZhiLian.parseDetailInitialState(initialStateJson);
         assertNotNull(draft);
-        assertEquals("负责核心系统运维\n\n熟悉 Linux\n与容器化", draft.jobDescription());
-        assertEquals("专注企业级云服务", draft.introduce());
 
-        // 单岗按需拉取 DOM 回退路径同样清洗 HTML
-        var detail = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom(
+        ZhilianJobDataEntity stored = new ZhilianJobDataEntity();
+        stored.setId(9L);
+        stored.setJobId("CC123456");
+        stored.setJobTitle("前端开发工程师");
+        stored.setCompanyName("测试科技");
+        stored.setJobDescription(draft.jobDescription());
+        stored.setIntroduce(draft.introduce());
+
+        var canonical = ZhilianPlatformJobAdapter.toCanonical(stored);
+        assertEquals("负责前端页面开发，熟悉 <span>、<div> 标签\n\n熟悉 Linux\n与容器化", canonical.getJobDescription());
+        assertEquals("专注企业级云服务", canonical.getIntroduce());
+
+        // 单岗按需拉取空 HTML 占位（仅含空 div）必须被判为无有效正文；正常 HTML 正文经 Adapter 统一单次清洗
+        var emptyHtmlDetail = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom(
                 ScoringModels.PLATFORM_ZHILIAN,
-                Map.of(
-                        "jobName", "运维工程师",
-                        "jobDescription", "<div> 具备排查能力。< /div>"
-                ),
+                Map.of("jobName", "运维工程师", "jobDescription", "<div> &nbsp; < /div>"),
                 "https://www.zhaopin.com/jobdetail/CC123456.htm",
                 "CC123456"
         );
-        assertEquals("SUCCESS", detail.status());
-        assertEquals("具备排查能力。", detail.jobDescription());
+        assertNotEquals("SUCCESS", emptyHtmlDetail.status());
 
-        // 历史库已存的带 HTML 老记录在读取转换为 CanonicalJob 时自动清洗，不改数据库
-        ZhilianJobDataEntity legacy = new ZhilianJobDataEntity();
-        legacy.setId(9L);
-        legacy.setJobId("CC123456");
-        legacy.setJobTitle("运维工程师");
-        legacy.setCompanyName("测试科技");
-        legacy.setJobDescription("<div> 老库未清洗 JD< /div>");
-        legacy.setIntroduce("<p>老库简介</p>");
-        var canonical = ZhilianPlatformJobAdapter.toCanonical(legacy);
-        assertEquals("老库未清洗 JD", canonical.getJobDescription());
-        assertEquals("老库简介", canonical.getIntroduce());
+        var validDetail = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom(
+                ScoringModels.PLATFORM_ZHILIAN,
+                Map.of("jobName", "运维工程师", "jobDescription", "<div> 熟悉 &lt;div&gt; 排查。< /div>"),
+                "https://www.zhaopin.com/jobdetail/CC123456.htm",
+                "CC123456"
+        );
+        assertEquals("SUCCESS", validDetail.status());
+        ZhilianJobDataEntity fetchedRow = new ZhilianJobDataEntity();
+        fetchedRow.setId(10L);
+        fetchedRow.setJobId("CC123456");
+        fetchedRow.setJobDescription(validDetail.jobDescription());
+        assertEquals("熟悉 <div> 排查。", ZhilianPlatformJobAdapter.toCanonical(fetchedRow).getJobDescription());
     }
 }

@@ -1875,9 +1875,10 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
-  // 按需只读拉取原岗完整 JD 并重算规则评分（解决猎聘等平台因配额或限流导致的空 JD）
-  const handleFetchOriginalJd = async (job: BossJob) => {
+  // 按需只读拉取原岗完整 JD 并重算规则评分（auto=true 时由后端统一执行风控冷却/在线态/配额保护）
+  const handleFetchOriginalJd = async (job: BossJob, options?: { auto?: boolean }) => {
     if (fetchingOriginalJdId != null || platform === "soe") return
+    const isAuto = Boolean(options?.auto)
     const reqPlatform = platform
     const reqJobId = job.id
     const reqTrackId = latestViewRef.current.selectedTrackId ?? null
@@ -1888,16 +1889,26 @@ const AnalysisContent = memo(function AnalysisContent({
     try {
       setFetchingOriginalJdId(reqJobId)
       setOriginalJdError(null)
-      setActionNotice(null)
-      const trackQs = reqTrackId != null && reqTrackId > 0 ? `?trackId=${reqTrackId}` : ""
-      const res = await fetch(`${API_BASE}/api/scoring/${reqPlatform}/jobs/${reqJobId}/fetch-jd${trackQs}`, { method: "POST" })
+      if (!isAuto) setActionNotice(null)
+      const qs = new URLSearchParams()
+      if (reqTrackId != null && reqTrackId > 0) qs.set("trackId", String(reqTrackId))
+      if (isAuto) qs.set("auto", "true")
+      const querySuffix = qs.toString() ? `?${qs.toString()}` : ""
+      const res = await fetch(`${API_BASE}/api/scoring/${reqPlatform}/jobs/${reqJobId}/fetch-jd${querySuffix}`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.autoSkipped) {
+        const reason = String(data.skipReason || "")
+        if (reason === "RISK_COOLDOWN" || reason === "NOT_ONLINE" || reason === "QUOTA_EXHAUSTED") {
+          autoFetchFavoriteJdPausedRef.current[reqPlatform] = true
+        }
+        return
+      }
       if (!res.ok || !data.success) {
         const errText = String(data.message || "拉取原岗 JD 失败，请确认平台登录状态后重试")
         if (/未登录|登录.*失效|重新登录|安全验证|滑块|风控/.test(errText)) {
           autoFetchFavoriteJdPausedRef.current[reqPlatform] = true
         }
-        if (isSameDrawerOpen()) {
+        if (!isAuto && isSameDrawerOpen()) {
           setOriginalJdError({
             jobId: reqJobId,
             platform: reqPlatform,
@@ -2256,7 +2267,7 @@ const AnalysisContent = memo(function AnalysisContent({
     const key = `${platform}:${drawerJob.id}`
     if (autoFetchedFavoriteJdRef.current.has(key)) return
     autoFetchedFavoriteJdRef.current.add(key)
-    void handleFetchOriginalJd(drawerJob)
+    void handleFetchOriginalJd(drawerJob, { auto: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [drawerJob?.id, drawerJob?.jobDescription, drawerJob?.platformFavorite, drawerJob?.sourceType, platform, fetchingOriginalJdId])
 

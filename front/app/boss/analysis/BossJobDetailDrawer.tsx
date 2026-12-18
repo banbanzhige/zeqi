@@ -345,73 +345,6 @@ function vacancyStageBadgeClass(stage?: string) {
   }
 }
 
-const CLEAN_RICH_HTML_ATTRS =
-  "(?:\\s+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s\"'=<>`]+))?)*\\s*/?>"
-const CLEAN_RICH_BLOCK_MULTI =
-  "div|li|tr|h[1-6]|section|article|header|footer|blockquote|pre|hr|br|dt|dd|ul|ol|table|thead|tbody"
-const CLEAN_RICH_BLOCK_ALL = `${CLEAN_RICH_BLOCK_MULTI}|p`
-const CLEAN_RICH_INLINE_MULTI =
-  "span|strong|em|del|ins|small|big|sub|sup|font|img|label|code|mark|abbr|cite|time|figure|figcaption|caption|col|colgroup|td|th|center|nobr|wbr|o:p"
-const CLEAN_RICH_INLINE_ALL = `${CLEAN_RICH_INLINE_MULTI}|a|b|i|u|s`
-const CLEAN_RICH_BLOCK_CLOSE_RE = new RegExp(`<\\s*\\/\\s*(?:${CLEAN_RICH_BLOCK_ALL})\\s*>`, "gi")
-const CLEAN_RICH_BLOCK_OPEN_RE = new RegExp(`(?:<\\s*(?:${CLEAN_RICH_BLOCK_MULTI})|<p)(?=[\\s/>])${CLEAN_RICH_HTML_ATTRS}`, "gi")
-const CLEAN_RICH_INLINE_CLOSE_RE = new RegExp(`<\\s*\\/\\s*(?:${CLEAN_RICH_INLINE_ALL})\\s*>`, "gi")
-const CLEAN_RICH_INLINE_OPEN_RE = new RegExp(`(?:<\\s*(?:${CLEAN_RICH_INLINE_MULTI})|<[abius])(?=[\\s/>])${CLEAN_RICH_HTML_ATTRS}`, "gi")
-const CLEAN_RICH_NAMED_ENTITIES: Record<string, string> = {
-  nbsp: " ",
-  lt: "<",
-  gt: ">",
-  amp: "&",
-  quot: "\"",
-  apos: "'",
-  ldquo: "“",
-  rdquo: "”",
-  lsquo: "‘",
-  rsquo: "’",
-  mdash: "—",
-  ndash: "–",
-  middot: "·",
-  hellip: "…",
-}
-
-function cleanRichJdText(raw?: string | null): string {
-  if (!raw) return ""
-  let text = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
-  if (text.includes("<")) {
-    text = text
-      .replace(/<\s*(script|style)(?:\s[^>]*)?>[\s\S]*?<\s*\/\s*\1\s*>/gi, "\n")
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(CLEAN_RICH_BLOCK_CLOSE_RE, "\n")
-      .replace(CLEAN_RICH_BLOCK_OPEN_RE, "\n")
-      .replace(CLEAN_RICH_INLINE_CLOSE_RE, "")
-      .replace(CLEAN_RICH_INLINE_OPEN_RE, "")
-  }
-  if (text.includes("&")) {
-    text = text.replace(/&(?:#(\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z]{2,10}));/g, (full, dec, hex, named) => {
-      if (dec || hex) {
-        const cp = Number.parseInt(dec || hex, dec ? 10 : 16)
-        if (cp === 160 || cp === 9) return " "
-        if (cp === 10 || cp === 13) return "\n"
-        if (cp >= 32 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)) {
-          try {
-            return String.fromCodePoint(cp)
-          } catch {
-            return full
-          }
-        }
-        return full
-      }
-      return CLEAN_RICH_NAMED_ENTITIES[String(named).toLowerCase()] ?? full
-    })
-  }
-  return text
-    .split("\n")
-    .map((line) => line.replace(/[ \t\u00A0\u200B\uFEFF]+/g, " ").trim())
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-}
-
 export default function BossJobDetailDrawer({
   platform = "boss",
   job,
@@ -623,12 +556,10 @@ export default function BossJobDetailDrawer({
     return () => window.removeEventListener("keydown", handleKeyDown)
   }, [job, onClose, onPrev, onNext, showFooterMoreMenu, showDeliverSplitMenu])
 
-  const cleanedJdText = useMemo(() => cleanRichJdText(job?.jobDescription), [job?.jobDescription])
-
   const jdRendered = useMemo(() => {
-    if (!cleanedJdText) return null
-    return renderHighlightedJd(cleanedJdText, prefHint.coreSkills, prefHint.bonusSkills)
-  }, [cleanedJdText, prefHint.coreSkills, prefHint.bonusSkills])
+    if (!job?.jobDescription) return null
+    return renderHighlightedJd(job.jobDescription, prefHint.coreSkills, prefHint.bonusSkills)
+  }, [job?.jobDescription, prefHint.coreSkills, prefHint.bonusSkills])
 
   const copyText = async (label: string, content?: string) => {
     if (!content) return
@@ -1228,8 +1159,8 @@ export default function BossJobDetailDrawer({
                   </span>
                   <button
                     type="button"
-                    onClick={() => copyText("jd", cleanedJdText)}
-                    disabled={!cleanedJdText}
+                    onClick={() => copyText("jd", job.jobDescription)}
+                    disabled={!job.jobDescription}
                     className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
                   >
                     {copiedField === "jd" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}

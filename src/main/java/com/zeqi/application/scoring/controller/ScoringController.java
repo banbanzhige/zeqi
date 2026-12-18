@@ -967,18 +967,21 @@ public class ScoringController {
     public ResponseEntity<Map<String, Object>> fetchPlatformJobOriginalJd(
             @PathVariable("platform") String platform,
             @PathVariable Long id,
-            @RequestParam(value = "trackId", required = false) Long trackId
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "auto", defaultValue = "false") boolean auto
     ) {
         if (platformCommSyncService == null) {
             return ResponseEntity.status(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("success", false, "message", "跨平台详情补拉服务未就绪"));
         }
         try {
-            var res = platformCommSyncService.fetchLocalJobOriginalJd(platform, id, trackId);
+            var res = platformCommSyncService.fetchLocalJobOriginalJd(platform, id, trackId, auto);
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("closed", res.closed());
             resp.put("fetched", res.fetched());
+            resp.put("autoSkipped", res.autoSkipped());
+            if (res.skipReason() != null) resp.put("skipReason", res.skipReason());
             resp.put("rescoredCount", res.rescoredCount());
             resp.put("message", res.message());
             if (res.item() != null) resp.put("item", res.item());

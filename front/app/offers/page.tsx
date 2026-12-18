@@ -1146,8 +1146,9 @@ function OffersWorkbenchInner() {
     setCommDrawerLoading(needsLocalFetch)
     setCommDrawerSkipEnterAnim(alreadyOpen)
     if (needsLocalFetch) {
+      // 无论抽屉是否已打开，切换目标会话时立即清空旧岗位详情，杜绝慢网加载期误操作上一条岗位
+      setCommDrawerJob(null)
       if (!alreadyOpen) {
-        setCommDrawerJob(null)
         setCommDrawerFallbackReady(false)
         // 本地详情通常 5~20ms 返回，延迟 120ms 再展示占位抽屉，避免占位与完整抽屉各滑出一次
         commDrawerDelayTimerRef.current = window.setTimeout(() => {
@@ -1158,6 +1159,7 @@ function OffersWorkbenchInner() {
           }
         }, 120)
       } else {
+        // 抽屉已打开时切下一条：立即切换至加载态且保持 disableEnterAnimation 不重播滑入动画
         setCommDrawerFallbackReady(true)
       }
     } else {

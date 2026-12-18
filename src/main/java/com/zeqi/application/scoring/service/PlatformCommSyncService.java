@@ -165,6 +165,12 @@ public class PlatformCommSyncService {
     private PlatformRiskCooldown platformRiskCooldown;
 
     @Autowired(required = false)
+    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+
+    @Autowired(required = false)
+    private PlatformExpectationService platformExpectationService;
+
+    @Autowired(required = false)
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
 
     private final Map<String, LocalDateTime> lastAutoAttemptAt = new ConcurrentHashMap<>();
@@ -1122,13 +1128,38 @@ public class PlatformCommSyncService {
             boolean fetched,
             int rescoredCount,
             String message,
-            ScoringModels.RecommendationItemDto item
-    ) {}
+            ScoringModels.RecommendationItemDto item,
+            boolean autoSkipped,
+            String skipReason
+    ) {
+        public LocalJobJdFetchResult(
+                boolean closed,
+                boolean fetched,
+                int rescoredCount,
+                String message,
+                ScoringModels.RecommendationItemDto item
+        ) {
+            this(closed, fetched, rescoredCount, message, item, false, null);
+        }
+
+        public static LocalJobJdFetchResult skippedAuto(String reason, String message) {
+            return new LocalJobJdFetchResult(false, false, 0, message, null, true, reason);
+        }
+    }
+
+    /**
+     * 按需只读补拉单个本地已采岗位的原页完整 JD（默认手动触发模式）。
+     */
+    public LocalJobJdFetchResult fetchLocalJobOriginalJd(String rawPlatform, Long rowId, Long trackId) {
+        return fetchLocalJobOriginalJd(rawPlatform, rowId, trackId, false);
+    }
 
     /**
      * 按需只读补拉单个本地已采岗位的原页完整 JD（不污染 update_time，拉回后立即重算初筛分；若原页已暂停/下线则同步标为 CLOSED）。
+     * 当 {@code autoTriggered=true}（如打开缺 JD 收藏岗抽屉自动补拉）时，在触碰浏览器前统一校验风控冷却、
+     * 浏览器空闲、平台在线态与每日/收藏保底配额，不满足时静默跳过保护账号。
      */
-    public LocalJobJdFetchResult fetchLocalJobOriginalJd(String rawPlatform, Long rowId, Long trackId) {
+    public LocalJobJdFetchResult fetchLocalJobOriginalJd(String rawPlatform, Long rowId, Long trackId, boolean autoTriggered) {
         if (rowId == null) {
             throw new IllegalArgumentException("无效的岗位 ID");
         }
@@ -1144,14 +1175,36 @@ public class PlatformCommSyncService {
         if (commFetcher == null) {
             throw new IllegalStateException("未注册跨平台只读拉取器");
         }
+        if (autoTriggered) {
+            if (platformRiskCooldown != null && platformRiskCooldown.isActive(platform, Instant.now())) {
+                return LocalJobJdFetchResult.skippedAuto("RISK_COOLDOWN", "平台正处于风控冷却保护期，已自动跳过补拉");
+            }
+            if (monitorCoordinator != null
+                    && (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.getActiveBrowserPlatform() != null)) {
+                return LocalJobJdFetchResult.skippedAuto("BROWSER_BUSY", "浏览器当前正在执行其他任务，已自动跳过补拉");
+            }
+            if (!commFetcher.isPlatformHot(platform)) {
+                return LocalJobJdFetchResult.skippedAuto("NOT_ONLINE", "平台当前未在线，已自动跳过补拉");
+            }
+            if (syncRunning.get()) {
+                return LocalJobJdFetchResult.skippedAuto("SYNC_RUNNING", "同步或拉取任务进行中，已自动跳过补拉");
+            }
+        }
         String externalKey = firstNonBlank(job.getEncryptId(), job.getJobKey(), String.valueOf(rowId));
         if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
             externalKey = firstNonBlank(wpinExternalJobId(job.getJobKey()), externalKey);
         }
         if (!detailFetchRunning.compareAndSet(false, true)) {
+            if (autoTriggered) {
+                return LocalJobJdFetchResult.skippedAuto("SYNC_RUNNING", "同步或拉取任务进行中，已自动跳过补拉");
+            }
             throw new SyncInProgressException();
         }
         try {
+            if (autoTriggered && platformExpectationService != null
+                    && !platformExpectationService.reserveDetailAttemptForAutoFavoriteJd(platform)) {
+                return LocalJobJdFetchResult.skippedAuto("QUOTA_EXHAUSTED", "今日详情与收藏保底配额已用完，已自动跳过补拉");
+            }
             FetchedJobDetail detail = commFetcher.fetchSingleJobDetail(platform, job.getJobUrl(), externalKey);
             if (detail == null) {
                 throw new IllegalStateException("未能读取到原岗详情");
@@ -1171,6 +1224,9 @@ public class PlatformCommSyncService {
                 );
             }
             if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
+                if (platformRiskCooldown != null) {
+                    platformRiskCooldown.recordPause(platform, Instant.now());
+                }
                 throw new PlatformAccessBlockedException(
                         detail.status(),
                         firstNonBlank(detail.message(), "平台详情页需要安全验证，已暂停保护账号")

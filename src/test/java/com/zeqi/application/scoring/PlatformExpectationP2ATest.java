@@ -389,7 +389,7 @@ class PlatformExpectationP2ATest {
     }
 
     @Test
-    void favoriteSyncZeroClicksCompleteExistingJobsAndCapsBackfillAtFifteen() {
+    void favoriteSyncZeroClicksCompleteExistingJobsAndCapsBackfillAtFifteen() throws Exception {
         InMemoryExpectationStore store = new InMemoryExpectationStore();
         BossService bossService = mock(BossService.class);
         PlatformCommFetcher commFetcher = mock(PlatformCommFetcher.class);
@@ -479,6 +479,38 @@ class PlatformExpectationP2ATest {
         assertFalse(reservedSvc.reserveFavoriteDetailAttempt("boss", testDay, 150, () -> false));
         assertTrue(reservedSvc.reserveFavoriteDetailAttempt("boss", testDay.plusDays(1), 150, () -> false),
                 "跨日后收藏专属保底额度应自动重置");
+
+        // P2-4 回归：持久化到 SQLite 后，同日重启（新建服务实例）绝不会重置当日收藏保底额度
+        java.nio.file.Path sqliteFile = java.nio.file.Files.createTempFile("fav-budget-persist-", ".db");
+        try {
+            org.sqlite.SQLiteDataSource ds = new org.sqlite.SQLiteDataSource();
+            ds.setUrl("jdbc:sqlite:" + sqliteFile.toAbsolutePath().toString().replace('\\', '/'));
+            try (var conn = ds.getConnection(); var stmt = conn.createStatement()) {
+                stmt.executeUpdate("CREATE TABLE IF NOT EXISTS boss_detail_budget (day TEXT PRIMARY KEY, attempts INTEGER NOT NULL)");
+            }
+            PlatformExpectationService beforeRestart = new PlatformExpectationService(
+                    mock(PlatformExpectationBindingMapper.class),
+                    mock(PlatformExpectationSyncStateMapper.class));
+            beforeRestart.setDataSourceForTesting(ds);
+            int usedBeforeRestart = 0;
+            for (int i = 0; i < 80; i++) {
+                if (beforeRestart.reserveFavoriteDetailAttempt("boss", testDay, 150, () -> false)) {
+                    usedBeforeRestart++;
+                }
+            }
+            assertEquals(PlatformExpectationService.FAVORITE_DAILY_RESERVED_DETAIL_QUOTA, usedBeforeRestart);
+
+            PlatformExpectationService afterRestart = new PlatformExpectationService(
+                    mock(PlatformExpectationBindingMapper.class),
+                    mock(PlatformExpectationSyncStateMapper.class));
+            afterRestart.setDataSourceForTesting(ds);
+            assertFalse(afterRestart.reserveFavoriteDetailAttempt("boss", testDay, 150, () -> false),
+                    "同日重启后收藏保底额度必须从 SQLite 续接，绝不能重新获得 60 次");
+            assertTrue(afterRestart.reserveFavoriteDetailAttempt("boss", testDay.plusDays(1), 150, () -> false),
+                    "跨日后 SQLite 中的收藏保底额度应自动开启新一轮计数");
+        } finally {
+            java.nio.file.Files.deleteIfExists(sqliteFile);
+        }
     }
 
     @Test

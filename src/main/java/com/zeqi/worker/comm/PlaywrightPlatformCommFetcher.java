@@ -715,11 +715,12 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
         boolean closed = Boolean.TRUE.equals(dom.get("closed"));
         String jobName = strVal(dom.get("jobName"));
-        String jd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(strVal(dom.get("jobDescription")));
+        String jd = strVal(dom.get("jobDescription"));
         if (closed) {
             return FetchedJobDetail.closed("该岗位在原平台已关闭或下线，无法拉取 JD");
         }
-        if (isBlank(jd) || jd.matches("(?s)^(?:(?:职位描述|岗位职责)[\\s：:]*)+$")) {
+        String jdPlainCheck = com.zeqi.application.util.JobTextSanitizer.cleanRichText(jd);
+        if (isBlank(jdPlainCheck) || jdPlainCheck.matches("(?s)^(?:(?:职位描述|岗位职责)[\\s：:]*)+$")) {
             return FetchedJobDetail.error("原岗页面暂未提供有效的 JD 正文");
         }
         String companyMeta = strVal(dom.get("companyMeta"));

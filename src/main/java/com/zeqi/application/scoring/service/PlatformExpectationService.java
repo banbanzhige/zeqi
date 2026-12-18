@@ -34,8 +34,11 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+
+import javax.sql.DataSource;
 
 import java.time.Duration;
 import java.time.LocalDate;
@@ -115,6 +118,9 @@ public class PlatformExpectationService {
     @Autowired(required = false)
     private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
 
+    @Autowired(required = false)
+    private DataSource dataSource;
+
     @Autowired
     private ApplicationEventPublisher eventPublisher;
 
@@ -151,6 +157,10 @@ public class PlatformExpectationService {
 
     public void setJob51ServiceForTesting(Job51Service job51Service) {
         this.job51Service = job51Service;
+    }
+
+    public void setDataSourceForTesting(DataSource dataSource) {
+        this.dataSource = dataSource;
     }
 
     public void setExpectationProvidersForTesting(List<PlatformExpectationProvider> providers) {
@@ -1265,7 +1275,7 @@ public class PlatformExpectationService {
      * 为收藏同步预留详情补抓额度：
      * - 若用户显式将每日详情上限设得极低（&lt; 20，如 0 或 1），严格尊重用户的低配额限制，不绕过上限；
      * - 正常档位（保守 100 / 均衡 150 / 深度 240 等）优先消耗常规每日详情桶，耗尽后自动回退至每平台每日独立保底额度
-     *   （{@link #FAVORITE_DAILY_RESERVED_DETAIL_QUOTA}，且不超过 {@code dailyLimit}），避免收藏岗被定时扫岗彻底饿死。
+     *   （{@link #FAVORITE_DAILY_RESERVED_DETAIL_QUOTA}，且不超过 {@code dailyLimit}），并持久化到 SQLite（重启不清零）。
      */
     public boolean reserveFavoriteDetailAttempt(
             String platform,
@@ -1286,8 +1296,22 @@ public class PlatformExpectationService {
             return false;
         }
         int effectiveReservedQuota = Math.min(FAVORITE_DAILY_RESERVED_DETAIL_QUOTA, dailyLimit);
-        String daySuffix = ":" + (day != null ? day : LocalDate.now());
-        String key = ScoringModels.normalizePlatform(platform) + daySuffix;
+        LocalDate effectiveDay = day != null ? day : LocalDate.now();
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        if (dataSource != null) {
+            String dbKey = "fav_reserved:" + normPlatform + ":" + effectiveDay;
+            try {
+                int updated = new JdbcTemplate(dataSource).update("""
+                        INSERT INTO boss_detail_budget (day, attempts) VALUES (?, 1)
+                        ON CONFLICT(day) DO UPDATE SET attempts = attempts + 1 WHERE attempts < ?
+                        """, dbKey, effectiveReservedQuota);
+                return updated == 1;
+            } catch (Exception ex) {
+                log.debug("持久化收藏保底额度失败，回退内存计数: {}", ex.getMessage());
+            }
+        }
+        String daySuffix = ":" + effectiveDay;
+        String key = normPlatform + daySuffix;
         favoriteReservedBudgetByDay.keySet().removeIf(existing -> !existing.endsWith(daySuffix));
         AtomicInteger counter = favoriteReservedBudgetByDay.computeIfAbsent(key, ignored -> new AtomicInteger(0));
         while (true) {
@@ -1299,6 +1323,27 @@ public class PlatformExpectationService {
                 return true;
             }
         }
+    }
+
+    /**
+     * 供打开缺 JD 收藏岗抽屉时的自动只读补拉校验并扣减每日/收藏保底配额（全平台统一入口）。
+     */
+    public boolean reserveDetailAttemptForAutoFavoriteJd(String rawPlatform) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        LocalDate today = LocalDate.now();
+        if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
+            if (bossService == null) return false;
+            BossConfigEntity cfg = bossService.getFirstConfig();
+            int dailyLimit = CollectionLimitPolicy.clampDailyDetailLimit(
+                    cfg != null ? cfg.getMonitorDailyDetailLimit() : null, false);
+            return reserveFavoriteDetailAttempt(platform, today, dailyLimit,
+                    () -> bossService.reserveDetailAttempt(today, dailyLimit));
+        }
+        NonBossFavoriteStore store = buildNonBossFavoriteStore(platform);
+        if (store == null || !store.isReady()) return false;
+        int dailyLimit = store.resolveDailyDetailLimit();
+        return reserveFavoriteDetailAttempt(platform, today, dailyLimit,
+                () -> store.reserveDetailAttempt(dailyLimit));
     }
 
     private FavoriteListChanges applyFavoriteSnapshot(String platform, NonBossFavoriteStore store,
