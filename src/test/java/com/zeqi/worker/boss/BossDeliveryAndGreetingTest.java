@@ -634,31 +634,45 @@ class BossDeliveryAndGreetingTest {
                     "同一新气泡预览转远端后被 HR 秒读为已读并稳定满 3 秒，应正常确认为 SENT");
         }
 
-        // 17. 物理载荷上传请求识别：非遥测陌生路径 >=1KB 二进制 / >=4KB JSON 可准确识别，小 JSON 与大遥测日志绝不误判
-        com.microsoft.playwright.Request customBinUpload = mock(com.microsoft.playwright.Request.class);
-        when(customBinUpload.method()).thenReturn("POST");
-        when(customBinUpload.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/custom-bin-push");
-        when(customBinUpload.headers()).thenReturn(Map.of("content-type", "application/x-custom-bin", "content-length", "2048"));
-        assertTrue(Boss.isLikelyImageUploadRequest(customBinUpload), "陌生路径 >=1KB 非文本上传请求应被物理载荷规则识别");
+        // 17. 图片内容魔数/Base64 上传请求识别：仅认真实图片魔数或 Base64 图片头，大体积普通 JSON/普通二进制/遥测请求绝不误判
+        byte[] realPngHeader = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D};
+        com.microsoft.playwright.Request customPngUpload = mock(com.microsoft.playwright.Request.class);
+        when(customPngUpload.method()).thenReturn("POST");
+        when(customPngUpload.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/custom-bin-push");
+        when(customPngUpload.headers()).thenReturn(Map.of("content-type", "application/x-custom-bin"));
+        when(customPngUpload.postDataBuffer()).thenReturn(realPngHeader);
+        assertTrue(Boss.isLikelyImageUploadRequest(customPngUpload), "陌生路径携带真实 PNG 魔数头的二进制上传请求应被识别");
 
-        com.microsoft.playwright.Request largeBase64Json = mock(com.microsoft.playwright.Request.class);
-        when(largeBase64Json.method()).thenReturn("POST");
-        when(largeBase64Json.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/msg");
-        when(largeBase64Json.headers()).thenReturn(Map.of("content-type", "application/json"));
-        when(largeBase64Json.postDataBuffer()).thenReturn(new byte[6144]);
-        assertTrue(Boss.isLikelyImageUploadRequest(largeBase64Json), "陌生路径 >=4KB JSON 图片载荷应被识别");
+        String base64PngJson = "{\"payload\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+                + "A".repeat(80) + "\"}";
+        com.microsoft.playwright.Request realBase64Json = mock(com.microsoft.playwright.Request.class);
+        when(realBase64Json.method()).thenReturn("POST");
+        when(realBase64Json.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/msg");
+        when(realBase64Json.headers()).thenReturn(Map.of("content-type", "application/json"));
+        when(realBase64Json.postDataBuffer()).thenReturn(base64PngJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertTrue(Boss.isLikelyImageUploadRequest(realBase64Json), "陌生路径携带真实 Base64 图片头的 JSON 载荷应被识别");
 
-        com.microsoft.playwright.Request smallProfileJson = mock(com.microsoft.playwright.Request.class);
-        when(smallProfileJson.method()).thenReturn("POST");
-        when(smallProfileJson.url()).thenReturn("https://www.zhipin.com/api/profile/view");
-        when(smallProfileJson.headers()).thenReturn(Map.of("content-type", "application/json", "content-length", "120"));
-        assertFalse(Boss.isLikelyImageUploadRequest(smallProfileJson), "小体积普通 JSON POST 绝不能误判为图片上传");
+        String largePlainSettingsJson = "{\"settings\":\"" + "normal-text-setting-".repeat(260) + "\"}";
+        com.microsoft.playwright.Request largePlainJson = mock(com.microsoft.playwright.Request.class);
+        when(largePlainJson.method()).thenReturn("POST");
+        when(largePlainJson.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/save-settings");
+        when(largePlainJson.headers()).thenReturn(Map.of("content-type", "application/json", "content-length", String.valueOf(largePlainSettingsJson.length())));
+        when(largePlainJson.postDataBuffer()).thenReturn(largePlainSettingsJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertFalse(Boss.isLikelyImageUploadRequest(largePlainJson), "5KB+ 大体积普通文字 JSON 保存请求绝不能误判为图片上传");
+
+        com.microsoft.playwright.Request largePlainBinary = mock(com.microsoft.playwright.Request.class);
+        when(largePlainBinary.method()).thenReturn("POST");
+        when(largePlainBinary.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/sync-blob");
+        when(largePlainBinary.headers()).thenReturn(Map.of("content-type", "application/x-protobuf", "content-length", "2048"));
+        when(largePlainBinary.postDataBuffer()).thenReturn(new byte[2048]);
+        assertFalse(Boss.isLikelyImageUploadRequest(largePlainBinary), "2KB 无图片魔数的普通二进制业务请求绝不能误判为图片上传");
 
         com.microsoft.playwright.Request largeTelemetryLog = mock(com.microsoft.playwright.Request.class);
         when(largeTelemetryLog.method()).thenReturn("POST");
         when(largeTelemetryLog.url()).thenReturn("https://www.zhipin.com/wapi/metrics/report");
         when(largeTelemetryLog.headers()).thenReturn(Map.of("content-type", "application/json", "content-length", "20480"));
-        assertFalse(Boss.isLikelyImageUploadRequest(largeTelemetryLog), "大体积遥测/日志上报绝不能误判为图片上传");
+        when(largeTelemetryLog.postDataBuffer()).thenReturn(base64PngJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertFalse(Boss.isLikelyImageUploadRequest(largeTelemetryLog), "遥测/日志上报路径绝不能误判为图片上传");
     }
 
     @Test

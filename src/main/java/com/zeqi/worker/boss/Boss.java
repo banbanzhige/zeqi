@@ -3947,8 +3947,10 @@ public class Boss {
                     + "|[a-z0-9.-]+\\.bcebos\\.com"
                     + "|[a-z0-9.-]+\\.volces\\.com)$"
     );
-    private static final long BINARY_UPLOAD_MIN_PAYLOAD_BYTES = 1024L;
-    private static final long TEXT_OR_JSON_UPLOAD_MIN_PAYLOAD_BYTES = 4096L;
+    private static final Pattern BASE64_IMAGE_PAYLOAD = Pattern.compile(
+            "(?i)data:image/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]{16,}"
+                    + "|(?:\"|%22|=)(?:iVBORw0KGgo|/9j/4AAQ|R0lGODlh|R0lGODdh|UklGR)[A-Za-z0-9+/=%_-]{16,}"
+    );
 
     static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req) {
         if (req == null) return false;
@@ -3975,52 +3977,60 @@ public class Boss {
             if (!host.isBlank() && IMAGE_UPLOAD_HOST.matcher(host).matches()) {
                 return true;
             }
-            return hasSubstantialUploadPayload(req, headers);
+            return hasImageMagicOrBase64Payload(req);
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    private static boolean hasSubstantialUploadPayload(com.microsoft.playwright.Request req, Map<String, String> headers) {
-        long payloadBytes = readRequestPayloadBytes(req, headers);
-        if (payloadBytes < BINARY_UPLOAD_MIN_PAYLOAD_BYTES) {
+    /**
+     * 仅在请求体本身具备真实图片二进制魔数（PNG/JPEG/GIF/WebP）或明确图片 Base64 头时才视为图片上传，
+     * 绝不单凭请求字节数大小猜测，彻底防止大体积普通 JSON/业务 POST 误判为图片上传。
+     */
+    private static boolean hasImageMagicOrBase64Payload(com.microsoft.playwright.Request req) {
+        byte[] buf;
+        try {
+            buf = req.postDataBuffer();
+        } catch (Throwable ignored) {
             return false;
         }
-        String ct = readHeaderIgnoreCase(headers, "content-type").toLowerCase(Locale.ROOT);
-        boolean isTextOrJson = ct.contains("application/json")
-                || ct.contains("application/x-www-form-urlencoded")
-                || ct.startsWith("text/");
-        return isTextOrJson
-                ? payloadBytes >= TEXT_OR_JSON_UPLOAD_MIN_PAYLOAD_BYTES
-                : payloadBytes >= BINARY_UPLOAD_MIN_PAYLOAD_BYTES;
+        if (buf == null || buf.length < 4) {
+            return false;
+        }
+        if (hasBinaryImageHeader(buf)) {
+            return true;
+        }
+        if (buf.length < 128) {
+            return false;
+        }
+        int scanLen = Math.min(buf.length, 2048);
+        String head = new String(buf, 0, scanLen, StandardCharsets.ISO_8859_1);
+        return BASE64_IMAGE_PAYLOAD.matcher(head).find();
     }
 
-    private static long readRequestPayloadBytes(com.microsoft.playwright.Request req, Map<String, String> headers) {
-        long headerLen = -1L;
-        String cl = readHeaderIgnoreCase(headers, "content-length");
-        if (!cl.isBlank()) {
-            try {
-                headerLen = Long.parseLong(cl.trim());
-            } catch (NumberFormatException ignored) {}
+    private static boolean hasBinaryImageHeader(byte[] buf) {
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if (buf.length >= 8
+                && (buf[0] & 0xFF) == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47
+                && buf[4] == 0x0D && buf[5] == 0x0A && buf[6] == 0x1A && buf[7] == 0x0A) {
+            return true;
         }
-        long bodyLen = -1L;
-        try {
-            byte[] buf = req.postDataBuffer();
-            if (buf != null) {
-                bodyLen = buf.length;
-            }
-        } catch (Throwable ignored) {}
-        return Math.max(headerLen, bodyLen);
-    }
-
-    private static String readHeaderIgnoreCase(Map<String, String> headers, String targetKey) {
-        if (headers == null || headers.isEmpty() || targetKey == null) return "";
-        for (Map.Entry<String, String> entry : headers.entrySet()) {
-            if (targetKey.equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
-                return entry.getValue();
-            }
+        // JPEG: FF D8 FF + valid marker (>= C0)
+        if (buf.length >= 4
+                && (buf[0] & 0xFF) == 0xFF && (buf[1] & 0xFF) == 0xD8 && (buf[2] & 0xFF) == 0xFF
+                && (buf[3] & 0xFF) >= 0xC0) {
+            return true;
         }
-        return "";
+        // GIF87a / GIF89a
+        if (buf.length >= 6
+                && buf[0] == 'G' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == '8'
+                && (buf[4] == '7' || buf[4] == '9') && buf[5] == 'a') {
+            return true;
+        }
+        // WebP: RIFF....WEBP
+        return buf.length >= 12
+                && buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F'
+                && buf[8] == 'W' && buf[9] == 'E' && buf[10] == 'B' && buf[11] == 'P';
     }
 
     private static Map<String, String> readRequestHeadersSafely(com.microsoft.playwright.Request req) {

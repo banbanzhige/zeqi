@@ -446,7 +446,7 @@ class BossRealBrowserIntegrationTest {
                             .setStatus(200)
                             .setContentType("application/json; charset=utf-8")
                             .setBody("{\"code\":0,\"zpData\":{\"url\":\"https://img.bosszhipin.com/demo-resume.png\"}}"));
-                } else if (url.contains("/wapi/zpchat/custom-bin-push")) {
+                } else if (url.contains("/wapi/zpchat/custom-bin-push") || url.contains("/wapi/zpchat/save-settings") || url.contains("/wapi/zpchat/sync-proto")) {
                     route.fulfill(new Route.FulfillOptions()
                             .setStatus(200)
                             .setContentType("application/json; charset=utf-8")
@@ -484,13 +484,14 @@ class BossRealBrowserIntegrationTest {
                                         <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
                                       </div>
                                       <script>
-                                        // 真实上传 2KB 数据后 0.1s 先显示送达，2.6s 后转为发送失败（检验必须真实稳定满 3 秒，不能在 ~2.0s 误判 SENT）
+                                        // 真实上传 PNG 魔数数据后 0.1s 先显示送达，2.6s 后转为发送失败（检验必须真实稳定满 3 秒，不能在 ~2.0s 误判 SENT）
                                         document.getElementById('imgInput').addEventListener('change', (e) => {
                                           if (e.target.files && e.target.files.length > 0) {
+                                            const pngBytes = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13]);
                                             fetch('/wapi/zpchat/custom-bin-push', {
                                               method: 'POST',
                                               headers: { 'Content-Type': 'application/x-custom-bin' },
-                                              body: new Uint8Array(2048)
+                                              body: pngBytes
                                             }).then(() => {
                                               setTimeout(() => {
                                                 const li = document.createElement('li');
@@ -524,13 +525,14 @@ class BossRealBrowserIntegrationTest {
                                         <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
                                       </div>
                                       <script>
-                                        // 模拟真实 Boss 陌生上传路径（>=1KB 非文本载荷），无 blob 预览，且同时挂有隐藏的「发送失败」预挂载节点与可见「送达」
+                                        // 模拟真实 Boss 陌生上传路径（携带真实 PNG 文件头），无 blob 预览，且同时挂有隐藏的「发送失败」预挂载节点与可见「送达」
                                         document.getElementById('imgInput').addEventListener('change', (e) => {
                                           if (e.target.files && e.target.files.length > 0) {
+                                            const pngBytes = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13]);
                                             fetch('/wapi/zpchat/custom-bin-push', {
                                               method: 'POST',
                                               headers: { 'Content-Type': 'application/x-custom-bin' },
-                                              body: new Uint8Array(2048)
+                                              body: pngBytes
                                             }).then(() => {
                                               setTimeout(() => {
                                                 const li = document.createElement('li');
@@ -563,7 +565,22 @@ class BossRealBrowserIntegrationTest {
                                         <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
                                       </div>
                                       <script>
-                                        // 复检员 P1 精确复现：页面已有本人文字，选图后无任何上传请求，1.5s 后异步展示一张带可见「送达」的历史图片
+                                        // 复检员 P1 精确反例：页面已有本人文字，选图后无真实图片上传，仅触发 5KB+ 普通 JSON 保存设置请求与 2KB 普通二进制业务请求，
+                                        // 1.5s 后异步展示一张带可见「送达」的历史图片 -> 绝不能误判为 SENT
+                                        document.getElementById('imgInput').addEventListener('change', (e) => {
+                                          if (e.target.files && e.target.files.length > 0) {
+                                            fetch('/wapi/zpchat/save-settings', {
+                                              method: 'POST',
+                                              headers: { 'Content-Type': 'application/json' },
+                                              body: JSON.stringify({ note: 'plain-user-settings-'.repeat(260) })
+                                            });
+                                            fetch('/wapi/zpchat/sync-proto', {
+                                              method: 'POST',
+                                              headers: { 'Content-Type': 'application/x-protobuf' },
+                                              body: new Uint8Array(2048)
+                                            });
+                                          }
+                                        });
                                         setTimeout(() => {
                                           const li = document.createElement('li');
                                           li.className = 'message-item item-myself';
@@ -1031,7 +1048,8 @@ class BossRealBrowserIntegrationTest {
                 failAt2600Page.close();
             }
 
-            // 12. 真 Chromium 端到端回归（复检员 P1 精确条件）：页面已有本人文字，选图后 0 次上传请求，1.5s 后异步加载一张带可见「送达」的历史图 -> 必须返回 UNCONFIRMED，绝不误判 SENT
+            // 12. 真 Chromium 端到端回归（复检员 P1 精确反例）：页面已有本人文字，选图后无真实图片上传，
+            // 仅发出 5KB+ 普通 JSON 设置保存 POST + 2KB 普通二进制业务 POST，1.5s 后异步加载一张带可见「送达」的历史图 -> 必须返回 UNCONFIRMED，绝不误判 SENT
             Page histDeliveredNoUploadPage = context.newPage();
             try {
                 histDeliveredNoUploadPage.navigate("https://www.zhipin.com/web/geek/chat-hist-delivered-no-upload-1500");
@@ -1040,7 +1058,7 @@ class BossRealBrowserIntegrationTest {
                 Boss.ImageResumeOutcome histNoUploadOutcome = ReflectionTestUtils.invokeMethod(
                         boss, "sendImageResume", histDeliveredNoUploadPage, null, null, null);
                 assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, histNoUploadOutcome,
-                        "选图后 0 网络上传且 1.5s 后异步出现带可见「送达」的历史图，必须返回 UNCONFIRMED 绝不能误判 SENT");
+                        "5KB 普通 JSON / 2KB 非图片二进制请求叠加 1.5s 异步历史图时，必须返回 UNCONFIRMED 绝不能误判 SENT");
             } finally {
                 histDeliveredNoUploadPage.close();
             }
