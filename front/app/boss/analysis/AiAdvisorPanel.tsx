@@ -48,6 +48,11 @@ import PlatformSingleDeliverModal, {
   type SingleDeliverTargetJob,
 } from "@/app/components/workbench/PlatformSingleDeliverModal"
 import {
+  SINGLE_DELIVER_FINISHED_EVENT,
+  useSingleDeliver,
+  type SingleDeliverFinishedDetail,
+} from "@/app/components/SingleDeliverProvider"
+import {
   AlertTriangle,
   ArrowRight,
   Brain,
@@ -484,6 +489,17 @@ export default function AiAdvisorPanel({
   const [singleDeliverModalJob, setSingleDeliverModalJob] = useState<SingleDeliverTargetJob | null>(null)
   const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
+  const {
+    activeTask: bgDeliverTask,
+    isJobSending: isBgJobSending,
+    startBossDeliver,
+    startPlatformDeliver,
+  } = useSingleDeliver()
+  const bgDeliveringId =
+    bgDeliverTask?.status === "sending" && bgDeliverTask.platform === platform
+      ? bgDeliverTask.jobId
+      : null
+  const activeDeliveringId = deliveringId ?? bgDeliveringId
 
   const reportSeqRef = useRef(0)
   const poolSeqRef = useRef(0)
@@ -1116,6 +1132,7 @@ export default function AiAdvisorPanel({
     const base = overrideJob || selectedPoolItem
     if (!base) return
     const targetId = "jobId" in base ? base.jobId : base.id
+    if (deliveringId != null || isBgJobSending(platform, targetId)) return
     if (platform === "boss" && platformDesc.supportsSingleDeliver) {
       const targetTrackId = explicitTrackId ?? (overrideJob ? overrideJob.bestTrackId : null) ?? effectiveTrackId
       setGreetingModalTrackId(targetTrackId)
@@ -1129,6 +1146,7 @@ export default function AiAdvisorPanel({
         salary: base.salary,
         location: base.location,
         hrName: ("hrName" in base ? base.hrName : undefined) ?? jobDetail?.hrName,
+        jobUrl: ("jobUrl" in base ? base.jobUrl : undefined) ?? jobDetail?.jobUrl,
         deliveryStatus: base.deliveryStatus,
       })
       return
@@ -1204,41 +1222,16 @@ export default function AiAdvisorPanel({
 
   const handleConfirmSingleDeliver = async (target: SingleDeliverTargetJob) => {
     if (deliveringId != null) return
-    try {
-      setDeliveringId(target.id)
+    setSingleDeliverError(null)
+    const started = startPlatformDeliver(platform, target)
+    if (started.accepted) {
+      setSingleDeliverModalJob(null)
       setSingleDeliverError(null)
-      const res = await fetch(`${API_BASE}/api/${platformDesc.apiPrefix}/jobs/${target.id}/deliver`, { method: "POST" })
-      const data = await res.json().catch(() => ({}))
-      const ok = Boolean(res.ok && data.success)
-      const jobClosed = Boolean(data.jobClosed)
-      const skipped = Boolean(data.skipped)
-      const text =
-        data.message ||
-        (ok
-          ? `已完成「${platformDesc.deliverActionLabel}」并加入投后追踪`
-          : jobClosed
-          ? "该岗位在原平台已停招或下线，已自动标记为停招并跳过"
-          : `${platformDesc.deliverActionLabel}失败`)
-      setNotice({
-        success: ok,
-        tone: jobClosed || skipped ? "warn" : ok ? "success" : "error",
-        text,
+    } else {
+      setSingleDeliverError({
+        text: started.error || "已有发送请求正在处理",
+        unconfirmed: false,
       })
-      if (ok || jobClosed || skipped) {
-        setSingleDeliverModalJob(null)
-        setSingleDeliverError(null)
-        await loadSelectedReport(target.id, true)
-        await loadPool(true)
-        onDataMutated?.()
-      } else {
-        setSingleDeliverError({ text, unconfirmed: Boolean(data.unconfirmed) })
-      }
-    } catch {
-      const text = "提交投递请求失败，请检查后端连接"
-      setSingleDeliverError({ text, unconfirmed: false })
-      setNotice({ success: false, text })
-    } finally {
-      setDeliveringId(null)
     }
   }
 
@@ -1430,45 +1423,30 @@ export default function AiAdvisorPanel({
   }
 
   const handleConfirmDeliver = async (target: GreetingTargetJob, options: GreetingDeliveryOptions) => {
-    try {
-      setDeliveringId(target.id)
-      const res = await fetch(`${API_BASE}/api/boss/jobs/${target.id}/deliver`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          customGreeting: options.customGreeting,
-          sendImgResume: options.sendImgResume,
-          allowRepeatChat: options.allowRepeatChat,
-          ...(options.resumeId ? { resumeId: options.resumeId } : {}),
-          trackId: options.trackId,
-          expectedResume: options.expectedResume,
-        }),
-      })
-      const data = await res.json().catch(() => ({}))
-      const success = res.ok && Boolean(data.success)
-      const imageWarning = Boolean(data.imageResumeWarning)
-      const jobClosed = Boolean(data.jobClosed)
-      const skipped = Boolean(data.skipped)
-      const text = data.message || (success ? "打招呼发送成功" : "打招呼发送失败")
-      setNotice({
-        success: success && !imageWarning,
-        tone: imageWarning || jobClosed || skipped ? "warn" : success ? "success" : "error",
-        text,
-      })
-      if (success || jobClosed || skipped) {
-        setGreetingModalJob(null)
-        onDataMutated?.()
-        await loadPool(true)
-      }
-      return success || jobClosed || skipped ? null : text
-    } catch {
-      const text = "发送打招呼请求失败，请检查后端与 Boss 登录态"
-      setNotice({ success: false, text })
-      return text
-    } finally {
-      setDeliveringId(null)
+    const started = startBossDeliver(target, options)
+    if (started.accepted) {
+      setGreetingModalJob(null)
+      return null
     }
+    return started.error || "已有发送请求正在处理"
   }
+
+  const deliverRefreshRef = useRef({ loadPool, loadSelectedReport, onDataMutated })
+  deliverRefreshRef.current = { loadPool, loadSelectedReport, onDataMutated }
+
+  useEffect(() => {
+    const onDeliverFinished = (event: Event) => {
+      const detail = (event as CustomEvent<SingleDeliverFinishedDetail>).detail
+      if (!detail || detail.platform !== platform) return
+      void deliverRefreshRef.current.loadPool(true)
+      if (selectedJobIdRef.current === detail.jobId) {
+        void deliverRefreshRef.current.loadSelectedReport(detail.jobId, true)
+      }
+      deliverRefreshRef.current.onDataMutated?.()
+    }
+    window.addEventListener(SINGLE_DELIVER_FINISHED_EVENT, onDeliverFinished)
+    return () => window.removeEventListener(SINGLE_DELIVER_FINISHED_EVENT, onDeliverFinished)
+  }, [platform])
 
   const gradesSelectValue = policy.autoGrades.join(",")
   const signals = report?.signals
@@ -2788,6 +2766,7 @@ export default function AiAdvisorPanel({
                               size="sm"
                               disabled={
                                 deliveringId != null ||
+                                activeDeliveringId === selectedPoolItem.jobId ||
                                 isDelivered ||
                                 isClosed ||
                                 (platformDesc.deliveryMode === "CHAT_GREETING" && !draftGreeting.trim())
@@ -2796,7 +2775,7 @@ export default function AiAdvisorPanel({
                               className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                             >
                               <Send className="mr-1.5 h-3.5 w-3.5" />
-                              {deliveringId === selectedPoolItem.jobId
+                              {activeDeliveringId === selectedPoolItem.jobId
                                 ? `${platformDesc.deliverActionLabel}中...`
                                 : isDelivered
                                 ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
@@ -3626,7 +3605,7 @@ export default function AiAdvisorPanel({
         }}
         onClose={() => setDrawerOpen(false)}
         prefHint={prefHint}
-        deliveringId={deliveringId}
+        deliveringId={jobDetail && activeDeliveringId === jobDetail.id ? jobDetail.id : deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         ignoreDisabledReason={selectedIgnoreBlocked ? IGNORE_RUNNING_HINT : undefined}

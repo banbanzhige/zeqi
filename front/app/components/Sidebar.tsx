@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTheme } from 'next-themes'
 import {
   ArrowUpCircle,
+  ArrowUpRight,
   Bell,
   Check,
   ChevronDown,
@@ -584,89 +585,143 @@ export default function Sidebar({
         collapsed ? 'w-[72px]' : 'w-60'
       }`}
     >
-      {/* 1. 极简品牌头 + 在线状态胶囊 + 一键折叠 */}
+      {/* 1. 极简品牌头 + 开源徽章 + 在线状态胶囊 + 一键折叠 */}
       <div
-        className={`shrink-0 flex items-center border-b border-slate-200/75 dark:border-white/10 ${
-          collapsed ? 'flex-col gap-2 px-2 py-3.5' : 'justify-between gap-1.5 px-3.5 py-4'
+        className={`shrink-0 border-b border-slate-200/75 dark:border-white/10 ${
+          collapsed ? 'flex flex-col items-center gap-2 px-2 py-3.5' : 'px-3.5 py-3.5'
         }`}
       >
-        <div className={collapsed ? 'flex flex-col items-center gap-1.5' : 'flex items-center gap-2 min-w-0'}>
-          <Tooltip content={collapsed ? `${BRAND.name} ${BRAND.englishName} · ${BRAND.slogan}` : undefined} side="right">
-            <Link
-              href="/"
-              prefetch={false}
-              aria-label={collapsed ? `${BRAND.name}主页` : undefined}
-              className="group flex items-center gap-2.5 min-w-0"
-            >
-              {collapsed ? (
+        {collapsed ? (
+          <>
+            <Tooltip content={`${BRAND.name} ${BRAND.englishName} · ${BRAND.slogan}`} side="right">
+              <Link
+                href="/"
+                prefetch={false}
+                aria-label={`${BRAND.name}主页`}
+                className="group flex items-center justify-center"
+              >
                 <BrandLogo
                   size={36}
                   className="rounded-xl shadow-sm transition-transform duration-150 group-hover:scale-105"
                 />
-              ) : (
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    <span className="celadon-serif truncate text-[19px] font-bold tracking-[0.2em] text-slate-900 dark:text-white leading-none">
-                      {BRAND.name}
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      className="celadon-only-flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[3px] bg-[#c84b37] text-[10px] font-bold text-[#fff8f6] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] leading-none"
-                      style={{ fontFamily: '"Songti SC", "Noto Serif SC", "STSong", Georgia, serif' }}
-                    >
-                      栖
-                    </span>
-                    <span className="celadon-hide inline-flex items-center rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-teal-700 dark:text-teal-300 leading-none">
-                      {BRAND.englishName}
-                    </span>
-                  </div>
-                  <div className="truncate text-[11px] tracking-wide text-slate-500 dark:text-slate-400 mt-1">
-                    {BRAND.slogan}
-                  </div>
-                </div>
-              )}
-            </Link>
-          </Tooltip>
-          <PresenceStatusBadge collapsed={collapsed} />
-        </div>
-
-        {!collapsed && authStatus?.lockEnabled && authStatus?.authenticated && !onToggleCollapse && (
-          <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">
-            <button
-              type="button"
-              onClick={() => void lockNow()}
-              aria-label="立即锁定工作台"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
-            >
-              <Lock className="h-3.5 w-3.5" />
-            </button>
-          </Tooltip>
-        )}
-
-        {onToggleCollapse && (
-          <div className={collapsed ? 'flex flex-col items-center gap-1 shrink-0' : 'flex items-center gap-0.5 shrink-0'}>
-            {!collapsed && authStatus?.lockEnabled && authStatus?.authenticated && (
-              <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">
-                <button
-                  type="button"
-                  onClick={() => void lockNow()}
-                  aria-label="立即锁定工作台"
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                >
-                  <Lock className="h-3.5 w-3.5" />
-                </button>
-              </Tooltip>
-            )}
-            <Tooltip content={collapsed ? '展开导航栏' : '折叠导航栏（扩大表格/地图视野）'} side="right">
-              <button
-                type="button"
-                onClick={onToggleCollapse}
-                aria-label={collapsed ? '展开导航栏' : '折叠导航栏'}
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
-              >
-                {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
-              </button>
+              </Link>
             </Tooltip>
+            <PresenceStatusBadge collapsed />
+            <div className="flex flex-col items-center gap-1 shrink-0">
+              <Tooltip content="访问择栖 GitHub 开源仓库（免费开源 · 欢迎 Star）" side="right">
+                <a
+                  href={BRAND.repoUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="访问择栖 GitHub 开源仓库"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-primary transition-colors"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5"
+                  >
+                    <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+                  </svg>
+                </a>
+              </Tooltip>
+              {onToggleCollapse && (
+                <Tooltip content="展开导航栏" side="right">
+                  <button
+                    type="button"
+                    onClick={onToggleCollapse}
+                    aria-label="展开导航栏"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                  >
+                    <PanelLeftOpen className="h-4 w-4" />
+                  </button>
+                </Tooltip>
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="space-y-1.5">
+            {/* 第一行：品牌字标 + 在线状态胶囊 + 锁屏 / 折叠 */}
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Link
+                  href="/"
+                  prefetch={false}
+                  className="group flex items-center gap-1.5 min-w-0"
+                >
+                  <span className="celadon-serif truncate text-[19px] font-bold tracking-[0.2em] text-slate-900 dark:text-white leading-none">
+                    {BRAND.name}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="celadon-only-flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[3px] bg-[#c84b37] text-[10px] font-bold text-[#fff8f6] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.28)] leading-none"
+                    style={{ fontFamily: '"Songti SC", "Noto Serif SC", "STSong", Georgia, serif' }}
+                  >
+                    栖
+                  </span>
+                  <span className="celadon-hide inline-flex items-center rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-teal-700 dark:text-teal-300 leading-none">
+                    {BRAND.englishName}
+                  </span>
+                </Link>
+                <PresenceStatusBadge collapsed={false} />
+              </div>
+
+              <div className="flex items-center gap-0.5 shrink-0">
+                {authStatus?.lockEnabled && authStatus?.authenticated && (
+                  <Tooltip content="立即锁屏：离开工位时一键锁定工作台" side="right">
+                    <button
+                      type="button"
+                      onClick={() => void lockNow()}
+                      aria-label="立即锁定工作台"
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                    </button>
+                  </Tooltip>
+                )}
+
+                {onToggleCollapse && (
+                  <Tooltip content="折叠导航栏（扩大表格/地图视野）" side="right">
+                    <button
+                      type="button"
+                      onClick={onToggleCollapse}
+                      aria-label="折叠导航栏"
+                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+                    >
+                      <PanelLeftClose className="h-4 w-4" />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            </div>
+
+            {/* 第二行：品牌标语 + 无边框极简 GitHub 开源微链 */}
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate text-[11px] tracking-wide text-slate-500 dark:text-slate-400">
+                {BRAND.slogan}
+              </span>
+              <Tooltip content="访问择栖 GitHub 开源仓库（免费开源 · 欢迎 Star）" side="right">
+                <a
+                  href={BRAND.repoUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="访问择栖 GitHub 开源仓库"
+                  className="group/gh inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-400 dark:text-slate-500 hover:text-primary transition-colors leading-none"
+                >
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="currentColor"
+                    aria-hidden="true"
+                    className="h-3 w-3 shrink-0 opacity-85 group-hover/gh:opacity-100"
+                  >
+                    <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+                  </svg>
+                  <span>GitHub</span>
+                  <ArrowUpRight className="h-2.5 w-2.5 shrink-0 opacity-60 transition-transform group-hover/gh:translate-x-[1px] group-hover/gh:-translate-y-[1px] group-hover/gh:opacity-100" />
+                </a>
+              </Tooltip>
+            </div>
           </div>
         )}
       </div>
@@ -1289,26 +1344,7 @@ export default function Sidebar({
           const currentThemeId = theme || 'celadon'
           const currentTheme = THEME_OPTIONS.find((t) => t.id === currentThemeId) || THEME_OPTIONS[0]
           return (
-            <div className={collapsed ? 'flex flex-col items-center gap-1.5 shrink-0' : 'flex items-center gap-1 shrink-0'}>
-              <Tooltip content="访问择栖 GitHub 开源仓库" side="right">
-                <a
-                  href={BRAND.repoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label="访问择栖 GitHub 开源仓库"
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-950 dark:hover:text-white transition-colors"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    fill="currentColor"
-                    aria-hidden="true"
-                    className="h-4 w-4"
-                  >
-                    <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
-                  </svg>
-                </a>
-              </Tooltip>
-
+            <div className={collapsed ? 'flex flex-col items-center gap-1.5 shrink-0' : 'flex items-center gap-1.5 shrink-0'}>
               <Tooltip
                 content={
                   privacyMode

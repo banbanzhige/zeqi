@@ -26,6 +26,10 @@ import PlatformSingleDeliverModal, {
   type SingleDeliverFailure,
   type SingleDeliverTargetJob,
 } from '@/app/components/workbench/PlatformSingleDeliverModal'
+import {
+  SINGLE_DELIVER_FINISHED_EVENT,
+  useSingleDeliver,
+} from '@/app/components/SingleDeliverProvider'
 import BossJobDetailDrawer, {
   type BossJob,
   type DrawerTab,
@@ -321,6 +325,17 @@ export default function HomeOverviewPage() {
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
   const [busyPlatform, setBusyPlatform] = useState<string | null>(null)
   const [deliveringKey, setDeliveringKey] = useState<string | null>(null)
+  const {
+    activeTask: bgDeliverTask,
+    isJobSending: isBgJobSending,
+    startBossDeliver,
+    startPlatformDeliver,
+  } = useSingleDeliver()
+  const bgDeliveringKey =
+    bgDeliverTask?.status === 'sending'
+      ? `${bgDeliverTask.platform}:${bgDeliverTask.jobId}`
+      : null
+  const activeDeliveringKey = deliveringKey ?? bgDeliveringKey
   const [updatingObsKey, setUpdatingObsKey] = useState<string | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   // 实时 SSE 同步各平台登录状态（解决启动时 Playwright 滞后检测、以及扫码登录后首页状态不同步问题）
@@ -852,93 +867,48 @@ export default function HomeOverviewPage() {
     options?: Partial<GreetingDeliveryOptions>
   ) => {
     if (deliveringKey != null) return '已有发送请求正在处理'
-    try {
-      setDeliveringKey(`boss:${job.id}`)
-      setActionNotice(null)
-      const payload: Record<string, unknown> = {}
-      const trimmedGreeting = options?.customGreeting?.trim()
-      if (trimmedGreeting) payload.customGreeting = trimmedGreeting
-      if (typeof options?.sendImgResume === 'boolean') payload.sendImgResume = options.sendImgResume
-      if (typeof options?.allowRepeatChat === 'boolean') payload.allowRepeatChat = options.allowRepeatChat
-      if (options?.resumeId != null) payload.resumeId = options.resumeId
-      if (options?.trackId != null) payload.trackId = options.trackId
-      if (options?.expectedResume) payload.expectedResume = options.expectedResume
-      const hasBody = Object.keys(payload).length > 0
-      const res = await fetch(`${API_BASE}/api/boss/jobs/${job.id}/deliver`, {
-        method: 'POST',
-        headers: hasBody ? { 'Content-Type': 'application/json' } : undefined,
-        body: hasBody ? JSON.stringify(payload) : undefined,
-      })
-      const body = await res.json().catch(() => ({}))
-      const success = res.ok && Boolean(body.success)
-      const imageWarning = Boolean(body.imageResumeWarning)
-      const jobClosed = Boolean(body.jobClosed)
-      const skipped = Boolean(body.skipped)
-      const text = body.message || (success ? `已向「${job.jobName}」打招呼` : '打招呼失败')
-      setActionNotice({
-        success: success && !imageWarning,
-        tone: imageWarning || jobClosed || skipped ? 'info' : success ? 'success' : 'error',
-        text,
-      })
-      if (success || jobClosed || skipped) {
-        setGreetingModalJob(null)
-      }
-      await fetchOverview(true)
-      return success || jobClosed || skipped ? null : text
-    } catch {
-      const text = '请求打招呼接口失败'
-      setActionNotice({ success: false, text })
-      return text
-    } finally {
-      setDeliveringKey(null)
+    if (!options?.expectedResume) return '简历预览尚未就绪，请稍候重试'
+    const started = startBossDeliver(job, {
+      customGreeting: options.customGreeting ?? '',
+      sendImgResume: Boolean(options.sendImgResume),
+      allowRepeatChat: Boolean(options.allowRepeatChat),
+      resumeId: options.resumeId ?? null,
+      trackId: options.trackId ?? null,
+      expectedResume: options.expectedResume,
+    })
+    if (started.accepted) {
+      setGreetingModalJob(null)
+      return null
     }
+    return started.error || '已有发送请求正在处理'
   }
 
   const executeNonBossDeliverSingle = async (platform: PlatformId, job: SingleDeliverTargetJob) => {
     if (deliveringKey != null) return
-    const desc = getPlatformDescriptor(platform)
-    try {
-      setDeliveringKey(`${platform}:${job.id}`)
+    setSingleDeliverError(null)
+    const started = startPlatformDeliver(platform, job)
+    if (started.accepted) {
+      setSingleDeliverTarget(null)
       setSingleDeliverError(null)
-      setActionNotice(null)
-      const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/jobs/${job.id}/deliver`, {
-        method: 'POST',
+    } else {
+      setSingleDeliverError({
+        text: started.error || '已有发送请求正在处理',
+        unconfirmed: false,
       })
-      const body = await res.json().catch(() => ({}))
-      const success = res.ok && Boolean(body.success)
-      const jobClosed = Boolean(body.jobClosed)
-      const skipped = Boolean(body.skipped)
-      const text =
-        body.message ||
-        (success
-          ? `已完成「${job.jobName}」${desc.deliverActionLabel}`
-          : jobClosed
-          ? '该岗位在原平台已停招或下线，已自动标记为停招并跳过'
-          : `${desc.deliverActionLabel}失败`)
-      setActionNotice({
-        success,
-        tone: jobClosed || skipped ? 'info' : success ? 'success' : 'error',
-        text,
-      })
-      if (success || jobClosed || skipped) {
-        setSingleDeliverTarget(null)
-        setSingleDeliverError(null)
-      } else {
-        setSingleDeliverError({ text, unconfirmed: Boolean(body.unconfirmed) })
-      }
-      await fetchOverview(true)
-    } catch {
-      const text = `请求 ${desc.displayName} ${desc.deliverActionLabel}接口失败`
-      setSingleDeliverError({ text, unconfirmed: false })
-      setActionNotice({ success: false, text })
-    } finally {
-      setDeliveringKey(null)
     }
   }
 
+  useEffect(() => {
+    const onDeliverFinished = () => {
+      void fetchOverviewRef.current(true)
+    }
+    window.addEventListener(SINGLE_DELIVER_FINISHED_EVENT, onDeliverFinished)
+    return () => window.removeEventListener(SINGLE_DELIVER_FINISHED_EVENT, onDeliverFinished)
+  }, [])
+
   const handleDeliverSingle = async (job: BossJob, platform: PlatformId, customGreeting?: string, explicitTrackId?: number | null) => {
-    if (deliveringKey != null) return
     const norm = normalizePlatformId(platform)
+    if (deliveringKey != null || isBgJobSending(norm, job.id)) return
     const desc = getPlatformDescriptor(norm)
     if (!desc.supportsSingleDeliver) {
       if (job.jobUrl) {
@@ -1850,7 +1820,7 @@ export default function HomeOverviewPage() {
                   const isActiveRow =
                     drawerTarget?.platform === itemPlatform && drawerTarget?.jobId === job.id
                   const isDelivered = job.deliveryStatus === '已投递'
-                  const isDelivering = deliveringKey === itemKey
+                  const isDelivering = activeDeliveringKey === itemKey
                   const sameRolePeer = (job.crossPlatformMatches || []).find((m) => m.sameRole)
                   const peerDeliveredSameRole = Boolean(
                     (job.crossPlatformMatches || []).some((m) => m.sameRole && m.deliveryStatus === '已投递')
@@ -2011,7 +1981,7 @@ export default function HomeOverviewPage() {
                             type="button"
                             size="sm"
                             variant="outline"
-                            disabled={deliveringKey != null || isDelivered}
+                            disabled={deliveringKey != null || isDelivering || isDelivered}
                             onClick={() => handleDeliverSingle(job, itemPlatform)}
                             className={`h-7 w-[92px] px-0 justify-center text-xs font-medium rounded-lg shadow-none transition-colors ${
                               isDelivered
@@ -2361,7 +2331,7 @@ export default function HomeOverviewPage() {
         onClose={() => setDrawerTarget(null)}
         prefHint={prefHint}
         deliveringId={
-          drawerJob && deliveringKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null
+          drawerJob && activeDeliveringKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null
         }
         updatingObsId={
           drawerJob && updatingObsKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null

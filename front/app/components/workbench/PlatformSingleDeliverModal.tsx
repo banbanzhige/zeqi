@@ -6,6 +6,8 @@ import { ExternalLink, Loader2, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
+import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { useSingleDeliver } from '@/app/components/SingleDeliverProvider'
 
 export interface SingleDeliverTargetJob {
   id: number
@@ -41,6 +43,9 @@ export default function PlatformSingleDeliverModal({
   onConfirm: (job: SingleDeliverTargetJob) => void
   onMarkDelivered?: (job: SingleDeliverTargetJob) => void
 }) {
+  const { privacyMode } = usePrivacy()
+  const { activeTask: bgDeliverTask, isSending: bgDeliverBusy, elapsedSeconds: bgDeliverElapsed } = useSingleDeliver()
+
   useEffect(() => {
     if (!job) return
     const handleEsc = (event: KeyboardEvent) => {
@@ -57,6 +62,13 @@ export default function PlatformSingleDeliverModal({
   const desc = getPlatformDescriptor(platform)
   const isQuickChat = desc.deliveryMode === 'QUICK_CHAT'
   const isUnconfirmedHint = Boolean(unconfirmed)
+  const bgDeliverLabel = bgDeliverTask
+    ? privacyMode
+      ? `${bgDeliverTask.platformLabel}岗位`
+      : bgDeliverTask.companyName
+      ? `${bgDeliverTask.companyName} · ${bgDeliverTask.jobName}`
+      : bgDeliverTask.jobName
+    : ''
 
   // 使用 Portal + z-[9999] 确保高于岗位详情抽屉（z-[9990]），从抽屉内发起投递不会被遮挡
   return createPortal(
@@ -115,6 +127,16 @@ export default function PlatformSingleDeliverModal({
               : `${desc.displayName}采用直接申请职位流程（不发送聊天开场白）。如希望先查看完整页面并自行选择简历附件，也可直接打开原页手动投递。`}
           </p>
 
+          {bgDeliverBusy && (
+            <div className="flex items-center gap-2 rounded-lg border border-teal-500/35 bg-teal-500/10 px-3 py-2 text-[11.5px] leading-5 text-teal-800 dark:text-teal-200">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-teal-600 dark:text-teal-400" />
+              <span className="min-w-0">
+                上一岗「<span className="font-medium privacy-mask">{bgDeliverLabel}</span>」正在后台发送中（已耗时{' '}
+                <span className="tabular-nums font-semibold">{bgDeliverElapsed}s</span>），完成后即可立即发出。
+              </span>
+            </div>
+          )}
+
           {errorText && (
             <div
               className={`rounded-lg border px-3 py-2 text-[11.5px] leading-5 ${
@@ -171,7 +193,7 @@ export default function PlatformSingleDeliverModal({
               <Button
                 type="button"
                 size="sm"
-                disabled={submitting}
+                disabled={submitting || bgDeliverBusy}
                 onClick={() => onConfirm(job)}
                 className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
               >
@@ -179,6 +201,11 @@ export default function PlatformSingleDeliverModal({
                   <>
                     <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
                     提交中…
+                  </>
+                ) : bgDeliverBusy ? (
+                  <>
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                    等待上一岗 ({bgDeliverElapsed}s)
                   </>
                 ) : (
                   <>

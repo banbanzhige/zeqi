@@ -6,6 +6,8 @@ import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { Tooltip } from "@/components/ui/tooltip"
 import { API_BASE } from "@/lib/api"
+import { usePrivacy } from "@/app/components/PrivacyProvider"
+import { useSingleDeliver } from "@/app/components/SingleDeliverProvider"
 import { fetchBossResumePreview, type BossResumePreview, type BossResumeSelection } from "../resume-preview"
 import {
   AlertTriangle,
@@ -36,6 +38,7 @@ export interface GreetingTargetJob {
   salary?: string
   location?: string
   hrName?: string
+  jobUrl?: string
   deliveryStatus?: string
   bestTrackId?: number | null
 }
@@ -66,6 +69,8 @@ export default function BossGreetingConfirmModal({
   onClose,
   onConfirm,
 }: BossGreetingConfirmModalProps) {
+  const { privacyMode } = usePrivacy()
+  const { activeTask: bgDeliverTask, isSending: bgDeliverBusy, elapsedSeconds: bgDeliverElapsed } = useSingleDeliver()
   const [loadingDraft, setLoadingDraft] = useState(false)
   const [generatingAi, setGeneratingAi] = useState(false)
   const [message, setMessage] = useState("")
@@ -377,9 +382,16 @@ export default function BossGreetingConfirmModal({
       ? { label: "已手动微调", cls: "bg-blue-500/12 text-blue-700 dark:text-blue-300" }
       : { label: "默认打招呼语（兜底底稿）", cls: "bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300" }
 
-  const canSubmit = !loadingDraft && !generatingAi && !sending && !!resumePreview && message.trim().length > 0
+  const canSubmit = !loadingDraft && !generatingAi && !sending && !bgDeliverBusy && !!resumePreview && message.trim().length > 0
   const resumeImgExists = Boolean(resumePreview?.hasImage)
   const imageVersion = resumes.find((r) => r.id === resumePreview?.resumeId)
+  const bgDeliverLabel = bgDeliverTask
+    ? privacyMode
+      ? `${bgDeliverTask.platformLabel}岗位`
+      : bgDeliverTask.companyName
+      ? `${bgDeliverTask.companyName} · ${bgDeliverTask.jobName}`
+      : bgDeliverTask.jobName
+    : ""
 
   return createPortal(
     <div
@@ -680,6 +692,16 @@ export default function BossGreetingConfirmModal({
               </span>
             </label>
           </div>
+
+          {bgDeliverBusy && (
+            <div className="flex items-center gap-2 rounded-xl border border-teal-500/35 bg-teal-500/10 px-3 py-2 text-xs text-teal-800 dark:text-teal-200">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-teal-600 dark:text-teal-400" />
+              <span className="min-w-0 leading-relaxed">
+                上一岗「<span className="font-medium privacy-mask">{bgDeliverLabel}</span>」正在后台发送中（已耗时{" "}
+                <span className="tabular-nums font-semibold">{bgDeliverElapsed}s</span>），你可以先修改本岗开场白，完成后即可立即发出。
+              </span>
+            </div>
+          )}
         </div>
 
         {/* 底栏 */}
@@ -719,6 +741,11 @@ export default function BossGreetingConfirmModal({
                 <>
                   <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
                   正在发送…
+                </>
+              ) : bgDeliverBusy ? (
+                <>
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
+                  等待上一岗完成 ({bgDeliverElapsed}s)
                 </>
               ) : (
                 <>

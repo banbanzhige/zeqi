@@ -21,6 +21,11 @@ import PlatformSingleDeliverModal, {
   type SingleDeliverFailure,
   type SingleDeliverTargetJob,
 } from "@/app/components/workbench/PlatformSingleDeliverModal"
+import {
+  SINGLE_DELIVER_FINISHED_EVENT,
+  useSingleDeliver,
+  type SingleDeliverFinishedDetail,
+} from "@/app/components/SingleDeliverProvider"
 import BatchDeliverModal, {
   DEFAULT_MANUAL_BATCH_LIMIT,
   fetchBatchDeliverStatus,
@@ -429,6 +434,18 @@ const AnalysisContent = memo(function AnalysisContent({
   const [originalJdError, setOriginalJdError] = useState<{ jobId: number; platform: string; text: string } | null>(null)
   const [autoFetchSkipHint, setAutoFetchSkipHint] = useState<{ jobId: number; platform: string; text: string } | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
+  const {
+    activeTask: bgDeliverTask,
+    isSending: isAnyBgDelivering,
+    isJobSending: isBgJobSending,
+    startBossDeliver,
+    startPlatformDeliver,
+  } = useSingleDeliver()
+  const bgDeliveringId =
+    bgDeliverTask?.status === "sending" && bgDeliverTask.platform === platform
+      ? bgDeliverTask.jobId
+      : null
+  const activeDeliveringId = deliveringId ?? bgDeliveringId
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [batchProcessing, setBatchProcessing] = useState(false)
@@ -1744,101 +1761,80 @@ const AnalysisContent = memo(function AnalysisContent({
     options?: Partial<GreetingDeliveryOptions>
   ) => {
     if (deliveringId != null) return "已有发送请求正在处理"
-    try {
-      setDeliveringId(job.id)
-      setActionNotice(null)
-      const payload: Record<string, unknown> = {}
-      const trimmedGreeting = options?.customGreeting?.trim()
-      if (trimmedGreeting) payload.customGreeting = trimmedGreeting
-      if (typeof options?.sendImgResume === "boolean") payload.sendImgResume = options.sendImgResume
-      if (typeof options?.allowRepeatChat === "boolean") payload.allowRepeatChat = options.allowRepeatChat
-      if (typeof options?.resumeId === "number" && options.resumeId > 0) payload.resumeId = options.resumeId
-      if (options?.trackId != null) payload.trackId = options.trackId
-      if (options?.expectedResume) payload.expectedResume = options.expectedResume
-      const hasBody = Object.keys(payload).length > 0
-      const res = await fetch(`${API_BASE}/api/boss/jobs/${job.id}/deliver`, {
-        method: "POST",
-        headers: hasBody ? { "Content-Type": "application/json" } : undefined,
-        body: hasBody ? JSON.stringify(payload) : undefined,
-      })
-      const data = await res.json().catch(() => ({}))
-      const success = res.ok && Boolean(data.success)
-      const jobClosed = Boolean(data.jobClosed)
-      const imageResumeWarning = Boolean(data.imageResumeWarning)
-      const skipped = Boolean(data.skipped)
-      const text = data.message || (success ? "打招呼成功" : "打招呼失败")
-      setActionNotice({
-        success,
-        tone: imageResumeWarning || jobClosed || skipped ? "warn" : success ? "success" : "error",
-        text,
-      })
-      if (success || jobClosed) {
-        setGreetingModalJob(null)
-      }
-      if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
-      if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
-      if (externalDrawerJob && externalDrawerJob.id === job.id) {
-        handleOpenJobDetailById(job.id)
-      }
-      onDataMutated?.()
-      return success || jobClosed ? null : text
-    } catch {
-      const text = "请求打招呼接口失败，请确认后端运行正常"
-      setActionNotice({ success: false, text })
-      return text
-    } finally {
-      setDeliveringId(null)
+    if (!options?.expectedResume) return "简历预览尚未就绪，请稍候重试"
+    const started = startBossDeliver(job, {
+      customGreeting: options.customGreeting ?? "",
+      sendImgResume: Boolean(options.sendImgResume),
+      allowRepeatChat: Boolean(options.allowRepeatChat),
+      resumeId: options.resumeId ?? null,
+      trackId: options.trackId ?? null,
+      expectedResume: options.expectedResume,
+    })
+    if (started.accepted) {
+      setGreetingModalJob(null)
+      return null
     }
+    return started.error || "已有发送请求正在处理"
   }
 
   const executePlatformSingleDeliver = async (target: SingleDeliverTargetJob) => {
     if (deliveringId != null) return
-    try {
-      setDeliveringId(target.id)
+    setSingleDeliverError(null)
+    const started = startPlatformDeliver(platform, target)
+    if (started.accepted) {
+      setSingleDeliverModalJob(null)
       setSingleDeliverError(null)
-      setActionNotice(null)
-      const res = await fetch(`${API_BASE}/api/${platformDesc.apiPrefix}/jobs/${target.id}/deliver`, { method: "POST" })
-      const data = await res.json().catch(() => ({}))
-      const ok = Boolean(res.ok && data.success)
-      const jobClosed = Boolean(data.jobClosed)
-      const skipped = Boolean(data.skipped)
-      const text =
-        data.message ||
-        (ok
-          ? `已完成「${platformDesc.deliverActionLabel}」并同步到投后追踪`
-          : jobClosed
-          ? "该岗位在原平台已停招或下线，已自动标记为停招并跳过"
-          : `${platformDesc.deliverActionLabel}失败`)
-      setActionNotice({
-        success: ok,
-        tone: jobClosed || skipped ? "warn" : ok ? "success" : "error",
-        text,
+    } else {
+      setSingleDeliverError({
+        text: started.error || "已有发送请求正在处理",
+        unconfirmed: false,
       })
-      if (ok || jobClosed || skipped) {
-        setSingleDeliverModalJob(null)
-        setSingleDeliverError(null)
-      } else {
-        setSingleDeliverError({ text, unconfirmed: Boolean(data.unconfirmed) })
-      }
-      if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
-      if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
-      if (externalDrawerJob && externalDrawerJob.id === target.id) {
-        handleOpenJobDetailById(target.id)
-      }
-      onDataMutated?.()
-    } catch {
-      const text = "提交投递请求失败，请检查后端连接"
-      setSingleDeliverError({ text, unconfirmed: false })
-      setActionNotice({ success: false, text })
-    } finally {
-      setDeliveringId(null)
     }
   }
+
+  const singleDeliverRefreshRef = useRef({
+    loadList,
+    triggerChartsRefresh,
+    handleOpenJobDetailById,
+    externalDrawerJob,
+    onDataMutated,
+    showJobs,
+    showCharts,
+  })
+  singleDeliverRefreshRef.current = {
+    loadList,
+    triggerChartsRefresh,
+    handleOpenJobDetailById,
+    externalDrawerJob,
+    onDataMutated,
+    showJobs,
+    showCharts,
+  }
+
+  useEffect(() => {
+    const onDeliverFinished = (event: Event) => {
+      const detail = (event as CustomEvent<SingleDeliverFinishedDetail>).detail
+      if (!detail || detail.platform !== platform) return
+      const cur = singleDeliverRefreshRef.current
+      if (cur.showJobs) {
+        void cur.loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+      }
+      if (cur.showCharts) {
+        cur.triggerChartsRefresh(latestViewRef.current.filters)
+      }
+      if (cur.externalDrawerJob && cur.externalDrawerJob.id === detail.jobId) {
+        void cur.handleOpenJobDetailById(detail.jobId)
+      }
+      cur.onDataMutated?.()
+    }
+    window.addEventListener(SINGLE_DELIVER_FINISHED_EVENT, onDeliverFinished)
+    return () => window.removeEventListener(SINGLE_DELIVER_FINISHED_EVENT, onDeliverFinished)
+  }, [platform])
 
   // 预填已编辑的开场白，发送前统一确认正文和本次投递选项；
   // 其他已开通单岗直投的平台（如智联）弹出轻量二次确认框，杜绝误触盲投；未开通时跳转原页并标记已投递入轨漏斗。
   const handleDeliverSingle = async (job: BossJob, customGreeting?: string, explicitTrackId?: number | null) => {
-    if (deliveringId != null) return
+    if (deliveringId != null || isBgJobSending(platform, job.id)) return
     if (platform === "boss" && platformDesc.supportsSingleDeliver) {
       setGreetingModalTrackId(explicitTrackId ?? selectedTrackId ?? job.bestTrackId ?? null)
       setGreetingModalDraft(customGreeting?.trim() || "")
@@ -4111,7 +4107,7 @@ const AnalysisContent = memo(function AnalysisContent({
                         disabled={
                           batchProcessing ||
                           deliveringId != null ||
-                          (!isBatchRunning && !canReviewSelection)
+                          (!isBatchRunning && (isAnyBgDelivering || !canReviewSelection))
                         }
                         onClick={() => {
                           if (isBatchRunning) {
@@ -5237,7 +5233,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                   type="button"
                                   size="sm"
                                   variant={isDelivered ? "outline" : "default"}
-                                  disabled={isDelivered || isClosed || deliveringId !== null}
+                                  disabled={isDelivered || isClosed || deliveringId !== null || bgDeliveringId === it.id}
                                   onClick={() => handleDeliverSingle(it)}
                                   className={`h-7 w-[68px] px-0 justify-center text-xs ${
                                     isDelivered
@@ -5245,7 +5241,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                       : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
                                   }`}
                                 >
-                                  {deliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
+                                  {activeDeliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
                                 </Button>
                               )}
 
@@ -5908,7 +5904,7 @@ const AnalysisContent = memo(function AnalysisContent({
           setAutoFetchSkipHint(null)
         }}
         prefHint={prefHint}
-        deliveringId={deliveringId}
+        deliveringId={drawerJob && activeDeliveringId === drawerJob.id ? drawerJob.id : deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         onDeliver={platformDesc.supportsSingleDeliver ? handleDeliverSingle : undefined}
