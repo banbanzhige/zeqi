@@ -291,7 +291,7 @@ class OverseasFoundationTest {
                 "驻外工程师", "示例公司", "先缴纳押金，且不退保证金。", "", true);
         assertTrue(deposit.stream().anyMatch(tag -> OverseasRiskTagDetector.TAG_FEE_OR_DEPOSIT.equals(tag.code())));
 
-        // 侧栏通用显隐：默认 6 平台全显（hiddenPlatforms 为空），任意平台可收进隐藏分组且至少保留 1 个主显平台
+        // 侧栏通用显隐：默认 7 平台全显（hiddenPlatforms 为空），任意平台可收进隐藏分组且至少保留 1 个主显平台
         OptionalPlatformVisibilityService vis = new OptionalPlatformVisibilityService(null, null);
         assertTrue(vis.getHiddenPlatforms().isEmpty());
         assertTrue(vis.isPlatformVisible("wpin"));
@@ -302,6 +302,6 @@ class OverseasFoundationTest {
                 vis.togglePlatformHidden("51job", true));
         assertEquals(List.of(ScoringModels.PLATFORM_JOB51), vis.togglePlatformHidden("wpin", false));
         assertThrows(IllegalArgumentException.class, () -> vis.setHiddenPlatforms(
-                List.of("boss", "zhilian", "liepin", "job51", "soe", "wpin")));
+                List.of("boss", "zhilian", "liepin", "job51", "soe", "wpin", "gxrc")));
     }
 }

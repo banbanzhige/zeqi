@@ -80,7 +80,7 @@ class OverviewServiceTest {
         assertTrue(((List<?>) summary.get("recentRuns")).isEmpty());
 
         List<Map<String, Object>> platforms = (List<Map<String, Object>>) summary.get("platforms");
-        assertEquals(6, platforms.size());
+        assertEquals(7, platforms.size());
         assertEquals("boss", platforms.get(0).get("code"));
         assertEquals(Boolean.TRUE, platforms.get(0).get("scoringEnabled"));
         assertEquals("liepin", platforms.get(1).get("code"));
@@ -90,6 +90,8 @@ class OverviewServiceTest {
         assertEquals(Boolean.FALSE, platforms.get(4).get("requiresLogin"));
         assertEquals("wpin", platforms.get(5).get("code"));
         assertEquals(Boolean.TRUE, platforms.get(5).get("requiresLogin"));
+        assertEquals("gxrc", platforms.get(6).get("code"));
+        assertEquals(Boolean.TRUE, platforms.get(6).get("requiresLogin"));
     }
 
     @Test
@@ -103,7 +105,7 @@ class OverviewServiceTest {
             Map<?, ?> kpi = (Map<?, ?>) summary.get("funnelKpi");
             assertEquals(0, kpi.get("activeTotalCount"));
             assertEquals(1, kpi.get("globalActiveTotalCount"));
-            assertEquals(5, ((List<?>) summary.get("platforms")).size());
+            assertEquals(6, ((List<?>) summary.get("platforms")).size());
         }
     }
 
