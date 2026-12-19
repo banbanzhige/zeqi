@@ -69,6 +69,9 @@ public class GxrcJobEntity {
     @TableField("company_address")
     private String companyAddress;
 
+    @TableField("contact_address")
+    private String contactAddress;
+
     @TableField("introduce")
     private String introduce;
 

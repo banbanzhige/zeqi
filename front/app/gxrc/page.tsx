@@ -358,6 +358,7 @@ export default function GxrcPage() {
   const [configLoaded, setConfigLoaded] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [refreshingDistricts, setRefreshingDistricts] = useState(false)
   const [saveNotice, setSaveNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [configSavedSeq, setConfigSavedSeq] = useState(0)
   const [showAdvancedTags, setShowAdvancedTags] = useState(false)
@@ -365,6 +366,22 @@ export default function GxrcPage() {
 
   const [resumeError, setResumeError] = useState<string | null>(null)
   const [resuming, setResuming] = useState(false)
+
+  const refreshDistricts = async (city: GxrcCityOption) => {
+    if (refreshingDistricts) return
+    setRefreshingDistricts(true)
+    try {
+      const res = await fetch(API_BASE + '/api/gxrc/districts/' + encodeURIComponent(city.code) + '/refresh', { method: 'POST' })
+      const data = await res.json()
+      if (!res.ok || !data.success || !Array.isArray(data.cityOptions)) throw new Error()
+      setCityOptions(mergeGxrcCityOptions(data.cityOptions))
+      setSaveNotice({ ok: true, text: city.name + '区县已更新，已保留当前选择' })
+    } catch {
+      setSaveNotice({ ok: false, text: '区县暂时无法更新，已保留现有选项' })
+    } finally {
+      setRefreshingDistricts(false)
+    }
+  }
 
   const loadConfig = useCallback(async (limitsOnly = false) => {
     try {
@@ -679,6 +696,8 @@ export default function GxrcPage() {
             </CardHeader>
             <CardContent className="space-y-5">
               <GxrcRegionPicker
+                refreshing={refreshingDistricts}
+                onRefresh={(city) => void refreshDistricts(city)}
                 cityOptions={cityOptions}
                 allGuangxiOption={allGuangxiOption}
                 selectedCities={config.targetCities}

@@ -22,6 +22,11 @@ import org.springframework.web.context.request.async.AsyncRequestNotUsableExcept
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -49,8 +54,15 @@ public class GxrcController {
 
     private final List<SseEmitter> progressEmitters = new CopyOnWriteArrayList<>();
 
+    private final java.util.function.Consumer<PlaywrightManager.LoginStatusChange> accountListener = change -> {
+        if (ScoringModels.PLATFORM_GXRC.equals(change.platform()) && !change.isLoggedIn() && gxrcService != null) {
+            gxrcService.invalidateSession();
+        }
+    };
+
     @PostConstruct
     void bindBroadcaster() {
+        if (playwrightManager != null) playwrightManager.addLoginStatusListener(accountListener);
         if (monitorScheduler != null) {
             monitorScheduler.setDefaultProgressBroadcaster(this::broadcastProgress);
         }
@@ -102,6 +114,7 @@ public class GxrcController {
 
     @PreDestroy
     public void shutdownEmitters() {
+        if (playwrightManager != null) playwrightManager.removeLoginStatusListener(accountListener);
         for (SseEmitter emitter : progressEmitters) {
             try { emitter.complete(); } catch (Exception ignored) {}
         }
@@ -119,6 +132,30 @@ public class GxrcController {
         body.put("cityOptions", GxrcDictionaries.toCityOptionsPayload());
         body.put("filterOptions", GxrcDictionaries.toFilterOptionsPayload());
         return ResponseEntity.ok(body);
+    }
+
+    /** 仅从固定公开地址刷新一个已知城市，不携带登录凭据，失败保留内置字典。 */
+    @PostMapping("/districts/{cityCode}/refresh")
+    public ResponseEntity<Map<String, Object>> refreshDistricts(@PathVariable String cityCode) {
+        var city = GxrcDictionaries.resolveCity(cityCode);
+        if (city == null || city.leaf() || !city.code().equals(cityCode)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请选择可查询区县的城市"));
+        }
+        URI url = URI.create("https://s.gxrc.com/api/Data/District?parentID=" + city.code()
+                + "&withCache=true&districtId=0&from=0");
+        try (HttpClient client = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY)
+                .connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()) {
+            var request = HttpRequest.newBuilder(url).timeout(Duration.ofSeconds(10)).GET().build();
+            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200 && GxrcDictionaries.updateCachedDistricts(city.code(), response.body())) {
+                return ResponseEntity.ok(Map.of("success", true, "cityOptions", GxrcDictionaries.toCityOptionsPayload()));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (IOException ignored) {
+            // 网络不可用时不清空已有地区。
+        }
+        return ResponseEntity.ok(Map.of("success", false, "message", "区县暂时无法更新，已保留现有选项"));
     }
 
     @PostMapping("/config")
@@ -221,10 +258,8 @@ public class GxrcController {
             return ResponseEntity.status(503).body(Map.of("success", false, "message", "浏览器管理器未就绪"));
         }
         try {
+            if (gxrcService != null) gxrcService.invalidateSession();
             playwrightManager.logout(ScoringModels.PLATFORM_GXRC);
-            if (gxrcService != null) {
-                gxrcService.clearAccountFingerprint();
-            }
             response.put("success", true);
             response.put("message", "广西人才网已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);

@@ -130,6 +130,8 @@ export function resolveGxrcLocationLabels(
 }
 
 interface GxrcRegionPickerProps {
+  refreshing: boolean
+  onRefresh: (city: GxrcCityOption) => void
   cityOptions: GxrcCityOption[]
   allGuangxiOption?: GxrcDistrictOption
   selectedCities: string[]
@@ -138,6 +140,8 @@ interface GxrcRegionPickerProps {
 }
 
 export default function GxrcRegionPicker({
+  refreshing,
+  onRefresh,
   cityOptions,
   allGuangxiOption = ALL_GUANGXI_OPTION,
   selectedCities,
@@ -499,8 +503,12 @@ export default function GxrcRegionPicker({
                     <MapPin className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
                     <span>{focusedDistrictCity.name}区县细选</span>
                   </span>
+                  <button type="button" disabled={refreshing} onClick={() => onRefresh(focusedDistrictCity)}
+                    className="text-xs text-primary hover:underline disabled:opacity-50">
+                    {refreshing ? '正在更新…' : '更新区县'}
+                  </button>
                   {citiesWithDistricts.length > 1 && (
-                    <div className="inline-flex items-center gap-1">
+                    <div className="inline-flex flex-wrap items-center gap-1">
                       {citiesWithDistricts.map((c) => (
                         <button
                           key={c.code}

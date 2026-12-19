@@ -600,7 +600,11 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
     LivePlatformSearchResult searchGxrcFirstPage(Page page, String query, String city, int limit, long start) {
         String trimmedCity = safeTrim(city);
         GxrcDictionaries.LocationResolution loc;
-        if (trimmedCity.isEmpty() || "全国".equals(trimmedCity) || "不限".equals(trimmedCity) || "全广西".equals(trimmedCity) || "广西".equals(trimmedCity)) {
+        if (trimmedCity.isEmpty() || "全国".equals(trimmedCity) || "不限".equals(trimmedCity)) {
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_SKIPPED,
+                    "请选择广西的城市、区县或明确选择全广西后再查询", elapsed(start), List.of());
+        }
+        if ("全广西".equals(trimmedCity) || "广西".equals(trimmedCity)) {
             loc = GxrcDictionaries.resolveSearchLocations(List.of(GxrcDictionaries.ALL_GUANGXI_CODE), List.of());
         } else {
             loc = GxrcDictionaries.resolveSearchLocations(List.of(trimmedCity), List.of());
@@ -614,7 +618,11 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
             return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_SKIPPED,
                     "广西人才网缺少有效的广西地区编码，已跳过在线查询", elapsed(start), List.of());
         }
-        GxrcDictionaries.LocationQuerySlice slice = slices.get(0);
+        if (slices.size() != 1 || !loc.skippedInputs().isEmpty()) {
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_SKIPPED,
+                    "请指定一个可识别的广西地区后再查询", elapsed(start), List.of());
+        }
+        GxrcDictionaries.LocationQuerySlice slice = slices.getFirst();
         GxrcCollector.SearchQueryParams params = GxrcCollector.SearchQueryParams.builder()
                 .keyword(query)
                 .page(1)

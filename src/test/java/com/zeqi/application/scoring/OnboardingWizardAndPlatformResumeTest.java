@@ -192,6 +192,36 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
+    void gxrcChangesRequireReviewAndNeverWriteMismatchedProviderData() throws Exception {
+        Env env = createEnv("review_gxrc.db");
+        var provider = mock(PlatformResumeProvider.class);
+        when(provider.supportsResumeSync("gxrc")).thenReturn(true);
+        String text = "# 在线简历\n## 工作经历\n负责门店运营及市场推广，以下为用于合成测试的工作经历。";
+        var first = PlatformResumeFetchResult.success("gxrc", "ok", "在线简历", text.repeat(12), List.of());
+        var changed = PlatformResumeFetchResult.success("gxrc", "ok", "在线简历", text, List.of());
+        var wrong = PlatformResumeFetchResult.success("boss", "ok", "其他来源", text, List.of());
+        when(provider.fetchOnlineResume("gxrc")).thenReturn(first, changed, changed, changed, wrong);
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(provider));
+        var initial = env.resumeService.syncPlatformOnlineResume("gxrc", false);
+        assertTrue(initial.success());
+        var id = initial.resume().getId();
+        var before = env.resumeMapper.selectById(id).getFileSha256();
+        var review = env.resumeService.syncPlatformOnlineResume("gxrc", false);
+        assertEquals("REVIEW_REQUIRED", review.status());
+        assertNotNull(review.reviewToken());
+        assertTrue(review.previousText().length() > review.sanitizedText().length());
+        assertEquals("REVIEW_REQUIRED", env.resumeService.syncPlatformOnlineResume("gxrc", false, null, "stale").status());
+        assertEquals(before, env.resumeMapper.selectById(id).getFileSha256());
+        var confirmed = env.resumeService.syncPlatformOnlineResume("gxrc", false, null, review.reviewToken());
+        assertTrue(confirmed.success());
+        assertEquals(id, confirmed.resume().getId());
+        assertNotEquals(before, env.resumeMapper.selectById(id).getFileSha256());
+        assertThrows(IllegalStateException.class, () -> env.resumeService.syncPlatformOnlineResume("gxrc", false));
+        assertEquals(1, env.resumeService.countMasterResumes());
+        verify(provider, never()).fetchOnlineResume("boss");
+    }
+
+    @Test
     void syncPlatformOnlineResumeSanitizesAutoActivatesAndUpdatesIdempotently() throws Exception {
         Env env = createEnv("platform_online_resume.db");
         final String[] currentText = {

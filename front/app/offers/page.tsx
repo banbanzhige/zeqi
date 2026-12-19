@@ -970,7 +970,12 @@ function OffersWorkbenchInner() {
         setNotice({ ok: false, text: data.message || '同步平台进展失败' })
         return
       }
-      setNotice({ ok: true, text: data.message || '平台进展同步完成' })
+      const incomplete = Array.isArray(data.result?.platformStates) && data.result.platformStates.some(
+        (state: { platform: PlatformId; lastStatus?: string }) =>
+          state.platform === 'gxrc' && (!platforms?.length || platforms.includes(state.platform)) &&
+          ['PARTIAL', 'ERROR', 'SKIPPED_NOT_LOGGED_IN', 'RISK_PAUSED'].includes(state.lastStatus ?? '')
+      )
+      setNotice({ ok: !incomplete, text: data.message || (incomplete ? '广西人才网部分进展未能同步' : '平台进展同步完成') })
       await Promise.all([
         loadWorkspace(),
         loadCommFeed(),
@@ -2498,7 +2503,7 @@ function OffersWorkbenchInner() {
               const cooling = st.cooldownRemainingSeconds > 0
               const syncBlockReason = commSyncBlockReason(st)
               const isThisSyncing = syncingComm && (syncingTarget === st.platform || syncingTarget === 'ALL')
-              const hasWarn = st.lastStatus === 'ERROR' || st.lastStatus === 'RISK_PAUSED' || st.lastStatus === 'SKIPPED_NOT_LOGGED_IN'
+              const hasWarn = st.lastStatus === 'PARTIAL' || st.lastStatus === 'ERROR' || st.lastStatus === 'RISK_PAUSED' || st.lastStatus === 'SKIPPED_NOT_LOGGED_IN'
               const isAllMode = commPlatformFilter === 'ALL'
               const isPlatformFiltered = commPlatformFilter === st.platform
               const isDimmed = !isAllMode && !isPlatformFiltered

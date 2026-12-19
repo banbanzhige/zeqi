@@ -1210,6 +1210,7 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         Set<String> commCols = loadTableColumns(stmt, "platform_comm_snapshot");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "delivery_event_id", "TEXT");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "card_type", "TEXT NOT NULL DEFAULT 'NONE'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "followup_state", "TEXT NOT NULL DEFAULT 'NONE'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "manual_followup_locked", "INTEGER NOT NULL DEFAULT 0");
@@ -1658,6 +1659,7 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         Set<String> gxrcDataCols = loadTableColumns(stmt, "gxrc_data");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "contact_address", "TEXT");
         addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "numeric_position_id", "TEXT");
         addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "numeric_enterprise_id", "TEXT");
         addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "enterprise_guid", "TEXT");
@@ -1742,6 +1744,22 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "monitor_max_scan", "INTEGER NOT NULL DEFAULT 60");
         addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "full_max_scan", "INTEGER NOT NULL DEFAULT 120");
         addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "account_fingerprint", "TEXT");
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS gxrc_delivery_event (
+                    account_job_key TEXT NOT NULL,
+                    delivery_id TEXT NOT NULL,
+                    delivered_at TEXT,
+                    status_at TEXT,
+                    status TEXT NOT NULL,
+                    PRIMARY KEY (account_job_key, delivery_id)
+                )
+                """);
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS gxrc_scan_baseline (
+                    scope_hash TEXT PRIMARY KEY,
+                    completed_at TEXT NOT NULL
+                )
+                """);
     }
 
     /**

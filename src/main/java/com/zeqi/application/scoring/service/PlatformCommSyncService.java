@@ -350,6 +350,7 @@ public class PlatformCommSyncService {
                 LocalDateTime now = LocalDateTime.now();
                 PlatformCommSyncStateEntity prevState = syncStateMapper.selectById(platform);
                 lastAutoAttemptAt.put(platform, now);
+                long epoch = gxrcEpoch(platform);
                 FetchedCommBatch batch;
                 try {
                     batch = commFetcher.fetchPlatformCommHot(platform);
@@ -359,7 +360,11 @@ public class PlatformCommSyncService {
                     continue;
                 }
                 if (batch == null) continue;
+                if (epoch >= 0 && epoch != gxrcService.sessionEpoch()) continue;
                 if (!PlatformCommFetcher.STATUS_SUCCESS.equals(batch.status())) {
+                    if (epoch >= 0 && batch.items() != null && !batch.items().isEmpty()) {
+                        ingestPlatformBatch(platform, batch, now, epoch);
+                    }
                     LocalDateTime completedAt = LocalDateTime.now();
                     if (!PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
                         lastFailedAttempt.put(platform, completedAt);
@@ -371,7 +376,7 @@ public class PlatformCommSyncService {
                     continue;
                 }
 
-                IngestStats stats = ingestPlatformBatch(platform, batch, now);
+                IngestStats stats = ingestPlatformBatch(platform, batch, now, epoch);
                 lastFailedAttempt.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
@@ -488,6 +493,7 @@ public class PlatformCommSyncService {
                     continue;
                 }
 
+                long epoch = gxrcEpoch(platform);
                 FetchedCommBatch batch;
                 try {
                     batch = commFetcher.fetchPlatformComm(platform);
@@ -501,7 +507,11 @@ public class PlatformCommSyncService {
                     batch = FetchedCommBatch.error(platform, "拉取结果为空");
                 }
 
+                if (epoch >= 0 && epoch != gxrcService.sessionEpoch()) continue;
                 if (!PlatformCommFetcher.STATUS_SUCCESS.equals(batch.status())) {
+                    if (epoch >= 0 && batch.items() != null && !batch.items().isEmpty()) {
+                        ingestPlatformBatch(platform, batch, now, epoch);
+                    }
                     LocalDateTime completedAt = LocalDateTime.now();
                     if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
                         lastFailedAttempt.remove(platform);
@@ -516,7 +526,7 @@ public class PlatformCommSyncService {
                     continue;
                 }
 
-                IngestStats stats = ingestPlatformBatch(platform, batch, now);
+                IngestStats stats = ingestPlatformBatch(platform, batch, now, epoch);
                 lastFailedAttempt.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
@@ -553,7 +563,15 @@ public class PlatformCommSyncService {
     /**
      * 将单平台拉取到的规范化只读条目入库、匹配本地岗位、执行单向推进并分拣待认领收件箱。
      */
+    private long gxrcEpoch(String platform) {
+        return ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null ? gxrcService.sessionEpoch() : -1;
+    }
+
     public IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now) {
+        return ingestPlatformBatch(rawPlatform, batch, now, gxrcEpoch(rawPlatform));
+    }
+
+    private IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now, long epoch) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         List<FetchedCommItem> items = batch != null && batch.items() != null ? batch.items() : List.of();
         LocalDateTime ts = now != null ? now : LocalDateTime.now();
@@ -564,11 +582,27 @@ public class PlatformCommSyncService {
         int matchedCount = 0;
         int unmatchedCount = 0;
         int deliveryBackfilledCount = 0;
+        Map<String, List<FetchedCommItem>> events = new HashMap<>();
+        if (epoch >= 0 && batch != null && batch.deliveryEvents() != null) {
+            for (var event : batch.deliveryEvents()) {
+                if (isGxrcDeliveryHistory(event.rawSource()) && platform.equals(event.platform())) {
+                    events.computeIfAbsent(event.externalThreadKey(), k -> new ArrayList<>()).add(event);
+                }
+            }
+        }
 
         for (FetchedCommItem item : items) {
             if (item == null || isBlank(item.externalThreadKey())) continue;
             IngestedItem result = ScoringWriteLock.executeInWriteTransaction(transactionManager,
-                    this::primeSnapshotWriteLock, () -> ingestItem(platform, jobIndex, item, ts));
+                    this::primeSnapshotWriteLock, () -> {
+                        if (epoch >= 0) {
+                            gxrcService.requireSession(epoch);
+                            for (var event : events.getOrDefault(item.externalThreadKey(), List.of())) {
+                                gxrcService.recordDeliveryEvent(event, extractGxrcDeliverTimeFromActivityLabel(event.lastActivityLabel())[0]);
+                            }
+                        }
+                        return ingestItem(platform, jobIndex, item, ts);
+                    });
             if (result.advanced()) autoAdvanced++;
             if (result.newPending()) newPending++;
             if (result.matched()) matchedCount++; else unmatchedCount++;
@@ -611,10 +645,29 @@ public class PlatformCommSyncService {
         String statusLabel = firstNonBlank(item.commStatusLabel(), commStatusLabel(commStatus));
         int unread = Math.max(0, item.unreadCount());
         PlatformCommSnapshotEntity existing = findSnapshot(platform, threadKey);
+        boolean newApplication = existing != null && isGxrcDeliveryHistory(item.rawSource())
+                && !isBlank(item.deliveryEventId()) && !isBlank(existing.getDeliveryEventId())
+                && !item.deliveryEventId().equals(existing.getDeliveryEventId());
+        // 旧版快照没有批次编号，仅在投递日期明确不同时允许跨批次更新。
+        if (existing != null && isGxrcDeliveryHistory(item.rawSource()) && isBlank(existing.getDeliveryEventId())
+                && !isBlank(item.deliveryEventId())) {
+            String priorDate = extractGxrcDeliverTimeFromActivityLabel(existing.getLastActivityLabel())[0];
+            String currentDate = extractGxrcDeliverTimeFromActivityLabel(item.lastActivityLabel())[0];
+            if (priorDate != null && currentDate != null) {
+                int order = currentDate.substring(0, 10).compareTo(priorDate.substring(0, 10));
+                if (order < 0) return new IngestedItem(false, false, existing.getMatchedJobKey() != null, false);
+                newApplication = order > 0;
+            }
+        }
+        if (newApplication && !isBlank(existing.getDeliveryEventId()) && PlaywrightPlatformCommFetcher.compareGxrcBatches(
+                item.lastActivityLabel(), item.lastActivityAt(), item.deliveryEventId(),
+                existing.getLastActivityLabel(), existing.getLastActivityAt(), existing.getDeliveryEventId()) < 0) {
+            return new IngestedItem(false, false, existing.getMatchedJobKey() != null, false);
+        }
         String previousClaim = existing != null ? existing.getClaimStatus() : null;
         String previousStatus = existing != null ? existing.getCommStatus() : null;
         // 乱序防回退与显式反馈优先（M3.4）：旧记录不得覆盖较新状态；已拒绝/邀面试等显式反馈不被被动查看覆写
-        if (existing != null && !isBlank(previousStatus)) {
+        if (existing != null && !newApplication && !isBlank(previousStatus)) {
             if (isOlderActivity(item, existing)) {
                 commStatus = normalizeCommStatus(previousStatus);
                 statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
@@ -643,7 +696,7 @@ public class PlatformCommSyncService {
                 ? existing.getRawSource()
                 : null;
         boolean deliveryBackfilled = syncLocalDeliveryFromHistory(
-                platform, item, mergeSnapshotRawSource(preservedSource, item.rawSource()), matched);
+                platform, item, mergeSnapshotRawSource(preservedSource, item.rawSource()), matched, newApplication);
         String matchedKey = matched != null ? BossService.buildBossJobKey(matched) : null;
         Long matchedRowId = matched != null ? matched.getId() : null;
         String previousKey = existing != null ? existing.getMatchedJobKey() : null;
@@ -692,11 +745,13 @@ public class PlatformCommSyncService {
             String platform,
             FetchedCommItem item,
             String effectiveRawSource,
-            BossJobDataEntity matched
+            BossJobDataEntity matched,
+            boolean newApplication
     ) {
         // 同名岗位可用于展示待认领动态，投递状态只接受本次记录明确携带的平台岗位 ID。
         if (matched == null || matched.getId() == null || !platform.equals(item.platform())
-                || isBlank(item.externalJobKey()) || PlatformJobAdapter.isDeliveredStatus(matched.getDeliveryStatus())) {
+                || isBlank(item.externalJobKey())
+                || (!ScoringModels.PLATFORM_GXRC.equals(platform) && PlatformJobAdapter.isDeliveredStatus(matched.getDeliveryStatus()))) {
             return false;
         }
         if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && zhilianService != null
@@ -711,7 +766,9 @@ public class PlatformCommSyncService {
                 && isGxrcDeliveryHistory(effectiveRawSource)) {
             // M3.4：仅使用历史回填路径（不改 updated_at、保留 deliverTime 日期精度，缺失时标 delivered_at_unknown=1）
             String[] timeAndPrecision = extractGxrcDeliverTimeFromActivityLabel(item.lastActivityLabel());
-            return gxrcService.backfillHistoricalDelivery(matched.getId(), timeAndPrecision[0], timeAndPrecision[1]);
+            return newApplication
+                    ? gxrcService.backfillHistoricalDelivery(matched.getId(), timeAndPrecision[0], timeAndPrecision[1], true)
+                    : gxrcService.backfillHistoricalDelivery(matched.getId(), timeAndPrecision[0], timeAndPrecision[1]);
         }
         return false;
     }
@@ -2107,6 +2164,7 @@ public class PlatformCommSyncService {
             entity.setExternalUrl(extUrl);
             entity.setClaimStatus(claimStatus);
             entity.setRawSource(clamp(item.rawSource(), 40));
+            entity.setDeliveryEventId(item.deliveryEventId());
             entity.setCardType(incomingCard);
             entity.setFollowupState(followup.followupState());
             entity.setManualFollowupLocked(followup.manualLocked() ? 1 : 0);
@@ -2116,7 +2174,8 @@ public class PlatformCommSyncService {
             snapshotMapper.insert(entity);
             return;
         }
-        boolean updateMessage = acceptsMessage(existing, item, preview);
+        boolean updateMessage = (!isBlank(item.deliveryEventId()) && !item.deliveryEventId().equals(existing.getDeliveryEventId()))
+                || acceptsMessage(existing, item, preview);
         String source = mergeSnapshotRawSource(existing.getRawSource(), item.rawSource());
         String mergedCard = updateMessage ? incomingCard : normalizeCardType(existing.getCardType());
         snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
@@ -2139,6 +2198,7 @@ public class PlatformCommSyncService {
                 .set("external_url", extUrl)
                 .set("claim_status", claimStatus)
                 .set(!isBlank(source), "raw_source", clamp(source, 40))
+                .set(!isBlank(item.deliveryEventId()), "delivery_event_id", item.deliveryEventId())
                 .set("card_type", mergedCard)
                 .set("followup_state", followup.followupState())
                 .set("manual_followup_locked", followup.manualLocked() ? 1 : 0)

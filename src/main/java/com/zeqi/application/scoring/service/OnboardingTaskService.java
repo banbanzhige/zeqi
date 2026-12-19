@@ -220,7 +220,7 @@ public class OnboardingTaskService {
         if (!reservation.alreadyRunning()) {
             executor.submit(() -> {
                 try {
-                    executeResumeSyncUnderLock(task.taskId(), platform, useAi, effectiveAi);
+                    executeResumeSyncUnderLock(task.taskId(), platform, useAi, effectiveAi, null);
                 } finally {
                     lock.set(false);
                 }
@@ -231,6 +231,11 @@ public class OnboardingTaskService {
     }
 
     public BlockingResumeSyncOutcome runResumeSyncBlocking(String rawPlatform, boolean useAi, List<Long> autoFillTrackIds) {
+        return runResumeSyncBlocking(rawPlatform, useAi, autoFillTrackIds, null);
+    }
+
+    public BlockingResumeSyncOutcome runResumeSyncBlocking(String rawPlatform, boolean useAi, List<Long> autoFillTrackIds,
+                                                           String reviewToken) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         List<Long> cleanTrackIds = sanitizeIds(autoFillTrackIds);
         boolean effectiveAi = useAi && userResumeService.isAiConfigured();
@@ -241,7 +246,7 @@ public class OnboardingTaskService {
         }
         try {
             UserResumeService.PlatformResumeSyncResult res =
-                    executeResumeSyncUnderLock(reservation.task().taskId(), platform, useAi, effectiveAi);
+                    executeResumeSyncUnderLock(reservation.task().taskId(), platform, useAi, effectiveAi, reviewToken);
             return new BlockingResumeSyncOutcome(false, res, resumeSyncStates.get(platform));
         } finally {
             lock.set(false);
@@ -391,14 +396,15 @@ public class OnboardingTaskService {
             String taskId,
             String platform,
             boolean requestedUseAi,
-            boolean effectiveAi
+            boolean effectiveAi,
+            String reviewToken
     ) {
         try {
-            UserResumeService.PlatformResumeSyncResult res = userResumeService.syncPlatformOnlineResume(
-                    platform,
-                    requestedUseAi,
-                    progress -> recordResumeSyncProgress(taskId, platform, progress)
-            );
+            java.util.function.Consumer<UserResumeService.ResumeSyncProgress> listener =
+                    progress -> recordResumeSyncProgress(taskId, platform, progress);
+            UserResumeService.PlatformResumeSyncResult res = reviewToken == null
+                    ? userResumeService.syncPlatformOnlineResume(platform, requestedUseAi, listener)
+                    : userResumeService.syncPlatformOnlineResume(platform, requestedUseAi, listener, reviewToken);
 
             List<String> attachments = res != null && res.detectedAttachments() != null
                     ? List.copyOf(res.detectedAttachments()) : List.of();

@@ -147,6 +147,7 @@ public class ResumeController {
     ) {
         boolean useAi = body != null && Boolean.TRUE.equals(body.get("useAi"));
         boolean async = body != null && Boolean.TRUE.equals(body.get("async"));
+        String reviewToken = body != null && body.get("reviewToken") instanceof String token ? token : null;
         List<Long> autoFillTrackIds = parseTrackIdList(body != null ? body.get("autoFillTrackIds") : null);
         try {
             if (onboardingTaskService != null) {
@@ -162,7 +163,9 @@ public class ResumeController {
                     resp.put("message", launched.message());
                     return ResponseEntity.status(HttpStatus.ACCEPTED).body(resp);
                 }
-                var outcome = onboardingTaskService.runResumeSyncBlocking(platform, useAi, autoFillTrackIds);
+                var outcome = reviewToken == null
+                        ? onboardingTaskService.runResumeSyncBlocking(platform, useAi, autoFillTrackIds)
+                        : onboardingTaskService.runResumeSyncBlocking(platform, useAi, autoFillTrackIds, reviewToken);
                 if (outcome.alreadyRunning()) {
                     Map<String, Object> resp = new LinkedHashMap<>();
                     resp.put("success", false);
@@ -179,7 +182,9 @@ public class ResumeController {
                 resp.put("task", outcome.task());
                 return ResponseEntity.ok(resp);
             }
-            UserResumeService.PlatformResumeSyncResult res = userResumeService.syncPlatformOnlineResume(platform, useAi);
+            UserResumeService.PlatformResumeSyncResult res = reviewToken == null
+                    ? userResumeService.syncPlatformOnlineResume(platform, useAi)
+                    : userResumeService.syncPlatformOnlineResume(platform, useAi, null, reviewToken);
             return ResponseEntity.ok(buildResumeSyncResponse(res));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
@@ -256,6 +261,10 @@ public class ResumeController {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", res.success());
         resp.put("platform", res.platform());
+        if (res.reviewToken() != null) {
+            resp.put("reviewToken", res.reviewToken());
+            resp.put("previousText", res.previousText());
+        }
         resp.put("status", res.status());
         resp.put("message", res.message());
         resp.put("resume", res.resume());

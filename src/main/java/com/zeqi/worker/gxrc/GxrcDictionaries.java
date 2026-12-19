@@ -56,12 +56,12 @@ public final class GxrcDictionaries {
         public List<LocationQuerySlice> toQuerySlices() {
             List<LocationQuerySlice> slices = new ArrayList<>();
             if (!businessDistinctCodes.isEmpty()) {
-                String distParent = parentCityHint;
-                if (distParent == null) {
-                    DistrictOption firstDist = resolveDistrict(businessDistinctCodes.get(0), null);
-                    if (firstDist != null) distParent = firstDist.parentCityName();
+                Map<String, List<String>> byCity = new LinkedHashMap<>();
+                for (String code : businessDistinctCodes) {
+                    DistrictOption district = resolveDistrict(code, null);
+                    if (district != null) byCity.computeIfAbsent(district.parentCityName(), k -> new ArrayList<>()).add(code);
                 }
-                slices.add(new LocationQuerySlice(List.of(), businessDistinctCodes, distParent));
+                byCity.forEach((parent, codes) -> slices.add(new LocationQuerySlice(List.of(), List.copyOf(codes), parent)));
             }
             if (!workPlaceCodes.isEmpty()) {
                 String singleCode = workPlaceCodes.size() == 1 ? String.valueOf(workPlaceCodes.get(0)) : null;
@@ -221,14 +221,20 @@ public final class GxrcDictionaries {
         )));
         out.put("enterpriseProperties", toOptionList(List.of(
                 new FilterOption(871, "国有单位"),
+                new FilterOption(872, "个体经营"),
                 new FilterOption(873, "民营企业"),
-                new FilterOption(874, "股份制"),
-                new FilterOption(875, "三资"),
+                new FilterOption(874, "股份制公司"),
+                new FilterOption(875, "三资企业"),
+                new FilterOption(876, "集体企业"),
                 new FilterOption(879, "有限责任公司"),
-                new FilterOption(881, "民办非企业"),
+                new FilterOption(880, "中外合资企业"),
+                new FilterOption(881, "民办非企业性质"),
                 new FilterOption(882, "事业单位"),
+                new FilterOption(883, "有限公司"),
+                new FilterOption(1563, "社会团体法人"),
                 new FilterOption(1564, "党政机关"),
-                new FilterOption(1565, "行政机关")
+                new FilterOption(1565, "行政机关"),
+                new FilterOption(1566, "行政机构")
         )));
         out.put("employeeNumbers", toOptionList(List.of(
                 new FilterOption(503, "1-50人"),
@@ -243,38 +249,66 @@ public final class GxrcDictionaries {
                 new FilterOption(1064, "五险"),
                 new FilterOption(1065, "住房公积金"),
                 new FilterOption(1066, "带薪年假"),
-                new FilterOption(1067, "年终奖金")
+                new FilterOption(1067, "年终奖金"),
+                new FilterOption(1068, "绩效奖金"),
+                new FilterOption(1069, "季度奖金"),
+                new FilterOption(1070, "节日福利"),
+                new FilterOption(1071, "生日福利"),
+                new FilterOption(1072, "通讯补贴"),
+                new FilterOption(1073, "餐饮补贴"),
+                new FilterOption(1074, "交通补贴"),
+                new FilterOption(1075, "住房补贴"),
+                new FilterOption(1076, "差旅费补贴"),
+                new FilterOption(1077, "员工旅游"),
+                new FilterOption(1078, "员工培训"),
+                new FilterOption(1079, "包吃"),
+                new FilterOption(1080, "包住"),
+                new FilterOption(1096, "补充养老保险"),
+                new FilterOption(1097, "补充医疗保险"),
+                new FilterOption(1098, "企业年金"),
+                new FilterOption(1099, "定期体检")
         )));
         return out;
     }
 
-    public static void updateCachedDistricts(String parentCityCode, String jsonBody) {
-        if (parentCityCode == null || jsonBody == null || jsonBody.isBlank()) return;
+    public static boolean updateCachedDistricts(String parentCityCode, String jsonBody) {
+        if (parentCityCode == null || jsonBody == null || jsonBody.isBlank()) return false;
         CityOption city = CITY_BY_CODE.get(parentCityCode.trim());
-        if (city == null || city.leaf()) return;
+        if (city == null || city.leaf()) return false;
         try {
             JSONObject root = new JSONObject(jsonBody);
-            if (root.optInt("code", 0) != 1) return;
+            if (root.optInt("code", 0) != 1) return false;
             JSONArray data = root.optJSONArray("data");
-            if (data == null || data.isEmpty()) return;
+            if (data == null || data.isEmpty()) return false;
             List<DistrictOption> parsed = new ArrayList<>();
             for (int i = 0; i < data.length(); i++) {
                 JSONObject item = data.optJSONObject(i);
                 if (item == null) continue;
-                String id = String.valueOf(item.opt("id") != null ? item.opt("id") : item.opt("districtID")).trim();
-                String name = item.optString("name", item.optString("districtName", "")).trim();
+                if (item.has("parentID") && !city.code().equals(item.optString("parentID"))) return false;
+                String id = item.optString("keywordID", item.optString("id", item.optString("districtID", ""))).trim();
+                String name = item.optString("keywordName", item.optString("name", item.optString("districtName", ""))).trim();
                 if (!id.isEmpty() && id.matches("\\d+") && !name.isEmpty()) {
                     parsed.add(new DistrictOption(id, name, city.code(), city.name()));
                 }
             }
-            if (!parsed.isEmpty()) {
+            // 只接受完整的同城字典，响应缺项不能移除用户已经勾选的区县。
+            Set<String> codes = new HashSet<>();
+            for (DistrictOption d : parsed) {
+                DistrictOption known = DISTRICT_BY_CODE.get(d.code());
+                if (known != null && !known.parentCityCode().equals(city.code())) return false;
+                if (d.name().length() > 40 || !codes.add(d.code())) return false;
+            }
+            if (city.districts().stream().anyMatch(d -> !codes.contains(d.code()))) return false;
+            if (!parsed.isEmpty() && parsed.size() == data.length()) {
                 LIVE_DISTRICT_CACHE.put(city.code(), new CachedDistricts(
                         Collections.unmodifiableList(parsed),
                         Instant.now().toEpochMilli() + CACHE_TTL_MS
                 ));
+                return true;
             }
         } catch (Exception ignored) {
         }
+        return false;
     }
 
     /**
@@ -296,11 +330,19 @@ public final class GxrcDictionaries {
         List<String> expandedCities = expandRegionInputs(targetCities);
         List<String> expandedDistricts = expandRegionInputs(targetDistricts);
 
+        Set<String> cityScope = new HashSet<>();
+        for (String token : expandedCities) {
+            CityOption city = resolveCity(token);
+            if (city != null) cityScope.add(city.code());
+        }
         if (!expandedDistricts.isEmpty()) {
             for (String raw : expandedDistricts) {
                 if (raw == null || raw.isBlank()) continue;
                 DistrictOption dist = resolveDistrict(raw, expandedCities);
-                if (dist != null) {
+                // 平台选择器只存“整市 + 其他市的区县”，方向偏好则使用城市名称限定区县。
+                boolean separateCityCodes = !expandedCities.isEmpty() && expandedCities.stream()
+                        .allMatch(token -> token.matches("[0-9]+")) && raw.matches("[0-9]+");
+                if (dist != null && (cityScope.isEmpty() || separateCityCodes || cityScope.contains(dist.parentCityCode()))) {
                     businessDistincts.add(dist.code());
                     refinedParentCityCodes.add(dist.parentCityCode());
                     matchedCityNames.add(dist.parentCityName());
@@ -313,6 +355,10 @@ public final class GxrcDictionaries {
             }
         }
 
+        // 无法识别用户明确指定的区县时，不得扩大到整座城市。
+        if (!skipped.isEmpty()) {
+            return new LocationResolution(List.of(), List.of(), List.of(), List.copyOf(skipped), false, null);
+        }
         if (!expandedCities.isEmpty()) {
             for (String raw : expandedCities) {
                 if (raw == null || raw.isBlank()) continue;
@@ -401,6 +447,7 @@ public final class GxrcDictionaries {
             }
         }
         for (CachedDistricts cached : LIVE_DISTRICT_CACHE.values()) {
+            if (cached.expiresAtMs() <= System.currentTimeMillis()) continue;
             for (DistrictOption d : cached.districts()) {
                 if (d.code().equals(t)) return d;
             }
@@ -411,6 +458,7 @@ public final class GxrcDictionaries {
         List<DistrictOption> builtin = DISTRICTS_BY_NORMALIZED_NAME.get(norm);
         if (builtin != null) candidates.addAll(builtin);
         for (CachedDistricts cached : LIVE_DISTRICT_CACHE.values()) {
+            if (cached.expiresAtMs() <= System.currentTimeMillis()) continue;
             for (DistrictOption d : cached.districts()) {
                 if (normalizeRegionToken(d.name()).equals(norm) && candidates.stream().noneMatch(c -> c.code().equals(d.code()))) {
                     candidates.add(d);
@@ -565,6 +613,8 @@ public final class GxrcDictionaries {
     public static String normalizeRegionToken(String raw) {
         if (raw == null) return "";
         String s = raw.trim();
+        if ("荔浦市".equals(s)) return "荔浦";
+        if ("平桂区".equals(s)) return "平桂管理";
         if (s.startsWith("广西壮族自治区")) s = s.substring("广西壮族自治区".length()).trim();
         else if (s.startsWith("广西")) s = s.substring(2).trim();
         s = s.replaceFirst("^[·•・/|\\s,，-]+", "").trim();
@@ -617,19 +667,133 @@ public final class GxrcDictionaries {
         );
         return List.of(
                 new CityOption("2", "南宁市", false, nanningDistricts),
-                new CityOption("3", "桂林市", false, List.of()),
-                new CityOption("4", "柳州市", false, List.of()),
-                new CityOption("10", "河池市", false, List.of()),
-                new CityOption("12", "贵港市", false, List.of()),
-                new CityOption("13", "百色市", false, List.of()),
-                new CityOption("69", "梧州市", false, List.of()),
-                new CityOption("70", "北海市", false, List.of()),
-                new CityOption("71", "防城港市", false, List.of()),
-                new CityOption("72", "钦州市", false, List.of()),
-                new CityOption("74", "贺州市", false, List.of()),
-                new CityOption("75", "来宾市", false, List.of()),
-                new CityOption("77", "崇左市", false, List.of()),
-                new CityOption("78", "玉林市", false, List.of()),
+                new CityOption("3", "桂林市", false, List.of(
+                        new DistrictOption("235", "叠彩区", "3", "桂林市"),
+                        new DistrictOption("236", "七星区", "3", "桂林市"),
+                        new DistrictOption("237", "象山区", "3", "桂林市"),
+                        new DistrictOption("238", "秀峰区", "3", "桂林市"),
+                        new DistrictOption("239", "雁山区", "3", "桂林市"),
+                        new DistrictOption("83", "阳朔县", "3", "桂林市"),
+                        new DistrictOption("84", "临桂区", "3", "桂林市"),
+                        new DistrictOption("85", "灵川县", "3", "桂林市"),
+                        new DistrictOption("86", "全州县", "3", "桂林市"),
+                        new DistrictOption("87", "兴安县", "3", "桂林市"),
+                        new DistrictOption("88", "永福县", "3", "桂林市"),
+                        new DistrictOption("89", "灌阳县", "3", "桂林市"),
+                        new DistrictOption("90", "龙胜各族自治县", "3", "桂林市"),
+                        new DistrictOption("91", "资源县", "3", "桂林市"),
+                        new DistrictOption("92", "平乐县", "3", "桂林市"),
+                        new DistrictOption("93", "荔浦县", "3", "桂林市"),
+                        new DistrictOption("94", "恭城瑶族自治县", "3", "桂林市")
+                )),
+                new CityOption("4", "柳州市", false, List.of(
+                        new DistrictOption("240", "城中区", "4", "柳州市"),
+                        new DistrictOption("242", "柳北区", "4", "柳州市"),
+                        new DistrictOption("243", "柳东区", "4", "柳州市"),
+                        new DistrictOption("244", "柳南区", "4", "柳州市"),
+                        new DistrictOption("245", "鱼峰区", "4", "柳州市"),
+                        new DistrictOption("241", "柳州新区", "4", "柳州市"),
+                        new DistrictOption("67", "柳江区", "4", "柳州市"),
+                        new DistrictOption("68", "柳城县", "4", "柳州市"),
+                        new DistrictOption("79", "鹿寨县", "4", "柳州市"),
+                        new DistrictOption("80", "融安县", "4", "柳州市"),
+                        new DistrictOption("81", "融水苗族自治县", "4", "柳州市"),
+                        new DistrictOption("82", "三江侗族自治县", "4", "柳州市")
+                )),
+                new CityOption("10", "河池市", false, List.of(
+                        new DistrictOption("136", "金城江区", "10", "河池市"),
+                        new DistrictOption("126", "宜州区", "10", "河池市"),
+                        new DistrictOption("127", "南丹县", "10", "河池市"),
+                        new DistrictOption("128", "天峨县", "10", "河池市"),
+                        new DistrictOption("129", "凤山县", "10", "河池市"),
+                        new DistrictOption("130", "东兰县", "10", "河池市"),
+                        new DistrictOption("131", "巴马瑶族自治县", "10", "河池市"),
+                        new DistrictOption("132", "都安瑶族自治县", "10", "河池市"),
+                        new DistrictOption("133", "大化瑶族自治县", "10", "河池市"),
+                        new DistrictOption("134", "环江毛南族自治县", "10", "河池市"),
+                        new DistrictOption("135", "罗城仫佬族自治县", "10", "河池市")
+                )),
+                new CityOption("12", "贵港市", false, List.of(
+                        new DistrictOption("106", "覃塘区", "12", "贵港市"),
+                        new DistrictOption("256", "港南区", "12", "贵港市"),
+                        new DistrictOption("257", "港北区", "12", "贵港市"),
+                        new DistrictOption("104", "桂平市", "12", "贵港市"),
+                        new DistrictOption("105", "平南县", "12", "贵港市")
+                )),
+                new CityOption("13", "百色市", false, List.of(
+                        new DistrictOption("112", "田东县", "13", "百色市"),
+                        new DistrictOption("113", "田阳区", "13", "百色市"),
+                        new DistrictOption("260", "右江区", "13", "百色市"),
+                        new DistrictOption("114", "平果市", "13", "百色市"),
+                        new DistrictOption("115", "德保县", "13", "百色市"),
+                        new DistrictOption("116", "靖西市", "13", "百色市"),
+                        new DistrictOption("117", "那坡县", "13", "百色市"),
+                        new DistrictOption("118", "凌云县", "13", "百色市"),
+                        new DistrictOption("119", "乐业县", "13", "百色市"),
+                        new DistrictOption("120", "田林县", "13", "百色市"),
+                        new DistrictOption("121", "隆林各族自治县", "13", "百色市"),
+                        new DistrictOption("122", "西林县", "13", "百色市")
+                )),
+                new CityOption("69", "梧州市", false, List.of(
+                        new DistrictOption("248", "万秀区", "69", "梧州市"),
+                        new DistrictOption("250", "长洲区", "69", "梧州市"),
+                        new DistrictOption("291", "龙圩区", "69", "梧州市"),
+                        new DistrictOption("95", "岑溪市", "69", "梧州市"),
+                        new DistrictOption("96", "苍梧县", "69", "梧州市"),
+                        new DistrictOption("97", "藤县", "69", "梧州市"),
+                        new DistrictOption("98", "蒙山县", "69", "梧州市")
+                )),
+                new CityOption("70", "北海市", false, List.of(
+                        new DistrictOption("246", "银海区", "70", "北海市"),
+                        new DistrictOption("247", "海城区", "70", "北海市"),
+                        new DistrictOption("251", "铁山港区", "70", "北海市"),
+                        new DistrictOption("99", "合浦县", "70", "北海市")
+                )),
+                new CityOption("71", "防城港市", false, List.of(
+                        new DistrictOption("225", "防城区", "71", "防城港市"),
+                        new DistrictOption("226", "港口区", "71", "防城港市"),
+                        new DistrictOption("100", "东兴市", "71", "防城港市"),
+                        new DistrictOption("101", "上思县", "71", "防城港市")
+                )),
+                new CityOption("72", "钦州市", false, List.of(
+                        new DistrictOption("252", "钦南区", "72", "钦州市"),
+                        new DistrictOption("253", "钦北区", "72", "钦州市"),
+                        new DistrictOption("254", "钦州港区", "72", "钦州市"),
+                        new DistrictOption("102", "灵山县", "72", "钦州市"),
+                        new DistrictOption("103", "浦北县", "72", "钦州市")
+                )),
+                new CityOption("74", "贺州市", false, List.of(
+                        new DistrictOption("263", "平桂管理区", "74", "贺州市"),
+                        new DistrictOption("264", "八步区", "74", "贺州市"),
+                        new DistrictOption("123", "昭平县", "74", "贺州市"),
+                        new DistrictOption("124", "钟山县", "74", "贺州市"),
+                        new DistrictOption("125", "富川瑶族自治县", "74", "贺州市")
+                )),
+                new CityOption("75", "来宾市", false, List.of(
+                        new DistrictOption("140", "兴宾区", "75", "来宾市"),
+                        new DistrictOption("142", "合山市", "75", "来宾市"),
+                        new DistrictOption("141", "金秀瑶族自治县", "75", "来宾市"),
+                        new DistrictOption("137", "忻城县", "75", "来宾市"),
+                        new DistrictOption("138", "武宣县", "75", "来宾市"),
+                        new DistrictOption("139", "象州县", "75", "来宾市")
+                )),
+                new CityOption("77", "崇左市", false, List.of(
+                        new DistrictOption("149", "江州区", "77", "崇左市"),
+                        new DistrictOption("144", "宁明县", "77", "崇左市"),
+                        new DistrictOption("145", "扶绥县", "77", "崇左市"),
+                        new DistrictOption("146", "龙州县", "77", "崇左市"),
+                        new DistrictOption("147", "大新县", "77", "崇左市"),
+                        new DistrictOption("148", "天等县", "77", "崇左市")
+                )),
+                new CityOption("78", "玉林市", false, List.of(
+                        new DistrictOption("258", "玉州区", "78", "玉林市"),
+                        new DistrictOption("259", "福绵区", "78", "玉林市"),
+                        new DistrictOption("107", "北流市", "78", "玉林市"),
+                        new DistrictOption("108", "陆川县", "78", "玉林市"),
+                        new DistrictOption("109", "容县", "78", "玉林市"),
+                        new DistrictOption("110", "博白县", "78", "玉林市"),
+                        new DistrictOption("111", "兴业县", "78", "玉林市")
+                )),
                 new CityOption("150", "凭祥市", true, List.of())
         );
     }

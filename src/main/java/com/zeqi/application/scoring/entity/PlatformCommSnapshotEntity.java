@@ -78,6 +78,10 @@ public class PlatformCommSnapshotEntity {
     @TableField("claim_status")
     private String claimStatus;
 
+    /** 当前聚合快照所属投递批次，与沟通线程身份分开。 */
+    @TableField("delivery_event_id")
+    private String deliveryEventId;
+
     @TableField("raw_source")
     private String rawSource;
 

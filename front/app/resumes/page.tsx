@@ -134,12 +134,24 @@ export default function ResumesCenterPage() {
     'gxrc',
   ])
   const [syncMenuOpen, setSyncMenuOpen] = useState(false)
+  const [syncReview, setSyncReview] = useState<{
+    platform: string
+    token: string
+    previous: string
+    incoming: string
+  } | null>(null)
+  const syncInFlight = useRef(false)
   const syncMenuRef = useRef<HTMLDivElement | null>(null)
   const syncMenuTriggerRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     if (!syncMenuOpen) return
-    syncMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus()
+    const source = topTab === 'masters' ? resumes.find((r) => r.id === selectedMasterId)?.platformSyncSource : null
+    const options = Array.from(syncMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [])
+    const preferred = source ? options.find((option) => option.dataset.platform === source) : undefined
+    // 没有同源选项时保留在按钮上，让用户主动选择。
+    if (preferred) preferred.focus()
+    else syncMenuTriggerRef.current?.focus()
     const handleOutside = (event: MouseEvent) => {
       if (syncMenuRef.current && !syncMenuRef.current.contains(event.target as Node)) {
         setSyncMenuOpen(false)
@@ -149,7 +161,7 @@ export default function ResumesCenterPage() {
     return () => {
       document.removeEventListener('mousedown', handleOutside)
     }
-  }, [syncMenuOpen])
+  }, [syncMenuOpen, selectedMasterId, resumes, topTab])
 
   const handleSyncMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (!syncMenuOpen) {
@@ -620,21 +632,34 @@ export default function ResumesCenterPage() {
     }
   }
 
-  const handleSyncPlatformResume = async (platform: string) => {
-    if (busyStage) return
+  const handleSyncPlatformResume = async (platform: string, reviewToken?: string) => {
+    if (busyStage || syncInFlight.current || !resumeSyncSupportedPlatforms.includes(platform)) return
+    syncInFlight.current = true
+    setSyncReview(null)
     setBusyStage(`正在从 ${formatPlatformShort(platform)} 只读同步在线简历并脱敏解析...`)
     setNotice(null)
     try {
       const res = await fetch(`${API_BASE}/api/resumes/sync-platform/${platform}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ useAi }),
+        body: JSON.stringify({ useAi, reviewToken }),
       })
       const data = await res.json().catch(() => ({}))
+      const mismatch = (data.platform && data.platform !== platform) ||
+        (data.task?.platform && data.task.platform !== platform) ||
+        (data.success && (data.platform !== platform || data.resume?.platformSyncSource !== platform))
+      if (mismatch) {
+        setNotice({ type: 'warning', text: '返回的简历来源与所选平台不符，已保留当前页面，请刷新后重试。' })
+        return
+      }
+      if (res.ok && data.status === 'REVIEW_REQUIRED' && platform === 'gxrc' && data.reviewToken && data.sanitizedText) {
+        setSyncReview({ platform, token: data.reviewToken, previous: data.previousText ?? '', incoming: data.sanitizedText })
+        return
+      }
       if (!res.ok || !data.success || !data.resume) {
         setNotice({
           type: 'warning',
-          text: data.message || `未能同步 ${formatPlatformShort(platform)} 在线简历，请确认已登录或直接导入本地 PDF/Word`,
+          text: data.message ? formatPlatformShort(platform) + '同步失败，' + data.message : `未能同步 ${formatPlatformShort(platform)} 在线简历，请确认已登录或直接导入本地 PDF/Word`,
         })
         return
       }
@@ -654,6 +679,7 @@ export default function ResumesCenterPage() {
     } catch {
       setNotice({ type: 'error', text: '同步平台在线简历失败，请检查后端连接' })
     } finally {
+      syncInFlight.current = false
       setBusyStage(null)
     }
   }
@@ -1797,7 +1823,8 @@ export default function ResumesCenterPage() {
                 </label>
               </Tooltip>
 
-              {resumeSyncSupportedPlatforms.length === 1 ? (
+              {resumeSyncSupportedPlatforms.length === 1 &&
+              (!selectedResume?.platformSyncSource || selectedResume.platformSyncSource === resumeSyncSupportedPlatforms[0]) ? (
                 <Tooltip
                   content={`登录后只读同步你在 ${formatPlatformShort(resumeSyncSupportedPlatforms[0])} 维护的在线简历（经本地脱敏后存入简历中心）`}
                 >
@@ -1818,7 +1845,7 @@ export default function ResumesCenterPage() {
                     </span>
                   </Button>
                 </Tooltip>
-              ) : resumeSyncSupportedPlatforms.length > 1 ? (
+              ) : resumeSyncSupportedPlatforms.length > 0 ? (
                 <div
                   className="relative"
                   ref={syncMenuRef}
@@ -1863,6 +1890,7 @@ export default function ResumesCenterPage() {
                           key={plat}
                           type="button"
                           role="menuitem"
+                          data-platform={plat}
                           tabIndex={-1}
                           disabled={Boolean(busyStage)}
                           onClick={() => {
@@ -2360,6 +2388,19 @@ export default function ResumesCenterPage() {
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {selectedResume.platformSyncSource && resumeSyncSupportedPlatforms.includes(selectedResume.platformSyncSource) && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-8 gap-1.5 text-xs"
+                              disabled={Boolean(busyStage)}
+                              onClick={() => void handleSyncPlatformResume(selectedResume.platformSyncSource!)}
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              从{formatPlatformShort(selectedResume.platformSyncSource)}重新同步
+                            </Button>
+                          )}
                           {!isPureImage && selectedResume.extractionStatus !== 'MANUAL' && (
                             <Tooltip content="重新识别简历内容">
                               <Button
@@ -2811,6 +2852,27 @@ export default function ResumesCenterPage() {
         loading={deletingResume}
         loadingLabel="删除中..."
       />
+
+      <ConfirmDialog
+        open={Boolean(syncReview)}
+        onClose={() => setSyncReview(null)}
+        onConfirm={() => { if (syncReview) void handleSyncPlatformResume(syncReview.platform, syncReview.token) }}
+        title="更新广西人才网在线简历？"
+        description="请核对两份脱敏正文。确认后将更新这份母版及其画像，取消则保留原内容。"
+        confirmLabel="确认更新"
+        tone="warning"
+      >
+        {syncReview && (
+          <div className="space-y-3">
+            {[['本机原文', syncReview.previous], ['官网最新', syncReview.incoming]].map(([label, body]) => (
+              <div key={label}>
+                <div className="mb-1 text-xs font-medium">{label} · {body.length} 字</div>
+                <pre className="privacy-mask-strong max-h-[23vh] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted p-2 text-xs">{body}</pre>
+              </div>
+            ))}
+          </div>
+        )}
+      </ConfirmDialog>
 
       {/* 重新识别简历确认框 */}
       <ConfirmDialog

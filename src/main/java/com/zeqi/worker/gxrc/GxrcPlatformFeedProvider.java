@@ -139,7 +139,9 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 return expectationInterruptError(interrupt);
             }
             if (listResp.ok() && listResp.statusCode() == 200) {
-                resumeId = extractDefaultResumeIdFromListJson(listResp.body());
+                var selection = GxrcPlatformResumeProvider.selectTargetResume(listResp.body(), null);
+                resumeId = selection.resumeId();
+                resumeLookupFailed = !selection.validPayload() || selection.conflictMessage() != null;
             } else {
                 resumeLookupFailed = true;
             }
@@ -150,14 +152,15 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
         if (affirmInterrupt != null) {
             return expectationInterruptError(affirmInterrupt);
         }
-        boolean affirmOk = affirmResp.ok() && affirmResp.statusCode() == 200 && isValidCode1Json(affirmResp.body());
+        Boolean affirmed = affirmResp.ok() && affirmResp.statusCode() == 200 ? readAffirmation(affirmResp.body()) : null;
+        boolean affirmOk = affirmed != null;
 
         if (!isNonBlank(resumeId)) {
             if (resumeLookupFailed) {
                 return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_GXRC, STATUS_ERROR,
                         "未能完整读取广西人才网简历列表，已保留原有求职意向绑定");
             }
-            if (!affirmOk || !ctx.accountIdentityVerified()) {
+            if (!Boolean.FALSE.equals(affirmed) || !ctx.accountIdentityVerified()) {
                 return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_GXRC, STATUS_ERROR,
                         "未能完整确认广西人才网求职意向，已保留原有绑定");
             }
@@ -171,7 +174,7 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
         if (careerInterrupt != null) {
             return expectationInterruptError(careerInterrupt);
         }
-        if (!careerResp.ok() || careerResp.statusCode() != 200 || !isValidCode1Json(careerResp.body())) {
+        if (!careerResp.ok() || careerResp.statusCode() != 200) {
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_GXRC, STATUS_ERROR,
                     "未能完整读取广西人才网求职意向，已保留原有期望绑定，请稍后重试");
         }
@@ -208,6 +211,8 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
         Set<String> seenPageSignatures = new HashSet<>();
         boolean truncated = false;
         boolean confirmedComplete = false;
+        int expectedTotal = -1;
+        int expectedPages = -1;
 
         for (int pageNum = 1; pageNum <= MAX_FAVORITE_PAGES; pageNum++) {
             String url = FAVORITES_API_PREFIX + pageNum + "&pagesize=" + FAVORITES_PAGE_SIZE;
@@ -246,23 +251,24 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 truncated = true;
                 break;
             }
-            if (parsed.items().isEmpty()) {
-                confirmedComplete = true;
-                break;
+            if (pageNum == 1) {
+                expectedTotal = parsed.totalCount();
+                expectedPages = parsed.totalPages();
             }
-            String sig = buildFavoritePageSignature(parsed.items());
-            if (!seenPageSignatures.add(sig)) {
+            if (parsed.pageIndex() != pageNum || parsed.totalCount() != expectedTotal
+                    || parsed.totalPages() != expectedPages || expectedTotal < 0 || expectedPages < 0
+                    || !seenPageSignatures.add(buildFavoritePageSignature(parsed.items()))) {
                 truncated = true;
                 break;
             }
             for (PlatformFavoriteItem item : parsed.items()) {
-                dedup.putIfAbsent(item.externalJobKey(), item);
+                if (dedup.putIfAbsent(item.externalJobKey(), item) != null) truncated = true;
             }
-            boolean reachedLast = !parsed.hasNextPages()
-                    || (parsed.totalPages() > 0 && pageNum >= parsed.totalPages())
-                    || (parsed.totalCount() > 0 && dedup.size() >= parsed.totalCount());
-            if (reachedLast) {
-                confirmedComplete = true;
+            if (!parsed.intact()) truncated = true;
+            if (truncated || !parsed.hasNextPages() || parsed.items().isEmpty() || pageNum >= expectedPages) {
+                confirmedComplete = !truncated && !parsed.hasNextPages() && dedup.size() == expectedTotal
+                        && (expectedTotal == 0 ? pageNum == 1 && expectedPages <= 1 : pageNum == expectedPages);
+                truncated = !confirmedComplete;
                 break;
             }
             if (pageNum == MAX_FAVORITE_PAGES) {
@@ -331,7 +337,7 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
             if (isNonBlank(seekerId)) {
                 if (gxrcService != null) {
                     GxrcService.AccountGuardResult guard = gxrcService.verifyOrRecordAccountFingerprint(seekerId);
-                    if (guard.status() == GxrcService.AccountGuardStatus.MISMATCH) {
+                    if (!guard.isAllowed()) {
                         return new MyAccountContext(STATUS_ERROR, guard.message(), null, null, false);
                     }
                     if (isNonBlank(guard.fingerprint())) {
@@ -345,14 +351,14 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
                         accountVerified = true;
                     }
                 }
-            } else if (gxrcService != null && isNonBlank(gxrcService.getStoredAccountFingerprint())) {
+            } else {
                 // 已登记本机账号指纹却无法核验当前 jobSeekerID -> 暂停个人同步，绝不绕过切号守卫或反向撤销旧收藏/意向
                 return new MyAccountContext(STATUS_ERROR,
                         "未能核验广西人才网当前登录账号身份（无法确认是否切号），已暂停个人同步并完整保留本地数据",
                         null, null, false);
             }
             String defaultResumeId = firstPositiveNumeric(
-                    data.opt("resumeId"), data.opt("resumeID"), data.opt("defaultResumeId"), data.opt("defaultResumeID"));
+                    data.opt("defaultResumeId"), data.opt("defaultResumeID"), data.opt("resumeId"), data.opt("resumeID"));
             return new MyAccountContext(STATUS_SUCCESS, "OK", accountScope, defaultResumeId, accountVerified);
         } catch (Exception e) {
             return new MyAccountContext(STATUS_ERROR, "解析广西人才网个人中心信息失败", null, null, false);
@@ -420,7 +426,7 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
             }
             Object rawData = root.opt("data");
             if (rawData == null || rawData == JSONObject.NULL) {
-                return new ParsedCareerExpectations(true, true, null, List.of());
+                return new ParsedCareerExpectations(false, false, null, List.of());
             }
             if (!(rawData instanceof JSONObject data)) {
                 return new ParsedCareerExpectations(false, false, null, List.of());
@@ -430,18 +436,12 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
             }
 
             // 解析可选的求职意向确认态
-            Boolean affirmHasExpect = null;
-            if (isNonBlank(affirmJson)) {
-                try {
-                    JSONObject ar = new JSONObject(affirmJson.trim());
-                    JSONObject ad = ar.optJSONObject("data");
-                    if (ar.optInt("code", 0) == 1 && ad != null && ad.has("isExpectCareer")) {
-                        affirmHasExpect = ad.optBoolean("isExpectCareer", true);
-                    }
-                } catch (Exception ignored) {}
+            Boolean affirmHasExpect = readAffirmation(affirmJson);
+            String returnedResume = firstPositiveNumeric(data.opt("resumeId"), data.opt("resumeID"));
+            if (isNonBlank(returnedResume) && !returnedResume.equals(resumeId)) {
+                return new ParsedCareerExpectations(false, false, null, List.of());
             }
 
-            // my.gxrc.com 的 expectWorkPlaceIds / expectWorkPlaceName 固定长度 3，未填项补 0 或 ""，必须剔除 0 占位
             List<String> placeIds = filterPositiveLocationCodes(readStringArrayFlexible(data.opt("expectWorkPlaceIds")));
             List<String> placeNames = readStringArrayFlexible(data.opt("expectWorkPlaceName"));
             if (placeNames.isEmpty()) {
@@ -501,10 +501,18 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 ));
             }
 
-            if (out.isEmpty() && Boolean.FALSE.equals(affirmHasExpect)) {
-                return new ParsedCareerExpectations(true, true, workingState, List.of());
+            boolean explicitEmpty = Boolean.FALSE.equals(affirmHasExpect);
+            for (int slot = 1; slot <= 3; slot++) {
+                String key = "expectCareer" + slot;
+                explicitEmpty &= data.has(key) && data.optInt(key, -1) == 0
+                        && !isNonBlank(optText(data, key + "Name"));
             }
-            return new ParsedCareerExpectations(true, true, workingState, out);
+            boolean allSlots = true;
+            for (int slot = 1; slot <= 3; slot++) {
+                String key = "expectCareer" + slot;
+                if (!data.has(key) || data.optInt(key, -1) < 0) allSlots = false;
+            }
+            return new ParsedCareerExpectations(true, allSlots && (!out.isEmpty() || explicitEmpty), workingState, out);
         } catch (Exception e) {
             return new ParsedCareerExpectations(false, false, null, List.of());
         }
@@ -517,6 +525,7 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
             int totalPages,
             int totalCount,
             boolean hasNextPages,
+            boolean intact,
             List<PlatformFavoriteItem> items
     ) {}
 
@@ -528,17 +537,17 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
      */
     public static ParsedFavoritesPage parseFavoritesPageJson(String jsonBody) {
         if (!isNonBlank(jsonBody)) {
-            return new ParsedFavoritesPage(false, false, 0, 0, 0, false, List.of());
+            return new ParsedFavoritesPage(false, false, 0, 0, 0, false, false, List.of());
         }
         try {
             JSONObject root = new JSONObject(jsonBody.trim());
             int code = root.optInt("code", 0);
             if (code == 401) {
-                return new ParsedFavoritesPage(false, true, 0, 0, 0, false, List.of());
+                return new ParsedFavoritesPage(false, true, 0, 0, 0, false, false, List.of());
             }
             JSONObject data = root.optJSONObject("data");
             if (code != 1 || data == null || !data.has("items") || !(data.opt("items") instanceof JSONArray arr)) {
-                return new ParsedFavoritesPage(false, false, 0, 0, 0, false, List.of());
+                return new ParsedFavoritesPage(false, false, 0, 0, 0, false, false, List.of());
             }
 
             List<PlatformFavoriteItem> out = new ArrayList<>();
@@ -598,7 +607,8 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
                         labelsJson,
                         false,
                         false,
-                        isNonBlank(addTime) ? addTime : null
+                        isNonBlank(addTime) ? addTime : null,
+                        GxrcCollector.hasDeliveryEvidence(item)
                 ));
             }
 
@@ -608,9 +618,12 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
             boolean hasNext = data.has("hasNextPages")
                     ? data.optBoolean("hasNextPages", false)
                     : (totalPages > 0 && pageIndex < totalPages);
-            return new ParsedFavoritesPage(true, false, pageIndex, totalPages, totalCount, hasNext, out);
+            return new ParsedFavoritesPage(true, false, pageIndex, totalPages, totalCount, hasNext,
+                    arr.length() == out.size() && data.optInt("pageIndex", -1) > 0
+                            && data.optInt("totalCount", -1) >= 0 && data.optInt("totalPages", -1) >= 0
+                            && data.opt("hasNextPages") instanceof Boolean, out);
         } catch (Exception e) {
-            return new ParsedFavoritesPage(false, false, 0, 0, 0, false, List.of());
+            return new ParsedFavoritesPage(false, false, 0, 0, 0, false, false, List.of());
         }
     }
 
@@ -862,12 +875,13 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
         return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_GXRC, status, interruptMessage(status));
     }
 
-    private static boolean isValidCode1Json(String body) {
-        if (!isNonBlank(body)) return false;
+    private static Boolean readAffirmation(String body) {
         try {
-            return new JSONObject(body.trim()).optInt("code", 0) == 1;
-        } catch (Exception e) {
-            return false;
+            JSONObject root = new JSONObject(body);
+            Object flag = root.getJSONObject("data").opt("isExpectCareer");
+            return root.optInt("code", 0) == 1 && flag instanceof Boolean value ? value : null;
+        } catch (RuntimeException ignored) {
+            return null;
         }
     }
 

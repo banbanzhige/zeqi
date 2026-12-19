@@ -13,6 +13,7 @@ import java.util.List;
 public interface PlatformCommFetcher {
 
     String STATUS_SUCCESS = "SUCCESS";
+    String STATUS_PARTIAL = "PARTIAL";
     String STATUS_CLOSED = "CLOSED";
     String STATUS_NOT_LOGGED_IN = "SKIPPED_NOT_LOGGED_IN";
     String STATUS_RISK_PAUSED = "RISK_PAUSED";
@@ -97,8 +98,19 @@ public interface PlatformCommFetcher {
             String lastActivityLabel,
             String externalUrl,
             String rawSource,
-            String cardType
+            String cardType,
+            String deliveryEventId
     ) {
+        public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
+                String companyName, String jobName, String salaryText, String hrName, String hrTitle,
+                String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
+                boolean lastMessageFromHr, LocalDateTime lastActivityAt, String lastActivityLabel,
+                String externalUrl, String rawSource, String cardType) {
+            this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
+                    hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, null);
+        }
+
         public FetchedCommItem(
                 String platform,
                 String externalThreadKey,
@@ -132,8 +144,13 @@ public interface PlatformCommFetcher {
             String status,
             String message,
             int unreadTotal,
-            List<FetchedCommItem> items
+            List<FetchedCommItem> items,
+            List<FetchedCommItem> deliveryEvents
     ) {
+        public FetchedCommBatch(String platform, String status, String message, int unreadTotal, List<FetchedCommItem> items) {
+            this(platform, status, message, unreadTotal, items, List.of());
+        }
+
         public static FetchedCommBatch skippedNotLoggedIn(String platform, String message) {
             return new FetchedCommBatch(platform, STATUS_NOT_LOGGED_IN, message, 0, List.of());
         }

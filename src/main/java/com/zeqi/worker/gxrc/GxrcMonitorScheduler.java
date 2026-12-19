@@ -385,7 +385,8 @@ public class GxrcMonitorScheduler {
         String mode = "FULL_DELIVERY".equals(trigger) ? "FULL_DELIVERY"
                 : ("SCHEDULED".equals(trigger) ? "MONITOR_SCAN" : "MANUAL_SCAN");
         long duration = start != null ? Math.max(1L, Duration.between(start, finish).getSeconds()) : 1L;
-        String status = result == null ? "FAILED"
+        String status = result == null || result.isFailed() ? "FAILED"
+                : result.isAccountMismatchPaused() ? "ACCOUNT_MISMATCH"
                 : (result.isRiskPaused() ? "RISK_PAUSED"
                 : (result.isLoginExpired() ? "LOGIN_EXPIRED"
                 : (result.isStoppedByUser() ? "STOPPED" : "COMPLETED")));

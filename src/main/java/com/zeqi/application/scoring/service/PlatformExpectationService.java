@@ -329,11 +329,12 @@ public class PlatformExpectationService {
         int detectedCount = 0;
         boolean autoEnabledNow = false;
         try {
+            long epoch = gxrcEpoch(platform);
             ExpectationDetectionResult detected = provider.detectExpectations(platform);
             if (detected == null) {
                 detected = ExpectationDetectionResult.ofError(platform, STATUS_ERROR, "未能读取到平台自选求职期望");
             }
-            ReconcileOutcome outcome = reconcileDetectedExpectations(platform, detected);
+            ReconcileOutcome outcome = reconcileDetectedExpectations(platform, detected, epoch);
             autoEnabledNow = outcome.autoEnabledNow();
             overview = buildOverview(platform, autoEnabledNow, outcome.message());
             ExpectationSyncStateDto state = overview.syncState();
@@ -365,7 +366,15 @@ public class PlatformExpectationService {
      * 3. 保留用户既有自定义方向（如 ai）不覆盖；若用户手动删除/关闭某导入方向（dismissed=1），下次同步绝不强行重建；
      * 4. 平台侧删除期望仅标 removed_on_platform=1 并停采，绝不删除本地方向与历史岗位。
      */
+    private long gxrcEpoch(String platform) {
+        return ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null ? gxrcService.sessionEpoch() : -1;
+    }
+
     public ReconcileOutcome reconcileDetectedExpectations(String rawPlatform, ExpectationDetectionResult result) {
+        return reconcileDetectedExpectations(rawPlatform, result, gxrcEpoch(rawPlatform));
+    }
+
+    private ReconcileOutcome reconcileDetectedExpectations(String rawPlatform, ExpectationDetectionResult result, long epoch) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (result == null) {
             return new ReconcileOutcome(false, 0, "未返回探测结果");
@@ -389,6 +398,7 @@ public class PlatformExpectationService {
 
         record AppliedExpectations(Set<Long> tracksToRescore, ReconcileOutcome outcome) {}
         AppliedExpectations applied = ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeWriteLock, () -> {
+            if (epoch >= 0) gxrcService.requireSession(epoch);
             List<PlatformExpectationBindingEntity> existingRows = bindingMapper.selectList(
                     new QueryWrapper<PlatformExpectationBindingEntity>().eq("platform", platform));
             Map<String, String> cities = loadExpectationCities(platform, existingRows, detected);
@@ -865,6 +875,7 @@ public class PlatformExpectationService {
             return new FavoriteSyncResponse(false, platform, STATUS_ERROR, "正在同步收藏岗位，请稍候", 0, 0, 0, 0, 0, 0);
         }
         try {
+            long epoch = gxrcEpoch(platform);
             FavoriteListFetchResult fetched = syncer.fetchFavoriteList(platform);
             if (fetched == null) {
                 return new FavoriteSyncResponse(false, platform, STATUS_ERROR, "未获取到收藏列表", 0, 0, 0, 0, 0, 0);
@@ -876,7 +887,7 @@ public class PlatformExpectationService {
             if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
                 return reconcileBossFavorites(fetched.items(), fetched.confirmedApiOk(), fetched.truncated());
             }
-            return reconcilePlatformFavorites(platform, fetched.items(), fetched.confirmedApiOk(), fetched.truncated());
+            return reconcilePlatformFavorites(platform, fetched.items(), fetched.confirmedApiOk(), fetched.truncated(), epoch);
         } catch (Exception e) {
             log.warn("同步平台 {} 收藏岗位异常: {}", platform, e.getMessage());
             return new FavoriteSyncResponse(false, platform, STATUS_ERROR, "同步收藏失败：" + (e.getMessage() != null ? e.getMessage() : "异常"), 0, 0, 0, 0, 0, 0);
@@ -1210,6 +1221,11 @@ public class PlatformExpectationService {
             boolean confirmedApiOk,
             boolean truncated
     ) {
+        return reconcilePlatformFavorites(rawPlatform, rawItems, confirmedApiOk, truncated, gxrcEpoch(rawPlatform));
+    }
+
+    private FavoriteSyncResponse reconcilePlatformFavorites(String rawPlatform, List<PlatformFavoriteItem> rawItems,
+                                                            boolean confirmedApiOk, boolean truncated, long epoch) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
             return reconcileBossFavorites(rawItems, confirmedApiOk, truncated);
@@ -1232,7 +1248,10 @@ public class PlatformExpectationService {
                 : JobTrackModels.DEFAULT_TRACK_ID;
         String defaultTrackJson = "[" + defaultTrackId + "]";
         FavoriteListChanges changes = ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeWriteLock,
-                () -> applyFavoriteSnapshot(platform, store, items, defaultTrackJson, canRemove));
+                () -> {
+                    if (epoch >= 0) gxrcService.requireSession(epoch);
+                    return applyFavoriteSnapshot(platform, store, items, defaultTrackJson, canRemove);
+                });
         List<GenericBackfillCandidate> missingJdQueue = changes.detailQueue();
         Set<Long> touchedRowIds = changes.touchedRowIds();
         int newlyInserted = changes.newlyInserted();
@@ -1259,6 +1278,7 @@ public class PlatformExpectationService {
                     : FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC;
             int cap = Math.min(backfillLimit, missingJdQueue.size());
             for (int i = 0; i < cap; i++) {
+                if (epoch >= 0) gxrcService.requireSession(epoch);
                 GenericBackfillCandidate candidate = missingJdQueue.get(i);
                 if (!reserveFavoriteDetailAttempt(platform, today, dailyLimit, () -> store.reserveDetailAttempt(dailyLimit))) {
                     stoppedByBudget = true;
@@ -1267,6 +1287,7 @@ public class PlatformExpectationService {
                 StoredFavoriteRow row = candidate.row();
                 PlatformCommFetcher.FetchedJobDetail detail = commFetcher.fetchSingleJobDetail(
                         platform, candidate.item().jobUrl(), row.externalKey());
+                if (epoch >= 0) gxrcService.requireSession(epoch);
                 if (detail != null && (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())
                         || PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status()))) {
                     stoppedByAuthOrRisk = true;
@@ -1493,6 +1514,9 @@ public class PlatformExpectationService {
             } else {
                 if (!matchedIds.add(row.rowId())) continue;
                 store.markFavorite(row.rowId(), true, item.favoritedAt());
+                if (ScoringModels.PLATFORM_GXRC.equals(platform) && item.delivered() && gxrcService != null) {
+                    gxrcService.backfillHistoricalDelivery(row.rowId(), null, GxrcService.PRECISION_UNKNOWN);
+                }
                 existingMarked++;
             }
             if (item.platformClosed()) {
@@ -1824,7 +1848,11 @@ public class PlatformExpectationService {
                     e.setCompanyNature(trimNullable(item.financingStage()));
                     e.setJobLabels(trimNullable(item.jobLabels()));
                     e.setSourceUrl(GxrcJobKey.canonicalDetailUrl(guidHex));
-                    e.setDeliveryStatus("未投递");
+                    e.setDeliveryStatus(item.delivered() ? "已投递" : "未投递");
+                    if (item.delivered()) {
+                        e.setDeliveredAtUnknown(1);
+                        e.setDeliveredAtPrecision(GxrcService.PRECISION_UNKNOWN);
+                    }
                     e.setObservationStatus(BossService.OBS_ACTIVE);
                     e.setSourceType(CanonicalJob.SOURCE_PLATFORM_FAVORITE);
                     e.setIsPlatformFavorite(1);

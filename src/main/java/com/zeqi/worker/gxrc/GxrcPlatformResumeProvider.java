@@ -119,18 +119,18 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
             if (isNonBlank(seekerId)) {
                 if (gxrcService != null) {
                     GxrcService.AccountGuardResult guard = gxrcService.verifyOrRecordAccountFingerprint(seekerId);
-                    if (guard.status() == GxrcService.AccountGuardStatus.MISMATCH) {
+                    if (!guard.isAllowed()) {
                         return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_GXRC,
                                 PlatformResumeModels.STATUS_ERROR, guard.message());
                     }
                 }
-            } else if (gxrcService != null && isNonBlank(gxrcService.getStoredAccountFingerprint())) {
+            } else {
                 return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_GXRC,
                         PlatformResumeModels.STATUS_ERROR,
                         "未能核验广西人才网当前登录账号身份（无法确认是否切号），已暂停在线简历同步并保留本地简历");
             }
             myDefaultResumeId = firstPositiveNumeric(
-                    data.opt("resumeId"), data.opt("resumeID"), data.opt("defaultResumeId"));
+                    data.opt("defaultResumeId"), data.opt("defaultResumeID"), data.opt("resumeId"), data.opt("resumeID"));
         } catch (Exception e) {
             return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_GXRC,
                     PlatformResumeModels.STATUS_ERROR, "解析广西人才网账号信息失败，已保留本地简历");
@@ -147,6 +147,8 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
 
         List<String> attachments = new ArrayList<>();
         GxrcReadPage attachResp = GxrcReadPage.getJsonSameOrigin(page, ATTACHMENT_LIST_URL, GxrcReadPage.HOST_MY);
+        interrupt = checkInterrupt(attachResp);
+        if (interrupt != null) return interrupt;
         if (attachResp != null && attachResp.ok() && attachResp.statusCode() == 200) {
             attachments.addAll(parseAttachmentHints(attachResp.body()));
         }
@@ -197,6 +199,10 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
                     PlatformResumeModels.STATUS_ERROR, "读取广西人才网在线简历正文失败，已保留本地简历");
         }
 
+        if (!matchesResumeDetail(selection, detailResp.body())) {
+            return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_GXRC, PlatformResumeModels.STATUS_ERROR,
+                    "官网返回的简历与所选默认简历不一致，已保留原有母版，请刷新后重试");
+        }
         String title = isNonBlank(selection.resumeTitle()) ? selection.resumeTitle() : "广西人才网在线简历";
         String markdown = buildSanitizedMarkdownFromResumeInfoJson(detailResp.body(), title);
         if (markdown == null) {
@@ -241,7 +247,7 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
 
     /**
      * 解析 /api/resume/resumelist 并按确定性规则选出唯一默认在线简历：
-     * - 存在多个 isDefault=true 且与 /api/my/info.resumeId 不一致时，返回冲突错误，避免误覆写绑定母版；
+     * - 存在多个默认项或与 /api/my/info.defaultResumeId 不一致时，返回冲突错误，避免误覆写绑定母版；
      * - 没有任何在线简历时返回空 selection（由调用方区分 STATUS_ATTACHMENT_ONLY vs STATUS_EMPTY）。
      */
     public static ResumeSelection selectTargetResume(String listJson, String myInfoDefaultResumeId) {
@@ -284,23 +290,39 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
             if (validItems.isEmpty()) {
                 return new ResumeSelection(true, false, null, null, null, totalAttachHint, null);
             }
-            if (defaultItems.size() > 1) {
-                if (myInfoMatched != null && defaultItems.contains(myInfoMatched)) {
-                    return toSelection(myInfoMatched, totalAttachHint);
-                }
+            if (validItems.size() != list.length() || defaultItems.size() > 1 || (isNonBlank(myInfoDefaultResumeId)
+                    && (myInfoMatched == null || (!defaultItems.isEmpty() && defaultItems.getFirst() != myInfoMatched)))) {
                 return new ResumeSelection(true, false, null, null, null, totalAttachHint,
-                        "检测到广西人才网存在多份冲突的默认简历，为保护本地已绑定母版已中止同步，请先在官网确认唯一默认简历");
+                        "官网的默认简历信息有冲突，请确认唯一默认简历后再同步。原有母版已保留");
             }
-            JSONObject chosen = defaultItems.size() == 1
-                    ? defaultItems.get(0)
-                    : (myInfoMatched != null ? myInfoMatched : (validItems.size() == 1 ? validItems.get(0) : null));
-            if (chosen == null) {
+            JSONObject chosen = defaultItems.isEmpty() ? null : defaultItems.getFirst();
+            if (chosen == null || chosen.optInt("resumeState", -1) != 2 || chosen.optBoolean("isAttachment", false)
+                    || com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(chosen.optString("resumeGuid")) == null) {
                 return new ResumeSelection(true, false, null, null, null, totalAttachHint,
-                        "检测到多份广西人才网在线简历且未指定默认简历，请先在官网设好默认简历后再同步");
+                        "未找到可用的默认在线简历，请先在广西人才网确认默认简历并完善内容");
             }
             return toSelection(chosen, totalAttachHint);
         } catch (Exception e) {
             return new ResumeSelection(false, false, null, null, null, 0, null);
+        }
+    }
+
+    public static boolean matchesResumeDetail(ResumeSelection selection, String json) {
+        try {
+            JSONObject root = new JSONObject(json);
+            JSONObject data = root.getJSONObject("data");
+            if (root.optInt("code", 0) != 1 || selection == null || selection.resumeId() == null) return false;
+            String guid = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(selection.resumeGuid());
+            String actual = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(data.optString("resumeGuid"));
+            if (guid == null || !guid.equals(actual)) return false;
+            for (JSONObject part : new JSONObject[]{data, data.optJSONObject("career"), data.optJSONObject("baseInfo")}) {
+                if (part == null) continue;
+                String id = firstPositiveNumeric(part.opt("resumeId"), part.opt("resumeID"));
+                if (isNonBlank(id) && !selection.resumeId().equals(id)) return false;
+            }
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
         }
     }
 

@@ -970,8 +970,9 @@ class GxrcPlatformTest {
         var conflictSel = com.zeqi.worker.gxrc.GxrcPlatformResumeProvider.selectTargetResume(conflictListJson, null);
         assertNotNull(conflictSel.conflictMessage(), "多份冲突默认简历且无法确定唯一默认时必须报错停止");
 
-        String resolvedByMyInfo = com.zeqi.worker.gxrc.GxrcPlatformResumeProvider.selectTargetResume(conflictListJson, "102").resumeId();
-        assertEquals("102", resolvedByMyInfo);
+        var multiple = com.zeqi.worker.gxrc.GxrcPlatformResumeProvider.selectTargetResume(conflictListJson, "102");
+        assertNull(multiple.resumeId());
+        assertNotNull(multiple.conflictMessage(), "账号接口不能掩盖多份默认简历的冲突");
 
         String resumeInfoJson = """
                 {
@@ -1384,6 +1385,10 @@ class GxrcPlatformTest {
         when(browser.openBackgroundReadOnlySubTab(eq(ScoringModels.PLATFORM_GXRC), contains("推荐流"))).thenReturn(recPage);
         when(searchPage.url()).thenReturn("https://s.gxrc.com/");
         when(recPage.url()).thenReturn("https://my.gxrc.com/");
+        var navigation = mock(com.microsoft.playwright.Response.class);
+        when(navigation.status()).thenReturn(200);
+        when(navigation.ok()).thenReturn(true);
+        when(recPage.navigate(anyString(), any())).thenReturn(navigation);
         when(svc2.getConfig()).thenReturn(GxrcConfigDto.builder()
                 .enableKeywordSearch(true)
                 .enableExpectFeed(true)
@@ -1785,7 +1790,10 @@ class GxrcPlatformTest {
         var client = new com.zeqi.worker.search.PlaywrightTargetedSearchClient();
         client.setPlaywrightManagerForTesting(pm);
 
-        var liveResAll = client.searchPlatformFirstPage(ScoringModels.PLATFORM_GXRC, "运营", "", 20);
+        var emptyCity = client.searchPlatformFirstPage(ScoringModels.PLATFORM_GXRC, "运营", "", 20);
+        assertEquals(com.zeqi.application.scoring.dto.ExploreSearchModels.STATUS_SKIPPED, emptyCity.status());
+        verify(sPage, never()).evaluate(anyString(), any());
+        var liveResAll = client.searchPlatformFirstPage(ScoringModels.PLATFORM_GXRC, "运营", "全广西", 20);
         assertEquals(com.zeqi.application.scoring.dto.ExploreSearchModels.STATUS_SUCCESS, liveResAll.status());
         assertEquals(2, liveResAll.items().size());
         assertTrue(liveResAll.message().contains("全广西"));

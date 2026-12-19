@@ -109,6 +109,9 @@ public class UserResumeService {
     private static final ObjectMapper MAPPER = new ObjectMapper().registerModule(new JavaTimeModule());
     private static final Pattern CONTROL_CHARS = Pattern.compile("[\\u0000-\\u001F\\u007F]");
 
+    @Autowired(required = false)
+    private com.zeqi.application.gxrc.service.GxrcService gxrcService;
+
     private final UserResumeMapper userResumeMapper;
     private final UserPreferenceProfileMapper profileMapper;
     private final ResumeDocumentExtractor documentExtractor;
@@ -222,8 +225,18 @@ public class UserResumeService {
             List<String> warnings,
             boolean reusedExisting,
             List<String> detectedAttachments,
-            int staleAiReportsMarked
-    ) {}
+            int staleAiReportsMarked,
+            String reviewToken,
+            String previousText
+    ) {
+        public PlatformResumeSyncResult(boolean success, String platform, String status, String message,
+                ResumeSummaryDto resume, ParsedResumeDraftDto draft, String sanitizedText, String summaryText,
+                SanitizeSummaryDto sanitizeSummary, List<String> warnings, boolean reusedExisting,
+                List<String> detectedAttachments, int staleAiReportsMarked) {
+            this(success, platform, status, message, resume, draft, sanitizedText, summaryText,
+                    sanitizeSummary, warnings, reusedExisting, detectedAttachments, staleAiReportsMarked, null, null);
+        }
+    }
 
     public record ResumeSyncProgress(
             String stage,
@@ -860,7 +873,15 @@ public class UserResumeService {
             boolean useAi,
             Consumer<ResumeSyncProgress> progressListener
     ) throws IOException {
+        return syncPlatformOnlineResume(rawPlatform, useAi, progressListener, null);
+    }
+
+    public PlatformResumeSyncResult syncPlatformOnlineResume(
+            String rawPlatform, boolean useAi, Consumer<ResumeSyncProgress> progressListener, String reviewToken
+    ) throws IOException {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
+        boolean gxrc = ScoringModels.PLATFORM_GXRC.equals(platform);
+        long session = gxrc && gxrcService != null ? gxrcService.sessionEpoch() : -1;
         boolean wantsAi = useAi && isAiConfigured();
         String platName = platformLabel(platform);
         PlatformResumeProvider provider = findPlatformResumeProvider(platform);
@@ -881,6 +902,10 @@ public class UserResumeService {
         ));
 
         var fetched = provider.fetchOnlineResume(platform);
+        if (session >= 0) gxrcService.requireSession(session);
+        if (fetched != null && !platform.equals(fetched.platform())) {
+            throw new IllegalStateException("同步来源与所选平台不符，已停止更新简历");
+        }
         if (fetched == null) {
             return new PlatformResumeSyncResult(
                     false, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_ERROR,
@@ -907,6 +932,21 @@ public class UserResumeService {
         List<String> attachments = fetched.detectedAttachments() != null ? fetched.detectedAttachments() : List.of();
 
         UserResumeEntity existingSynced = findPlatformSyncResume(platform);
+        if (gxrc && existingSynced != null && !sha256.equals(existingSynced.getFileSha256())) {
+            // 确认仅适用于同一会话、同一份母版和同一份线上内容。
+            String expected = computeSha256Bytes((session + "|" + existingSynced.getId() + "|"
+                    + existingSynced.getUpdatedAt() + "|" + existingSynced.getFileSha256() + "|" + sha256)
+                    .getBytes(StandardCharsets.UTF_8));
+            if (!expected.equals(reviewToken)) {
+                return new PlatformResumeSyncResult(false, platform, "REVIEW_REQUIRED",
+                        "广西人才网在线简历有变化，请在简历中心核对后再更新，原有母版已保留",
+                        null, null, sanitizedMd, null, sanitizeReport.summary(), List.of(), false, attachments, 0,
+                        expected, existingSynced.getSanitizedText());
+            }
+        }
+        if (gxrc && reviewToken != null && existingSynced == null) {
+            throw new IllegalStateException("原简历已移除，请重新选择同步来源");
+        }
         if (canReusePlatformResume(existingSynced, sha256, wantsAi)) {
             ResumeDetailResult detail = buildDetailResult(existingSynced, getCurrentProfileActiveResumeId());
             return new PlatformResumeSyncResult(
@@ -933,7 +973,7 @@ public class UserResumeService {
                 ResumeParserService.ParseResult localParse = parserService.parse(sanitizedMd, false);
                 PlatformResumeWrite localWrite = persistPlatformOnlineResume(
                         platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
-                        sanitizeReport, localParse, storageDir, false, initialBaseline
+                        sanitizeReport, localParse, storageDir, false, initialBaseline, session
                 );
                 if (localWrite.baselineChanged()) {
                     return describeChangedPlatformResume(platform, localWrite.resume(), attachments, staleAiMarked, "在线简历同步");
@@ -971,7 +1011,7 @@ public class UserResumeService {
             if (aiParse != null && ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(aiParse.parseMode())) {
                 PlatformResumeWrite aiWrite = persistPlatformOnlineResume(
                         platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
-                        sanitizeReport, aiParse, storageDir, true, baseline
+                        sanitizeReport, aiParse, storageDir, true, baseline, session
                 );
                 if (aiWrite.baselineChanged()) {
                     return describeChangedPlatformResume(platform, aiWrite.resume(), attachments, staleAiMarked);
@@ -1027,7 +1067,7 @@ public class UserResumeService {
         boolean parsedWithAi = ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(parseResult.parseMode());
         PlatformResumeWrite write = persistPlatformOnlineResume(
                 platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
-                sanitizeReport, parseResult, storageDir, parsedWithAi, initialBaseline
+                sanitizeReport, parseResult, storageDir, parsedWithAi, initialBaseline, session
         );
         if (write.baselineChanged()) {
             return describeChangedPlatformResume(platform, write.resume(), attachments, 0, "在线简历同步");
@@ -1114,7 +1154,8 @@ public class UserResumeService {
             ResumeParserService.ParseResult parseResult,
             Path storageDir,
             boolean parsedWithAi,
-            PlatformResumeBaseline baseline
+            PlatformResumeBaseline baseline,
+            long session
     ) {
         ParsedResumeDraftDto draft = parseResult.draft();
         if (draft.getStructuredMarkdown() == null || draft.getStructuredMarkdown().isBlank()) {
@@ -1136,9 +1177,16 @@ public class UserResumeService {
                 transactionManager,
                 this::primeResumeWriteLock,
                 () -> {
+                    if (session >= 0) gxrcService.requireSession(session);
                     UserResumeEntity current = baseline == null
                             ? findPlatformSyncResume(platform)
                             : userResumeMapper.selectById(baseline.id());
+                    if (current != null && !platform.equals(current.getPlatformSyncSource())) {
+                        throw new IllegalStateException("简历来源已变化，已停止本次更新");
+                    }
+                    if (ScoringModels.PLATFORM_GXRC.equals(platform) && baseline == null && current != null) {
+                        return new PlatformResumeWrite(current, true, false, true);
+                    }
                     if (baseline != null && !baseline.matches(current)) {
                         return new PlatformResumeWrite(current, current != null, false, true);
                     }

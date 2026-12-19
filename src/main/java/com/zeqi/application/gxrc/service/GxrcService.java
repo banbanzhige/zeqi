@@ -55,6 +55,7 @@ public class GxrcService {
     private static final int MAX_LOCATIONS = 30;
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
+    public static final String GEO_CONFLICT = "GXRC_CONFLICT";
     public static final String PRECISION_DATE = "DATE";
     public static final String PRECISION_DATETIME = "DATETIME";
     public static final String PRECISION_UNKNOWN = "UNKNOWN";
@@ -289,6 +290,7 @@ public class GxrcService {
             if (stored.trim().equalsIgnoreCase(fingerprint)) {
                 return new AccountGuardResult(AccountGuardStatus.MATCHED, fingerprint, "账号身份校验一致");
             }
+            invalidateSession();
             log.warn("检测到广西人才网登录账号发生变化，已暂停个人数据同步（保留已有本地岗位与跟踪记录）");
             return new AccountGuardResult(AccountGuardStatus.MISMATCH, fingerprint,
                     "检测到当前登录的广西人才网账号与之前不同，已暂停个人同步以防串号，本地历史数据已完整保留");
@@ -303,14 +305,93 @@ public class GxrcService {
         return row != null && isNonBlank(row.getAccountFingerprint()) ? row.getAccountFingerprint().trim() : null;
     }
 
-    public void clearAccountFingerprint() {
-        if (configMapper == null) return;
+    // 登录凭据可注销，历史母版、收藏与岗位的归属不能随之清空。
+    private final java.util.concurrent.atomic.AtomicLong sessionEpoch = new java.util.concurrent.atomic.AtomicLong();
+
+    public long sessionEpoch() {
+        return sessionEpoch.get();
+    }
+
+    public void invalidateSession() {
         ScoringWriteLock.LOCK.lock();
         try {
-            configMapper.update(null, new UpdateWrapper<GxrcConfigEntity>()
-                    .eq("id", CONFIG_ROW_ID)
-                    .set("account_fingerprint", null)
-                    .set("updated_at", LocalDateTime.now()));
+            sessionEpoch.incrementAndGet();
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    public void requireSession(long expected) {
+        if (expected != sessionEpoch()) {
+            throw new IllegalStateException("广西人才网登录状态已变化，已丢弃旧会话的同步结果");
+        }
+    }
+
+    @Autowired(required = false)
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+
+    /** 本轮新岗同时命中已建基线的方向时，允许在该方向进入候选。 */
+    public void promoteNewScanHit(Long id) {
+        if (jobMapper == null || id == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            jobMapper.update(null, new UpdateWrapper<GxrcJobEntity>().eq("id", id)
+                    .eq("is_baseline", 1).set("is_baseline", 0));
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    /** 仅保存可对账的批次和状态，不落原始响应、消息或简历内容。由调用方在快照写事务内执行。 */
+    public void recordDeliveryEvent(PlatformCommFetcher.FetchedCommItem event, String date) {
+        if (jdbc == null || !isNonBlank(event.deliveryEventId()) || !"GXRC_DELIVERY".equals(event.rawSource())) return;
+        jdbc.update("""
+                INSERT INTO gxrc_delivery_event(account_job_key,delivery_id,delivered_at,status_at,status)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(account_job_key,delivery_id) DO UPDATE SET
+                    delivered_at=COALESCE(excluded.delivered_at, gxrc_delivery_event.delivered_at),
+                    status_at=excluded.status_at, status=excluded.status
+                WHERE COALESCE(excluded.status_at,'') >= COALESCE(gxrc_delivery_event.status_at,'')
+                  AND NOT (gxrc_delivery_event.status='REJECTED' AND excluded.status IN ('APPLIED','VIEWED'))
+                """, event.externalThreadKey(), event.deliveryEventId(), date,
+                event.lastActivityAt() == null ? null : event.lastActivityAt().toString(), event.commStatus());
+    }
+
+    public boolean needsScanBaseline(String scope) {
+        if (jdbc == null) return true;
+        return !Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM gxrc_scan_baseline WHERE scope_hash=?)",
+                Boolean.class, hashAccountIdentity(scope)));
+    }
+
+    public void completeScanBaselines(Set<String> scopes, long epoch) {
+        if (jdbc == null || scopes.isEmpty()) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            requireSession(epoch);
+            for (String scope : scopes) {
+                jdbc.update("INSERT OR IGNORE INTO gxrc_scan_baseline(scope_hash,completed_at) VALUES (?,?)",
+                        hashAccountIdentity(scope), LocalDateTime.now().toString());
+            }
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    /** 同轮跨方向重复命中只追加归属，不增加观测次数，不改投递时间。 */
+    public void attachScanTracks(Long id, List<Long> tracks, String keyword) {
+        if (id == null || jobMapper == null) return;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            GxrcJobEntity row = jobMapper.selectById(id);
+            if (row == null) return;
+            String merged = mergeTrackIdJson(row.getTrackIdsJson(), tracks);
+            String keywords = mergeKeywords(row.getSearchKeywords(), keyword);
+            if (merged == null && keywords == null) return;
+            jobMapper.update(null, new UpdateWrapper<GxrcJobEntity>().eq("id", id)
+                    .set(merged != null, "track_ids_json", merged)
+                    .set(keywords != null, "search_keywords", keywords));
+            ScoringWriteLock.markDataMutated();
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }
@@ -411,6 +492,10 @@ public class GxrcService {
      * 历史投递回填专用路径：不修改 updated_at，不补造零点时间，缺失时间标 delivered_at_unknown=1。
      */
     public boolean backfillHistoricalDelivery(Long id, String platformDeliverTime, String precision) {
+        return backfillHistoricalDelivery(id, platformDeliverTime, precision, false);
+    }
+
+    public boolean backfillHistoricalDelivery(Long id, String platformDeliverTime, String precision, boolean newApplication) {
         if (jobMapper == null || id == null || id <= 0) return false;
         String cleanTime = isNonBlank(platformDeliverTime) ? platformDeliverTime.trim() : null;
         String resolvedPrecision;
@@ -429,7 +514,10 @@ public class GxrcService {
         try {
             return jobMapper.update(null, new UpdateWrapper<GxrcJobEntity>()
                     .eq("id", id)
-                    .and(q -> q.isNull("delivery_status").or().ne("delivery_status", "已投递"))
+                    .and(!newApplication, q -> {
+                        q.isNull("delivery_status").or().ne("delivery_status", "已投递");
+                        if (unknownFlag == 0) q.or().eq("delivered_at_unknown", 1);
+                    })
                     .set("delivery_status", "已投递")
                     .set("delivered_at", cleanTime)
                     .set("delivered_at_precision", resolvedPrecision)
@@ -729,6 +817,9 @@ public class GxrcService {
                     ? toScoringViewSafe(existing) : null;
 
             int nextSeen = (existing.getSeenCount() != null ? existing.getSeenCount() : 1) + 1;
+            boolean confirmedApplied = "已投递".equals(incoming.getDeliveryStatus())
+                    && !"已投递".equals(existing.getDeliveryStatus());
+            boolean clearCoords = GEO_CONFLICT.equals(incoming.getGeoSource());
             String mergedTrackIds = mergeTrackIdJson(existing.getTrackIdsJson(), trackIds);
             String mergedKeywords = mergeKeywords(existing.getSearchKeywords(), keyword);
             String mergedLabels = mergeStringListJson(existing.getJobLabels(), incoming.getJobLabels());
@@ -767,6 +858,12 @@ public class GxrcService {
                     .eq("id", existing.getId())
                     .set("last_seen_at", now)
                     .set("seen_count", nextSeen)
+                    .set(confirmedApplied, "delivery_status", "已投递")
+                    .set(confirmedApplied, "delivered_at_unknown", 1)
+                    .set(confirmedApplied, "delivered_at_precision", PRECISION_UNKNOWN)
+                    .set(clearCoords, "longitude", null)
+                    .set(clearCoords, "latitude", null)
+                    .set(clearCoords, "geo_source", null)
                     .set("observation_status", nextObsStatus)
                     .set(staleFolded && !existingObjectiveClosed, "user_archived", BossService.ARCHIVE_NONE)
                     .set(reopenFromClosed, "recruitment_status", "在招")
@@ -790,6 +887,7 @@ public class GxrcService {
                     .set(isNonBlank(incoming.getCompanyScale()), "company_scale", incoming.getCompanyScale())
                     .set(isNonBlank(incoming.getCompanyNature()), "company_nature", incoming.getCompanyNature())
                     .set(isNonBlank(incoming.getCompanyAddress()), "company_address", incoming.getCompanyAddress())
+                    .set(isNonBlank(incoming.getContactAddress()), "contact_address", incoming.getContactAddress())
                     .set(isNonBlank(incoming.getIntroduce()), "introduce", incoming.getIntroduce())
                     .set(isNonBlank(incoming.getMajorRequirements()), "major_requirements", incoming.getMajorRequirements())
                     .set(isNonBlank(incoming.getRecruitmentType()) && !isNonBlank(existing.getRecruitmentType()), "recruitment_type", incoming.getRecruitmentType())
@@ -816,6 +914,16 @@ public class GxrcService {
             // 同步内存实体视图（保持 updatedAt 原值不变！）
             existing.setLastSeenAt(now);
             existing.setSeenCount(nextSeen);
+            if (confirmedApplied) {
+                existing.setDeliveryStatus("已投递");
+                existing.setDeliveredAtUnknown(1);
+                existing.setDeliveredAtPrecision(PRECISION_UNKNOWN);
+            }
+            if (clearCoords) {
+                existing.setLongitude(null);
+                existing.setLatitude(null);
+                existing.setGeoSource(null);
+            }
             existing.setObservationStatus(nextObsStatus);
             existing.setJdComplete(nextJdComplete);
             if (staleFolded && !existingObjectiveClosed) existing.setUserArchived(BossService.ARCHIVE_NONE);

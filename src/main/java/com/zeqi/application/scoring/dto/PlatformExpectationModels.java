@@ -147,8 +147,21 @@ public final class PlatformExpectationModels {
             String jobLabels,
             boolean platformClosed,
             boolean platformActiveConfirmed,
-            String favoritedAt
+            String favoritedAt,
+            boolean delivered
     ) {
+        public PlatformFavoriteItem(
+                String externalJobKey, String encryptUserId, String jobName, String companyName,
+                String salary, String location, String experience, String degree, String industry,
+                String companyScale, String financingStage, String hrName, String hrPosition,
+                String hrActiveStatus, String jobUrl, String jobLabels, boolean platformClosed,
+                boolean platformActiveConfirmed, String favoritedAt
+        ) {
+            this(externalJobKey, encryptUserId, jobName, companyName, salary, location, experience, degree,
+                    industry, companyScale, financingStage, hrName, hrPosition, hrActiveStatus,
+                    jobUrl, jobLabels, platformClosed, platformActiveConfirmed, favoritedAt, false);
+        }
+
         public PlatformFavoriteItem(
                 String externalJobKey, String encryptUserId, String jobName, String companyName,
                 String salary, String location, String experience, String degree, String industry,

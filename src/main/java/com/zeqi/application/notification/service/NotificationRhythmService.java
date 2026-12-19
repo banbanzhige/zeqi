@@ -191,7 +191,7 @@ public class NotificationRhythmService {
 
             for (Long jobId : new LinkedHashSet<>(ids)) {
                 BossJobDataEntity job = loadJobView(normPlatform, jobId);
-                if (!isEligibleActiveJob(job) || blacklisted.test(job)) continue;
+                if (!isEligibleActiveJob(job) || blacklisted.test(job) || gxrcAlreadyKnown(normPlatform, job)) continue;
                 String jobKey = BossService.buildBossJobKey(job);
                 if (jobKey.isBlank()) continue;
 
@@ -329,7 +329,7 @@ public class NotificationRhythmService {
         if (isWithinQuietHours(policy, now.toLocalTime())) {
             return DispatchSummary.builder().skipped(true).message("免打扰时段").outcomes(List.of()).build();
         }
-        if (!isEligibleActiveJob(job) || !meetsInstantThreshold(eval, policy)) {
+        if (!isEligibleActiveJob(job) || gxrcAlreadyKnown(platform, job) || !meetsInstantThreshold(eval, policy)) {
             return DispatchSummary.builder().skipped(true).message("未达到高分即时阈值").outcomes(List.of()).build();
         }
         int todayBatches = dispatchService.countSentBatchesToday(INSTANT_EVENT_TYPES, now.toLocalDate());
@@ -620,7 +620,7 @@ public class NotificationRhythmService {
             for (CanonicalJob cj : jobs) {
                 if (cj == null) continue;
                 BossJobDataEntity view = cj.toScoringView();
-                if (!isEligibleActiveJob(view) || blacklisted.test(view)) continue;
+                if (!isEligibleActiveJob(view) || blacklisted.test(view) || gxrcAlreadyKnown(platform, view)) continue;
                 LocalDateTime discoveredAt = cj.getFirstSeenAt() != null ? cj.getFirstSeenAt() : cj.getCreatedAt();
                 if (!inDigestWindow(discoveredAt, windowStart, windowEnd)) continue;
 
@@ -1269,6 +1269,11 @@ public class NotificationRhythmService {
         return jobTrackService != null
                 ? jobTrackService.resolveTrackIdOrDefault(null)
                 : JobTrackModels.DEFAULT_TRACK_ID;
+    }
+
+    private static boolean gxrcAlreadyKnown(String platform, BossJobDataEntity job) {
+        return ScoringModels.PLATFORM_GXRC.equals(platform) && (Integer.valueOf(1).equals(job.getIsBaseline())
+                || PlatformJobAdapter.isDeliveredStatus(job.getDeliveryStatus()));
     }
 
     private static boolean isEligibleActiveJob(BossJobDataEntity job) {
