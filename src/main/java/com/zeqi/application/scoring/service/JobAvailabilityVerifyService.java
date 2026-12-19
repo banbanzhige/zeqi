@@ -141,6 +141,7 @@ public class JobAvailabilityVerifyService {
         volatile boolean waitingNext = false;
         volatile String circuitBreakReason;
         volatile String finishedAt;
+        volatile boolean dismissed = false;
 
         MutableRun(String runId, String platform, List<MutableItem> items) {
             this.runId = runId;
@@ -194,6 +195,9 @@ public class JobAvailabilityVerifyService {
     @Autowired(required = false)
     private SoeService soeService;
 
+    @Autowired(required = false)
+    private PlatformCommSyncService platformCommSyncService;
+
     private PauseSleeper sleeper = Thread::sleep;
 
     private final Map<String, MutableRun> latestRuns = new ConcurrentHashMap<>();
@@ -237,15 +241,32 @@ public class JobAvailabilityVerifyService {
     public VerifySnapshot getSnapshot(String rawPlatform) {
         String normPlatform = ScoringModels.normalizePlatform(rawPlatform);
         MutableRun run = latestRuns.get(normPlatform);
-        return run != null ? run.toSnapshot() : VerifySnapshot.idle(normPlatform);
+        return (run != null && !run.dismissed) ? run.toSnapshot() : VerifySnapshot.idle(normPlatform);
     }
 
     public VerifySnapshot requestStop(String rawPlatform, String runId) {
         String normPlatform = ScoringModels.normalizePlatform(rawPlatform);
         MutableRun run = latestRuns.get(normPlatform);
-        if (run == null) return VerifySnapshot.idle(normPlatform);
+        if (run == null || run.dismissed) return VerifySnapshot.idle(normPlatform);
         if (runId == null || runId.isBlank() || runId.equals(run.runId)) {
             run.stopRequested.set(true);
+        }
+        return run.toSnapshot();
+    }
+
+    /**
+     * 持久关闭已完成/已停止/已熔断的在招核验横幅快照（运行中任务不受影响，保留原批次引用）。
+     */
+    public synchronized VerifySnapshot dismissFinishedRun(String rawPlatform, String runId) {
+        String normPlatform = ScoringModels.normalizePlatform(rawPlatform);
+        MutableRun run = latestRuns.get(normPlatform);
+        if (run == null || run.dismissed) return VerifySnapshot.idle(normPlatform);
+        if ("RUNNING".equals(run.state)) {
+            return run.toSnapshot();
+        }
+        if (runId == null || runId.isBlank() || runId.equals(run.runId)) {
+            run.dismissed = true;
+            return VerifySnapshot.idle(normPlatform);
         }
         return run.toSnapshot();
     }
@@ -529,8 +550,15 @@ public class JobAvailabilityVerifyService {
                                 companiesToRescore.add(job.getCompanyName().trim());
                             }
                             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(platform);
+                            String closedMsg = firstNonBlank(detail.message(), "实测已下架/停招，已客观归档");
+                            if (platformCommSyncService != null) {
+                                try {
+                                    platformCommSyncService.syncSnapshotsAvailabilityForLocalJob(
+                                            platform, job.getId(), PlatformCommSyncService.AVAIL_CLOSED_CONFIRMED, closedMsg);
+                                } catch (Exception ignored) {}
+                            }
                             item.status = "CLOSED";
-                            item.message = firstNonBlank(detail.message(), "实测已下架/停招，已客观归档");
+                            item.message = closedMsg;
                             run.closedCount++;
                             consecutiveFailures = 0;
                         } else {
@@ -541,6 +569,19 @@ public class JobAvailabilityVerifyService {
                         }
                         run.processed++;
                     }
+                } else if (PlatformCommFetcher.STATUS_LINK_INVALID.equals(detail.status())) {
+                    String invalidMsg = firstNonBlank(detail.message(), "原链接失效或返回 404，保守跳过（未标停招）");
+                    if (platformCommSyncService != null) {
+                        try {
+                            platformCommSyncService.syncSnapshotsAvailabilityForLocalJob(
+                                    platform, job.getId(), PlatformCommSyncService.AVAIL_LINK_INVALID, invalidMsg);
+                        } catch (Exception ignored) {}
+                    }
+                    item.status = "UNCONFIRMED";
+                    item.message = invalidMsg;
+                    run.unconfirmedCount++;
+                    run.processed++;
+                    consecutiveFailures = 0;
                 } else if (PlatformCommFetcher.STATUS_SUCCESS.equals(detail.status())) {
                     if (isKeyMismatch(platform, externalKey, detail.externalJobKey())) {
                         item.status = "UNCONFIRMED";
@@ -567,6 +608,13 @@ public class JobAvailabilityVerifyService {
                             run.processed++;
                             consecutiveFailures++;
                         } else {
+                            if (platformCommSyncService != null) {
+                                try {
+                                    platformCommSyncService.syncSnapshotsAvailabilityForLocalJob(
+                                            platform, job.getId(), PlatformCommSyncService.AVAIL_ACTIVE, null);
+                                } catch (Exception ignored) {
+                                }
+                            }
                             List<String> changeSummaries = List.of();
                             if (jobChangeLogService != null && beforeView != null) {
                                 BossJobDataEntity afterView = adapterRegistry.getScoringViewById(platform, job.getId());

@@ -59,6 +59,9 @@ public class ZhilianJobService implements JobPlatformService {
     private ObjectProvider<ApplicationTrackerService> applicationTrackerServiceProvider;
 
     @Autowired(required = false)
+    private ObjectProvider<com.zeqi.application.scoring.service.PlatformCommSyncService> platformCommSyncServiceProvider;
+
+    @Autowired(required = false)
     private PlatformMonitorCoordinator monitorCoordinator;
 
     @Autowired(required = false)
@@ -541,6 +544,18 @@ public class ZhilianJobService implements JobPlatformService {
             result.put("message", "未找到智联岗位记录（ID=" + jobId + "）");
             return result;
         }
+        var preCheckCanonical = ZhilianPlatformJobAdapter.toCanonical(entity);
+        if (preCheckCanonical != null && com.zeqi.application.service.BossService.isPlatformClosed(preCheckCanonical.toScoringView())) {
+            boolean objectiveClosed = com.zeqi.application.service.BossService.isObjectivePlatformClosed(preCheckCanonical.toScoringView());
+            result.put("success", false);
+            result.put("skipped", true);
+            result.put("jobClosed", true);
+            result.put("deliveryStatus", entity.getDeliveryStatus() != null ? entity.getDeliveryStatus() : "未投递");
+            result.put("message", objectiveClosed
+                    ? "该智联岗位已确认停招或下线，已自动跳过投递"
+                    : "该智联岗位已标记停招或归档，如需投递请先在岗位列表恢复");
+            return result;
+        }
         if (!taskState.tryStart()) {
             result.put("success", false);
             result.put("message", "智联任务正在运行中，请稍候或先停止当前任务");
@@ -609,9 +624,25 @@ public class ZhilianJobService implements JobPlatformService {
                 }
             }
 
+            boolean jobClosed = deliverRes != null && deliverRes.jobClosed();
+            if (jobClosed && platformCommSyncServiceProvider != null) {
+                try {
+                    var commSvc = platformCommSyncServiceProvider.getIfAvailable();
+                    if (commSvc != null) {
+                        commSvc.syncSnapshotsAvailabilityForLocalJob(
+                                PLATFORM, jobId,
+                                com.zeqi.application.scoring.service.PlatformCommSyncService.AVAIL_CLOSED_CONFIRMED,
+                                deliverRes.message());
+                    }
+                } catch (Exception ex) {
+                    log.debug("智联单岗停招同步平台动态状态失败: {}", ex.getMessage());
+                }
+            }
+
             result.put("success", ok);
             result.put("alreadyApplied", alreadyApplied);
             result.put("skipped", deliverRes != null && deliverRes.skipped());
+            result.put("jobClosed", jobClosed);
             boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
             result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());

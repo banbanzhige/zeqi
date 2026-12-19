@@ -134,14 +134,25 @@ public class Liepin {
             String deliveryStatus,
             String message,
             DeliveryBlock block,
-            boolean skipped
+            boolean skipped,
+            boolean jobClosed
     ) {
+        public SingleDeliverResult(
+                boolean success,
+                String deliveryStatus,
+                String message,
+                DeliveryBlock block,
+                boolean skipped
+        ) {
+            this(success, deliveryStatus, message, block, skipped, false);
+        }
+
         public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
-            this(success, deliveryStatus, message, block, false);
+            this(success, deliveryStatus, message, block, false, false);
         }
 
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
-            this(success, deliveryStatus, message, DeliveryBlock.NONE);
+            this(success, deliveryStatus, message, DeliveryBlock.NONE, false, false);
         }
     }
 
@@ -578,7 +589,7 @@ public class Liepin {
         if (liepinService != null) liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(entity.getJobId());
         recordDetailResult("LIEPIN_CLOSED_SKIP", true);
         return new SingleDeliverResult(false, safeDeliveryStatus(entity),
-                "猎聘显示该职位已下线或暂停招聘，本次已跳过", DeliveryBlock.NONE, true);
+                "猎聘显示该职位已下线或暂停招聘，已自动标记为停招并跳过", DeliveryBlock.NONE, true, true);
     }
 
     private SingleDeliverResult changedDetail(LiepinEntity entity) {

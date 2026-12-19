@@ -469,6 +469,14 @@ public final class M3DecisionModels {
         private String matchedJobKey;
         private Long matchedSourceRowId;
         private boolean matchedLocalJob;
+        /** 已关联本地岗位且本地确实存有非空 JD 正文（与 matchedLocalJob 区分） */
+        private boolean hasLocalJd;
+        /** 原岗在招态：ACTIVE / CLOSED_CONFIRMED / MANUAL_CLOSED / LINK_INVALID / UNKNOWN（绝不把久未见暂收起误标为停招） */
+        private String jobAvailabilityStatus;
+        private String jobAvailabilityLabel;
+        private String jobAvailabilityNote;
+        /** externalUrl 是否为可直接访问的单岗详情链接（false 表示仅回退到平台进展/聊天列表页） */
+        private boolean hasDirectDetailUrl;
         private String companyName;
         private String jobName;
         private String salaryText;

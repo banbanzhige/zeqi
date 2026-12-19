@@ -112,6 +112,9 @@ public class BossJobService implements JobPlatformService {
     private ObjectProvider<com.zeqi.application.scoring.service.ApplicationTrackerService> applicationTrackerServiceProvider;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ObjectProvider<com.zeqi.application.scoring.service.PlatformCommSyncService> platformCommSyncServiceProvider;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ObjectProvider<com.zeqi.application.scoring.service.JobTrackService> jobTrackServiceProvider;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -759,6 +762,17 @@ public class BossJobService implements JobPlatformService {
             result.put("message", "未找到该岗位记录（ID=" + jobId + "）");
             return result;
         }
+        if (BossService.isPlatformClosed(entity)) {
+            boolean objectiveClosed = BossService.isObjectivePlatformClosed(entity);
+            result.put("success", false);
+            result.put("skipped", true);
+            result.put("jobClosed", true);
+            result.put("deliveryStatus", entity.getDeliveryStatus() != null ? entity.getDeliveryStatus() : "未投递");
+            result.put("message", objectiveClosed
+                    ? "该 Boss 岗位已确认停招或下线，已自动跳过打招呼"
+                    : "该 Boss 岗位已标记停招或归档，如需打招呼请先在岗位列表恢复");
+            return result;
+        }
         if (!taskState.tryStart()) {
             return Map.of("success", false, "message", "当前已有扫描/投递任务在运行中，请稍候或先停止任务");
         }
@@ -830,6 +844,19 @@ public class BossJobService implements JobPlatformService {
                 }
                 result.put("localClosedMarked", localClosedMarked);
                 result.put("deliveryStatus", entity.getDeliveryStatus() != null ? entity.getDeliveryStatus() : "未投递");
+                if (platformCommSyncServiceProvider != null) {
+                    try {
+                        var commSvc = platformCommSyncServiceProvider.getIfAvailable();
+                        if (commSvc != null) {
+                            commSvc.syncSnapshotsAvailabilityForLocalJob(
+                                    PLATFORM, jobId,
+                                    com.zeqi.application.scoring.service.PlatformCommSyncService.AVAIL_CLOSED_CONFIRMED,
+                                    delivery.message());
+                        }
+                    } catch (Exception ex) {
+                        log.debug("Boss 单岗停招同步平台动态状态失败: {}", ex.getMessage());
+                    }
+                }
             } else if (delivery.skipped()) {
                 result.put("deliveryStatus", entity.getDeliveryStatus() != null ? entity.getDeliveryStatus() : "未投递");
             } else {

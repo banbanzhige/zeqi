@@ -97,6 +97,18 @@ public class PlatformCommSnapshotEntity {
     @TableField("manual_followup_locked")
     private Integer manualFollowupLocked;
 
+    /** 原岗在招核验状态：UNKNOWN / ACTIVE / CLOSED_CONFIRMED / LINK_INVALID */
+    @TableField("job_availability_status")
+    private String jobAvailabilityStatus;
+
+    /** 原岗在招/停招/失效原因说明（脱敏人话提示） */
+    @TableField("job_availability_note")
+    private String jobAvailabilityNote;
+
+    /** 最近一次原岗可用性核验时间 */
+    @TableField("job_availability_checked_at")
+    private LocalDateTime jobAvailabilityCheckedAt;
+
     @TableField("last_synced_at")
     private LocalDateTime lastSyncedAt;
 

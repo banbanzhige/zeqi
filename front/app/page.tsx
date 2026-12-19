@@ -906,9 +906,21 @@ export default function HomeOverviewPage() {
       })
       const body = await res.json().catch(() => ({}))
       const success = res.ok && Boolean(body.success)
-      const text = body.message || (success ? `已完成「${job.jobName}」${desc.deliverActionLabel}` : `${desc.deliverActionLabel}失败`)
-      setActionNotice({ success, text })
-      if (success) {
+      const jobClosed = Boolean(body.jobClosed)
+      const skipped = Boolean(body.skipped)
+      const text =
+        body.message ||
+        (success
+          ? `已完成「${job.jobName}」${desc.deliverActionLabel}`
+          : jobClosed
+          ? '该岗位在原平台已停招或下线，已自动标记为停招并跳过'
+          : `${desc.deliverActionLabel}失败`)
+      setActionNotice({
+        success,
+        tone: jobClosed || skipped ? 'info' : success ? 'success' : 'error',
+        text,
+      })
+      if (success || jobClosed || skipped) {
         setSingleDeliverTarget(null)
         setSingleDeliverError(null)
       } else {

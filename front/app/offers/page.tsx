@@ -82,6 +82,11 @@ type PlatformCommSnapshot = {
   matchedJobKey?: string | null
   matchedSourceRowId?: number | null
   matchedLocalJob: boolean
+  hasLocalJd?: boolean
+  jobAvailabilityStatus?: 'ACTIVE' | 'CLOSED_CONFIRMED' | 'MANUAL_CLOSED' | 'LINK_INVALID' | 'UNKNOWN' | string | null
+  jobAvailabilityLabel?: string | null
+  jobAvailabilityNote?: string | null
+  hasDirectDetailUrl?: boolean
   companyName?: string | null
   jobName?: string | null
   salaryText?: string | null
@@ -1224,17 +1229,42 @@ function OffersWorkbenchInner() {
     setCommDrawerFetchingJd(false)
   }, [clearCommDrawerDelayTimer])
 
-  const handleFetchSnapshotJd = async (snap: PlatformCommSnapshot) => {
+  const handleFetchSnapshotJd = async (snap: PlatformCommSnapshot, force = false) => {
     if (commDrawerFetchingJd) return
     const seq = ++drawerReqSeq.current
     setCommDrawerFetchingJd(true)
     setCommDrawerError(null)
     try {
-      const res = await fetch(`${API_BASE}/api/scoring/offers/comm/snapshots/${snap.id}/fetch-jd`, {
-        method: 'POST',
-      })
+      const res = await fetch(
+        `${API_BASE}/api/scoring/offers/comm/snapshots/${snap.id}/fetch-jd${force ? '?force=true' : ''}`,
+        { method: 'POST' }
+      )
       const data = await res.json().catch(() => ({}))
+      if (data.snapshot) {
+        const updatedSnap = data.snapshot as PlatformCommSnapshot
+        setCommFeed((prev) =>
+          prev
+            ? { ...prev, items: prev.items.map((it) => (it.id === updatedSnap.id ? { ...it, ...updatedSnap } : it)) }
+            : prev
+        )
+      }
       if (!res.ok || !data.success) {
+        if (data.jobClosed || data.linkInvalid) {
+          void loadCommFeed()
+          void loadWorkspace()
+          if (seq === drawerReqSeq.current) {
+            if (data.jobClosed) {
+              setCommDrawerJob((prev) =>
+                prev ? { ...prev, observationStatus: 'CLOSED_CONFIRMED', platformClosed: true } : prev
+              )
+              setCommDrawerError(null)
+              setNotice({ ok: true, text: data.message || '原平台已确认该岗位停招或下线' })
+            } else {
+              setCommDrawerError(data.message || '原平台链接已失效或返回 404，请前往原平台进展核对')
+            }
+          }
+          return
+        }
         if (seq === drawerReqSeq.current) setCommDrawerError(data.message || '拉取原岗 JD 失败')
         return
       }
@@ -2988,6 +3018,30 @@ function OffersWorkbenchInner() {
                             {snap.noiseReason || '疑似群发'}
                           </span>
                         )}
+                        {snap.jobAvailabilityStatus === 'CLOSED_CONFIRMED' && (
+                          <span
+                            title={snap.jobAvailabilityNote || '原平台已确认该岗位停招或下线'}
+                            className="rounded-full border border-slate-300/80 dark:border-white/15 bg-slate-200/75 dark:bg-white/[0.08] px-2 py-0.2 text-[10px] font-medium text-slate-600 dark:text-slate-300"
+                          >
+                            {snap.jobAvailabilityLabel || '原岗已停招'}
+                          </span>
+                        )}
+                        {snap.jobAvailabilityStatus === 'MANUAL_CLOSED' && (
+                          <span
+                            title={snap.jobAvailabilityNote || '已手动标记为停招'}
+                            className="rounded-full border border-slate-300/70 dark:border-white/15 bg-muted px-2 py-0.2 text-[10px] text-muted-foreground"
+                          >
+                            {snap.jobAvailabilityLabel || '已标停招'}
+                          </span>
+                        )}
+                        {snap.jobAvailabilityStatus === 'LINK_INVALID' && (
+                          <span
+                            title={snap.jobAvailabilityNote || '原平台链接失效或缺少完整职位编号'}
+                            className="rounded-full border border-amber-400/50 bg-amber-500/10 px-2 py-0.2 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                          >
+                            原链接待核对
+                          </span>
+                        )}
                         {isLinked && (
                           <span className="rounded-full bg-emerald-500/12 px-2 py-0.2 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                             已在跟进
@@ -3012,8 +3066,15 @@ function OffersWorkbenchInner() {
                             {freshness.text}
                           </span>
                         )}
-                        {snap.matchedLocalJob ? (
+                        {snap.hasLocalJd ? (
                           <span className="text-[10.5px] font-medium text-primary/85">含本地 JD</span>
+                        ) : snap.matchedLocalJob ? (
+                          <span
+                            title="已关联本地岗位记录，但该岗位暂未抓取到完整 JD 正文"
+                            className="text-[10.5px] text-slate-600/85 dark:text-slate-300/80"
+                          >
+                            已关联本地 · 待补 JD
+                          </span>
                         ) : (
                           <span
                             title="暂未与本地岗位库中的某条 JD 自动关联（可能来自手机端沟通、历史投递，或存在多个同名候选）"
@@ -3842,7 +3903,13 @@ function OffersWorkbenchInner() {
           originalJobUrl={safeHttpUrl(commDrawerJob.jobUrl) || safeHttpUrl(commDrawerSnap.externalUrl) || undefined}
           fetchingOriginalJd={commDrawerFetchingJd}
           originalJdError={commDrawerError}
-          onFetchOriginalJd={() => void handleFetchSnapshotJd(commDrawerSnap)}
+          onFetchOriginalJd={() =>
+            void handleFetchSnapshotJd(
+              commDrawerSnap,
+              commDrawerJob.observationStatus === 'CLOSED_CONFIRMED' ||
+                commDrawerSnap.jobAvailabilityStatus === 'CLOSED_CONFIRMED'
+            )
+          }
           onOpenOfferFollow={() => {
             closeCommDrawer()
             handleOpenLinkedSnapshot(commDrawerSnap)
@@ -3935,6 +4002,21 @@ function OffersWorkbenchInner() {
                       未读 {commDrawerSnap.unreadCount}
                     </span>
                   )}
+                  {commDrawerSnap.jobAvailabilityStatus === 'CLOSED_CONFIRMED' && (
+                    <span className="rounded-full border border-slate-300/80 dark:border-white/15 bg-slate-200/75 dark:bg-white/[0.08] px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                      {commDrawerSnap.jobAvailabilityLabel || '原岗已停招'}
+                    </span>
+                  )}
+                  {commDrawerSnap.jobAvailabilityStatus === 'MANUAL_CLOSED' && (
+                    <span className="rounded-full border border-slate-300/70 dark:border-white/15 bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                      {commDrawerSnap.jobAvailabilityLabel || '已标停招'}
+                    </span>
+                  )}
+                  {commDrawerSnap.jobAvailabilityStatus === 'LINK_INVALID' && (
+                    <span className="rounded-full border border-amber-400/50 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      原链接待核对
+                    </span>
+                  )}
                 </div>
                 <h2 className="text-lg font-bold text-foreground">
                   {commDrawerSnap.jobName || commDrawerSnap.companyName || '平台沟通岗位'}
@@ -3973,6 +4055,104 @@ function OffersWorkbenchInner() {
                   <Loader2 className="h-4 w-4 animate-spin" />
                   正在从本地岗位库加载完整 JD 与评分...
                 </div>
+              ) : commDrawerSnap.jobAvailabilityStatus === 'CLOSED_CONFIRMED' ? (
+                <div className="rounded-2xl border border-slate-300/80 dark:border-white/15 bg-slate-100/75 dark:bg-white/[0.04] p-5 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="p-2 rounded-lg bg-slate-200/90 dark:bg-white/10 text-slate-600 dark:text-slate-300 shrink-0">
+                      <FileText className="h-4 w-4" />
+                    </div>
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-sm font-semibold text-foreground">原平台已确认该岗位停招或下线</div>
+                      <p className="text-xs text-muted-foreground leading-relaxed">
+                        {commDrawerSnap.jobAvailabilityNote ||
+                          '原平台显示该岗位已失效或停止招聘，无法拉取原始 JD。无需重复手动拉取；若需回看沟通记录，可直接前往原平台。'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {commDrawerError && (
+                    <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                      {commDrawerError}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {safeHttpUrl(commDrawerSnap.externalUrl) && (
+                      <a
+                        href={safeHttpUrl(commDrawerSnap.externalUrl)!}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(commDrawerSnap.externalUrl), commDrawerSnap.platform)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-3 py-2 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                      >
+                        {commDrawerSnap.hasDirectDetailUrl === false ? '去原平台进展核对' : '查看原平台页面'}
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                    {commDrawerSnap.hasDirectDetailUrl !== false && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={commDrawerFetchingJd}
+                        onClick={() => void handleFetchSnapshotJd(commDrawerSnap, true)}
+                        className="h-8 px-3 text-xs"
+                      >
+                        {commDrawerFetchingJd && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                        {commDrawerFetchingJd ? '正在重新核验...' : '重新核验原页'}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ) : commDrawerSnap.jobAvailabilityStatus === 'LINK_INVALID' ? (
+                <div className="rounded-2xl border border-amber-400/45 bg-amber-500/[0.06] dark:bg-amber-500/[0.09] p-5 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="p-2 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                      <FileText className="h-4 w-4" />
+                    </div>
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-sm font-semibold text-foreground">原平台链接暂不可直接访问（待核对）</div>
+                      <p className="text-xs text-muted-foreground leading-relaxed">
+                        {commDrawerSnap.jobAvailabilityNote ||
+                          '该条动态缺少完整的原平台职位编号，或原详情链接返回 404，因此暂无法自动抓取 JD（不代表岗位一定已停招）。建议先点击顶部「同步进展」尝试补齐编号，或直接前往原平台投递记录核对。'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {commDrawerError && (
+                    <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                      {commDrawerError}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {safeHttpUrl(commDrawerSnap.externalUrl) && (
+                      <a
+                        href={safeHttpUrl(commDrawerSnap.externalUrl)!}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(commDrawerSnap.externalUrl), commDrawerSnap.platform)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-400/50 bg-white dark:bg-[#171d29] px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-amber-500/15 transition-colors"
+                      >
+                        {commDrawerSnap.hasDirectDetailUrl === false ? '去原平台进展核对' : '打开原平台链接核对'}
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                    {commDrawerSnap.hasDirectDetailUrl !== false && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={commDrawerFetchingJd}
+                        onClick={() => void handleFetchSnapshotJd(commDrawerSnap, true)}
+                        className="h-8 px-3 text-xs"
+                      >
+                        {commDrawerFetchingJd && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                        {commDrawerFetchingJd ? '正在重试拉取...' : '重试拉取 JD'}
+                      </Button>
+                    )}
+                  </div>
+                </div>
               ) : (
                 <div className="rounded-2xl border border-dashed border-primary/35 bg-primary/[0.03] dark:bg-primary/[0.06] p-5 space-y-3">
                   <div className="flex items-start gap-2.5">
@@ -3982,7 +4162,9 @@ function OffersWorkbenchInner() {
                     <div className="space-y-1 min-w-0">
                       <div className="text-sm font-semibold text-foreground">按需拉取原岗完整 JD 并跑 10 维初筛</div>
                       <p className="text-xs text-muted-foreground leading-relaxed">
-                        该动态来自平台主动沟通/手机直投，暂未收录在本地岗位库。点击下方按钮将按需访问原岗位详情页 1 次（纯只读，不碰聊天框、不消手机未读红点），拉取完整岗位描述、薪资、地点与公司信息，并立即生成本地 10 维初筛与排雷视图。
+                        {commDrawerSnap.jobAvailabilityStatus === 'MANUAL_CLOSED'
+                          ? '您此前已手动将该岗位标为停招；如需补看岗位详情，仍可按需只读访问原页 1 次（不碰聊天框、不消手机未读红点）。'
+                          : '该动态来自平台主动沟通/手机直投，暂未收录完整 JD。点击下方按钮将按需访问原岗位详情页 1 次（纯只读，不碰聊天框、不消手机未读红点），拉取完整岗位描述、薪资、地点与公司信息，并立即生成本地 10 维初筛与排雷视图。'}
                       </p>
                     </div>
                   </div>
@@ -4014,10 +4196,14 @@ function OffersWorkbenchInner() {
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(commDrawerSnap.externalUrl), commDrawerSnap.platform)}
-                        title="在择栖已登录的受控浏览器中查看原平台 JD"
+                        title={
+                          commDrawerSnap.hasDirectDetailUrl === false
+                            ? '该条记录暂缺单岗直达链接，将在受控浏览器打开原平台求职进展列表'
+                            : '在择栖已登录的受控浏览器中查看原平台 JD'
+                        }
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-3 py-2 text-xs text-muted-foreground hover:text-foreground transition-colors"
                       >
-                        直接看原平台 JD
+                        {commDrawerSnap.hasDirectDetailUrl === false ? '去原平台进展核对' : '直接看原平台 JD'}
                         <ExternalLink className="h-3.5 w-3.5" />
                       </a>
                     )}

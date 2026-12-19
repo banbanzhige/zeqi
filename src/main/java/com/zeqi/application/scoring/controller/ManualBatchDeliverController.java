@@ -72,6 +72,19 @@ public class ManualBatchDeliverController {
         ));
     }
 
+    @PostMapping("/dismiss")
+    public ResponseEntity<Map<String, Object>> dismissFinishedBatch(
+            @PathVariable String platform,
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        if (!batchDeliverService.isSupportedPlatform(platform)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "当前平台不支持批量确认投递"));
+        }
+        String runId = body == null ? null : parseOptionalString(body.get("runId"));
+        BatchDeliverSnapshot snapshot = batchDeliverService.dismissFinishedRun(platform, runId);
+        return ResponseEntity.ok(Map.of("success", true, "snapshot", snapshot));
+    }
+
     private static List<BatchDeliverItemRequest> parseItems(Map<String, Object> body) {
         if (body == null || !(body.get("items") instanceof Collection<?> rawList)) {
             return List.of();

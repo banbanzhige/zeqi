@@ -24,6 +24,9 @@ import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSyncStateMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.platform.ZhilianJobKey;
+import com.zeqi.application.scoring.entity.CommReplyDraftEntity;
+import com.zeqi.application.scoring.mapper.CommReplyDraftMapper;
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch;
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem;
 import com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedJobDetail;
@@ -91,6 +94,12 @@ public class PlatformCommSyncService {
     public static final String FOLLOWUP_FOLLOWUP_DUE = "FOLLOWUP_DUE";
     public static final String FOLLOWUP_NEEDS_HUMAN = "NEEDS_HUMAN";
     public static final String FOLLOWUP_DONE = "DONE";
+
+    public static final String AVAIL_UNKNOWN = "UNKNOWN";
+    public static final String AVAIL_ACTIVE = "ACTIVE";
+    public static final String AVAIL_CLOSED_CONFIRMED = "CLOSED_CONFIRMED";
+    public static final String AVAIL_MANUAL_CLOSED = "MANUAL_CLOSED";
+    public static final String AVAIL_LINK_INVALID = "LINK_INVALID";
 
     public static final String STATUS_SKIPPED_COOLDOWN = "SKIPPED_COOLDOWN";
 
@@ -179,6 +188,9 @@ public class PlatformCommSyncService {
 
     @Autowired(required = false)
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
+
+    @Autowired(required = false)
+    private CommReplyDraftMapper commReplyDraftMapper;
 
     public void setGxrcServiceForTesting(GxrcService gxrcService) {
         this.gxrcService = gxrcService;
@@ -573,6 +585,12 @@ public class PlatformCommSyncService {
         List<FetchedCommItem> items = batch != null && batch.items() != null ? batch.items() : List.of();
         LocalDateTime ts = now != null ? now : LocalDateTime.now();
         LocalJobIndex jobIndex = buildLocalJobIndex(platform);
+        Set<String> ambiguousZhilianSuffixes = ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                ? collectAmbiguousZhilianSuffixes(items, jobIndex)
+                : Set.of();
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            items = expandAmbiguousZhilianReconciledItems(items, jobIndex, ambiguousZhilianSuffixes);
+        }
         int autoAdvanced = 0;
         int newPending = 0;
         int unreadSum = 0;
@@ -585,13 +603,21 @@ public class PlatformCommSyncService {
             IngestedItem result = ScoringWriteLock.executeInWriteTransaction(transactionManager,
                     this::primeSnapshotWriteLock, () -> {
                         session.check();
-                        return ingestItem(platform, jobIndex, item, ts);
+                        return ingestItem(platform, jobIndex, ambiguousZhilianSuffixes, item, ts);
                     });
             if (result.advanced()) autoAdvanced++;
             if (result.newPending()) newPending++;
             if (result.matched()) matchedCount++; else unmatchedCount++;
             if (result.deliveryBackfilled()) deliveryBackfilledCount++;
             unreadSum += Math.max(0, item.unreadCount());
+        }
+
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && snapshotMapper != null) {
+            ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeSnapshotWriteLock, () -> {
+                session.check();
+                reconcileLegacyZhilianSnapshots(jobIndex, ambiguousZhilianSuffixes, ts);
+                return 0;
+            });
         }
 
         if (diagnosticsService != null && diagnosticsService.isEnabled()
@@ -623,12 +649,38 @@ public class PlatformCommSyncService {
 
     private record IngestedItem(boolean advanced, boolean newPending, boolean matched, boolean deliveryBackfilled) {}
 
-    private IngestedItem ingestItem(String platform, LocalJobIndex jobIndex, FetchedCommItem item, LocalDateTime now) {
-        String threadKey = item.externalThreadKey().trim();
+    private IngestedItem ingestItem(
+            String platform,
+            LocalJobIndex jobIndex,
+            Set<String> ambiguousZhilianSuffixes,
+            FetchedCommItem item,
+            LocalDateTime now
+    ) {
+        String rawThreadKey = item.externalThreadKey().trim();
+        String rawExternalJobKey = trimNullable(item.externalJobKey());
         String commStatus = normalizeCommStatus(item.commStatus());
         String statusLabel = firstNonBlank(item.commStatusLabel(), commStatusLabel(commStatus));
         int unread = Math.max(0, item.unreadCount());
-        PlatformCommSnapshotEntity existing = findSnapshot(platform, threadKey);
+
+        BossJobDataEntity matched = matchLocalJob(
+                platform, jobIndex, ambiguousZhilianSuffixes, rawThreadKey, rawExternalJobKey, item);
+        String threadKey = rawThreadKey;
+        String externalJobKey = rawExternalJobKey;
+        PlatformCommSnapshotEntity existing;
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            ZhilianSnapshotAnchor anchor = resolveZhilianSnapshotAnchor(
+                    rawThreadKey, rawExternalJobKey, matched, ambiguousZhilianSuffixes, item, now);
+            threadKey = anchor.threadKey();
+            externalJobKey = anchor.externalJobKey();
+            existing = anchor.existing();
+            if (matched == null && !isBlank(externalJobKey) && !externalJobKey.equals(rawExternalJobKey)) {
+                matched = matchLocalJob(
+                        platform, jobIndex, ambiguousZhilianSuffixes, threadKey, externalJobKey, item);
+            }
+        } else {
+            existing = findSnapshot(platform, threadKey);
+        }
+
         boolean newApplication = existing != null && isGxrcDeliveryHistory(item.rawSource())
                 && !isBlank(item.deliveryEventId()) && !isBlank(existing.getDeliveryEventId())
                 && !item.deliveryEventId().equals(existing.getDeliveryEventId());
@@ -665,27 +717,50 @@ public class PlatformCommSyncService {
             }
         }
         int previousUnread = existing != null && existing.getUnreadCount() != null ? existing.getUnreadCount() : 0;
-        String externalJobKey = firstNonBlank(item.externalJobKey(), existing != null ? existing.getExternalJobKey() : null);
+        externalJobKey = ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                ? ZhilianJobKey.preferFullKey(externalJobKey, existing != null ? existing.getExternalJobKey() : null)
+                : firstNonBlank(externalJobKey, existing != null ? existing.getExternalJobKey() : null);
         boolean strongProgress = isStrongProgress(commStatus);
         boolean upgraded = commStatusRank(commStatus) > commStatusRank(previousStatus)
                 || (strongProgress && (unread > previousUnread || hasNewHrMessage(item, existing)));
 
-        BossJobDataEntity matched = matchLocalJob(platform, jobIndex, threadKey, externalJobKey, item);
-        // 若此前库外已同步并核实过投递凭证（同平台且平台岗位 ID 精确一致），后来该岗位采入本地时复用已保留凭证回写已投递
+        if (matched == null && !isBlank(externalJobKey)) {
+            matched = matchLocalJob(platform, jobIndex, ambiguousZhilianSuffixes, threadKey, externalJobKey, item);
+        }
+        // 若此前库外已同步并核实过投递凭证（同平台且平台岗位 ID 明确一致且无后缀冲突），后来该岗位采入本地时复用已保留凭证回写已投递
+        boolean sameConfirmedJobKey = existing != null
+                && !isBlank(existing.getExternalJobKey())
+                && !isBlank(rawExternalJobKey)
+                && (existing.getExternalJobKey().trim().equals(rawExternalJobKey.trim())
+                || (ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                && !isBlank(externalJobKey)
+                && ZhilianJobKey.matchesKey(existing.getExternalJobKey(), externalJobKey)
+                && !isAmbiguousZhilianKeyPair(existing.getExternalJobKey(), externalJobKey, ambiguousZhilianSuffixes)));
         String preservedSource = (existing != null
                 && platform.equals(ScoringModels.normalizePlatform(existing.getPlatform()))
-                && !isBlank(existing.getExternalJobKey())
-                && !isBlank(item.externalJobKey())
-                && existing.getExternalJobKey().trim().equals(item.externalJobKey().trim()))
+                && sameConfirmedJobKey)
                 ? existing.getRawSource()
                 : null;
         boolean deliveryBackfilled = syncLocalDeliveryFromHistory(
-                platform, item, mergeSnapshotRawSource(preservedSource, item.rawSource()), matched, newApplication);
+                platform, item, externalJobKey, ambiguousZhilianSuffixes,
+                mergeSnapshotRawSource(preservedSource, item.rawSource()), matched, newApplication);
+        // 仅凭公司+岗位名弱匹配（无平台原始岗位 ID 且线程键未直接命中本地 jobKey）的记录，
+        // 在用户手动点「纳入跟进」确认身份前仅作待认领候选展示，绝不自动创建/推进跟进轨，避免批量投递误跳过。
+        boolean hasDirectJobId = !isBlank(rawExternalJobKey)
+                || jobIndex.byJobKey().get(rawThreadKey) != null;
         String matchedKey = matched != null ? BossService.buildBossJobKey(matched) : null;
         Long matchedRowId = matched != null ? matched.getId() : null;
         String previousKey = existing != null ? existing.getMatchedJobKey() : null;
+        if (trackerService != null && matched != null && hasDirectJobId
+                && !isBlank(previousKey) && previousKey.startsWith("comm:")) {
+            String bindCompany = firstNonBlank(item.companyName(), matched.getCompanyName(), existing.getCompanyName(), "未知公司");
+            String bindTitle = firstNonBlank(item.jobName(), matched.getJobName(), existing.getJobName(), "平台沟通岗位");
+            trackerService.bindCommTrackerToLocalJob(platform, previousKey, matchedKey, matched.getId(), bindCompany, bindTitle);
+            previousKey = matchedKey;
+        }
         boolean keepClaimKey = !isBlank(previousKey)
-                && (previousKey.startsWith("comm:") || (matched == null && CLAIM_CLAIMED.equals(previousClaim)));
+                && (previousKey.startsWith("comm:")
+                || (CLAIM_CLAIMED.equals(previousClaim) && (matched == null || !hasDirectJobId)));
         if (keepClaimKey) {
             matchedKey = previousKey;
             matchedRowId = existing.getMatchedSourceRowId();
@@ -698,7 +773,7 @@ public class PlatformCommSyncService {
         if (trackerService != null && !keepDismissed && !passiveOrInviteOnly) {
             if (keepClaimKey) {
                 outcome = trackerService.advanceExistingTrackerOneWay(platform, matchedKey, targetStage, item.lastActivityAt());
-            } else if (matched != null) {
+            } else if (matched != null && hasDirectJobId) {
                 outcome = trackerService.advanceTrackerOneWay(platform, matched, targetStage, strongProgress, item.lastActivityAt());
             }
         }
@@ -717,7 +792,7 @@ public class PlatformCommSyncService {
         String salary = firstNonBlank(item.salaryText(), matched != null ? matched.getSalary() : null,
                 existing != null ? existing.getSalaryText() : null);
 
-        upsertSnapshot(existing, platform, threadKey, item, matchedKey, matchedRowId,
+        upsertSnapshot(existing, platform, threadKey, externalJobKey, item, matchedKey, matchedRowId,
                 company, title, salary, commStatus, statusLabel, unread, nextClaim, now);
         boolean advanced = outcome == ApplicationTrackerService.OneWayAdvanceOutcome.CREATED
                 || outcome == ApplicationTrackerService.OneWayAdvanceOutcome.ADVANCED;
@@ -725,21 +800,485 @@ public class PlatformCommSyncService {
                 matched != null, deliveryBackfilled);
     }
 
+    private record ZhilianSnapshotAnchor(String threadKey, String externalJobKey, PlatformCommSnapshotEntity existing) {}
+
+    private ZhilianSnapshotAnchor resolveZhilianSnapshotAnchor(
+            String rawThreadKey,
+            String rawExternalJobKey,
+            BossJobDataEntity matched,
+            Set<String> ambiguousZhilianSuffixes,
+            FetchedCommItem item,
+            LocalDateTime now
+    ) {
+        // 平台原始记录未携带岗位 ID 时，绝不把合成线程键或本地弱匹配岗位编号当成外部岗位 ID 或投递凭证
+        if (isBlank(rawExternalJobKey)) {
+            return new ZhilianSnapshotAnchor(rawThreadKey, null, findSnapshot(ScoringModels.PLATFORM_ZHILIAN, rawThreadKey));
+        }
+        String fullKey = ZhilianJobKey.isValidDetailJobNumber(rawExternalJobKey) ? rawExternalJobKey.trim() : null;
+        // 仅当平台原始记录本身明确携带纯数字 jobId 时，才允许按唯一数字后缀反查完整编号；
+        // 缺少平台岗位 ID 的弱匹配记录绝不可借用本地岗位编号作为外部 ID 或投递凭证。
+        String rawNumericId = ZhilianJobKey.isNumericOnlyJobId(rawExternalJobKey) ? rawExternalJobKey.trim() : null;
+        String suffix = ZhilianJobKey.extractNumericSuffix(firstNonBlank(fullKey, rawNumericId));
+        boolean suffixAmbiguous = suffix != null && ambiguousZhilianSuffixes.contains(suffix);
+
+        String effectiveJobName = firstNonBlank(item.jobName(), matched != null ? matched.getJobName() : null);
+        String effectiveCompanyName = firstNonBlank(item.companyName(), matched != null ? matched.getCompanyName() : null);
+
+        if (fullKey == null && rawNumericId != null && !suffixAmbiguous && matched != null) {
+            String localKey = BossService.buildBossJobKey(matched);
+            if (ZhilianJobKey.isValidDetailJobNumber(localKey)
+                    && rawNumericId.equals(ZhilianJobKey.extractNumericSuffix(localKey))) {
+                fullKey = localKey;
+            }
+        }
+        if (fullKey == null && rawNumericId != null && !suffixAmbiguous && snapshotMapper != null) {
+            PlatformCommSnapshotEntity matchedFull = findUniqueZhilianFullSnapshotBySuffix(
+                    rawNumericId, effectiveJobName, effectiveCompanyName);
+            if (matchedFull != null) {
+                fullKey = matchedFull.getExternalThreadKey();
+            }
+        }
+        String effectiveThreadKey = firstNonBlank(fullKey, rawThreadKey);
+        String effectiveJobKey = ZhilianJobKey.preferFullKey(fullKey, rawExternalJobKey);
+        PlatformCommSnapshotEntity primary = findSnapshot(ScoringModels.PLATFORM_ZHILIAN, effectiveThreadKey);
+        String anchorJobName = firstNonBlank(effectiveJobName, primary != null ? primary.getJobName() : null);
+        String anchorCompanyName = firstNonBlank(effectiveCompanyName, primary != null ? primary.getCompanyName() : null);
+        PlatformCommSnapshotEntity legacyNumeric = null;
+        if (suffix != null && !suffixAmbiguous && !suffix.equals(effectiveThreadKey)) {
+            PlatformCommSnapshotEntity candidate = findSnapshot(ScoringModels.PLATFORM_ZHILIAN, suffix);
+            if (candidate != null && isCompatibleZhilianSnapshot(candidate, anchorJobName, anchorCompanyName)) {
+                legacyNumeric = candidate;
+            }
+        }
+        if (primary != null && legacyNumeric != null && !Objects.equals(primary.getId(), legacyNumeric.getId())) {
+            mergeLegacyDuplicateSnapshot(primary, legacyNumeric, matched, now);
+            primary = snapshotMapper.selectById(primary.getId());
+        } else if (primary == null && legacyNumeric != null) {
+            primary = legacyNumeric;
+        }
+        return new ZhilianSnapshotAnchor(effectiveThreadKey, effectiveJobKey, primary);
+    }
+
+    private Set<String> collectAmbiguousZhilianSuffixes(List<FetchedCommItem> items, LocalJobIndex jobIndex) {
+        Map<String, Set<String>> fullKeysBySuffix = new HashMap<>();
+        java.util.function.Consumer<String> register = raw -> {
+            if (isBlank(raw)) return;
+            String trimmed = raw.trim();
+            String full = ZhilianJobKey.isValidDetailJobNumber(trimmed)
+                    ? trimmed
+                    : ZhilianJobKey.extractDetailNumberFromUrl(trimmed);
+            if (full == null) return;
+            String suffix = ZhilianJobKey.extractNumericSuffix(full);
+            if (suffix != null) {
+                fullKeysBySuffix.computeIfAbsent(suffix, k -> new HashSet<>())
+                        .add(full.toUpperCase(Locale.ROOT));
+            }
+        };
+        if (items != null) {
+            for (FetchedCommItem item : items) {
+                if (item == null) continue;
+                register.accept(item.externalThreadKey());
+                register.accept(item.externalJobKey());
+                register.accept(item.externalUrl());
+            }
+        }
+        if (jobIndex != null && jobIndex.byJobKey() != null) {
+            for (String localKey : jobIndex.byJobKey().keySet()) {
+                register.accept(localKey);
+            }
+        }
+        if (snapshotMapper != null) {
+            List<PlatformCommSnapshotEntity> existingRows = snapshotMapper.selectList(
+                    new QueryWrapper<PlatformCommSnapshotEntity>()
+                            .eq("platform", ScoringModels.PLATFORM_ZHILIAN));
+            if (existingRows != null) {
+                for (PlatformCommSnapshotEntity row : existingRows) {
+                    if (row == null) continue;
+                    register.accept(row.getExternalThreadKey());
+                    register.accept(row.getExternalJobKey());
+                    register.accept(row.getMatchedJobKey());
+                    register.accept(row.getExternalUrl());
+                }
+            }
+        }
+        Set<String> ambiguous = new HashSet<>();
+        for (Map.Entry<String, Set<String>> entry : fullKeysBySuffix.entrySet()) {
+            if (entry.getValue().size() >= 2) {
+                ambiguous.add(entry.getKey());
+            }
+        }
+        return ambiguous;
+    }
+
+    /**
+     * 抓取层仅看本批时可能把纯数字反馈提前并入同后缀唯一 IM；入库前结合本地岗位库与历史快照若发现：
+     * 1) 该数字后缀存在多候选冲突；或
+     * 2) 原始纯数字反馈携带的公司名/岗位名与命中的本地岗位存在明确冲突；
+     * 必须无损拆回原始反馈与原始 IM 两条独立记录，防止 IM 错误继承 ZHILIAN_FEEDBACK 并误标已投递。
+     */
+    private static List<FetchedCommItem> expandAmbiguousZhilianReconciledItems(
+            List<FetchedCommItem> items,
+            LocalJobIndex jobIndex,
+            Set<String> ambiguousZhilianSuffixes
+    ) {
+        if (items == null || items.isEmpty()) {
+            return items;
+        }
+        List<FetchedCommItem> expanded = new ArrayList<>(items.size());
+        for (FetchedCommItem item : items) {
+            if (item != null && item.numericReconcileOrigin() != null) {
+                var origin = item.numericReconcileOrigin();
+                String suffix = ZhilianJobKey.extractNumericSuffix(firstNonBlank(
+                        origin.originalFeedback() != null ? origin.originalFeedback().externalJobKey() : null,
+                        item.externalJobKey()));
+                boolean suffixAmbiguous = suffix != null && ambiguousZhilianSuffixes != null
+                        && ambiguousZhilianSuffixes.contains(suffix);
+                BossJobDataEntity localTarget = (jobIndex != null && !isBlank(item.externalJobKey()))
+                        ? jobIndex.byJobKey().get(item.externalJobKey().trim())
+                        : null;
+                boolean identityConflict = conflictsWithOriginalFeedback(origin.originalFeedback(), localTarget);
+                if (suffixAmbiguous || identityConflict) {
+                    if (origin.originalFeedback() != null) expanded.add(origin.originalFeedback());
+                    if (origin.originalFull() != null) expanded.add(origin.originalFull());
+                    continue;
+                }
+            }
+            expanded.add(item);
+        }
+        return expanded;
+    }
+
+    private static boolean conflictsWithOriginalFeedback(FetchedCommItem originalFeedback, BossJobDataEntity local) {
+        if (originalFeedback == null || local == null) return false;
+        if (!isBlank(originalFeedback.companyName()) && !isBlank(local.getCompanyName())
+                && !originalFeedback.companyName().trim().equalsIgnoreCase(local.getCompanyName().trim())) {
+            return true;
+        }
+        if (!isBlank(originalFeedback.jobName()) && !isBlank(local.getJobName())
+                && !originalFeedback.jobName().trim().equalsIgnoreCase(local.getJobName().trim())) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isAmbiguousZhilianKeyPair(String a, String b, Set<String> ambiguousZhilianSuffixes) {
+        if (ambiguousZhilianSuffixes == null || ambiguousZhilianSuffixes.isEmpty()) return false;
+        if (a != null && b != null && a.trim().equalsIgnoreCase(b.trim())) return false;
+        String suffix = ZhilianJobKey.extractNumericSuffix(firstNonBlank(a, b));
+        return suffix != null && ambiguousZhilianSuffixes.contains(suffix);
+    }
+
+    private PlatformCommSnapshotEntity findUniqueZhilianFullSnapshotBySuffix(
+            String suffix, String jobName, String companyName
+    ) {
+        if (snapshotMapper == null || !ZhilianJobKey.isNumericOnlyJobId(suffix)) return null;
+        List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
+                new QueryWrapper<PlatformCommSnapshotEntity>()
+                        .eq("platform", ScoringModels.PLATFORM_ZHILIAN)
+                        .likeLeft("external_thread_key", "J" + suffix));
+        List<PlatformCommSnapshotEntity> hits = new ArrayList<>();
+        for (PlatformCommSnapshotEntity row : rows) {
+            if (row == null || !ZhilianJobKey.isValidDetailJobNumber(row.getExternalThreadKey())) continue;
+            if (!suffix.equals(ZhilianJobKey.extractNumericSuffix(row.getExternalThreadKey()))) continue;
+            if (isCompatibleZhilianSnapshot(row, jobName, companyName)) {
+                hits.add(row);
+            }
+        }
+        return hits.size() == 1 ? hits.get(0) : null;
+    }
+
+    private static boolean isCompatibleZhilianSnapshot(
+            PlatformCommSnapshotEntity candidate, String jobName, String companyName
+    ) {
+        if (candidate == null) return false;
+        if (!isBlank(jobName) && !isBlank(candidate.getJobName())
+                && !jobName.trim().equalsIgnoreCase(candidate.getJobName().trim())) {
+            return false;
+        }
+        if (!isBlank(companyName) && !isBlank(candidate.getCompanyName())
+                && !companyName.trim().equalsIgnoreCase(candidate.getCompanyName().trim())) {
+            return false;
+        }
+        return true;
+    }
+
+    private void mergeLegacyDuplicateSnapshot(
+            PlatformCommSnapshotEntity primary,
+            PlatformCommSnapshotEntity legacy,
+            BossJobDataEntity matched,
+            LocalDateTime now
+    ) {
+        if (snapshotMapper == null || primary == null || legacy == null
+                || Objects.equals(primary.getId(), legacy.getId())) {
+            return;
+        }
+        String mergedStatus = commStatusRank(legacy.getCommStatus()) > commStatusRank(primary.getCommStatus())
+                ? legacy.getCommStatus() : primary.getCommStatus();
+        String mergedStatusLabel = commStatusRank(legacy.getCommStatus()) > commStatusRank(primary.getCommStatus())
+                ? firstNonBlank(legacy.getCommStatusLabel(), commStatusLabel(mergedStatus))
+                : firstNonBlank(primary.getCommStatusLabel(), legacy.getCommStatusLabel(), commStatusLabel(mergedStatus));
+        int mergedUnread = Math.max(
+                primary.getUnreadCount() != null ? primary.getUnreadCount() : 0,
+                legacy.getUnreadCount() != null ? legacy.getUnreadCount() : 0);
+        String mergedClaim = claimStatusRank(legacy.getClaimStatus()) > claimStatusRank(primary.getClaimStatus())
+                ? legacy.getClaimStatus() : primary.getClaimStatus();
+        String mergedSource = mergeSnapshotRawSource(primary.getRawSource(), legacy.getRawSource());
+        String mergedCard = pickHigherPriorityCardType(primary.getCardType(), legacy.getCardType());
+        boolean legacyLocked = Integer.valueOf(1).equals(legacy.getManualFollowupLocked());
+        boolean primaryLocked = Integer.valueOf(1).equals(primary.getManualFollowupLocked());
+        int mergedLocked = (primaryLocked || legacyLocked) ? 1 : 0;
+        String mergedFollowup = primaryLocked ? normalizeFollowupState(primary.getFollowupState())
+                : legacyLocked ? normalizeFollowupState(legacy.getFollowupState())
+                : firstNonBlank(
+                        FOLLOWUP_NONE.equals(normalizeFollowupState(primary.getFollowupState())) ? null : primary.getFollowupState(),
+                        FOLLOWUP_NONE.equals(normalizeFollowupState(legacy.getFollowupState())) ? null : legacy.getFollowupState(),
+                        FOLLOWUP_NONE);
+        String mergedMatchedKey = firstNonBlank(primary.getMatchedJobKey(), legacy.getMatchedJobKey());
+        Long mergedMatchedRowId = primary.getMatchedSourceRowId() != null
+                ? primary.getMatchedSourceRowId() : legacy.getMatchedSourceRowId();
+        String targetLocalKey = matched != null ? BossService.buildBossJobKey(matched) : null;
+        if (trackerService != null && !isBlank(legacy.getMatchedJobKey()) && legacy.getMatchedJobKey().startsWith("comm:")) {
+            if (matched != null && !isBlank(targetLocalKey)) {
+                trackerService.bindCommTrackerToLocalJob(
+                        ScoringModels.PLATFORM_ZHILIAN,
+                        legacy.getMatchedJobKey(),
+                        targetLocalKey,
+                        matched.getId(),
+                        firstNonBlank(primary.getCompanyName(), matched.getCompanyName(), legacy.getCompanyName(), "未知公司"),
+                        firstNonBlank(primary.getJobName(), matched.getJobName(), legacy.getJobName(), "平台沟通岗位"));
+                mergedMatchedKey = targetLocalKey;
+                mergedMatchedRowId = matched.getId();
+            } else if (isBlank(primary.getMatchedJobKey())) {
+                mergedMatchedKey = legacy.getMatchedJobKey();
+            }
+        }
+        boolean legacyOnlyBrokenNumericInvalid = AVAIL_LINK_INVALID.equals(normalizeAvailabilityStatus(legacy.getJobAvailabilityStatus()))
+                && ZhilianJobKey.isNumericOnlyJobId(legacy.getExternalThreadKey())
+                && ZhilianJobKey.isValidDetailJobNumber(primary.getExternalThreadKey());
+        String mergedAvail = legacyOnlyBrokenNumericInvalid
+                ? normalizeAvailabilityStatus(primary.getJobAvailabilityStatus())
+                : pickHigherAvailabilityStatus(primary.getJobAvailabilityStatus(), legacy.getJobAvailabilityStatus());
+        String mergedAvailNote = AVAIL_CLOSED_CONFIRMED.equals(mergedAvail)
+                ? firstNonBlank(
+                        AVAIL_CLOSED_CONFIRMED.equals(primary.getJobAvailabilityStatus()) ? primary.getJobAvailabilityNote() : null,
+                        AVAIL_CLOSED_CONFIRMED.equals(legacy.getJobAvailabilityStatus()) ? legacy.getJobAvailabilityNote() : null)
+                : firstNonBlank(primary.getJobAvailabilityNote(), legacy.getJobAvailabilityNote());
+        LocalDateTime mergedAvailAt = primary.getJobAvailabilityCheckedAt() != null
+                ? primary.getJobAvailabilityCheckedAt() : legacy.getJobAvailabilityCheckedAt();
+
+        if (commReplyDraftMapper != null && legacy.getId() != null && primary.getId() != null) {
+            try {
+                commReplyDraftMapper.update(null, new UpdateWrapper<CommReplyDraftEntity>()
+                        .eq("snapshot_id", legacy.getId())
+                        .set("snapshot_id", primary.getId())
+                        .set("external_thread_key", primary.getExternalThreadKey()));
+            } catch (Exception ignored) {}
+        }
+
+        snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                .eq("id", primary.getId())
+                .set("comm_status", mergedStatus)
+                .set("comm_status_label", mergedStatusLabel)
+                .set("unread_count", mergedUnread)
+                .set("claim_status", mergedClaim)
+                .set(!isBlank(mergedSource), "raw_source", clamp(mergedSource, 40))
+                .set("card_type", mergedCard)
+                .set("followup_state", mergedFollowup)
+                .set("manual_followup_locked", mergedLocked)
+                .set(!isBlank(mergedMatchedKey), "matched_job_key", mergedMatchedKey)
+                .set(mergedMatchedRowId != null, "matched_source_row_id", mergedMatchedRowId)
+                .set(isBlank(primary.getCompanyName()) && !isBlank(legacy.getCompanyName()), "company_name", clamp(legacy.getCompanyName(), 160))
+                .set(isBlank(primary.getJobName()) && !isBlank(legacy.getJobName()), "job_name", clamp(legacy.getJobName(), 160))
+                .set(isBlank(primary.getSalaryText()) && !isBlank(legacy.getSalaryText()), "salary_text", clamp(legacy.getSalaryText(), 60))
+                .set(isBlank(primary.getHrName()) && !isBlank(legacy.getHrName()), "hr_name", clamp(legacy.getHrName(), 60))
+                .set(isBlank(primary.getHrTitle()) && !isBlank(legacy.getHrTitle()), "hr_title", clamp(legacy.getHrTitle(), 80))
+                .set(isBlank(primary.getLastMessagePreview()) && !isBlank(legacy.getLastMessagePreview()),
+                        "last_message_preview", legacy.getLastMessagePreview())
+                .set(primary.getLastActivityAt() == null && legacy.getLastActivityAt() != null,
+                        "last_activity_at", legacy.getLastActivityAt())
+                .set(isBlank(primary.getLastActivityLabel()) && !isBlank(legacy.getLastActivityLabel()),
+                        "last_activity_label", legacy.getLastActivityLabel())
+                .set("job_availability_status", mergedAvail)
+                .set("job_availability_note", mergedAvailNote)
+                .set(mergedAvailAt != null, "job_availability_checked_at", mergedAvailAt)
+                .set("updated_at", now != null ? now : LocalDateTime.now()));
+        snapshotMapper.deleteById(legacy.getId());
+    }
+
+    private void reconcileLegacyZhilianSnapshots(
+            LocalJobIndex jobIndex,
+            Set<String> ambiguousZhilianSuffixes,
+            LocalDateTime now
+    ) {
+        if (snapshotMapper == null) return;
+        List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
+                new QueryWrapper<PlatformCommSnapshotEntity>()
+                        .eq("platform", ScoringModels.PLATFORM_ZHILIAN));
+        if (rows == null || rows.isEmpty()) return;
+
+        Map<String, List<PlatformCommSnapshotEntity>> fullBySuffix = new HashMap<>();
+        List<PlatformCommSnapshotEntity> numericRows = new ArrayList<>();
+        for (PlatformCommSnapshotEntity row : rows) {
+            if (row == null || isBlank(row.getExternalThreadKey())) continue;
+            String tk = row.getExternalThreadKey().trim();
+            if (ZhilianJobKey.isNumericOnlyJobId(tk)) {
+                numericRows.add(row);
+            } else if (ZhilianJobKey.isValidDetailJobNumber(tk)) {
+                String suffix = ZhilianJobKey.extractNumericSuffix(tk);
+                if (suffix != null) {
+                    fullBySuffix.computeIfAbsent(suffix, k -> new ArrayList<>()).add(row);
+                }
+            }
+        }
+        for (PlatformCommSnapshotEntity numeric : numericRows) {
+            String digits = numeric.getExternalThreadKey().trim();
+            boolean suffixAmbiguous = ambiguousZhilianSuffixes != null && ambiguousZhilianSuffixes.contains(digits);
+            if (!suffixAmbiguous) {
+                List<PlatformCommSnapshotEntity> fullCandidates = fullBySuffix.getOrDefault(digits, List.of()).stream()
+                        .filter(c -> isCompatibleZhilianSnapshot(c, numeric.getJobName(), numeric.getCompanyName()))
+                        .toList();
+                if (fullCandidates.size() == 1) {
+                    PlatformCommSnapshotEntity primary = fullCandidates.get(0);
+                    BossJobDataEntity local = jobIndex != null ? jobIndex.byJobKey().get(primary.getExternalThreadKey()) : null;
+                    mergeLegacyDuplicateSnapshot(primary, numeric, local, now);
+                    continue;
+                }
+                if (jobIndex != null) {
+                    BossJobDataEntity matched = matchZhilianLocalByNumericSuffix(
+                            jobIndex, digits, numeric.getJobName(), numeric.getCompanyName());
+                    if (matched != null) {
+                        String fullKey = BossService.buildBossJobKey(matched);
+                        if (ZhilianJobKey.isValidDetailJobNumber(fullKey)
+                                && findSnapshot(ScoringModels.PLATFORM_ZHILIAN, fullKey) == null) {
+                            String canonicalUrl = firstNonBlank(
+                                    ZhilianJobKey.canonicalDetailUrl(fullKey), matched.getJobUrl(), "https://i.zhaopin.com/schedule");
+                            String nextMatchedKey = numeric.getMatchedJobKey();
+                            if (trackerService != null && !isBlank(nextMatchedKey) && nextMatchedKey.startsWith("comm:")) {
+                                trackerService.bindCommTrackerToLocalJob(
+                                        ScoringModels.PLATFORM_ZHILIAN,
+                                        nextMatchedKey,
+                                        fullKey,
+                                        matched.getId(),
+                                        firstNonBlank(numeric.getCompanyName(), matched.getCompanyName(), "未知公司"),
+                                        firstNonBlank(numeric.getJobName(), matched.getJobName(), "平台沟通岗位"));
+                            }
+                            snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                                    .eq("id", numeric.getId())
+                                    .set("external_thread_key", fullKey)
+                                    .set("external_job_key", fullKey)
+                                    .set("external_url", canonicalUrl)
+                                    .set("matched_job_key", fullKey)
+                                    .set("matched_source_row_id", matched.getId())
+                                    .set(isBlank(numeric.getCompanyName()) && !isBlank(matched.getCompanyName()),
+                                            "company_name", clamp(matched.getCompanyName(), 160))
+                                    .set(isBlank(numeric.getSalaryText()) && !isBlank(matched.getSalary()),
+                                            "salary_text", clamp(matched.getSalary(), 60))
+                                    .set(AVAIL_LINK_INVALID.equals(numeric.getJobAvailabilityStatus()),
+                                            "job_availability_status", AVAIL_UNKNOWN)
+                                    .set(AVAIL_LINK_INVALID.equals(numeric.getJobAvailabilityStatus()),
+                                            "job_availability_note", null)
+                                    .set("updated_at", now));
+                            fullBySuffix.computeIfAbsent(digits, k -> new ArrayList<>()).add(
+                                    snapshotMapper.selectById(numeric.getId()));
+                            continue;
+                        }
+                    }
+                }
+            }
+            // 仍无法补齐完整编号的历史脏数字链接：原地清洗为求职进展列表页，杜绝继续展示必 404 链接
+            if (ZhilianJobKey.isBrokenNumericDetailUrl(numeric.getExternalUrl())) {
+                snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                        .eq("id", numeric.getId())
+                        .set("external_url", "https://i.zhaopin.com/schedule")
+                        .set("updated_at", now));
+            }
+        }
+    }
+
+    private static int claimStatusRank(String claimStatus) {
+        if (CLAIM_CLAIMED.equals(claimStatus)) return 4;
+        if (CLAIM_AUTO_LINKED.equals(claimStatus)) return 3;
+        if (CLAIM_PENDING.equals(claimStatus)) return 2;
+        if (CLAIM_DISMISSED.equals(claimStatus)) return 1;
+        return 0;
+    }
+
+    private static String pickHigherAvailabilityStatus(String a, String b) {
+        int ra = availabilityRank(a);
+        int rb = availabilityRank(b);
+        return rb > ra ? normalizeAvailabilityStatus(b) : normalizeAvailabilityStatus(a);
+    }
+
+    private static int availabilityRank(String status) {
+        String s = normalizeAvailabilityStatus(status);
+        return switch (s) {
+            case AVAIL_CLOSED_CONFIRMED -> 4;
+            case AVAIL_ACTIVE -> 3;
+            case AVAIL_LINK_INVALID -> 2;
+            default -> 1;
+        };
+    }
+
+    public static String normalizeAvailabilityStatus(String raw) {
+        if (isBlank(raw)) return AVAIL_UNKNOWN;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case AVAIL_ACTIVE -> AVAIL_ACTIVE;
+            case AVAIL_CLOSED_CONFIRMED -> AVAIL_CLOSED_CONFIRMED;
+            case AVAIL_MANUAL_CLOSED -> AVAIL_MANUAL_CLOSED;
+            case AVAIL_LINK_INVALID -> AVAIL_LINK_INVALID;
+            default -> AVAIL_UNKNOWN;
+        };
+    }
+
+    public static String availabilityLabel(String status) {
+        return switch (normalizeAvailabilityStatus(status)) {
+            case AVAIL_CLOSED_CONFIRMED -> "原岗已停招";
+            case AVAIL_MANUAL_CLOSED -> "已标停招";
+            case AVAIL_LINK_INVALID -> "原链接失效";
+            default -> null;
+        };
+    }
+
     private boolean syncLocalDeliveryFromHistory(
             String platform,
             FetchedCommItem item,
+            String resolvedExternalJobKey,
+            Set<String> ambiguousZhilianSuffixes,
             String effectiveRawSource,
             BossJobDataEntity matched,
             boolean newApplication
     ) {
-        // 同名岗位可用于展示待认领动态，投递状态只接受本次记录明确携带的平台岗位 ID。
+        String rawItemJobKey = trimNullable(item.externalJobKey());
+        // 同名岗位可用于展示待认领动态，投递状态只接受本次平台记录明确携带的岗位 ID（严禁将无 ID 弱匹配当成投递凭证）。
         if (matched == null || matched.getId() == null || !platform.equals(item.platform())
-                || isBlank(item.externalJobKey())
+                || isBlank(rawItemJobKey)
                 || (!ScoringModels.PLATFORM_GXRC.equals(platform) && PlatformJobAdapter.isDeliveredStatus(matched.getDeliveryStatus()))) {
             return false;
         }
         if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && zhilianService != null
                 && isZhilianApplicationHistory(effectiveRawSource)) {
+            // 智联回写已投递严格要求：平台原记录自带完整职位编号且与本地岗位一致，
+            // 或自带唯一无冲突的 11 位数字后缀并经本地岗位精确补齐。
+            String localKey = BossService.buildBossJobKey(matched);
+            if (item.numericReconcileOrigin() != null
+                    && conflictsWithOriginalFeedback(item.numericReconcileOrigin().originalFeedback(), matched)) {
+                return false;
+            }
+            if (ZhilianJobKey.isValidDetailJobNumber(rawItemJobKey)) {
+                if (!ZhilianJobKey.matchesKey(rawItemJobKey, localKey)) {
+                    return false;
+                }
+            } else if (ZhilianJobKey.isNumericOnlyJobId(rawItemJobKey)) {
+                String digits = rawItemJobKey.trim();
+                if ((ambiguousZhilianSuffixes != null && ambiguousZhilianSuffixes.contains(digits))
+                        || !ZhilianJobKey.isValidDetailJobNumber(resolvedExternalJobKey)
+                        || !digits.equals(ZhilianJobKey.extractNumericSuffix(resolvedExternalJobKey))
+                        || !ZhilianJobKey.matchesKey(resolvedExternalJobKey, localKey)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
             zhilianService.syncAlreadyDeliveredById(matched.getId());
             return true;
         } else if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null
@@ -897,13 +1436,30 @@ public class PlatformCommSyncService {
             Long sourceRowId,
             ScoringModels.RecommendationItemDto item,
             boolean fetchedFromPlatform,
-            int rescoredCount
-    ) {}
+            int rescoredCount,
+            boolean jobClosed,
+            boolean linkInvalid,
+            String statusMessage
+    ) {
+        public EnrichedSnapshotResult(
+                PlatformCommSnapshotDto snapshot,
+                Long sourceRowId,
+                ScoringModels.RecommendationItemDto item,
+                boolean fetchedFromPlatform,
+                int rescoredCount
+        ) {
+            this(snapshot, sourceRowId, item, fetchedFromPlatform, rescoredCount, false, false, null);
+        }
+    }
 
     /**
      * 按需只读补抓库外沟通动态的原岗 JD 并入库跑 10 维初筛（供「平台动态」右侧 JD 抽屉原地升级）。
      */
     public EnrichedSnapshotResult enrichSnapshotJobDetail(Long snapshotId) {
+        return enrichSnapshotJobDetail(snapshotId, false);
+    }
+
+    public EnrichedSnapshotResult enrichSnapshotJobDetail(Long snapshotId, boolean forceRefresh) {
         if (snapshotMapper == null || snapshotId == null) {
             throw new IllegalArgumentException("无效的平台动态 ID");
         }
@@ -916,19 +1472,37 @@ public class PlatformCommSyncService {
         // 若已关联本地有效岗位且 JD 完整，直接返回，避免无意义拉起浏览器
         if (snap.getMatchedSourceRowId() != null) {
             BossJobDataEntity existingLocal = loadLocalJob(platform, snap.getMatchedSourceRowId());
-            if (existingLocal != null && matchesSnapshotIdentity(platform, snap, existingLocal)
-                    && !isBlank(existingLocal.getJobDescription())) {
-                String localKey = BossService.buildBossJobKey(existingLocal);
-                if (!localKey.equals(snap.getMatchedJobKey())) {
-                    bindSnapshotToJob(snap, new PersistedJobRef(existingLocal.getId(), localKey),
-                            snap.getExternalJobKey(), existingLocal.getJobName(), existingLocal.getCompanyName(),
-                            existingLocal.getSalary(), existingLocal.getJobUrl());
+            if (existingLocal != null && matchesSnapshotIdentity(platform, snap, existingLocal)) {
+                String cleanLocalJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(existingLocal.getJobDescription());
+                if (!isBlank(cleanLocalJd)) {
+                    String localKey = BossService.buildBossJobKey(existingLocal);
+                    if (!localKey.equals(snap.getMatchedJobKey())) {
+                        bindSnapshotToJob(snap, new PersistedJobRef(existingLocal.getId(), localKey),
+                                snap.getExternalJobKey(), existingLocal.getJobName(), existingLocal.getCompanyName(),
+                                existingLocal.getSalary(), existingLocal.getJobUrl());
+                    }
+                    ScoringModels.RecommendationItemDto item = bossRecommendationService != null
+                            ? bossRecommendationService.getRecommendationById(platform, snap.getMatchedSourceRowId(), null) : null;
+                    PlatformCommSnapshotEntity latest = snapshotMapper.selectById(snapshotId);
+                    PlatformCommSnapshotDto dto = toDtoWithLocalMeta(latest != null ? latest : snap, existingLocal);
+                    return new EnrichedSnapshotResult(dto, snap.getMatchedSourceRowId(), item, false, 0);
                 }
-                ScoringModels.RecommendationItemDto item = bossRecommendationService != null
-                        ? bossRecommendationService.getRecommendationById(platform, snap.getMatchedSourceRowId(), null) : null;
-                return new EnrichedSnapshotResult(toDto(snapshotMapper.selectById(snapshotId)),
-                        snap.getMatchedSourceRowId(), item, false, 0);
+                if (!forceRefresh && BossService.isObjectivePlatformClosed(existingLocal)) {
+                    String msg = "原平台已确认该岗位停招或下线，无法拉取 JD";
+                    updateSnapshotAvailability(snapshotId, AVAIL_CLOSED_CONFIRMED, msg, LocalDateTime.now());
+                    PlatformCommSnapshotEntity latest = snapshotMapper.selectById(snapshotId);
+                    return new EnrichedSnapshotResult(
+                            toDtoWithLocalMeta(latest != null ? latest : snap, existingLocal),
+                            snap.getMatchedSourceRowId(), null, false, 0, true, false, msg);
+                }
             }
+        }
+
+        // 已明确实测确认原岗停招且未要求强制复测时，直接返回已持久化结果，杜绝重复打开浏览器请求
+        if (!forceRefresh && AVAIL_CLOSED_CONFIRMED.equals(normalizeAvailabilityStatus(snap.getJobAvailabilityStatus()))) {
+            String msg = firstNonBlank(snap.getJobAvailabilityNote(), "该岗位此前已实测确认在原平台停招或下线，无法拉取 JD");
+            return new EnrichedSnapshotResult(
+                    toDtoWithLocalMeta(snap, null), snap.getMatchedSourceRowId(), null, false, 0, true, false, msg);
         }
 
         if (commFetcher == null) {
@@ -944,7 +1518,31 @@ public class PlatformCommSyncService {
                 throw new IllegalStateException("未能读取到原岗详情");
             }
             if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
-                throw new IllegalArgumentException(firstNonBlank(detail.message(), "该岗位在原平台已关闭或下线"));
+                String closedMsg = firstNonBlank(detail.message(), "该岗位在原平台已关闭或下线，无法拉取 JD");
+                updateSnapshotAvailability(snapshotId, AVAIL_CLOSED_CONFIRMED, closedMsg, LocalDateTime.now());
+                if (snap.getMatchedSourceRowId() != null) {
+                    BossJobDataEntity existingLocal = loadLocalJob(platform, snap.getMatchedSourceRowId());
+                    if (existingLocal != null && matchesSnapshotIdentity(platform, snap, existingLocal)) {
+                        markExistingLocalJobClosed(platform, snap.getMatchedSourceRowId());
+                    }
+                }
+                PlatformCommSnapshotEntity refreshed = snapshotMapper.selectById(snapshotId);
+                BossJobDataEntity refreshedLocal = refreshed != null && refreshed.getMatchedSourceRowId() != null
+                        ? loadLocalJob(platform, refreshed.getMatchedSourceRowId()) : null;
+                return new EnrichedSnapshotResult(
+                        toDtoWithLocalMeta(refreshed != null ? refreshed : snap, refreshedLocal),
+                        snap.getMatchedSourceRowId(), null, true, 0, true, false, closedMsg);
+            }
+            if (PlatformCommFetcher.STATUS_LINK_INVALID.equals(detail.status())) {
+                String invalidMsg = firstNonBlank(detail.message(),
+                        "原平台岗位链接已失效或页面不存在（404），请前往原平台投递记录核对");
+                updateSnapshotAvailability(snapshotId, AVAIL_LINK_INVALID, invalidMsg, LocalDateTime.now());
+                PlatformCommSnapshotEntity refreshed = snapshotMapper.selectById(snapshotId);
+                BossJobDataEntity refreshedLocal = refreshed != null && refreshed.getMatchedSourceRowId() != null
+                        ? loadLocalJob(platform, refreshed.getMatchedSourceRowId()) : null;
+                return new EnrichedSnapshotResult(
+                        toDtoWithLocalMeta(refreshed != null ? refreshed : snap, refreshedLocal),
+                        snap.getMatchedSourceRowId(), null, true, 0, false, true, invalidMsg);
             }
             if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
                 throw new PlatformAccessBlockedException(
@@ -974,8 +1572,13 @@ public class PlatformCommSyncService {
                 throw new IllegalStateException("原岗详情已读取，但写入本地库失败");
             }
 
-            bindSnapshotToJob(snap, persisted, firstNonBlank(snapshotKey, detailKey), detail.jobName(), detail.companyName(),
+            String effectiveKey = ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                    ? ZhilianJobKey.preferFullKey(detailKey, snapshotKey)
+                    : firstNonBlank(snapshotKey, detailKey);
+            bindSnapshotToJob(snap, persisted, effectiveKey, detail.jobName(), detail.companyName(),
                     detail.salary(), detail.jobUrl());
+            updateSnapshotAvailability(snapshotId, AVAIL_ACTIVE, null, LocalDateTime.now());
+            syncSnapshotsAvailabilityForLocalJob(platform, persisted.rowId(), AVAIL_ACTIVE, null);
 
             int rescoredCount = 0;
             if (preScreenScoringService != null && preferenceProfileService != null) {
@@ -989,10 +1592,11 @@ public class PlatformCommSyncService {
             }
 
             PlatformCommSnapshotEntity refreshed = snapshotMapper.selectById(snapshotId);
+            BossJobDataEntity persistedLocal = loadLocalJob(platform, persisted.rowId());
             ScoringModels.RecommendationItemDto item = bossRecommendationService != null
                     ? bossRecommendationService.getRecommendationById(platform, persisted.rowId(), null) : null;
             return new EnrichedSnapshotResult(
-                    toDto(refreshed != null ? refreshed : snap),
+                    toDtoWithLocalMeta(refreshed != null ? refreshed : snap, persistedLocal),
                     persisted.rowId(),
                     item,
                     true,
@@ -1001,6 +1605,34 @@ public class PlatformCommSyncService {
         } finally {
             detailFetchRunning.set(false);
         }
+    }
+
+    private void updateSnapshotAvailability(Long snapshotId, String status, String note, LocalDateTime checkedAt) {
+        if (snapshotMapper == null || snapshotId == null) return;
+        String normStatus = normalizeAvailabilityStatus(status);
+        LocalDateTime now = checkedAt != null ? checkedAt : LocalDateTime.now();
+        ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeSnapshotWriteLock, () ->
+                snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                        .eq("id", snapshotId)
+                        .set("job_availability_status", normStatus)
+                        .set("job_availability_note", clamp(note, 200))
+                        .set("job_availability_checked_at", now)
+                        .set("updated_at", now)));
+    }
+
+    public void syncSnapshotsAvailabilityForLocalJob(String rawPlatform, Long sourceRowId, String status, String note) {
+        if (snapshotMapper == null || sourceRowId == null) return;
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        String normStatus = normalizeAvailabilityStatus(status);
+        LocalDateTime now = LocalDateTime.now();
+        ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeSnapshotWriteLock, () ->
+                snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                        .eq("platform", platform)
+                        .eq("matched_source_row_id", sourceRowId)
+                        .set("job_availability_status", normStatus)
+                        .set("job_availability_note", clamp(note, 200))
+                        .set("job_availability_checked_at", now)
+                        .set("updated_at", now)));
     }
 
     private record PersistedJobRef(Long rowId, String jobKey) {}
@@ -1344,15 +1976,23 @@ public class PlatformCommSyncService {
                 if (!markExistingLocalJobClosed(platform, rowId)) {
                     throw new IllegalStateException("原平台显示该岗位已停招，但未能保存本地停招状态，请稍后重试");
                 }
+                String closedMsg = firstNonBlank(detail.message(), "原平台显示该岗位已暂停或下线，已为您标记为已下线");
+                syncSnapshotsAvailabilityForLocalJob(platform, rowId, AVAIL_CLOSED_CONFIRMED, closedMsg);
                 ScoringModels.RecommendationItemDto closedItem = bossRecommendationService != null
                         ? bossRecommendationService.getRecommendationById(platform, rowId, trackId) : null;
                 return new LocalJobJdFetchResult(
                         true,
                         false,
                         0,
-                        firstNonBlank(detail.message(), "原平台显示该岗位已暂停或下线，已为您标记为已下线"),
+                        closedMsg,
                         closedItem
                 );
+            }
+            if (PlatformCommFetcher.STATUS_LINK_INVALID.equals(detail.status())) {
+                String invalidMsg = firstNonBlank(detail.message(),
+                        "原平台链接已失效或页面不存在（404），未能确认停招，请前往原平台核对");
+                syncSnapshotsAvailabilityForLocalJob(platform, rowId, AVAIL_LINK_INVALID, invalidMsg);
+                throw new IllegalArgumentException(invalidMsg);
             }
             if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
                 if (platformRiskCooldown != null) {
@@ -1382,6 +2022,7 @@ public class PlatformCommSyncService {
             }
 
             applyDetailToExistingLocalJob(platform, rowId, externalKey, detail);
+            syncSnapshotsAvailabilityForLocalJob(platform, rowId, AVAIL_ACTIVE, null);
 
             int rescoredCount = 0;
             if (preScreenScoringService != null && preferenceProfileService != null) {
@@ -1830,11 +2471,12 @@ public class PlatformCommSyncService {
                 new QueryWrapper<PlatformCommSnapshotEntity>()
                         .orderByDesc("unread_count", "last_activity_at", "last_synced_at", "id"));
 
+        Map<String, LocalJobVisualMeta> localMetaMap = loadLocalJobVisualMeta(rows);
         List<PlatformCommSnapshotDto> filtered = new ArrayList<>();
         for (PlatformCommSnapshotEntity row : rows) {
             if (row == null) continue;
             String p = ScoringModels.normalizePlatform(row.getPlatform());
-            PlatformCommSnapshotDto dto = toDto(row);
+            PlatformCommSnapshotDto dto = toDto(row, resolveLocalMetaForRow(row, localMetaMap));
 
             // 若快照标记为已入轨但用户随后在跟进页手动移出，则实诚视为已归档/可重新纳入，避免出现失效跳转
             boolean linked = CLAIM_AUTO_LINKED.equals(dto.getClaimStatus()) || CLAIM_CLAIMED.equals(dto.getClaimStatus());
@@ -1890,11 +2532,12 @@ public class PlatformCommSyncService {
                         .ne("matched_job_key", "")
                         .ne("claim_status", CLAIM_DISMISSED)
                         .orderByDesc("last_activity_at", "last_synced_at", "id"));
+        Map<String, LocalJobVisualMeta> localMetaMap = loadLocalJobVisualMeta(rows);
         Map<String, PlatformCommSnapshotDto> out = new LinkedHashMap<>();
         for (PlatformCommSnapshotEntity row : rows) {
             if (row == null || isBlank(row.getMatchedJobKey())) continue;
             String ck = ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getMatchedJobKey().trim();
-            out.putIfAbsent(ck, toDto(row));
+            out.putIfAbsent(ck, toDto(row, resolveLocalMetaForRow(row, localMetaMap)));
         }
         return out;
     }
@@ -1910,9 +2553,10 @@ public class PlatformCommSyncService {
                 new QueryWrapper<PlatformCommSnapshotEntity>()
                         .eq("claim_status", CLAIM_PENDING)
                         .orderByDesc("unread_count", "last_activity_at", "updated_at", "id"));
+        Map<String, LocalJobVisualMeta> localMetaMap = loadLocalJobVisualMeta(rows);
         List<PlatformCommSnapshotDto> list = new ArrayList<>();
         for (PlatformCommSnapshotEntity row : rows) {
-            PlatformCommSnapshotDto dto = toDto(row);
+            PlatformCommSnapshotDto dto = toDto(row, resolveLocalMetaForRow(row, localMetaMap));
             annotateTriage(dto, row, triage, now);
             list.add(dto);
         }
@@ -2107,6 +2751,7 @@ public class PlatformCommSyncService {
             PlatformCommSnapshotEntity existing,
             String platform,
             String threadKey,
+            String externalJobKey,
             FetchedCommItem item,
             String matchedJobKey,
             Long matchedRowId,
@@ -2120,7 +2765,7 @@ public class PlatformCommSyncService {
             LocalDateTime now
     ) {
         String preview = clamp(item.lastMessagePreview(), 140);
-        String extUrl = !isBlank(item.externalUrl()) ? item.externalUrl().trim() : defaultPlatformCommUrl(platform);
+        String extUrl = resolveUpsertExternalUrl(platform, externalJobKey, item.externalUrl(), existing);
         String incomingCard = normalizeCardType(item.cardType());
         if (CARD_NONE.equals(incomingCard)) {
             incomingCard = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(preview, 0, false);
@@ -2130,7 +2775,7 @@ public class PlatformCommSyncService {
             PlatformCommSnapshotEntity entity = new PlatformCommSnapshotEntity();
             entity.setPlatform(platform);
             entity.setExternalThreadKey(threadKey);
-            entity.setExternalJobKey(trimNullable(item.externalJobKey()));
+            entity.setExternalJobKey(trimNullable(externalJobKey));
             entity.setMatchedJobKey(matchedJobKey);
             entity.setMatchedSourceRowId(matchedRowId);
             entity.setCompanyName(clamp(companyName, 160));
@@ -2152,6 +2797,7 @@ public class PlatformCommSyncService {
             entity.setCardType(incomingCard);
             entity.setFollowupState(followup.followupState());
             entity.setManualFollowupLocked(followup.manualLocked() ? 1 : 0);
+            entity.setJobAvailabilityStatus(AVAIL_UNKNOWN);
             entity.setLastSyncedAt(now);
             entity.setCreatedAt(now);
             entity.setUpdatedAt(now);
@@ -2162,9 +2808,20 @@ public class PlatformCommSyncService {
                 || acceptsMessage(existing, item, preview);
         String source = mergeSnapshotRawSource(existing.getRawSource(), item.rawSource());
         String mergedCard = updateMessage ? incomingCard : normalizeCardType(existing.getCardType());
+        boolean upgradeThreadKey = !isBlank(threadKey) && !threadKey.equals(existing.getExternalThreadKey());
+        String prevUrl = existing.getExternalUrl() != null ? existing.getExternalUrl().trim() : "";
+        String prevFullNum = ZhilianJobKey.extractDetailNumberFromUrl(prevUrl);
+        String nextFullNum = ZhilianJobKey.extractDetailNumberFromUrl(extUrl);
+        boolean urlActuallyChanged = !extUrl.equalsIgnoreCase(prevUrl)
+                && (prevFullNum == null || nextFullNum == null || !prevFullNum.equalsIgnoreCase(nextFullNum));
+        boolean clearInvalidAfterUpgrade = AVAIL_LINK_INVALID.equals(normalizeAvailabilityStatus(existing.getJobAvailabilityStatus()))
+                && ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                && nextFullNum != null
+                && urlActuallyChanged;
         snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
                 .eq("id", existing.getId())
-                .set(!isBlank(item.externalJobKey()), "external_job_key", trimNullable(item.externalJobKey()))
+                .set(upgradeThreadKey, "external_thread_key", threadKey)
+                .set(!isBlank(externalJobKey), "external_job_key", trimNullable(externalJobKey))
                 .set("matched_job_key", matchedJobKey)
                 .set("matched_source_row_id", matchedRowId)
                 .set(!isBlank(companyName), "company_name", clamp(companyName, 160))
@@ -2186,8 +2843,37 @@ public class PlatformCommSyncService {
                 .set("card_type", mergedCard)
                 .set("followup_state", followup.followupState())
                 .set("manual_followup_locked", followup.manualLocked() ? 1 : 0)
+                .set(clearInvalidAfterUpgrade, "job_availability_status", AVAIL_UNKNOWN)
+                .set(clearInvalidAfterUpgrade, "job_availability_note", null)
                 .set("last_synced_at", now)
                 .set("updated_at", now));
+    }
+
+    private static String resolveUpsertExternalUrl(
+            String platform,
+            String externalJobKey,
+            String rawIncomingUrl,
+            PlatformCommSnapshotEntity existing
+    ) {
+        String incoming = !isBlank(rawIncomingUrl) ? rawIncomingUrl.trim() : "";
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            if (ZhilianJobKey.extractDetailNumberFromUrl(incoming) != null) {
+                return incoming;
+            }
+            String canonical = ZhilianJobKey.canonicalDetailUrl(externalJobKey);
+            if (canonical != null) {
+                return canonical;
+            }
+            String existingUrl = existing != null && !isBlank(existing.getExternalUrl()) ? existing.getExternalUrl().trim() : "";
+            if (ZhilianJobKey.extractDetailNumberFromUrl(existingUrl) != null) {
+                return existingUrl;
+            }
+            if (!incoming.isEmpty() && !ZhilianJobKey.isBrokenNumericDetailUrl(incoming)) {
+                return incoming;
+            }
+            return defaultPlatformCommUrl(platform);
+        }
+        return !incoming.isEmpty() ? incoming : defaultPlatformCommUrl(platform);
     }
 
     private void saveSyncState(
@@ -2270,7 +2956,8 @@ public class PlatformCommSyncService {
     private record LocalJobIndex(
             Map<String, BossJobDataEntity> byJobKey,
             Map<String, List<BossJobDataEntity>> byEncryptId,
-            Map<String, List<BossJobDataEntity>> byCompanyTitle
+            Map<String, List<BossJobDataEntity>> byCompanyTitle,
+            Map<String, List<BossJobDataEntity>> zhilianByNumericSuffix
     ) {}
 
     private LocalJobIndex buildLocalJobIndex(String platform) {
@@ -2278,11 +2965,19 @@ public class PlatformCommSyncService {
         Map<String, BossJobDataEntity> byKey = new HashMap<>();
         Map<String, List<BossJobDataEntity>> byEncryptId = new HashMap<>();
         Map<String, List<BossJobDataEntity>> byCompTitle = new HashMap<>();
+        Map<String, List<BossJobDataEntity>> zhilianBySuffix = new HashMap<>();
+        boolean isZhilian = ScoringModels.PLATFORM_ZHILIAN.equals(ScoringModels.normalizePlatform(platform));
         for (BossJobDataEntity j : MarketInsightService.deduplicateByJobKey(jobs)) {
             if (j == null) continue;
             String jk = BossService.buildBossJobKey(j);
             if (!jk.isBlank()) {
                 byKey.put(jk, j);
+                if (isZhilian && ZhilianJobKey.isValidDetailJobNumber(jk)) {
+                    String suffix = ZhilianJobKey.extractNumericSuffix(jk);
+                    if (suffix != null) {
+                        zhilianBySuffix.computeIfAbsent(suffix, k -> new ArrayList<>()).add(j);
+                    }
+                }
             }
             if (!isBlank(j.getEncryptId())) {
                 byEncryptId.computeIfAbsent(j.getEncryptId().trim(), k -> new ArrayList<>()).add(j);
@@ -2292,14 +2987,52 @@ public class PlatformCommSyncService {
                 byCompTitle.computeIfAbsent(ctKey, k -> new ArrayList<>()).add(j);
             }
         }
-        return new LocalJobIndex(byKey, byEncryptId, byCompTitle);
+        return new LocalJobIndex(byKey, byEncryptId, byCompTitle, zhilianBySuffix);
     }
 
-    private BossJobDataEntity matchLocalJob(String platform, LocalJobIndex index, String threadKey,
-                                           String externalJobKey, FetchedCommItem item) {
+    private BossJobDataEntity matchZhilianLocalByNumericSuffix(
+            LocalJobIndex index, String digits, String jobName, String companyName
+    ) {
+        if (index == null || !ZhilianJobKey.isNumericOnlyJobId(digits) || isBlank(jobName)) return null;
+        List<BossJobDataEntity> candidates = index.zhilianByNumericSuffix().get(digits.trim());
+        if (candidates == null || candidates.isEmpty()) return null;
+        String targetTitle = jobName.trim();
+        String targetCompany = !isBlank(companyName) ? companyName.trim() : null;
+        List<BossJobDataEntity> verified = new ArrayList<>();
+        for (BossJobDataEntity c : candidates) {
+            if (c == null || isBlank(c.getJobName())) continue;
+            if (!targetTitle.equalsIgnoreCase(c.getJobName().trim())) continue;
+            if (targetCompany != null && !isBlank(c.getCompanyName())
+                    && !targetCompany.equalsIgnoreCase(c.getCompanyName().trim())) {
+                continue;
+            }
+            verified.add(c);
+        }
+        return verified.size() == 1 ? verified.get(0) : null;
+    }
+
+    private BossJobDataEntity matchLocalJob(
+            String platform,
+            LocalJobIndex index,
+            Set<String> ambiguousZhilianSuffixes,
+            String threadKey,
+            String externalJobKey,
+            FetchedCommItem item
+    ) {
         if (!isBlank(externalJobKey)) {
             if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
                 return findBossExisting(index, threadKey, externalJobKey);
+            }
+            if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+                BossJobDataEntity exact = index.byJobKey().get(externalJobKey.trim());
+                if (exact != null) return exact;
+                if (ZhilianJobKey.isNumericOnlyJobId(externalJobKey)) {
+                    if (ambiguousZhilianSuffixes != null && ambiguousZhilianSuffixes.contains(externalJobKey.trim())) {
+                        return null;
+                    }
+                    return matchZhilianLocalByNumericSuffix(index, externalJobKey, item.jobName(), item.companyName());
+                }
+                return null;
             }
             if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
                 String jid = wpinExternalJobId(externalJobKey);
@@ -2337,6 +3070,10 @@ public class PlatformCommSyncService {
     private static boolean matchesJobIdentity(String platform, String threadKey, String externalKey, BossJobDataEntity job) {
         if (isBlank(externalKey)) return true;
         String key = externalKey.trim();
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            return ZhilianJobKey.matchesKey(key, BossService.buildBossJobKey(job))
+                    || (!isBlank(job.getEncryptId()) && ZhilianJobKey.matchesKey(key, job.getEncryptId()));
+        }
         if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
             String jid = wpinExternalJobId(key);
             return jid != null && jid.equals(wpinExternalJobId(BossService.buildBossJobKey(job)));
@@ -2492,9 +3229,19 @@ public class PlatformCommSyncService {
         if (ScoringModels.PLATFORM_LIEPIN.equals(p) && !key.isEmpty() && (url.isEmpty() || url.contains("/im"))) {
             return "https://www.liepin.com/job/" + key + ".shtml";
         }
-        if (ScoringModels.PLATFORM_ZHILIAN.equals(p) && !key.isEmpty()
-                && (url.isEmpty() || url.contains("/schedule") || url.contains("/im") || url.contains("/interview"))) {
-            return "https://www.zhaopin.com/jobdetail/" + key + ".htm";
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(p)) {
+            boolean brokenNumericUrl = ZhilianJobKey.isBrokenNumericDetailUrl(url);
+            if (ZhilianJobKey.extractDetailNumberFromUrl(url) != null) {
+                return url;
+            }
+            String canonical = ZhilianJobKey.canonicalDetailUrl(key);
+            if (canonical != null && (url.isEmpty() || brokenNumericUrl
+                    || url.contains("/schedule") || url.contains("/im") || url.contains("/interview"))) {
+                return canonical;
+            }
+            if (brokenNumericUrl) {
+                return defaultPlatformCommUrl(p);
+            }
         }
         if (ScoringModels.PLATFORM_WPIN.equals(p) && !key.isEmpty()) {
             String cleanKey = wpinExternalJobId(key);
@@ -2644,7 +3391,61 @@ public class PlatformCommSyncService {
         };
     }
 
+    private record LocalJobVisualMeta(
+            boolean hasJd,
+            boolean objectiveClosed,
+            boolean manualClosed,
+            String jobUrl
+    ) {}
+
+    private Map<String, LocalJobVisualMeta> loadLocalJobVisualMeta(List<PlatformCommSnapshotEntity> rows) {
+        if (rows == null || rows.isEmpty()) return Collections.emptyMap();
+        Map<String, Set<Long>> rowIdsByPlatform = new HashMap<>();
+        for (PlatformCommSnapshotEntity row : rows) {
+            if (row == null || row.getMatchedSourceRowId() == null) continue;
+            String p = ScoringModels.normalizePlatform(row.getPlatform());
+            rowIdsByPlatform.computeIfAbsent(p, k -> new HashSet<>()).add(row.getMatchedSourceRowId());
+        }
+        if (rowIdsByPlatform.isEmpty()) return Collections.emptyMap();
+        Map<String, LocalJobVisualMeta> out = new HashMap<>();
+        for (Map.Entry<String, Set<Long>> entry : rowIdsByPlatform.entrySet()) {
+            String p = entry.getKey();
+            Set<Long> wantedIds = entry.getValue();
+            List<BossJobDataEntity> platformJobs = loadPlatformJobs(p);
+            for (BossJobDataEntity job : platformJobs) {
+                if (job == null || job.getId() == null || !wantedIds.contains(job.getId())) continue;
+                out.put(p + ":" + job.getId(), buildLocalJobVisualMeta(job));
+            }
+        }
+        return out;
+    }
+
+    private static LocalJobVisualMeta buildLocalJobVisualMeta(BossJobDataEntity job) {
+        if (job == null) return null;
+        boolean hasJd = !isBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(job.getJobDescription()));
+        boolean objectiveClosed = BossService.isObjectivePlatformClosed(job);
+        // 严格仅将 user_archived == 1 视作手动标停招，绝不把 user_archived == 2（近期未见暂收起）误判为停招
+        boolean manualClosed = !objectiveClosed && Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(job.getUserArchived());
+        return new LocalJobVisualMeta(hasJd, objectiveClosed, manualClosed, trimNullable(job.getJobUrl()));
+    }
+
+    private static LocalJobVisualMeta resolveLocalMetaForRow(
+            PlatformCommSnapshotEntity row,
+            Map<String, LocalJobVisualMeta> map
+    ) {
+        if (row == null || row.getMatchedSourceRowId() == null || map == null || map.isEmpty()) return null;
+        return map.get(ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getMatchedSourceRowId());
+    }
+
+    private static PlatformCommSnapshotDto toDtoWithLocalMeta(PlatformCommSnapshotEntity e, BossJobDataEntity localJob) {
+        return toDto(e, buildLocalJobVisualMeta(localJob));
+    }
+
     private static PlatformCommSnapshotDto toDto(PlatformCommSnapshotEntity e) {
+        return toDto(e, null);
+    }
+
+    private static PlatformCommSnapshotDto toDto(PlatformCommSnapshotEntity e, LocalJobVisualMeta localMeta) {
         String cardType = normalizeCardType(e.getCardType());
         if (CARD_NONE.equals(cardType)) {
             cardType = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(e.getLastMessagePreview(), 0, false);
@@ -2673,6 +3474,41 @@ public class PlatformCommSyncService {
                 followupState = FOLLOWUP_FOLLOWUP_DUE;
             }
         }
+        String normPlatform = ScoringModels.normalizePlatform(e.getPlatform());
+        String resolvedUrl = resolvePreferredExternalUrl(e);
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)
+                && ZhilianJobKey.extractDetailNumberFromUrl(resolvedUrl) == null
+                && localMeta != null && ZhilianJobKey.extractDetailNumberFromUrl(localMeta.jobUrl()) != null) {
+            resolvedUrl = localMeta.jobUrl();
+        }
+        boolean hasDirectDetailUrl = isDirectDetailUrl(normPlatform, resolvedUrl);
+        boolean hasLocalJd = localMeta != null && localMeta.hasJd();
+
+        String storedAvail = normalizeAvailabilityStatus(e.getJobAvailabilityStatus());
+        String availStatus;
+        String availNote = trimNullable(e.getJobAvailabilityNote());
+        if ((localMeta != null && localMeta.objectiveClosed()) || AVAIL_CLOSED_CONFIRMED.equals(storedAvail)) {
+            availStatus = AVAIL_CLOSED_CONFIRMED;
+            if (isBlank(availNote)) {
+                availNote = "原平台已确认该岗位停招或下线";
+            }
+        } else if (localMeta != null && localMeta.manualClosed()) {
+            availStatus = AVAIL_MANUAL_CLOSED;
+            availNote = "您已手动将该岗位标记为停招（如需重投可在岗位列表恢复）";
+        } else if (AVAIL_LINK_INVALID.equals(storedAvail)
+                || (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform) && !hasDirectDetailUrl && !hasLocalJd
+                && (ZhilianJobKey.isNumericOnlyJobId(e.getExternalJobKey())
+                || ZhilianJobKey.isBrokenNumericDetailUrl(e.getExternalUrl())))) {
+            availStatus = AVAIL_LINK_INVALID;
+            if (isBlank(availNote)) {
+                availNote = "该智联记录缺少完整职位编号，无法直达详情页（可点「同步进展」尝试补齐，或前往智联求职进展查看）";
+            }
+        } else if (hasLocalJd || AVAIL_ACTIVE.equals(storedAvail)) {
+            availStatus = AVAIL_ACTIVE;
+        } else {
+            availStatus = AVAIL_UNKNOWN;
+        }
+
         return PlatformCommSnapshotDto.builder()
                 .id(e.getId())
                 .platform(e.getPlatform())
@@ -2682,6 +3518,11 @@ public class PlatformCommSyncService {
                 .matchedJobKey(e.getMatchedJobKey())
                 .matchedSourceRowId(e.getMatchedSourceRowId())
                 .matchedLocalJob(e.getMatchedSourceRowId() != null)
+                .hasLocalJd(hasLocalJd)
+                .jobAvailabilityStatus(availStatus)
+                .jobAvailabilityLabel(availabilityLabel(availStatus))
+                .jobAvailabilityNote(availNote)
+                .hasDirectDetailUrl(hasDirectDetailUrl)
                 .companyName(e.getCompanyName())
                 .jobName(e.getJobName())
                 .salaryText(e.getSalaryText())
@@ -2696,7 +3537,7 @@ public class PlatformCommSyncService {
                 .lastActivityLabel(!isBlank(e.getLastActivityLabel())
                         ? e.getLastActivityLabel()
                         : (e.getLastActivityAt() != null ? e.getLastActivityAt().format(TS_FMT) : null))
-                .externalUrl(resolvePreferredExternalUrl(e))
+                .externalUrl(resolvedUrl)
                 .chatUrl(resolveChatUrl(e))
                 .claimStatus(e.getClaimStatus())
                 .rawSource(e.getRawSource())
@@ -2707,6 +3548,20 @@ public class PlatformCommSyncService {
                 .manualFollowupLocked(locked)
                 .lastSyncedAt(e.getLastSyncedAt() != null ? e.getLastSyncedAt().format(TS_FMT) : null)
                 .build();
+    }
+
+    private static boolean isDirectDetailUrl(String normPlatform, String url) {
+        if (isBlank(url)) return false;
+        String u = url.trim();
+        return switch (normPlatform) {
+            case ScoringModels.PLATFORM_ZHILIAN -> ZhilianJobKey.extractDetailNumberFromUrl(u) != null;
+            case ScoringModels.PLATFORM_BOSS -> u.contains("/job_detail/");
+            case ScoringModels.PLATFORM_LIEPIN -> u.contains("/job/");
+            case ScoringModels.PLATFORM_JOB51 -> u.contains("jobs.51job.com/") || u.contains("/pc/jobdetail");
+            case ScoringModels.PLATFORM_WPIN -> u.contains("/jobs/jobs-show-");
+            case ScoringModels.PLATFORM_GXRC -> GxrcJobKey.extractGuidFromDetailUrl(u) != null;
+            default -> false;
+        };
     }
 
     private static String buildPlatformSuccessMessage(IngestStats stats) {

@@ -626,8 +626,9 @@ class ZhilianApplyReceiptTest {
         verify(svc, never()).markDeliveredById(anyLong());
         verify(svc, never()).recordDeliverAttempt();
 
-        // 2. 已下线岗位即使页内残留「继续沟通」也不得误判为非失败跳过
+        // 2. 已下线岗位即使页内残留「继续沟通」也必须走客观停招分支（标停招 + jobClosed=true + skipped=true），绝不按继续沟通跳过，也不得触发详情刷新
         ZhilianService svc2 = mock(ZhilianService.class);
+        when(svc2.markZhilianJobClosedWithoutTouchingUpdatedAt(603L)).thenReturn(true);
         Page closedPage = mock(Page.class);
         when(closedPage.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC603.htm");
         when(closedPage.locator(anyString())).thenReturn(empty);
@@ -645,9 +646,14 @@ class ZhilianApplyReceiptTest {
             ZhiLian.SingleDeliverResult res2 = worker2.deliverSingleJob(closedJob);
             assertFalse(res2.success());
             assertFalse(res2.alreadyApplied());
-            assertFalse(res2.skipped(), "已下线岗位不应按继续沟通跳过");
+            assertTrue(res2.jobClosed(), "已下线岗位必须明确返回 jobClosed=true");
+            assertTrue(res2.skipped(), "已确认停招的岗位应标记 skipped=true 避免批量队列连续 2 岗误熔断");
+            assertFalse(res2.message().contains("继续沟通"), "已下线岗位不得误报为继续沟通");
         }
-        verifyNoInteractions(svc2);
+        verify(svc2, times(1)).markZhilianJobClosedWithoutTouchingUpdatedAt(603L);
+        verify(svc2, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
+        verify(svc2, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(svc2, never()).recordDeliverAttempt();
     }
 
     @Test
@@ -1128,5 +1134,75 @@ class ZhilianApplyReceiptTest {
         }
         verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
         verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void closedJobWithRetainedJdNeverRevivesActiveAnd404DoesNotMarkClosed() throws Exception {
+        // 1. 现网失效胶囊「ⓘ 该职位已失效，看看其他机会吧」且保留完整 JD：必须先判停招再短路，绝不调用 updateDetailFields 反向刷活
+        assertTrue(ZhiLian.isClosedOrPausedJobText("ⓘ 该职位已失效，看看其他机会吧"));
+
+        ZhilianService closedSvc = mock(ZhilianService.class);
+        when(closedSvc.markZhilianJobClosedWithoutTouchingUpdatedAt(881L)).thenReturn(true);
+        Page closedPage = mock(Page.class);
+        Locator empty = emptyLocator();
+        Locator jdLoc = mock(Locator.class);
+        when(jdLoc.count()).thenReturn(1);
+        when(jdLoc.first()).thenReturn(jdLoc);
+        when(jdLoc.textContent()).thenReturn("工作职责：负责 Linux 服务器与 K8s 集群日常运维保障与监控体系建设。");
+        when(closedPage.url()).thenReturn("https://www.zhaopin.com/jobdetail/CCL8810000001J90000000011.htm");
+        when(closedPage.locator(anyString())).thenReturn(empty);
+        when(closedPage.locator(".describtion-card__detail-content")).thenReturn(jdLoc);
+        when(closedPage.evaluate(anyString())).thenAnswer(inv -> {
+            String js = inv.getArgument(0, String.class);
+            if (js != null && js.contains("啊哦，页面不小心走丢了")) return false;
+            return "__ZHILIAN_INVALID_DOM__";
+        });
+
+        ZhiLian worker = new ZhiLian(closedSvc);
+        worker.setPage(closedPage);
+        worker.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity expiredJob = applicationJob();
+        expiredJob.setId(881L);
+        expiredJob.setJobId("CCL8810000001J90000000011");
+        expiredJob.setJobLink("https://www.zhaopin.com/jobdetail/CCL8810000001J90000000011.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(expiredJob);
+            assertFalse(res.success());
+            assertTrue(res.jobClosed());
+            assertTrue(res.skipped());
+        }
+        verify(closedSvc, times(1)).markZhilianJobClosedWithoutTouchingUpdatedAt(881L);
+        verify(closedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
+        verify(closedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+        // 2. 404 页面（「啊哦，页面不小心走丢了…」）：既不可误标停招，也不可反向刷新详情
+        ZhilianService notFoundSvc = mock(ZhilianService.class);
+        Page page404 = mock(Page.class);
+        when(page404.url()).thenReturn("https://www.zhaopin.com/jobdetail/CCL8820000001J90000000012.htm");
+        when(page404.locator(anyString())).thenReturn(empty);
+        when(page404.evaluate(anyString())).thenAnswer(inv -> {
+            String js = inv.getArgument(0, String.class);
+            if (js != null && js.contains("啊哦，页面不小心走丢了")) return true;
+            return "";
+        });
+
+        ZhiLian worker404 = new ZhiLian(notFoundSvc);
+        worker404.setPage(page404);
+        worker404.setConfig(new ZhilianConfig());
+        ZhilianJobDataEntity job404 = applicationJob();
+        job404.setId(882L);
+        job404.setJobId("CCL8820000001J90000000012");
+        job404.setJobLink("https://www.zhaopin.com/jobdetail/CCL8820000001J90000000012.htm");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker404.deliverSingleJob(job404);
+            assertFalse(res.success());
+            assertFalse(res.jobClosed(), "404 页面不能直接等同于客观停招");
+            assertTrue(res.message().contains("404"));
+        }
+        verify(notFoundSvc, never()).markZhilianJobClosedWithoutTouchingUpdatedAt(anyLong());
+        verify(notFoundSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
+        verify(notFoundSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 }

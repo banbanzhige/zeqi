@@ -1213,19 +1213,33 @@ export default function BossJobDetailDrawer({
                     <p>
                       {fetchingOriginalJd
                         ? "正在拉取原岗完整 JD 正文并重算规则评分..."
+                        : job.observationStatus === "CLOSED_CONFIRMED"
+                        ? "原平台已确认该岗位停招或下线，暂无法拉取完整 JD 正文"
+                        : job.userArchived && !job.staleArchived
+                        ? "该岗位已手动标记为停招，暂未抓取到完整 JD 正文"
                         : (job.starred || (job.platformFavorite ?? (job.sourceType === "PLATFORM_FAVORITE")))
                         ? "该收藏/关注岗位暂未拉取到完整 JD 正文"
                         : "该岗位暂无抓取到完整 JD 正文"}
                     </p>
-                    {!fetchingOriginalJd && autoFetchSkipHint && !originalJdError && (
+                    {!fetchingOriginalJd && autoFetchSkipHint && !originalJdError && job.observationStatus !== "CLOSED_CONFIRMED" && (
                       <p role="status" className="text-[11px] text-amber-700/90 dark:text-amber-300/90 max-w-sm">
                         {autoFetchSkipHint}
                       </p>
                     )}
                     {onFetchOriginalJd && (
-                      <Button type="button" size="sm" onClick={onFetchOriginalJd} disabled={fetchingOriginalJd}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={job.observationStatus === "CLOSED_CONFIRMED" ? "outline" : "default"}
+                        onClick={onFetchOriginalJd}
+                        disabled={fetchingOriginalJd}
+                      >
                         {fetchingOriginalJd && <Loader2 aria-hidden="true" className="mr-1 h-3.5 w-3.5 animate-spin" />}
-                        {fetchingOriginalJd ? "正在拉取原岗 JD..." : "拉取原岗 JD"}
+                        {fetchingOriginalJd
+                          ? "正在拉取原岗 JD..."
+                          : job.observationStatus === "CLOSED_CONFIRMED"
+                          ? "重新核验原页"
+                          : "拉取原岗 JD"}
                       </Button>
                     )}
                     {originalJdError && <p role="status" className="text-rose-700 dark:text-rose-300">{originalJdError}</p>}

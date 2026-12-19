@@ -43,8 +43,8 @@ import java.util.regex.Pattern;
 /**
  * 智联招聘采集与投递执行器（Phase 5-B1 加固版）。
  * <p>
- * 现网 DOM 实测基线：2026-12-15（登录前/登录后跨直招与代招岗位交叉核验：
- * https://www.zhaopin.com/jobs/ 左右分栏与 https://www.zhaopin.com/jobdetail/*.htm 独立详情页）。
+ * 现网 DOM 实测基线：2026-12-20（登录前/登录后跨直招与代招岗位交叉核验：
+ * https://www.zhaopin.com/jobs/ 左右分栏与 https://www.zhaopin.com/jobdetail/*.htm 独立详情页，含图片失效横幅与 .invalid 复合态）。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击投递按钮）：
  * - 拦截搜索 JSON API + DOM 卡片双路提取，标签以 JSON 数组存储供 10 维评分直接消费；
@@ -135,18 +135,30 @@ public class ZhiLian {
             String message,
             DeliveryBlock block,
             boolean alreadyApplied,
-            boolean skipped
+            boolean skipped,
+            boolean jobClosed
     ) {
+        public SingleDeliverResult(
+                boolean success,
+                String deliveryStatus,
+                String message,
+                DeliveryBlock block,
+                boolean alreadyApplied,
+                boolean skipped
+        ) {
+            this(success, deliveryStatus, message, block, alreadyApplied, skipped, false);
+        }
+
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
-            this(success, deliveryStatus, message, DeliveryBlock.NONE, false, false);
+            this(success, deliveryStatus, message, DeliveryBlock.NONE, false, false, false);
         }
 
         public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
-            this(success, deliveryStatus, message, block, false, false);
+            this(success, deliveryStatus, message, block, false, false, false);
         }
 
         public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block, boolean alreadyApplied) {
-            this(success, deliveryStatus, message, block, alreadyApplied, alreadyApplied);
+            this(success, deliveryStatus, message, block, alreadyApplied, alreadyApplied, false);
         }
     }
 
@@ -494,7 +506,7 @@ public class ZhiLian {
         boolean clickStarted = false;
         try {
             page.bringToFront();
-            page.navigate(url, new Page.NavigateOptions()
+            com.microsoft.playwright.Response navResp = page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             DeliveryBlock block = awaitDetailActions(entity);
@@ -506,12 +518,26 @@ public class ZhiLian {
                 recordZhilianApplyDiag(page, entity, "BLOCKED", block);
                 return new SingleDeliverResult(false, "未投递", "检测到智联登录跳转或安全验证，请在浏览器核对后重试", block);
             }
+            if ((navResp != null && navResp.status() == 404) || isDetailPageNotFound(page)) {
+                recordZhilianApplyDiag(page, entity, "NOT_FOUND", DeliveryBlock.NONE);
+                return new SingleDeliverResult(false, safeDeliveryStatus(entity),
+                        "智联详情页不存在或返回 404（未能确认停招），请打开原页核对");
+            }
             if (!matchesRequestedJob(page, entity)) {
                 return wrongDetail(entity);
             }
             dismissOverlayGuides(page);
 
-            // 顺手补抓一次详情 JD（写库前再次核验目标岗位，防止提取期间页面跳转串岗）
+            // 聊天记录可能属于同一位招聘者的其他职位。只凭本岗的明确回执回填历史。
+            if (isAlreadyAppliedButtonVisible(page::locator)) {
+                return syncApplied(entity, "ALREADY_APPLIED");
+            }
+            // 必须先判定停招再补抓详情，防止已失效但保留 JD 的岗位被反向刷新为仍在招
+            if (isDetailJobClosedOnPage(page)) {
+                return markClosedAndSkip(entity, "CLOSED_BEFORE_ENRICH");
+            }
+
+            // 确认在招后顺手补抓一次详情 JD（写库前再次核验目标岗位，防止提取期间页面跳转串岗）
             try {
                 enrichDetailFromCurrentPage(page, entity.getId(), entity);
             } catch (Exception ignored) {}
@@ -520,10 +546,6 @@ public class ZhiLian {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
             }
 
-            // 聊天记录可能属于同一位招聘者的其他职位。只凭本岗的明确回执回填历史。
-            if (isAlreadyAppliedButtonVisible(page::locator)) {
-                return syncApplied(entity, "ALREADY_APPLIED");
-            }
             if (hasResumePicker(page)) {
                 return new SingleDeliverResult(false, "待核对", "智联已有待处理的简历选择，请先在原页核对");
             }
@@ -532,7 +554,10 @@ public class ZhiLian {
                 if (isAlreadyAppliedButtonVisible(page::locator)) {
                     return syncApplied(entity, "ALREADY_APPLIED_LATE");
                 }
-                if (hasSummaryContinueChatAction(page::locator) && !isDetailJobClosedOnPage(page)) {
+                if (isDetailJobClosedOnPage(page)) {
+                    return markClosedAndSkip(entity, "CLOSED_NO_BUTTON");
+                }
+                if (hasSummaryContinueChatAction(page::locator)) {
                     return skipContinueChat(entity);
                 }
                 recordZhilianApplyDiag(page, entity, "NO_BUTTON", DeliveryBlock.NONE);
@@ -1094,6 +1119,43 @@ public class ZhiLian {
         return hasAnyVisibleMatch(locator.apply(CONTINUE_CHAT_SELECTOR), 8);
     }
 
+    private SingleDeliverResult markClosedAndSkip(ZhilianJobDataEntity entity, String branchCode) {
+        if (!matchesRequestedJob(page, entity)) {
+            return wrongDetail(entity);
+        }
+        boolean marked = false;
+        if (zhilianService != null && entity.getId() != null) {
+            try {
+                marked = zhilianService.markZhilianJobClosedWithoutTouchingUpdatedAt(entity.getId());
+            } catch (Exception e) {
+                log.warn("回写智联停招状态失败 (id={}): {}", entity.getId(), e.getMessage());
+            }
+        }
+        recordZhilianApplyDiag(page, entity, branchCode, DeliveryBlock.NONE);
+        String msg = marked
+                ? "智联招聘显示该职位已失效或已下线，已自动标记为停招并跳过"
+                : "智联招聘显示该职位已失效或已下线，已跳过本次投递";
+        return new SingleDeliverResult(false, safeDeliveryStatus(entity), msg, DeliveryBlock.NONE, false, true, true);
+    }
+
+    private boolean isDetailPageNotFound(Page targetPage) {
+        if (targetPage == null) return false;
+        try {
+            Object hit = targetPage.evaluate("""
+                () => {
+                  const hasTitle = Boolean(document.querySelector('.summary-planes__title, .summary-plane__title, .job-detail-summary__title'));
+                  const hasJd = Boolean(document.querySelector('.describtion-card__detail-content, .job-detail-desc__content, .describtion__detail-content, .job-detail__content'));
+                  if (hasTitle || hasJd) return false;
+                  const bodyHead = (document.body?.innerText || '').slice(0, 600);
+                  return /啊哦，页面不小心走丢了|页面不小心走丢了|您访问的页面不存在|404\\s*Not\\s*Found/i.test(bodyHead);
+                }
+                """);
+            return Boolean.TRUE.equals(hit);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static final Pattern JOB_CLOSED_LINE_PATTERN = Pattern.compile(
             "^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|不存在|结束招聘)"
                     + "|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)"
@@ -1102,7 +1164,7 @@ public class ZhiLian {
     static boolean isClosedOrPausedJobText(String rawText) {
         if (rawText == null || rawText.isBlank()) return false;
         return rawText.lines()
-                .map(line -> line.replaceAll("\\s+", ""))
+                .map(line -> line.replaceFirst("^[\\u24B6-\\u24FF\\u2139\\uFE0F\\s•·]+", "").replaceAll("\\s+", ""))
                 .anyMatch(line -> JOB_CLOSED_LINE_PATTERN.matcher(line).matches());
     }
 
@@ -1118,24 +1180,62 @@ public class ZhiLian {
             if (findDetailApplyButton(targetPage::locator) != null) {
                 return false;
             }
-            // 仅读取主岗状态/操作区/错误容器文本，严格排除 JD 正文、推荐区与隐藏节点
+            // 仅读取主岗头部/状态/操作区/错误容器信号（含官网无文本图片 img.summary-planes__invalid-text 与 .invalid 复合态），严格排除 JD 正文、推荐区与隐藏节点
             Object scoped = targetPage.evaluate("""
                 () => {
                   const description = '.describtion-card__detail-content, .job-detail-desc__content, .job-detail-desc, '
                     + '.describtion__detail-content, .job-detail__content, .pos-ul, [class*="describtion" i], [class*="job-desc" i]';
                   const other = "aside, [role='complementary'], [class*='recommend' i], [class*='similar' i], "
-                    + "[class*='related' i], [class*='other-job' i], .job-card, .joblist-box__item";
+                    + "[class*='related' i], [class*='other-job' i], .job-card, .joblist-box__item, [class*='chat' i]";
                   const exclude = other + ', ' + description + ", [hidden], [aria-hidden='true']";
-                  const scopes = '.summary-planes__action, .summary-plane__action, .job-detail-summary__actions, '
-                    + '.job-detail-status, .position-status, .job-status, .error-content, .error-box, .not-found, '
-                    + '.empty-box, [class*="offline" i], [class*="expired" i]';
-                  const parts = new Set();
-                  for (const el of document.querySelectorAll(scopes)) {
-                    if (el.closest(exclude) || !el.getClientRects().length) continue;
+                  const isVis = (el) => {
+                    if (!el || el.closest(exclude) || !el.getClientRects().length) return false;
                     const st = getComputedStyle(el);
-                    if (st.visibility !== 'visible' || st.opacity === '0') continue;
+                    return st.display !== 'none' && st.visibility !== 'hidden' && st.visibility !== 'collapse' && st.opacity !== '0';
+                  };
+                  const invalidImgs = document.querySelectorAll(
+                    'img.summary-planes__invalid-text, img.summary-plane__invalid-text, '
+                    + '[class*="summary-plane" i] img[class*="invalid-text" i], [class*="summary-plane" i] img[src*="ic-offline" i], '
+                    + '.job-detail-summary img[class*="invalid-text" i], .job-detail-summary img[src*="ic-offline" i], '
+                    + '.job-summary img[class*="invalid-text" i], .job-summary img[src*="ic-offline" i]'
+                  );
+                  for (const img of invalidImgs) {
+                    if (!isVis(img)) continue;
+                    const rect = img.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0 && img.complete && img.naturalWidth > 0) {
+                      return '__ZHILIAN_INVALID_DOM__';
+                    }
+                  }
+                  const hasInvalidSalary = Array.from(document.querySelectorAll('.summary-planes__salary.invalid, .summary-plane__salary.invalid'))
+                    .some(isVis);
+                  const hasInvalidInfo = Array.from(document.querySelectorAll('.summary-planes__info.invalid, .summary-plane__info.invalid'))
+                    .some(isVis);
+                  if (hasInvalidSalary && hasInvalidInfo) {
+                    return '__ZHILIAN_INVALID_DOM__';
+                  }
+                  const scopes = '.summary-planes__action, .summary-plane__action, .job-detail-summary__actions, '
+                    + '.summary-planes__top, .summary-plane__top, .summary-planes__status, .summary-plane__status, '
+                    + '.summary-planes__tip, .summary-plane__tip, .summary-planes, .summary-plane, .job-detail-summary, '
+                    + '.job-detail-header, .job-detail-status, .position-status, .job-status, .error-content, .error-box, '
+                    + '.not-found, .empty-box, [class*="offline" i], [class*="expired" i], [class*="invalid" i]';
+                  const parts = new Set();
+                  const collect = (el) => {
+                    if (!isVis(el)) return;
                     const t = (el.innerText || '').trim();
-                    if (t && t.length <= 160) parts.add(t);
+                    if (!t || t.length > 260) return;
+                    for (const line of t.split(/\\r?\\n/)) {
+                      const trimmed = line.trim();
+                      if (trimmed && trimmed.length <= 100) parts.add(trimmed);
+                    }
+                  };
+                  for (const el of document.querySelectorAll(scopes)) {
+                    collect(el);
+                  }
+                  if (!parts.size) {
+                    for (const el of document.querySelectorAll('main > div, #root > div, #app > div, header, [class*="tip" i], [class*="notice" i]')) {
+                      if (el.querySelector(description)) continue;
+                      collect(el);
+                    }
                   }
                   if (parts.size) return [...parts].join('\\n');
                   const main = document.querySelector('main, #root, #app, body');
@@ -1144,7 +1244,9 @@ public class ZhiLian {
                   return text.length <= 240 ? text : '';
                 }
                 """);
-            return scoped != null && isClosedOrPausedJobText(String.valueOf(scoped));
+            if (scoped == null) return false;
+            String scopedText = String.valueOf(scoped);
+            return "__ZHILIAN_INVALID_DOM__".equals(scopedText) || isClosedOrPausedJobText(scopedText);
         } catch (Exception ignored) {}
         return false;
     }

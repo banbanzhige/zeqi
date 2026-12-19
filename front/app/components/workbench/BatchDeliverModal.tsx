@@ -90,6 +90,7 @@ export interface BatchDeliverModalProps {
   activeSnapshot?: BatchDeliverSnapshot | null
   statusDelayed?: boolean
   onOpenConfig?: () => void
+  onVerifySelectedJobs?: (jobs: BossJob[]) => void
   onStarted: (snapshot: BatchDeliverSnapshot) => void
   onStopRequested: (runId: string) => Promise<void> | void
   onClose: () => void
@@ -180,6 +181,7 @@ function BatchDeliverDialogContent({
   activeSnapshot = null,
   statusDelayed = false,
   onOpenConfig,
+  onVerifySelectedJobs,
   onStarted,
   onStopRequested,
   onClose,
@@ -761,6 +763,32 @@ function BatchDeliverDialogContent({
                   {hardExcluded.length > 3 ? " 等" : ""}）。
                 </div>
               )}
+
+              {(() => {
+                const unseenCandidates = candidateJobs.filter(
+                  (job) => checkedIds.has(job.id) && job.observationStatus === "UNSEEN_RECENTLY"
+                )
+                if (unseenCandidates.length === 0) return null
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2 text-[11.5px] text-amber-900 dark:text-amber-200">
+                    <span className="flex items-start gap-1.5 min-w-0">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      <span>
+                        已勾选岗位中包含 <strong>{unseenCandidates.length}</strong> 个「近期未见」岗位（可能已下架）。投递打开原页时如确认停招会自动标记停招并顺滑跳过；也可按需先核验是否下架。
+                      </span>
+                    </span>
+                    {onVerifySelectedJobs && (
+                      <button
+                        type="button"
+                        onClick={() => onVerifySelectedJobs(unseenCandidates)}
+                        className="text-xs font-medium underline underline-offset-2 hover:opacity-80 shrink-0 cursor-pointer"
+                      >
+                        先核验这 {unseenCandidates.length} 岗
+                      </button>
+                    )}
+                  </div>
+                )
+              })()}
 
               {overLimit && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-900 dark:text-amber-200">

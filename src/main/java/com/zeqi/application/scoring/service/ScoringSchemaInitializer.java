@@ -1215,6 +1215,9 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "card_type", "TEXT NOT NULL DEFAULT 'NONE'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "followup_state", "TEXT NOT NULL DEFAULT 'NONE'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "manual_followup_locked", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "job_availability_status", "TEXT NOT NULL DEFAULT 'UNKNOWN'");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "job_availability_note", "TEXT");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "job_availability_checked_at", "TEXT");
         stmt.executeUpdate("""
                 UPDATE platform_comm_snapshot
                 SET last_message_from_hr = -1,

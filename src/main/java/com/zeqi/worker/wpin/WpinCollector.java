@@ -189,10 +189,24 @@ public class WpinCollector {
             String message,
             boolean unconfirmed,
             boolean loginExpired,
-            boolean riskPaused
+            boolean riskPaused,
+            boolean skipped,
+            boolean jobClosed
     ) {
+        public SingleDeliverResult(
+                boolean success,
+                boolean alreadyApplied,
+                String deliveryStatus,
+                String message,
+                boolean unconfirmed,
+                boolean loginExpired,
+                boolean riskPaused
+        ) {
+            this(success, alreadyApplied, deliveryStatus, message, unconfirmed, loginExpired, riskPaused, false, false);
+        }
+
         public SingleDeliverResult(boolean success, boolean alreadyApplied, String deliveryStatus, String message) {
-            this(success, alreadyApplied, deliveryStatus, message, false, false, false);
+            this(success, alreadyApplied, deliveryStatus, message, false, false, false, false, false);
         }
     }
 
@@ -941,7 +955,8 @@ public class WpinCollector {
                 }
                 if (html.contains("该职位已关闭") || html.contains("该职位不存在") || html.contains("职位已下线")) {
                     if (job.getId() != null) wpinService.markJobClosedWithoutTouchingUpdatedAt(job.getId());
-                    return new SingleDeliverResult(false, false, "未投递", "该外聘网岗位已关闭或下线，无法投递");
+                    return new SingleDeliverResult(false, false, "未投递",
+                            "该外聘网岗位已关闭或下线，已自动标记为停招并跳过", false, false, false, true, true);
                 }
 
                 Object raw = page.evaluate("""

@@ -1210,10 +1210,23 @@ export default function AiAdvisorPanel({
       const res = await fetch(`${API_BASE}/api/${platformDesc.apiPrefix}/jobs/${target.id}/deliver`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
       const ok = Boolean(res.ok && data.success)
-      const text = data.message || (ok ? `已完成「${platformDesc.deliverActionLabel}」并加入投后追踪` : `${platformDesc.deliverActionLabel}失败`)
-      setNotice({ success: ok, text })
-      if (ok) {
+      const jobClosed = Boolean(data.jobClosed)
+      const skipped = Boolean(data.skipped)
+      const text =
+        data.message ||
+        (ok
+          ? `已完成「${platformDesc.deliverActionLabel}」并加入投后追踪`
+          : jobClosed
+          ? "该岗位在原平台已停招或下线，已自动标记为停招并跳过"
+          : `${platformDesc.deliverActionLabel}失败`)
+      setNotice({
+        success: ok,
+        tone: jobClosed || skipped ? "warn" : ok ? "success" : "error",
+        text,
+      })
+      if (ok || jobClosed || skipped) {
         setSingleDeliverModalJob(null)
+        setSingleDeliverError(null)
         await loadSelectedReport(target.id, true)
         await loadPool(true)
         onDataMutated?.()

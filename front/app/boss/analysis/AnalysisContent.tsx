@@ -1490,10 +1490,35 @@ const AnalysisContent = memo(function AnalysisContent({
   const [singleDeliverModalJob, setSingleDeliverModalJob] = useState<SingleDeliverTargetJob | null>(null)
   const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
   const [batchDeliverModal, setBatchDeliverModal] = useState<{ mode: "review" | "monitor"; jobs: BossJob[] } | null>(null)
+  const dismissedBannerStorageKey = (taskType: "batch-deliver" | "verify-status", p: PlatformId) =>
+    `zeqi:dismissed-banner:${taskType}:${p}`
+  const readDismissedBannerRunId = (taskType: "batch-deliver" | "verify-status", p: PlatformId): string | null => {
+    if (typeof window === "undefined") return null
+    try {
+      const val = window.localStorage.getItem(dismissedBannerStorageKey(taskType, p))
+      return val && val.trim() ? val.trim() : null
+    } catch {
+      return null
+    }
+  }
+  const writeDismissedBannerRunId = (taskType: "batch-deliver" | "verify-status", p: PlatformId, runId: string | null) => {
+    if (typeof window === "undefined") return
+    try {
+      const key = dismissedBannerStorageKey(taskType, p)
+      if (runId && runId.trim()) {
+        window.localStorage.setItem(key, runId.trim())
+      } else {
+        window.localStorage.removeItem(key)
+      }
+    } catch {}
+  }
+
   const [manualBatchDeliverLimit, setManualBatchDeliverLimit] = useState<number>(DEFAULT_MANUAL_BATCH_LIMIT)
   const [batchRunSnapshot, setBatchRunSnapshot] = useState<BatchDeliverSnapshot | null>(null)
   const [batchStatusDelayed, setBatchStatusDelayed] = useState(false)
-  const [dismissedBatchRunId, setDismissedBatchRunId] = useState<string | null>(null)
+  const [dismissedBatchRunId, setDismissedBatchRunId] = useState<string | null>(() =>
+    readDismissedBannerRunId("batch-deliver", platform)
+  )
   const prevBatchProgressRef = useRef<{ runId: string | null; successCount: number; state: string | null }>({
     runId: null,
     successCount: 0,
@@ -1587,7 +1612,17 @@ const AnalysisContent = memo(function AnalysisContent({
   } | null>(null)
   const [verifyRunSnapshot, setVerifyRunSnapshot] = useState<VerifyAvailabilitySnapshot | null>(null)
   const [verifyStatusDelayed, setVerifyStatusDelayed] = useState(false)
-  const [dismissedVerifyRunId, setDismissedVerifyRunId] = useState<string | null>(null)
+  const [dismissedVerifyRunId, setDismissedVerifyRunId] = useState<string | null>(() =>
+    readDismissedBannerRunId("verify-status", platform)
+  )
+
+  // 切换平台时同步读取各自持久化的已关闭横幅记录并清空前平台快照，杜绝跨平台串显或切回后复活
+  useEffect(() => {
+    setBatchRunSnapshot(null)
+    setVerifyRunSnapshot(null)
+    setDismissedBatchRunId(readDismissedBannerRunId("batch-deliver", platform))
+    setDismissedVerifyRunId(readDismissedBannerRunId("verify-status", platform))
+  }, [platform])
   const prevVerifyProgressRef = useRef<{ runId: string | null; processed: number; state: string | null }>({
     runId: null,
     processed: 0,
@@ -1645,6 +1680,28 @@ const AnalysisContent = memo(function AnalysisContent({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platform, showJobs, verifyRunSnapshot?.runId, verifyRunSnapshot?.state])
+
+  const handleDismissBatchBanner = (runId: string | null) => {
+    setDismissedBatchRunId(runId)
+    writeDismissedBannerRunId("batch-deliver", platform, runId)
+    setBatchRunSnapshot((cur) => (cur && cur.state !== "RUNNING" && cur.runId === runId ? null : cur))
+    void fetch(`${API_BASE}/api/scoring/${platform}/batch-deliver/dismiss`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ runId }),
+    }).catch(() => {})
+  }
+
+  const handleDismissVerifyBanner = (runId: string | null) => {
+    setDismissedVerifyRunId(runId)
+    writeDismissedBannerRunId("verify-status", platform, runId)
+    setVerifyRunSnapshot((cur) => (cur && cur.state !== "RUNNING" && cur.runId === runId ? null : cur))
+    void fetch(`${API_BASE}/api/scoring/${platform}/jobs/verify-status/dismiss`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ runId }),
+    }).catch(() => {})
+  }
 
   const handleStopVerifyStatus = async (runId: string) => {
     try {
@@ -1743,12 +1800,23 @@ const AnalysisContent = memo(function AnalysisContent({
       const res = await fetch(`${API_BASE}/api/${platformDesc.apiPrefix}/jobs/${target.id}/deliver`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
       const ok = Boolean(res.ok && data.success)
+      const jobClosed = Boolean(data.jobClosed)
+      const skipped = Boolean(data.skipped)
       const text =
         data.message ||
-        (ok ? `已完成「${platformDesc.deliverActionLabel}」并同步到投后追踪` : `${platformDesc.deliverActionLabel}失败`)
-      setActionNotice({ success: ok, text })
-      if (ok) {
+        (ok
+          ? `已完成「${platformDesc.deliverActionLabel}」并同步到投后追踪`
+          : jobClosed
+          ? "该岗位在原平台已停招或下线，已自动标记为停招并跳过"
+          : `${platformDesc.deliverActionLabel}失败`)
+      setActionNotice({
+        success: ok,
+        tone: jobClosed || skipped ? "warn" : ok ? "success" : "error",
+        text,
+      })
+      if (ok || jobClosed || skipped) {
         setSingleDeliverModalJob(null)
+        setSingleDeliverError(null)
       } else {
         setSingleDeliverError({ text, unconfirmed: Boolean(data.unconfirmed) })
       }
@@ -3867,8 +3935,8 @@ const AnalysisContent = memo(function AnalysisContent({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setDismissedBatchRunId(batchRunSnapshot.runId)}
-                        className="rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100 underline"
+                        onClick={() => handleDismissBatchBanner(batchRunSnapshot.runId)}
+                        className="rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100 underline cursor-pointer"
                       >
                         知道了
                       </button>
@@ -3974,7 +4042,7 @@ const AnalysisContent = memo(function AnalysisContent({
                     ) : (
                       <button
                         type="button"
-                        onClick={() => setDismissedVerifyRunId(verifyRunSnapshot.runId)}
+                        onClick={() => handleDismissVerifyBanner(verifyRunSnapshot.runId)}
                         className="rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100 underline cursor-pointer"
                       >
                         知道了
@@ -5919,6 +5987,7 @@ const AnalysisContent = memo(function AnalysisContent({
             state: snap.state,
           }
           setDismissedVerifyRunId(null)
+          writeDismissedBannerRunId("verify-status", platform, null)
           setVerifyRunSnapshot(snap)
           if (snap.state !== "RUNNING") {
             if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
@@ -5955,9 +6024,14 @@ const AnalysisContent = memo(function AnalysisContent({
           activeSnapshot={batchRunSnapshot}
           statusDelayed={batchStatusDelayed}
           onOpenConfig={onOpenConfig}
+          onVerifySelectedJobs={(jobsToVerify) => {
+            setBatchDeliverModal(null)
+            setCleanupModal({ tab: "verify", selectedJobs: jobsToVerify })
+          }}
           onStarted={(snap) => {
             prevBatchProgressRef.current = { runId: snap.runId, successCount: 0, state: "RUNNING" }
             setDismissedBatchRunId(null)
+            writeDismissedBannerRunId("batch-deliver", platform, null)
             setBatchRunSnapshot(snap)
           }}
           onStopRequested={handleStopBackgroundBatch}

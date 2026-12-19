@@ -182,6 +182,7 @@ public class ManualBatchDeliverService {
         volatile String circuitBreakReason;
         volatile String finishedAt;
         volatile Future<?> future;
+        volatile boolean dismissed = false;
 
         ActiveRun(String runId, String platform, List<BatchDeliverItemRequest> requests) {
             this.runId = runId;
@@ -343,7 +344,7 @@ public class ManualBatchDeliverService {
     public BatchDeliverSnapshot getStatus(String rawPlatform) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         ActiveRun run = runsByPlatform.get(platform);
-        return run != null ? run.toSnapshot() : BatchDeliverSnapshot.idle(platform);
+        return (run != null && !run.dismissed) ? run.toSnapshot() : BatchDeliverSnapshot.idle(platform);
     }
 
     public BatchDeliverSnapshot startBatch(String rawPlatform, List<BatchDeliverItemRequest> rawItems) {
@@ -417,7 +418,7 @@ public class ManualBatchDeliverService {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         synchronized (startLock) {
             ActiveRun run = runsByPlatform.get(platform);
-            if (run == null) {
+            if (run == null || run.dismissed) {
                 return BatchDeliverSnapshot.idle(platform);
             }
             if ((runId == null || run.runId.equals(runId)) && "RUNNING".equals(run.state)) {
@@ -428,6 +429,28 @@ public class ManualBatchDeliverService {
                 if (run.waitingNext && run.future != null) {
                     run.future.cancel(true);
                 }
+            }
+            return run.toSnapshot();
+        }
+    }
+
+    /**
+     * 持久关闭已完成/已停止/已熔断的批量投递横幅快照（运行中任务不受影响）。
+     * 仅标记 dismissed 隐藏展示，不删除原 ActiveRun，确保相同 runId 重试仍受幂等防重保护。
+     */
+    public BatchDeliverSnapshot dismissFinishedRun(String rawPlatform, String runId) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        synchronized (startLock) {
+            ActiveRun run = runsByPlatform.get(platform);
+            if (run == null || run.dismissed) {
+                return BatchDeliverSnapshot.idle(platform);
+            }
+            if ("RUNNING".equals(run.state)) {
+                return run.toSnapshot();
+            }
+            if (runId == null || runId.isBlank() || runId.equals(run.runId)) {
+                run.dismissed = true;
+                return BatchDeliverSnapshot.idle(platform);
             }
             return run.toSnapshot();
         }
@@ -541,7 +564,7 @@ public class ManualBatchDeliverService {
                     boolean ok = !unconfirmed && flag(res, "success");
                     boolean alreadyApplied = ok && flag(res, "alreadyApplied");
                     boolean nonFailureSkipped = !unconfirmed && !loginExpired && !riskPaused
-                            && (alreadyApplied || flag(res, "skipped"));
+                            && (alreadyApplied || flag(res, "skipped") || flag(res, "jobClosed"));
                     String msg = res != null && res.get("message") != null && !String.valueOf(res.get("message")).isBlank()
                             ? String.valueOf(res.get("message")).trim()
                             : unconfirmed ? "投递结果待核对" : loginExpired ? "登录已过期" : riskPaused ? "平台要求验证或限制发送"

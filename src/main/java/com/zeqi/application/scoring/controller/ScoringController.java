@@ -853,6 +853,24 @@ public class ScoringController {
     }
 
     /**
+     * 持久关闭已完成/已停止的「实测核验原页」横幅提示（运行中不受影响）。
+     */
+    @PostMapping("/" + PLATFORM_REGEX + "/jobs/verify-status/dismiss")
+    public ResponseEntity<?> dismissPlatformJobVerifyStatus(
+            @PathVariable("platform") String platform,
+            @RequestBody(required = false) Map<String, String> body
+    ) {
+        if (jobAvailabilityVerifyService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "岗位在招核验服务未就绪"));
+        }
+        String runId = body != null ? body.get("runId") : null;
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "snapshot", jobAvailabilityVerifyService.dismissFinishedRun(platform, runId)
+        ));
+    }
+
+    /**
      * M3（Issue #5）：记录或补充更新岗位忽略/拉黑原因反馈（不修改岗位 updated_at）
      */
     @PostMapping("/feedback")

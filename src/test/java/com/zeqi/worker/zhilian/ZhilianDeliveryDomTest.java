@@ -451,6 +451,211 @@ class ZhilianDeliveryDomTest {
             page.navigate(detailClosedUrl);
             assertTrue(worker.isDetailJobClosedOnPage(page),
                     "明确停招状态容器必须被正确识别为已停招");
+
+            // 隔离模拟页面实测（复用 PlaywrightPlatformCommFetcher 与 ZhiLian 真实详情/反馈解析脚本）：
+            String expiredRetainJdUrl = "https://www.zhaopin.com/jobdetail/CCL20261220J90000000001.htm";
+            String openWithConditionalTextUrl = "https://www.zhaopin.com/jobdetail/CCL20261220J90000000002.htm";
+            String lost404Url = "https://www.zhaopin.com/jobdetail/CCL20261220J90000000003.htm";
+            String modernJdOnlyUrl = "https://www.zhaopin.com/jobdetail/CCL20261220J90000000004.htm";
+            String imageExpiredUrl = "https://www.zhaopin.com/jobdetail/CCL20261220J90000000005.htm";
+            String imageOnlyExpiredUrl = "https://www.zhaopin.com/jobdetail/CCL20261220J90000000006.htm";
+            String recommendInvalidImgOnlyUrl = "https://www.zhaopin.com/jobdetail/CCL20261220J90000000007.htm";
+            String scheduleFeedbackUrl = "https://i.zhaopin.com/schedule";
+            String tinyPngDataUri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+            var pm = mock(com.zeqi.worker.manager.PlaywrightManager.class);
+            when(pm.callWithReadOnlyTab(eq("zhilian"), any())).thenAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                java.util.function.Function<com.microsoft.playwright.Page, Object> fn = inv.getArgument(1);
+                return fn.apply(page);
+            });
+            var fetcher = new com.zeqi.worker.comm.PlaywrightPlatformCommFetcher(pm);
+
+            page.unroute("**/*");
+            page.route("**/*", route -> {
+                String target = route.request().url();
+                if (expiredRetainJdUrl.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="summary-plane">
+                              <div class="summary-plane__tip">ⓘ 该职位已失效，看看其他机会吧</div>
+                              <h1 class="summary-plane__title">测试运维岗A</h1>
+                              <div class="summary-plane__action"><button>查看更多相似职位</button></div>
+                            </div>
+                            <div class="describtion-card__detail-content">工作职责：负责虚构集群日常维护保障。</div>
+                            """));
+                } else if (openWithConditionalTextUrl.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="summary-plane">
+                              <h1 class="summary-plane__title">测试运维岗A</h1>
+                              <div class="summary-plane__action"><button class="a-button">立即投递</button></div>
+                            </div>
+                            <div class="describtion-card__detail-content">本岗位正在招聘，招满后停止招聘。负责核心集群稳定性建设。</div>
+                            """));
+                } else if (lost404Url.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="not-found-page">啊哦，页面不小心走丢了… 将于5秒后自动进入智联首页</div>
+                            """));
+                } else if (modernJdOnlyUrl.equals(target)) {
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="summary-planes">
+                              <h1 class="summary-planes__title">测试系统工程师</h1>
+                              <div class="summary-planes__action"><button class="a-button">申请职位</button></div>
+                            </div>
+                            <div class="describtion-card__detail-content">新版节点正文：精通 Linux、Docker、Kubernetes 与 CI/CD。</div>
+                            """));
+                } else if (imageExpiredUrl.equals(target)) {
+                    // 独立验收反例 #1：还原官网真实失效页——无任何失效文字，仅可见无 alt 图片 img.summary-planes__invalid-text + .invalid 复合态 + 完整正文 + 相似职位入口
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="job-summary">
+                              <div class="summary-plane">
+                                <img class="summary-planes__invalid-text" src="%s" style="width:237px;height:26px;display:block" />
+                                <h1 class="summary-planes__title">测试运维岗A</h1>
+                                <span class="summary-planes__salary invalid">10-15K</span>
+                                <ul class="summary-planes__info invalid"><li>示例市</li><li>3-5年</li><li>本科</li></ul>
+                                <div class="summary-planes__action"><button class="a-button">查看更多相似职位</button></div>
+                              </div>
+                            </div>
+                            <div class="describtion-card__detail-content">工作职责：负责虚构集群日常监控与发布维护，正文仍完整保留。</div>
+                            <script>
+                              window.__INITIAL_STATE__ = {
+                                jobDetail: {
+                                  detailedPosition: {
+                                    positionStatus: 4,
+                                    jobStatus: 4,
+                                    positionName: '测试运维岗A',
+                                    description: '工作职责：负责虚构集群日常监控与发布维护，正文仍完整保留。'
+                                  }
+                                }
+                              };
+                            </script>
+                            """.formatted(tinyPngDataUri)));
+                } else if (imageOnlyExpiredUrl.equals(target)) {
+                    // 仅主岗存在可见失效图片（无 .invalid 薪资/信息类且零文字提示）也必须命中停招
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="job-summary">
+                              <img class="summary-planes__invalid-text" src="%s" style="width:237px;height:26px;display:block" />
+                              <h1 class="summary-planes__title">测试平台岗</h1>
+                              <div class="summary-planes__action"><button class="a-button">查看更多相似职位</button></div>
+                            </div>
+                            <div class="describtion-card__detail-content">完整职位描述：负责内部系统建设与自动化脚本维护。</div>
+                            """.formatted(tinyPngDataUri)));
+                } else if (recommendInvalidImgOnlyUrl.equals(target)) {
+                    // 反向对照：仅侧栏推荐区有失效图片，主岗仍有「立即投递」-> 绝不可误判停招
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="summary-plane">
+                              <h1 class="summary-planes__title">测试在招岗</h1>
+                              <div class="summary-planes__action"><button class="a-button">立即投递</button></div>
+                            </div>
+                            <div class="describtion-card__detail-content">正常在招职位正文：负责核心业务研发与迭代。</div>
+                            <aside class="recommend">
+                              <img class="summary-planes__invalid-text" src="%s" style="width:237px;height:26px;display:block" />
+                            </aside>
+                            """.formatted(tinyPngDataUri)));
+                } else if (scheduleFeedbackUrl.equals(target)) {
+                    // 智联求职进展「被查看」分栏真实 .ji-item 行结构 + 侧栏/推荐区同名同后缀干扰链接（绝不可误采）
+                    route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                            <!doctype html><body>
+                            <div class="schedule-list">
+                              <div class="ji-item">
+                                <div class="ji-item-info">
+                                  <a class="ji-item-info-jobName" href="https://jobs.zhaopin.com/CCL9000000001J90000000008.htm">测试运维岗B</a>
+                                  <a class="ji-item-info-companyName" href="https://company.zhaopin.com/CZ900000001.htm">虚构测试科技</a>
+                                </div>
+                              </div>
+                              <div class="ji-item">
+                                <div class="ji-item-info">
+                                  <span class="ji-item-info-jobName">无链接反馈岗</span>
+                                  <span class="ji-item-info-companyName">虚构无链公司</span>
+                                </div>
+                              </div>
+                            </div>
+                            <aside class="recommend">
+                              <a href="https://www.zhaopin.com/jobdetail/CCL9000000009J90000000099.htm">无链接反馈岗</a>
+                              <div class="ji-item">
+                                <a class="ji-item-info-jobName" href="https://jobs.zhaopin.com/CCL9000000008J90000000098.htm">侧栏干扰岗</a>
+                              </div>
+                            </aside>
+                            <div class="similar-jobs">
+                              <a href="https://www.zhaopin.com/jobdetail/CCL9000000007J90000000097.htm">底部推荐岗</a>
+                            </div>
+                            """));
+                } else {
+                    route.abort();
+                }
+            });
+
+            var r1 = fetcher.fetchSingleJobDetail("zhilian", expiredRetainJdUrl, "CCL20261220J90000000001");
+            assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_CLOSED, r1.status(),
+                    "顶部出现「该职位已失效，看看其他机会吧」且保留 JD 时必须识别为 CLOSED");
+            assertTrue(worker.isDetailJobClosedOnPage(page), "ZhiLian.isDetailJobClosedOnPage 也必须识别顶部失效胶囊");
+
+            var r2 = fetcher.fetchSingleJobDetail("zhilian", openWithConditionalTextUrl, "CCL20261220J90000000002");
+            assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_SUCCESS, r2.status(),
+                    "正常在招岗且 JD 含「招满后停止招聘」时绝不可误标为 CLOSED");
+            assertTrue(r2.jobDescription().contains("核心集群稳定性建设"));
+
+            var r3 = fetcher.fetchSingleJobDetail("zhilian", lost404Url, "CCL20261220J90000000003");
+            assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_LINK_INVALID, r3.status(),
+                    "智联 404「啊哦，页面不小心走丢了…」必须归类为 LINK_INVALID，不得误判停招");
+
+            var r4 = fetcher.fetchSingleJobDetail("zhilian", modernJdOnlyUrl, "CCL20261220J90000000004");
+            assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_SUCCESS, r4.status(),
+                    "仅存在新版 .describtion-card__detail-content 节点时也必须正常提取 JD");
+            assertTrue(r4.jobDescription().contains("精通 Linux"));
+
+            // 独立验收反例 #1 全链路闭环验证（详情读取器 + 单岗停招判定 + 单岗投递 0 次反向刷活）
+            var r5 = fetcher.fetchSingleJobDetail("zhilian", imageExpiredUrl, "CCL20261220J90000000005");
+            assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_CLOSED, r5.status(),
+                    "官网无文本失效图片 img.summary-planes__invalid-text 且保留 JD 时必须识别为 CLOSED");
+            assertTrue(worker.isDetailJobClosedOnPage(page),
+                    "ZhiLian.isDetailJobClosedOnPage 必须识别官网无文本失效图片");
+
+            var imgClosedSvc = mock(ZhilianService.class);
+            when(imgClosedSvc.markZhilianJobClosedWithoutTouchingUpdatedAt(202605L)).thenReturn(true);
+            var imgClosedWorker = new ZhiLian(imgClosedSvc);
+            imgClosedWorker.setPage(page);
+            imgClosedWorker.setConfig(new ZhilianConfig());
+            var imgClosedJob = new ZhilianJobDataEntity();
+            imgClosedJob.setId(202605L);
+            imgClosedJob.setJobId("CCL20261220J90000000005");
+            imgClosedJob.setJobTitle("测试运维岗A");
+            imgClosedJob.setCompanyName("虚构测试科技");
+            imgClosedJob.setJobLink(imageExpiredUrl);
+            imgClosedJob.setDeliveryStatus("未投递");
+            ZhiLian.SingleDeliverResult imgDeliverRes = imgClosedWorker.deliverSingleJob(imgClosedJob);
+            assertFalse(imgDeliverRes.success());
+            assertTrue(imgDeliverRes.jobClosed(), "无文本失效图片页单投必须识别 jobClosed=true");
+            assertTrue(imgDeliverRes.skipped(), "无文本失效图片页单投必须 skipped=true");
+            verify(imgClosedSvc, times(1)).markZhilianJobClosedWithoutTouchingUpdatedAt(202605L);
+            verify(imgClosedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
+            verify(imgClosedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+            var r6 = fetcher.fetchSingleJobDetail("zhilian", imageOnlyExpiredUrl, "CCL20261220J90000000006");
+            assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_CLOSED, r6.status(),
+                    "仅主岗存在可见失效图片且无 .invalid 修饰类时也必须识别为 CLOSED");
+            assertTrue(worker.isDetailJobClosedOnPage(page));
+
+            var r7 = fetcher.fetchSingleJobDetail("zhilian", recommendInvalidImgOnlyUrl, "CCL20261220J90000000007");
+            assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_SUCCESS, r7.status(),
+                    "仅侧栏推荐区存在失效图片、主岗有立即投递按钮时绝不可误判停招");
+            assertFalse(worker.isDetailJobClosedOnPage(page));
+
+            // 智联求职进展 .ji-item 反馈行完整编号与同行公司名 DOM 提取实测
+            page.navigate(scheduleFeedbackUrl);
+            java.util.List<com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.ZhilianFeedbackDomHint> hints = new java.util.ArrayList<>();
+            com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.collectZhilianScheduleDomHints(page, hints);
+            assertEquals(1, hints.size(), "应从 .ji-item 行提取 1 条反馈 DOM 线索");
+            assertEquals("CCL9000000001J90000000008", hints.get(0).jobNumber());
+            assertEquals("测试运维岗B", hints.get(0).jobName());
+            assertEquals("虚构测试科技", hints.get(0).companyName(),
+                    "closest 必须命中 .ji-item 行容器而非职位链接自身，从而正确提取同行公司名");
         }
     }
 }

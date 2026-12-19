@@ -2123,6 +2123,526 @@ class PlatformCommSyncTest {
         return h;
     }
 
+    @Test
+    void zhilianNumericJobIdGovernanceDomReconcileAndDuplicateMerge(@TempDir Path tempDir) {
+        // 1. 纯 11 位数字 jobId 绝不拼接为必 404 的 /jobdetail/{digits}.htm，且已有完整链接绝不被数字 jobId 覆盖
+        String numericFeedback = """
+                {"code":200,"data":{"list":[
+                  {"jobId":90000000001,"jobName":"测试运维岗A","salary60":"10-15K","feedbackStatusName":"投递成功"}
+                ]}}
+                """;
+        var parsed = PlaywrightPlatformCommFetcher.parseZhilianFeedbackJson(numericFeedback);
+        assertEquals(1, parsed.size());
+        assertEquals("90000000001", parsed.get(0).externalJobKey());
+        assertEquals("https://i.zhaopin.com/schedule", parsed.get(0).externalUrl(),
+                "纯数字 jobId 绝不可拼成必 404 的 /jobdetail/90000000001.htm");
+
+        assertEquals(
+                "https://www.zhaopin.com/jobdetail/CCL1234567890J90000000001.htm",
+                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl(
+                        "zhilian",
+                        "https://www.zhaopin.com/jobdetail/CCL1234567890J90000000001.htm",
+                        "90000000001"),
+                "已有合法完整官网链接时绝不可被纯数字 jobId 替换成错误数字链接");
+        assertNull(
+                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl(
+                        "zhilian",
+                        "https://www.zhaopin.com/jobdetail/90000000001.htm",
+                        "90000000001"),
+                "纯数字错误链接不可当成合法详情页链接使用");
+
+        // 2. 官网反馈页 DOM 卡片提取的完整编号与公司名可直接原地升级纯数字反馈
+        Map<String, FetchedCommItem> domMerged = new LinkedHashMap<>();
+        domMerged.put(parsed.get(0).externalThreadKey(), parsed.get(0));
+        PlaywrightPlatformCommFetcher.reconcileZhilianFeedbackWithDomHints(
+                domMerged,
+                List.of(new PlaywrightPlatformCommFetcher.ZhilianFeedbackDomHint(
+                        "CCL1234567890J90000000001",
+                        "测试运维岗A",
+                        "示例运维科技",
+                        "https://www.zhaopin.com/jobdetail/CCL1234567890J90000000001.htm")));
+        assertEquals(1, domMerged.size());
+        FetchedCommItem upgraded = domMerged.get("CCL1234567890J90000000001");
+        assertNotNull(upgraded);
+        assertEquals("示例运维科技", upgraded.companyName());
+        assertEquals("https://www.zhaopin.com/jobdetail/CCL1234567890J90000000001.htm", upgraded.externalUrl());
+
+        // 3. 同一岗位先后收到纯数字编号与完整 CC/CCL…J… 编号时必须原子去重合并，绝不生成两条平台动态
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 10, 0);
+        // 第一次：先收到纯数字反馈（尚未采入本地库）
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0,
+                List.of(new FetchedCommItem(
+                        "zhilian", "90000000001", "90000000001", null, "测试运维岗A", "10-15K",
+                        null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                        "投递成功", false, now.minusHours(2), "2小时前",
+                        "https://www.zhaopin.com/jobdetail/90000000001.htm", "ZHILIAN_FEEDBACK"))
+        ), now.minusHours(1));
+        var afterFirst = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        assertEquals(1, afterFirst.size());
+        assertEquals("https://i.zhaopin.com/schedule", afterFirst.get(0).getExternalUrl(),
+                "错误纯数字链接入库与返回时必须自动清洗为求职进展列表页");
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, afterFirst.get(0).getJobAvailabilityStatus());
+        assertFalse(afterFirst.get(0).isHasDirectDetailUrl());
+
+        // 随后本地采到完整编号岗位，第二次同步收到完整编号 -> 原地升级合并为 1 条，绝不产生重复动态
+        BossJobDataEntity localFull = sampleJob(701L, "zhilian", "CCL1234567890J90000000001",
+                "示例运维科技", "测试运维岗A", "10-15K");
+        localFull.setJobUrl("https://www.zhaopin.com/jobdetail/CCL1234567890J90000000001.htm");
+        localFull.setJobDescription("负责虚构服务器集群维护与自动化脚本开发。");
+        h.registerPlatformJobs("zhilian", localFull);
+
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 1,
+                List.of(new FetchedCommItem(
+                        "zhilian", "CCL1234567890J90000000001", "CCL1234567890J90000000001",
+                        "示例运维科技", "测试运维岗A", "10-15K",
+                        "王经理", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
+                        "您好，方便约个面试吗", true, now, "刚刚",
+                        "https://www.zhaopin.com/jobdetail/CCL1234567890J90000000001.htm", "ZHILIAN_IM"))
+        ), now);
+
+        var afterSecond = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        assertEquals(1, afterSecond.size(), "同一智联岗位绝不允许出现纯数字与完整编号两条重复动态");
+        var mergedDto = afterSecond.get(0);
+        assertEquals("CCL1234567890J90000000001", mergedDto.getExternalThreadKey());
+        assertEquals("示例运维科技", mergedDto.getCompanyName());
+        assertEquals("https://www.zhaopin.com/jobdetail/CCL1234567890J90000000001.htm", mergedDto.getExternalUrl());
+        assertTrue(mergedDto.isMatchedLocalJob());
+        assertTrue(mergedDto.isHasLocalJd());
+        assertTrue(mergedDto.isHasDirectDetailUrl());
+        assertEquals("ZHILIAN_FEEDBACK", mergedDto.getRawSource(), "归并后必须保留原反馈投递来源凭证");
+    }
+
+    @Test
+    void snapshotAvailabilityDistinguishesEmptyJdStaleFoldedClosedAndLinkInvalid(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 11, 0);
+
+        // 1. 本地岗位匹配但 JD 正文为空，且 user_archived=2（近期未见本地暂收起）：绝不能标为「含本地 JD」或「原岗已停招」
+        BossJobDataEntity emptyJdFolded = sampleJob(801L, "zhilian", "CC111111111J90000000021",
+                "空正文公司", "测试运维岗1", "8-10K");
+        emptyJdFolded.setJobDescription("   ");
+        emptyJdFolded.setUserArchived(BossService.ARCHIVE_STALE_FOLDED);
+        emptyJdFolded.setObservationStatus(BossService.OBS_ACTIVE);
+
+        // 2. 用户手动标停招（user_archived=1）：单独展示 MANUAL_CLOSED，不与官网客观停招混淆
+        BossJobDataEntity manualClosed = sampleJob(802L, "zhilian", "CC111111111J90000000022",
+                "手标停招公司", "测试运维岗2", "9-12K");
+        manualClosed.setJobDescription("已有正文");
+        manualClosed.setUserArchived(BossService.ARCHIVE_MANUAL_CLOSED);
+        manualClosed.setObservationStatus(BossService.OBS_ACTIVE);
+
+        h.registerPlatformJobs("zhilian", emptyJdFolded, manualClosed);
+
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0,
+                List.of(
+                        new FetchedCommItem(
+                                "zhilian", "CC111111111J90000000021", "CC111111111J90000000021",
+                                "空正文公司", "测试运维岗1", "8-10K", null, null,
+                                PlatformCommSyncService.COMM_APPLIED, "已投递", 0, "已投递", false,
+                                now, "刚刚", "https://www.zhaopin.com/jobdetail/CC111111111J90000000021.htm", "ZHILIAN_FEEDBACK"),
+                        new FetchedCommItem(
+                                "zhilian", "CC111111111J90000000022", "CC111111111J90000000022",
+                                "手标停招公司", "测试运维岗2", "9-12K", null, null,
+                                PlatformCommSyncService.COMM_APPLIED, "已投递", 0, "已投递", false,
+                                now, "刚刚", "https://www.zhaopin.com/jobdetail/CC111111111J90000000022.htm", "ZHILIAN_FEEDBACK"),
+                        new FetchedCommItem(
+                                "zhilian", "CC111111111J90000000023", "CC111111111J90000000023",
+                                "库外停招公司", "测试停招岗", "10-12K", null, null,
+                                PlatformCommSyncService.COMM_APPLIED, "已投递", 0, "已投递", false,
+                                now, "刚刚", "https://www.zhaopin.com/jobdetail/CC111111111J90000000023.htm", "ZHILIAN_FEEDBACK"),
+                        new FetchedCommItem(
+                                "zhilian", "CC111111111J90000000024", "CC111111111J90000000024",
+                                "库外404公司", "测试404岗", "10-12K", null, null,
+                                PlatformCommSyncService.COMM_APPLIED, "已投递", 0, "已投递", false,
+                                now, "刚刚", "https://www.zhaopin.com/jobdetail/CC111111111J90000000024.htm", "ZHILIAN_FEEDBACK")
+                )), now);
+
+        var feed = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        var dtoFolded = feed.stream().filter(d -> "CC111111111J90000000021".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        assertTrue(dtoFolded.isMatchedLocalJob());
+        assertFalse(dtoFolded.isHasLocalJd(), "本地岗位 JD 正文为空时绝不可标记 hasLocalJd=true");
+        assertEquals(PlatformCommSyncService.AVAIL_UNKNOWN, dtoFolded.getJobAvailabilityStatus(),
+                "user_archived=2（久未见暂收起）绝不可被当成官网停招或手动标停招");
+
+        var dtoManual = feed.stream().filter(d -> "CC111111111J90000000022".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        assertTrue(dtoManual.isHasLocalJd());
+        assertEquals(PlatformCommSyncService.AVAIL_MANUAL_CLOSED, dtoManual.getJobAvailabilityStatus());
+
+        // 3. 库外岗拉取原岗 JD 实测停招 -> 持久化 CLOSED_CONFIRMED，再次非强制拉取直接短路 0 次请求浏览器
+        var dtoClosed = feed.stream().filter(d -> "CC111111111J90000000023".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        AtomicInteger detailCalls = new AtomicInteger();
+        h.detailFetcher = () -> {
+            detailCalls.incrementAndGet();
+            return PlatformCommFetcher.FetchedJobDetail.closed(
+                    "原平台显示该职位已失效", "CC111111111J90000000023",
+                    "https://www.zhaopin.com/jobdetail/CC111111111J90000000023.htm");
+        };
+        var firstClosedRes = h.syncService.enrichSnapshotJobDetail(dtoClosed.getId());
+        assertTrue(firstClosedRes.jobClosed());
+        assertEquals(1, detailCalls.get());
+        assertEquals(PlatformCommSyncService.AVAIL_CLOSED_CONFIRMED, firstClosedRes.snapshot().getJobAvailabilityStatus());
+
+        var secondClosedRes = h.syncService.enrichSnapshotJobDetail(dtoClosed.getId());
+        assertTrue(secondClosedRes.jobClosed());
+        assertFalse(secondClosedRes.fetchedFromPlatform(), "已确认停招的快照再次非强制拉取不得重复打开浏览器请求");
+        assertEquals(1, detailCalls.get());
+
+        // 4. 库外岗拉取原岗 JD 返回 404 (STATUS_LINK_INVALID) -> 持久化 LINK_INVALID，绝不误标停招
+        var dto404 = feed.stream().filter(d -> "CC111111111J90000000024".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        h.detailFetcher = () -> PlatformCommFetcher.FetchedJobDetail.linkInvalid("原平台链接返回 404");
+        var res404 = h.syncService.enrichSnapshotJobDetail(dto404.getId());
+        assertFalse(res404.jobClosed());
+        assertTrue(res404.linkInvalid());
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, res404.snapshot().getJobAvailabilityStatus());
+    }
+
+    @Test
+    void zhilianFeedbackWithoutJobIdNeverBackfillsDeliveryStatus(@TempDir Path tempDir) {
+        // 独立验收反例 #2：反馈无岗位 ID，仅公司和职位名与一条本地记录相同 -> 仅展示候选，已投回写必须为 0 次
+        TestHarness h = createHarness(tempDir);
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zhilianSvc);
+
+        BossJobDataEntity local = sampleJob(901L, "zhilian", "CC900000001J90000000031",
+                "虚构甲科技", "测试系统岗", "12-16K");
+        local.setDeliveryStatus("未投递");
+        h.registerPlatformJobs("zhilian", local);
+
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 12, 0);
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0,
+                List.of(new FetchedCommItem(
+                        "zhilian", "fb-no-id-31", null, "虚构甲科技", "测试系统岗", "12-16K",
+                        null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                        "投递成功", false, now, "刚刚",
+                        "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK"))
+        ), now);
+
+        verify(zhilianSvc, never()).syncAlreadyDeliveredById(anyLong());
+        var feed = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        assertEquals(1, feed.size());
+        assertEquals("fb-no-id-31", feed.get(0).getExternalThreadKey(),
+                "缺少原始岗位 ID 时绝不可用本地推断编号覆盖外部线程键");
+        assertNull(feed.get(0).getExternalJobKey(),
+                "缺少原始岗位 ID 时绝不可将本地岗位编号当作外部岗位凭证回填");
+    }
+
+    @Test
+    void zhilianAmbiguousNumericSuffixNeverMergesOrBackfillsInEitherOrder(@TempDir Path tempDir) {
+        // 独立验收反例 #3：数字反馈后出现同后缀、同名同公司的两个完整会话（均无投递凭证）-> 保持待确认，交换顺序仍 0 次已投回写
+        for (boolean reverseOrder : new boolean[]{false, true}) {
+            Path subDir = tempDir.resolve(reverseOrder ? "order-ba" : "order-ab");
+            assertTrue(subDir.toFile().mkdirs());
+            TestHarness h = createHarness(subDir);
+            ZhilianService zhilianSvc = mock(ZhilianService.class);
+            ReflectionTestUtils.setField(h.syncService, "zhilianService", zhilianSvc);
+
+            BossJobDataEntity jobA = sampleJob(911L, "zhilian", "CCL9000000001J90000000041",
+                    "虚构双岗科技", "测试平台岗", "14-18K");
+            jobA.setDeliveryStatus("未投递");
+            BossJobDataEntity jobB = sampleJob(912L, "zhilian", "CC900000002J90000000041",
+                    "虚构双岗科技", "测试平台岗", "14-18K");
+            jobB.setDeliveryStatus("未投递");
+            h.registerPlatformJobs("zhilian", jobA, jobB);
+
+            LocalDateTime now = LocalDateTime.of(2026, 12, 20, 12, 30);
+            // 先同步历史数字反馈（携带投递凭证）
+            h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                    "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0,
+                    List.of(new FetchedCommItem(
+                            "zhilian", "90000000041", "90000000041", "虚构双岗科技", "测试平台岗", "14-18K",
+                            null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                            "投递成功", false, now.minusHours(1), "1小时前",
+                            "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK"))
+            ), now.minusMinutes(30));
+
+            // 再同步两个共享同一数字后缀、均无投递凭证的完整 IM 会话
+            FetchedCommItem imA = new FetchedCommItem(
+                    "zhilian", "CCL9000000001J90000000041", "CCL9000000001J90000000041",
+                    "虚构双岗科技", "测试平台岗", "14-18K", "张经理", "HR",
+                    PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
+                    "你好，了解一下", true, now, "刚刚",
+                    "https://www.zhaopin.com/jobdetail/CCL9000000001J90000000041.htm", "ZHILIAN_IM");
+            FetchedCommItem imB = new FetchedCommItem(
+                    "zhilian", "CC900000002J90000000041", "CC900000002J90000000041",
+                    "虚构双岗科技", "测试平台岗", "14-18K", "李经理", "HR",
+                    PlatformCommSyncService.COMM_REPLIED, "HR已回复", 1,
+                    "您好，沟通一下", true, now, "刚刚",
+                    "https://www.zhaopin.com/jobdetail/CC900000002J90000000041.htm", "ZHILIAN_IM");
+
+            List<FetchedCommItem> secondBatch = reverseOrder ? List.of(imB, imA) : List.of(imA, imB);
+            h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                    "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 2, secondBatch
+            ), now);
+
+            verify(zhilianSvc, never()).syncAlreadyDeliveredById(anyLong());
+            var feed = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+            assertEquals(3, feed.size(), "数字后缀存在多候选冲突时不得误合并旧数字反馈 (reverseOrder=" + reverseOrder + ")");
+            assertTrue(feed.stream().anyMatch(d -> "90000000041".equals(d.getExternalThreadKey())));
+            assertTrue(feed.stream().filter(d -> "CCL9000000001J90000000041".equals(d.getExternalThreadKey()))
+                    .allMatch(d -> "ZHILIAN_IM".equals(d.getRawSource())));
+            assertTrue(feed.stream().filter(d -> "CC900000002J90000000041".equals(d.getExternalThreadKey()))
+                    .allMatch(d -> "ZHILIAN_IM".equals(d.getRawSource())));
+        }
+    }
+
+    @Test
+    void zhilianLinkInvalidPreservedOnSameUrlResyncAndClearedWhenUrlChanges(@TempDir Path tempDir) {
+        // 独立验收反例 #4：完整链接返回 404 后原样再同步一次必须保留 LINK_INVALID，仅在链接实际更换时才重置
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 13, 0);
+        String originalUrl = "https://www.zhaopin.com/jobdetail/CC900000003J90000000051.htm";
+        FetchedCommItem originalItem = new FetchedCommItem(
+                "zhilian", "CC900000003J90000000051", "CC900000003J90000000051",
+                "虚构失链科技", "测试失链岗", "11-14K", null, null,
+                PlatformCommSyncService.COMM_APPLIED, "已投递", 0, "已投递", false,
+                now, "刚刚", originalUrl, "ZHILIAN_FEEDBACK");
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(originalItem)), now);
+
+        Long snapshotId = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().get(0).getId();
+        h.detailFetcher = () -> PlatformCommFetcher.FetchedJobDetail.linkInvalid("原平台链接返回 404");
+        var res404 = h.syncService.enrichSnapshotJobDetail(snapshotId);
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, res404.snapshot().getJobAvailabilityStatus());
+
+        // 原样再次同步同一完整链接 -> LINK_INVALID 绝不可退回 UNKNOWN
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(originalItem)), now.plusMinutes(10));
+        var afterSameUrlSync = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, afterSameUrlSync.getJobAvailabilityStatus(),
+                "原链接未变化时再次同步不得清除 404 LINK_INVALID 状态");
+
+        // 换成新的不同完整链接 -> 才允许清除旧 LINK_INVALID 并回到待核验
+        FetchedCommItem changedUrlItem = new FetchedCommItem(
+                "zhilian", "CC900000003J90000000051", "CC900000003J90000000051",
+                "虚构失链科技", "测试失链岗", "11-14K", null, null,
+                PlatformCommSyncService.COMM_APPLIED, "已投递", 0, "已投递", false,
+                now.plusMinutes(20), "刚刚",
+                "https://www.zhaopin.com/jobdetail/CC900000003J90000000052.htm", "ZHILIAN_FEEDBACK");
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(changedUrlItem)), now.plusMinutes(20));
+        var afterChangedUrlSync = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.AVAIL_UNKNOWN, afterChangedUrlSync.getJobAvailabilityStatus(),
+                "更换为新的完整链接后应清除旧的 404 LINK_INVALID 状态");
+    }
+
+    @Test
+    void zhilianFeedbackWithoutJobIdStrongProgressDoesNotAutoTrackOrBlockBatchDeliver(@TempDir Path tempDir) throws Exception {
+        // 跨模块回归 #1：无编号反馈即使状态为「有意向」(strongProgress=true)，也仅展示为待认领候选，
+        // 既不回写已投递也不自动建跟进轨，绝不导致批量投递误跳过；仅在用户手动认领确认身份后才继续推进跟进。
+        TestHarness h = createHarness(tempDir);
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zhilianSvc);
+
+        BossJobDataEntity local = sampleJob(921L, "zhilian", "CC900000001J90000000061",
+                "虚构甲科技", "测试系统岗", "12-16K");
+        local.setDeliveryStatus("未投递");
+        h.registerPlatformJobs("zhilian", local);
+
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 14, 0);
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 1,
+                List.of(new FetchedCommItem(
+                        "zhilian", "fb-no-id-61", null, "虚构甲科技", "测试系统岗", "12-16K",
+                        "王经理", "HR", PlatformCommSyncService.COMM_INTERESTED, "对方有意向", 1,
+                        "您好，岗位很匹配", true, now, "刚刚",
+                        "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK"))
+        ), now);
+
+        verify(zhilianSvc, never()).syncAlreadyDeliveredById(anyLong());
+        assertNull(h.trackerService.getTrackerByJobKey("zhilian", "CC900000001J90000000061"),
+                "无岗位编号的弱匹配反馈不得自动创建跟进轨");
+        var pending = h.syncService.loadPendingInboxItems();
+        assertEquals(1, pending.size(), "无编号弱匹配应留在待认领候选收件箱");
+        assertEquals(PlatformCommSyncService.CLAIM_PENDING, pending.get(0).getClaimStatus());
+
+        // 跨模块验证：同步后批量投递跳过原因为 null（绝不报「岗位已进入投后跟进，未重复发送」）
+        var registry = new PlatformJobAdapterRegistry(new ArrayList<>(h.adapters.values()));
+        var batchSvc = new com.zeqi.worker.service.ManualBatchDeliverService(
+                null, null, null, null, null, null, zhilianSvc, null, null, null,
+                registry, h.trackerService);
+        try {
+            String skipReasonBeforeClaim = ReflectionTestUtils.invokeMethod(batchSvc, "getSkipReason", "zhilian", 921L);
+            assertNull(skipReasonBeforeClaim, "无编号弱匹配反馈同步后，未投岗位绝不应被批量投递误跳过");
+
+            // 用户人工点击「纳入跟进」确认身份后，批量投递才会按已进入投后跟进跳过，且后续同步邀面试可正常单向推进
+            var claimed = h.syncService.claimSnapshot(pending.get(0).getId());
+            assertEquals(ApplicationTrackerService.STAGE_REPLIED, claimed.getStage());
+            String skipReasonAfterClaim = ReflectionTestUtils.invokeMethod(batchSvc, "getSkipReason", "zhilian", 921L);
+            assertNotNull(skipReasonAfterClaim);
+            assertTrue(skipReasonAfterClaim.contains("已进入投后跟进"));
+        } finally {
+            batchSvc.shutdown();
+        }
+
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 1,
+                List.of(new FetchedCommItem(
+                        "zhilian", "fb-no-id-61", null, "虚构甲科技", "测试系统岗", "12-16K",
+                        "王经理", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 1,
+                        "约您明天下午面试", true, now.plusHours(1), "刚刚",
+                        "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK"))
+        ), now.plusHours(1));
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("zhilian", "CC900000001J90000000061").getStage());
+    }
+
+    @Test
+    void zhilianFetcherPrematureMergeUndoneWhenLocalDbHasAmbiguousNumericSuffix(@TempDir Path tempDir) {
+        // 跨模块回归 #2：抓取层本批仅见 1 条无投递凭证 IM + 1 条纯数字反馈，但本地库存在同后缀两个完整编号候选 ->
+        // 入库层必须识别多候选冲突并无损拆回，保留 2 条独立记录、IM 来源保持 ZHILIAN_IM、已投回写为 0 次。
+        Page page = mock(Page.class);
+        AtomicReference<Consumer<Response>> listener = new AtomicReference<>();
+        AtomicReference<String> url = new AtomicReference<>();
+        when(page.url()).thenAnswer(inv -> url.get());
+        doAnswer(inv -> { listener.set(inv.getArgument(0)); return null; }).when(page).onResponse(any());
+        when(page.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String target = inv.getArgument(0);
+            url.set(target);
+            if (target.endsWith("/schedule")) {
+                listener.get().accept(response("https://i.zhaopin.com/schedule/feedback", """
+                        {"code":200,"data":[{"jobId":90000000071,"jobName":"测试平台岗","feedbackStatusName":"投递成功"}]}
+                        """));
+            } else if (target.endsWith("/im")) {
+                listener.get().accept(response("https://i.zhaopin.com/imV2/getTalkList", """
+                        {"code":200,"data":[{"jobNumber":"CCL9000000001J90000000071","jobName":"测试平台岗","companyName":"虚构双岗科技","unreadCount":1}]}
+                        """));
+            } else if (target.endsWith("component=interview")) {
+                listener.get().accept(response("https://cgate.zhaopin.com/feedback/interview/listInterview",
+                        "{\"code\":200,\"data\":[]}"));
+            }
+            return null;
+        });
+
+        var batch = fetcherOnPage("zhilian", page).fetchPlatformComm("zhilian");
+        assertEquals(PlatformCommFetcher.STATUS_SUCCESS, batch.status());
+
+        TestHarness h = createHarness(tempDir);
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zhilianSvc);
+        BossJobDataEntity jobA = sampleJob(941L, "zhilian", "CCL9000000001J90000000071",
+                "虚构双岗科技", "测试平台岗", "14-18K");
+        jobA.setDeliveryStatus("未投递");
+        BossJobDataEntity jobB = sampleJob(942L, "zhilian", "CC900000002J90000000071",
+                "虚构双岗科技", "测试平台岗", "14-18K");
+        jobB.setDeliveryStatus("未投递");
+        h.registerPlatformJobs("zhilian", jobA, jobB);
+
+        h.syncService.ingestPlatformBatch("zhilian", batch, LocalDateTime.of(2026, 12, 20, 14, 30));
+
+        verify(zhilianSvc, never()).syncAlreadyDeliveredById(anyLong());
+        var feed = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        assertEquals(2, feed.size(), "本地库存在同后缀多候选时必须拆回抓取层提前合并的反馈与 IM");
+        var fbRow = feed.stream().filter(d -> "90000000071".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        var imRow = feed.stream().filter(d -> "CCL9000000001J90000000071".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        assertEquals("ZHILIAN_FEEDBACK", fbRow.getRawSource());
+        assertEquals("ZHILIAN_IM", imRow.getRawSource(), "拆回后 IM 来源必须保持 ZHILIAN_IM 而非 ZHILIAN_FEEDBACK");
+    }
+
+    @Test
+    void localJobJdFetchSuccessRecoversSnapshotFromLinkInvalidToActive(@TempDir Path tempDir) {
+        // 跨模块回归 #3：Offer 端拉取返回 404 标为 LINK_INVALID 后，从岗位列表成功补拉原岗 JD 必须同步将 Offer 快照恢复为 ACTIVE
+        TestHarness h = createHarness(tempDir);
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zhilianSvc);
+
+        String jobKey = "CC900000003J90000000081";
+        String jobUrl = "https://www.zhaopin.com/jobdetail/" + jobKey + ".htm";
+        BossJobDataEntity local = sampleJob(951L, "zhilian", jobKey, "虚构恢复科技", "测试恢复岗", "13-17K");
+        local.setJobUrl(jobUrl);
+        local.setJobDescription("");
+        h.registerPlatformJobs("zhilian", local);
+
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 15, 0);
+        h.syncService.ingestPlatformBatch("zhilian", new FetchedCommBatch(
+                "zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0,
+                List.of(new FetchedCommItem(
+                        "zhilian", jobKey, jobKey, "虚构恢复科技", "测试恢复岗", "13-17K",
+                        null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                        "已投递", false, now, "刚刚", jobUrl, "ZHILIAN_FEEDBACK"))
+        ), now);
+
+        Long snapshotId = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().get(0).getId();
+        h.detailFetcher = () -> PlatformCommFetcher.FetchedJobDetail.linkInvalid("原平台链接返回 404");
+        var res404 = h.syncService.enrichSnapshotJobDetail(snapshotId);
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, res404.snapshot().getJobAvailabilityStatus());
+
+        // 从岗位列表成功补拉原岗 JD
+        doAnswer(inv -> {
+            local.setJobDescription(inv.getArgument(1, String.class));
+            h.registerPlatformJobs("zhilian", local);
+            return null;
+        }).when(zhilianSvc).updateDetailFields(eq(951L), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        h.detailFetcher = () -> new PlatformCommFetcher.FetchedJobDetail(
+                PlatformCommFetcher.STATUS_SUCCESS, "ok", jobKey, null,
+                "测试恢复岗", "虚构恢复科技", "13-17K", "示例市", "3-5年", "本科",
+                "软件服务", "100-499人", "B轮", "示例路 1 号", "张经理", "HR", "刚刚活跃",
+                "完整岗位描述：负责虚构测试系统设计与运维保障。", "Linux,K8s", jobUrl);
+
+        var fetchRes = h.syncService.fetchLocalJobOriginalJd("zhilian", 951L, null);
+        assertTrue(fetchRes.fetched());
+
+        var afterRecover = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().get(0);
+        assertTrue(afterRecover.isHasLocalJd());
+        assertEquals(PlatformCommSyncService.AVAIL_ACTIVE, afterRecover.getJobAvailabilityStatus(),
+                "岗位列表补拉 JD 成功后必须将关联 Offer 快照从 LINK_INVALID 恢复为 ACTIVE");
+        assertNull(afterRecover.getJobAvailabilityNote());
+    }
+
+    @Test
+    void zhilianInferredMergeWithConflictingCompanyNeverBackfillsDelivery(@TempDir Path tempDir) {
+        // 边界回归 A：纯数字反馈明确属甲公司 + 同后缀缺公司名 IM + 本地完整编号属乙公司 ->
+        // 入库前必须识别公司名明确冲突并拆回，乙公司岗位绝不可被回写已投递。
+        Page page = mock(Page.class);
+        AtomicReference<Consumer<Response>> listener = new AtomicReference<>();
+        AtomicReference<String> url = new AtomicReference<>();
+        when(page.url()).thenAnswer(inv -> url.get());
+        doAnswer(inv -> { listener.set(inv.getArgument(0)); return null; }).when(page).onResponse(any());
+        when(page.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String target = inv.getArgument(0);
+            url.set(target);
+            if (target.endsWith("/schedule")) {
+                listener.get().accept(response("https://i.zhaopin.com/schedule/feedback", """
+                        {"code":200,"data":[{"jobId":90000000091,"jobName":"测试运维岗","companyName":"虚构甲公司","feedbackStatusName":"投递成功"}]}
+                        """));
+            } else if (target.endsWith("/im")) {
+                listener.get().accept(response("https://i.zhaopin.com/imV2/getTalkList", """
+                        {"code":200,"data":[{"jobNumber":"CCL9000000001J90000000091","jobName":"测试运维岗","unreadCount":1}]}
+                        """));
+            } else if (target.endsWith("component=interview")) {
+                listener.get().accept(response("https://cgate.zhaopin.com/feedback/interview/listInterview",
+                        "{\"code\":200,\"data\":[]}"));
+            }
+            return null;
+        });
+
+        var batch = fetcherOnPage("zhilian", page).fetchPlatformComm("zhilian");
+        assertEquals(PlatformCommFetcher.STATUS_SUCCESS, batch.status());
+
+        TestHarness h = createHarness(tempDir);
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zhilianSvc);
+        BossJobDataEntity localCompanyB = sampleJob(961L, "zhilian", "CCL9000000001J90000000091",
+                "虚构乙公司", "测试运维岗", "13-16K");
+        localCompanyB.setDeliveryStatus("未投递");
+        h.registerPlatformJobs("zhilian", localCompanyB);
+
+        h.syncService.ingestPlatformBatch("zhilian", batch, LocalDateTime.of(2026, 12, 20, 15, 30));
+
+        verify(zhilianSvc, never()).syncAlreadyDeliveredById(anyLong());
+        var feed = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        assertEquals(2, feed.size(), "推断合并遇公司名明确冲突时必须拆回为独立反馈与 IM");
+        var fbRow = feed.stream().filter(d -> "90000000091".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        var imRow = feed.stream().filter(d -> "CCL9000000001J90000000091".equals(d.getExternalThreadKey())).findFirst().orElseThrow();
+        assertEquals("虚构甲公司", fbRow.getCompanyName());
+        assertEquals("ZHILIAN_FEEDBACK", fbRow.getRawSource());
+        assertEquals("ZHILIAN_IM", imRow.getRawSource());
+    }
+
     private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {
         BossJobDataEntity j = new BossJobDataEntity();
         j.setId(id);

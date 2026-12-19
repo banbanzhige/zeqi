@@ -15,6 +15,7 @@ public interface PlatformCommFetcher {
     String STATUS_SUCCESS = "SUCCESS";
     String STATUS_PARTIAL = "PARTIAL";
     String STATUS_CLOSED = "CLOSED";
+    String STATUS_LINK_INVALID = "LINK_INVALID";
     String STATUS_NOT_LOGGED_IN = "SKIPPED_NOT_LOGGED_IN";
     String STATUS_RISK_PAUSED = "RISK_PAUSED";
     String STATUS_BROWSER_BUSY = "BROWSER_BUSY";
@@ -51,6 +52,16 @@ public interface PlatformCommFetcher {
                     null, null, null, null, null, null, null, null, null, null);
         }
 
+        public static FetchedJobDetail closed(String message, String externalJobKey, String jobUrl) {
+            return new FetchedJobDetail(STATUS_CLOSED, message, externalJobKey, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, jobUrl);
+        }
+
+        public static FetchedJobDetail linkInvalid(String message) {
+            return new FetchedJobDetail(STATUS_LINK_INVALID, message, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, null);
+        }
+
         public static FetchedJobDetail notLoggedIn(String message) {
             return new FetchedJobDetail(STATUS_NOT_LOGGED_IN, message, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null);
@@ -78,6 +89,15 @@ public interface PlatformCommFetcher {
     }
 
     /**
+     * 智联抓取层将纯数字投递反馈与唯一完整 IM 会话在内存合并时保留的原始条目，
+     * 供入库层结合本地岗位库与历史快照复核是否存在多候选后缀冲突；一旦冲突可无损拆回。
+     */
+    record NumericReconcileOrigin(
+            FetchedCommItem originalFeedback,
+            FetchedCommItem originalFull
+    ) {}
+
+    /**
      * 规范化的单条平台沟通/投递进展条目。
      */
     record FetchedCommItem(
@@ -99,8 +119,19 @@ public interface PlatformCommFetcher {
             String externalUrl,
             String rawSource,
             String cardType,
-            String deliveryEventId
+            String deliveryEventId,
+            NumericReconcileOrigin numericReconcileOrigin
     ) {
+        public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
+                String companyName, String jobName, String salaryText, String hrName, String hrTitle,
+                String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
+                boolean lastMessageFromHr, LocalDateTime lastActivityAt, String lastActivityLabel,
+                String externalUrl, String rawSource, String cardType, String deliveryEventId) {
+            this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
+                    hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, deliveryEventId, null);
+        }
+
         public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
                 String companyName, String jobName, String salaryText, String hrName, String hrTitle,
                 String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
@@ -108,7 +139,14 @@ public interface PlatformCommFetcher {
                 String externalUrl, String rawSource, String cardType) {
             this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
                     hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
-                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, null);
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, null, null);
+        }
+
+        public FetchedCommItem withNumericReconcileOrigin(NumericReconcileOrigin origin) {
+            return new FetchedCommItem(platform, externalThreadKey, externalJobKey, companyName, jobName,
+                    salaryText, hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
+                    lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType,
+                    deliveryEventId, origin);
         }
 
         public FetchedCommItem(

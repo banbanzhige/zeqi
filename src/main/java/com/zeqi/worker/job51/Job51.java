@@ -161,18 +161,30 @@ public class Job51 {
             String message,
             DeliveryBlock block,
             boolean alreadyApplied,
-            boolean skipped
+            boolean skipped,
+            boolean jobClosed
     ) {
+        public SingleDeliverResult(
+                boolean success,
+                String deliveryStatus,
+                String message,
+                DeliveryBlock block,
+                boolean alreadyApplied,
+                boolean skipped
+        ) {
+            this(success, deliveryStatus, message, block, alreadyApplied, skipped, false);
+        }
+
         public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block, boolean alreadyApplied) {
-            this(success, deliveryStatus, message, block, alreadyApplied, alreadyApplied);
+            this(success, deliveryStatus, message, block, alreadyApplied, alreadyApplied, false);
         }
 
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
-            this(success, deliveryStatus, message, DeliveryBlock.NONE, false);
+            this(success, deliveryStatus, message, DeliveryBlock.NONE, false, false, false);
         }
 
         public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
-            this(success, deliveryStatus, message, block, false);
+            this(success, deliveryStatus, message, block, false, false, false);
         }
     }
 
@@ -558,7 +570,21 @@ public class Job51 {
                         "51job 详情页已跳转至其他岗位（目标岗位 ID " + entity.getJobId() + " 与当前页面主岗位不符），已取消投递");
             }
 
-            // 顺手补抓一次详情 JD
+            // 1. 先检查已投递与停招状态，再补抓详情（防止已停招但保留 JD 的岗位被反向刷回在招）
+            Locator primaryActionScope = resolveDetailPrimaryActionScope(page);
+            if (isAlreadyAppliedButtonVisible(primaryActionScope)) {
+                if (job51Service != null) {
+                    job51Service.syncAlreadyDelivered(entity.getJobId());
+                }
+                record51jobApplyDiag(page, "ALREADY_APPLIED", DeliveryBlock.NONE, null);
+                return new SingleDeliverResult(true, "已投递",
+                        "51job 详情页申请按钮显示「已申请/已投递」，已同步为已投递", DeliveryBlock.NONE, true);
+            }
+            if (isDetailJobClosedOnPage(page, primaryActionScope)) {
+                return markJob51ClosedAndSkip(entity, "CLOSED_BEFORE_ENRICH");
+            }
+
+            // 确认在招后顺手补抓一次详情 JD
             try {
                 enrichDetailFromCurrentPage(page, entity.getJobId());
             } catch (Exception ignored) {}
@@ -571,20 +597,12 @@ public class Job51 {
                         "51job 详情页主岗位已变化（目标岗位 ID " + entity.getJobId() + "），已取消投递");
             }
 
-            // 1. 点击前仅检查主岗位操作区按钮状态（避开侧栏/相似推荐位），且仅同步历史状态不占今日额度
-            Locator primaryActionScope = resolveDetailPrimaryActionScope(page);
-            if (isAlreadyAppliedButtonVisible(primaryActionScope)) {
-                if (job51Service != null) {
-                    job51Service.syncAlreadyDelivered(entity.getJobId());
-                }
-                record51jobApplyDiag(page, "ALREADY_APPLIED", DeliveryBlock.NONE, null);
-                return new SingleDeliverResult(true, "已投递",
-                        "51job 详情页申请按钮显示「已申请/已投递」，已同步为已投递", DeliveryBlock.NONE, true);
-            }
-
             // 2. 查找可点击的「立即投递 / 申请职位」按钮（兼容 2026 新版 div.apply-btn-new 与旧版 a/button）
             Locator applyBtn = findDetailApplyButton(page, primaryActionScope);
             if (applyBtn == null) {
+                if (isDetailJobClosedOnPage(page, primaryActionScope)) {
+                    return markJob51ClosedAndSkip(entity, "CLOSED_NO_BUTTON");
+                }
                 record51jobApplyDiag(page, "NO_BUTTON", DeliveryBlock.NONE, null);
                 return new SingleDeliverResult(false, "未投递",
                         "未在 51job 详情页找到可点击的「立即投递 / 申请职位」按钮（岗位可能已下线或需跳转企业官网申请），建议打开原页手动投递");
@@ -1228,6 +1246,70 @@ public class Job51 {
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private static final Pattern JOB51_CLOSED_LINE_PATTERN = Pattern.compile(
+            "^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:你选择的职位目前已经暂停招聘"
+                    + "|(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|过期|不存在|结束招聘)"
+                    + "|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)"
+                    + "(?:[，,。！!：:、~～].*)?$");
+
+    boolean isDetailJobClosedOnPage(Page targetPage, Locator primaryActionScope) {
+        if (targetPage == null) return false;
+        try {
+            // 互斥守卫：主操作区仍存在可见可用「申请职位/立即投递」按钮时，直接排除停招误判
+            if (findDetailApplyButton(targetPage, primaryActionScope) != null) {
+                return false;
+            }
+            Object scoped = targetPage.evaluate("""
+                () => {
+                  const exclude = '.bmsg, .job_msg, [class*="job-desc" i], [class*="detail-desc" i], '
+                    + 'aside, [role="complementary"], [class*="recommend" i], [class*="similar" i], '
+                    + '[class*="related" i], [hidden], [aria-hidden="true"]';
+                  const scopes = '.op, .cn, .tHeader, .jobapply-wrapper, .research, .job-status, '
+                    + '.error-content, .error-box, .not-found, [class*="offline" i], [class*="expired" i]';
+                  const parts = new Set();
+                  for (const el of document.querySelectorAll(scopes)) {
+                    if (el.closest(exclude) || !el.getClientRects().length) continue;
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility !== 'visible' || st.opacity === '0') continue;
+                    const t = (el.innerText || '').trim();
+                    if (!t || t.length > 260) continue;
+                    for (const line of t.split(/\\r?\\n/)) {
+                      const trimmed = line.trim();
+                      if (trimmed && trimmed.length <= 100) parts.add(trimmed);
+                    }
+                  }
+                  return parts.size ? [...parts].join('\\n') : '';
+                }
+                """);
+            if (scoped == null) return false;
+            return String.valueOf(scoped).lines()
+                    .map(line -> line.replaceFirst("^[\\u24B6-\\u24FF\\u2139\\uFE0F\\s•·]+", "").replaceAll("\\s+", ""))
+                    .anyMatch(line -> JOB51_CLOSED_LINE_PATTERN.matcher(line).matches());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private SingleDeliverResult markJob51ClosedAndSkip(Job51Entity entity, String branchCode) {
+        if (!verifyDetailPageMatchesJob(page, entity.getJobId())) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(entity),
+                    "51job 详情页主岗位已变化（目标岗位 ID " + entity.getJobId() + "），已取消投递");
+        }
+        boolean marked = false;
+        if (job51Service != null && entity.getJobId() != null) {
+            try {
+                marked = job51Service.markJob51JobClosedWithoutTouchingUpdatedAt(entity.getJobId());
+            } catch (Exception e) {
+                log.warn("回写 51job 停招状态失败 (jobId={}): {}", entity.getJobId(), e.getMessage());
+            }
+        }
+        record51jobApplyDiag(page, branchCode, DeliveryBlock.NONE, null);
+        String msg = marked
+                ? "51job 显示该职位已暂停招聘或已下线，已自动标记为停招并跳过"
+                : "51job 显示该职位已暂停招聘或已下线，已跳过本次投递";
+        return new SingleDeliverResult(false, safeDeliveryStatus(entity), msg, DeliveryBlock.NONE, false, true, true);
     }
 
     private boolean isInsideRecommendationSection(Locator el) {

@@ -69,6 +69,9 @@ public class WpinMonitorScheduler {
     private ApplicationTrackerService applicationTrackerService;
 
     @Autowired(required = false)
+    private com.zeqi.application.scoring.service.PlatformCommSyncService platformCommSyncService;
+
+    @Autowired(required = false)
     private NotificationRhythmService notificationRhythmService;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -313,6 +316,18 @@ public class WpinMonitorScheduler {
             out.put("message", "未找到对应的外聘网岗位");
             return out;
         }
+        var preCheckCanonical = com.zeqi.application.scoring.platform.WpinPlatformJobAdapter.toCanonical(job);
+        if (preCheckCanonical != null && com.zeqi.application.service.BossService.isPlatformClosed(preCheckCanonical.toScoringView())) {
+            boolean objectiveClosed = com.zeqi.application.service.BossService.isObjectivePlatformClosed(preCheckCanonical.toScoringView());
+            out.put("success", false);
+            out.put("skipped", true);
+            out.put("jobClosed", true);
+            out.put("deliveryStatus", job.getDeliveryStatus() != null ? job.getDeliveryStatus() : "未投递");
+            out.put("message", objectiveClosed
+                    ? "该外聘网岗位已确认停招或下线，已自动跳过投递"
+                    : "该外聘网岗位已标记停招或归档，如需投递请先在岗位列表恢复");
+            return out;
+        }
         if ("已投递".equals(job.getDeliveryStatus())) {
             out.put("success", true);
             out.put("alreadyApplied", true);
@@ -330,11 +345,23 @@ public class WpinMonitorScheduler {
             WpinCollector.SingleDeliverResult res = collector.deliverSingleJob(job);
             out.put("success", res.success());
             out.put("alreadyApplied", res.alreadyApplied());
+            out.put("skipped", res.skipped());
+            out.put("jobClosed", res.jobClosed());
             out.put("deliveryStatus", res.deliveryStatus());
             out.put("message", res.message());
             out.put("unconfirmed", res.unconfirmed());
             out.put("loginExpired", res.loginExpired());
             out.put("riskPaused", res.riskPaused());
+            if (res.jobClosed() && platformCommSyncService != null) {
+                try {
+                    platformCommSyncService.syncSnapshotsAvailabilityForLocalJob(
+                            ScoringModels.PLATFORM_WPIN, jobId,
+                            com.zeqi.application.scoring.service.PlatformCommSyncService.AVAIL_CLOSED_CONFIRMED,
+                            res.message());
+                } catch (Exception ex) {
+                    log.debug("外聘网单岗停招同步平台动态状态失败: {}", ex.getMessage());
+                }
+            }
             if (res.riskPaused()) {
                 pausedByRisk = true;
                 riskVerifyUrl = job.getSourceUrl();

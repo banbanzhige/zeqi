@@ -20,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -414,6 +415,108 @@ class ManualBatchDeliverServiceTest {
             assertEquals("UNCONFIRMED", done.items().get(1).imageResumeStatus());
             assertTrue(done.items().get(2).imageResumeWarning());
             assertEquals("FAILED", done.items().get(2).imageResumeStatus());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void dismissFinishedRunClearsCompletedSnapshotAndKeepsRunningBatch() throws Exception {
+        ManualBatchDeliverService svc = service("boss",
+                (platform, item) -> Map.of("success", true, "message", "已打招呼"),
+                platform -> 10, ms -> {}, 0, 0
+        );
+        try {
+            BatchDeliverSnapshot started = svc.startBatch("boss", List.of(bossItem(1), bossItem(2)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "boss");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(2, done.successCount());
+
+            // 传入不匹配的旧 runId 不应误清
+            BatchDeliverSnapshot untouched = svc.dismissFinishedRun("boss", "other-run-id");
+            assertEquals("COMPLETED", untouched.state());
+
+            // 传入匹配的 runId 后持久清除为 IDLE，后续轮询不再重现
+            BatchDeliverSnapshot dismissed = svc.dismissFinishedRun("boss", started.runId());
+            assertEquals("IDLE", dismissed.state());
+            assertEquals("IDLE", svc.getStatus("boss").state());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void consecutiveClosedJobSkipsDoNotTripCircuitBreaker() throws Exception {
+        List<Long> executed = new CopyOnWriteArrayList<>();
+        ManualBatchDeliverService svc = service("zhilian",
+                (platform, item) -> {
+                    executed.add(item.jobId());
+                    if (item.jobId() <= 2) {
+                        return Map.of(
+                                "success", false,
+                                "skipped", true,
+                                "jobClosed", true,
+                                "message", "智联招聘显示该职位已失效或已下线，已自动标记为停招并跳过"
+                        );
+                    }
+                    return Map.of("success", true, "message", "已提交申请");
+                },
+                platform -> 10, ms -> {}, 0, 0
+        );
+        try {
+            svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "zhilian");
+            assertEquals("COMPLETED", done.state(), "连续两个停招岗位自动跳过绝不应触发安全熔断");
+            assertNull(done.circuitBreakReason());
+            assertEquals(1, done.successCount());
+            assertEquals(0, done.failedCount());
+            assertEquals(2, done.skippedCount());
+            assertEquals(List.of(1L, 2L, 3L), executed);
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void dismissFinishedRunPreservesSameRunIdIdempotency() throws Exception {
+        // 独立验收反例 #5：投递待核对后关闭横幅，再用同一 runId 重试绝不可再次执行；新 runId 可正常发起
+        AtomicInteger invokerCalls = new AtomicInteger();
+        ManualBatchDeliverService svc = service("zhilian",
+                (platform, item) -> {
+                    invokerCalls.incrementAndGet();
+                    return Map.of("success", false, "unconfirmed", true, "message", "结果待核对");
+                },
+                platform -> 10, ms -> {}, 0, 0
+        );
+        try {
+            String runId = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+            List<BatchDeliverItemRequest> items = List.of(zhilianItem(1));
+            svc.startBatch("zhilian", items, runId);
+            BatchDeliverSnapshot terminal = awaitTerminal(svc, "zhilian");
+            assertEquals("CIRCUIT_BROKEN", terminal.state());
+            assertEquals(1, invokerCalls.get());
+
+            // 关闭前重试同一 runId -> 幂等返回原快照，执行次数仍为 1
+            BatchDeliverSnapshot retryBeforeDismiss = svc.startBatch("zhilian", items, runId);
+            assertEquals(runId, retryBeforeDismiss.runId());
+            assertEquals(1, invokerCalls.get());
+
+            // 点击「知道了」关闭横幅 -> 轮询返回 IDLE
+            BatchDeliverSnapshot dismissed = svc.dismissFinishedRun("zhilian", runId);
+            assertEquals("IDLE", dismissed.state());
+            assertEquals("IDLE", svc.getStatus("zhilian").state());
+
+            // 关闭后再以同一 runId 重试 -> 仍受幂等防重保护，绝不可执行第 2 次，且横幅保持隐藏
+            BatchDeliverSnapshot retryAfterDismiss = svc.startBatch("zhilian", items, runId);
+            assertEquals(runId, retryAfterDismiss.runId());
+            assertEquals(1, invokerCalls.get(), "关闭完成横幅后同一 runId 重试不得重复执行投递");
+            assertEquals("IDLE", svc.getStatus("zhilian").state());
+
+            // 换用新的 runId 可正常启动新一轮批量任务
+            String nextRunId = "b2c3d4e5f60718293a4b5c6d7e8f9011";
+            svc.startBatch("zhilian", items, nextRunId);
+            awaitTerminal(svc, "zhilian");
+            assertEquals(2, invokerCalls.get());
         } finally {
             svc.shutdown();
         }

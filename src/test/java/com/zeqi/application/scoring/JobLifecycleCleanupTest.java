@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.sqlite.SQLiteDataSource;
 
 import java.nio.file.Path;
@@ -908,8 +909,10 @@ class JobLifecycleCleanupTest {
                         PlatformCommFetcher.STATUS_SUCCESS, "ok", "e_recent", "u2", "最近扫描岗A", "甲司",
                         "22-32K", "上海", "3-5年", "本科", null, null, null, null, null, null,
                         "刚刚活跃", "完整在招职位描述内容。", null, null));
+        PlatformCommSyncService mockCommSync = Mockito.mock(PlatformCommSyncService.class);
         JobAvailabilityVerifyService verifySvc = new JobAvailabilityVerifyService(registry, cleanupSvc);
         verifySvc.setOptionalDependencies(mockFetcher, null, mockPreScreen, profileSvc, null, null, ms -> {});
+        ReflectionTestUtils.setField(verifySvc, "platformCommSyncService", mockCommSync);
         var snap = verifySvc.startVerification("boss",
                 JobAvailabilityVerifyService.VerifyStartRequest.builder()
                         .mode(JobLifecycleCleanupService.MODE_IDS)
@@ -920,10 +923,34 @@ class JobLifecycleCleanupTest {
             snap = verifySvc.getSnapshot("boss");
         }
         assertEquals(1, snap.activeCount());
+        Mockito.verify(mockCommSync, Mockito.times(1)).syncSnapshotsAvailabilityForLocalJob(
+                "boss", 2L, PlatformCommSyncService.AVAIL_ACTIVE, null);
         Mockito.verify(mockPreScreen, Mockito.times(1)).rescoreCompaniesJobsAllTracks(
                 Mockito.eq("boss"),
                 Mockito.argThat(set -> set.contains("甲司")),
                 any());
+
+        // 4. 核验完成横幅 dismissFinishedRun 应持久清回 IDLE，避免切平台后重复出现
+        var dismissed = verifySvc.dismissFinishedRun("boss", snap.runId());
+        assertEquals("IDLE", dismissed.state());
+        assertEquals("IDLE", verifySvc.getSnapshot("boss").state());
+
+        // 5. STATUS_LINK_INVALID（如智联 404）在核验时必须保守记为 UNCONFIRMED，绝不误标停招且不触发失败熔断
+        when(mockFetcher.fetchSingleJobDetail(anyString(), any(), any())).thenReturn(
+                PlatformCommFetcher.FetchedJobDetail.linkInvalid("原平台链接返回 404（页面不存在），未能确认停招"));
+        var snap404 = verifySvc.startVerification("boss",
+                JobAvailabilityVerifyService.VerifyStartRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .ids(List.of(2L, 3L))
+                        .build());
+        for (int i = 0; i < 60 && "RUNNING".equals(snap404.state()); i++) {
+            Thread.sleep(30);
+            snap404 = verifySvc.getSnapshot("boss");
+        }
+        assertEquals("COMPLETED", snap404.state(), "404 链接失效不应触发连续失败熔断");
+        assertEquals(0, snap404.closedCount(), "404 页面绝不可误标停招");
+        assertEquals(2, snap404.unconfirmedCount());
+        assertEquals("ACTIVE", jdbc.queryForObject("SELECT observation_status FROM boss_data WHERE id=2", String.class));
         verifySvc.shutdown();
     }
 }

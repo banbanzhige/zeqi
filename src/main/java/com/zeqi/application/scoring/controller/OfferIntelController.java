@@ -753,15 +753,32 @@ public class OfferIntelController {
     }
 
     @PostMapping("/offers/comm/snapshots/{snapshotId}/fetch-jd")
-    public ResponseEntity<Map<String, Object>> fetchCommSnapshotJd(@PathVariable Long snapshotId) {
+    public ResponseEntity<Map<String, Object>> fetchCommSnapshotJd(
+            @PathVariable Long snapshotId,
+            @RequestParam(value = "force", defaultValue = "false") boolean force
+    ) {
         if (platformCommSyncService == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
         }
         try {
-            PlatformCommSyncService.EnrichedSnapshotResult res = platformCommSyncService.enrichSnapshotJobDetail(snapshotId);
+            PlatformCommSyncService.EnrichedSnapshotResult res = platformCommSyncService.enrichSnapshotJobDetail(snapshotId, force);
             Map<String, Object> body = new LinkedHashMap<>();
+            if (res.jobClosed() || res.linkInvalid()) {
+                body.put("success", false);
+                body.put("jobClosed", res.jobClosed());
+                body.put("linkInvalid", res.linkInvalid());
+                body.put("snapshot", res.snapshot());
+                if (res.sourceRowId() != null) body.put("sourceRowId", res.sourceRowId());
+                body.put("fetchedFromPlatform", res.fetchedFromPlatform());
+                body.put("message", res.statusMessage() != null && !res.statusMessage().isBlank()
+                        ? res.statusMessage()
+                        : (res.jobClosed() ? "原平台显示该岗位已停招或下线，无法拉取 JD" : "原平台链接已失效或页面不存在（404）"));
+                return ResponseEntity.ok(body);
+            }
             body.put("success", true);
+            body.put("jobClosed", false);
+            body.put("linkInvalid", false);
             body.put("snapshot", res.snapshot());
             body.put("sourceRowId", res.sourceRowId());
             if (res.item() != null) body.put("item", res.item());

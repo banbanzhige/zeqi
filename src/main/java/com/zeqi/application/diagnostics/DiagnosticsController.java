@@ -289,7 +289,11 @@ public class DiagnosticsController {
         Map<String, Object> sessionCheck = buildSessionsCheck();
         checks.add(sessionCheck);
 
-        Map<String, Object> eventsCheck = buildEventsCheck();
+        boolean browserRunning = envCheck.get("details") instanceof Map<?, ?> envDetails
+                && Boolean.TRUE.equals(envDetails.get("browserRunning"));
+        int onlineCount = sessionCheck.get("details") instanceof Map<?, ?> sessDetails
+                && sessDetails.get("onlineCount") instanceof Number n ? n.intValue() : 0;
+        Map<String, Object> eventsCheck = buildEventsCheck(browserRunning, onlineCount);
         checks.add(eventsCheck);
 
         String overallStatus = "OK";
@@ -732,7 +736,7 @@ public class DiagnosticsController {
         return checkItem("sessions", "多平台会话与凭证健康度", status, summary, details, suggestions);
     }
 
-    private Map<String, Object> buildEventsCheck() {
+    private Map<String, Object> buildEventsCheck(boolean browserRunning, int onlineCount) {
         List<BrowserDiagnosticsService.DiagnosticEvent> recent = diagnosticsService.getRecentEvents(30);
         long warnOrError = recent.stream()
                 .filter(e -> "WARN".equals(e.level()) || "ERROR".equals(e.level()))
@@ -743,8 +747,11 @@ public class DiagnosticsController {
         details.put("recentEvents", recent);
 
         details.put("mode", diagnosticsService.mode());
+        String emptyReason = (browserRunning || onlineCount > 0)
+                ? "受控浏览器运行中，当前黑匣子缓冲暂无新的异常或会话事件（如需排查偶发交互，请先保持详细诊断开启后再复现操作并导出）"
+                : "黑匣子尚无会话或浏览器事件记录（服务刚启动或尚未拉起受控浏览器）";
         String summary = !diagnosticsService.isEnabled() ? "后台诊断已关闭，未记录事件" : recent.isEmpty()
-                ? "黑匣子尚无会话或浏览器事件记录（服务刚启动或尚未拉起受控浏览器）"
+                ? emptyReason
                 : "近 " + recent.size() + " 条事件（含 " + warnOrError + " 条告警/异常，总缓存 "
                 + diagnosticsService.getEventCount() + "/" + BrowserDiagnosticsService.MAX_EVENTS + "）";
         return checkItem("events", "最近黑匣子事件时间线", status, summary, details, List.of());

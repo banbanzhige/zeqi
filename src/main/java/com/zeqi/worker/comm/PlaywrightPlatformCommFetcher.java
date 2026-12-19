@@ -1,6 +1,7 @@
 package com.zeqi.worker.comm;
 
 import com.zeqi.application.scoring.platform.LiepinJobKey;
+import com.zeqi.application.scoring.platform.ZhilianJobKey;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
@@ -293,10 +294,17 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String targetUrl = resolveSingleJobDetailUrl(platform, rawJobUrl, externalJobKey);
         String targetKey = detailJobKey(platform, targetUrl);
         if (targetKey == null) {
+            if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                    && (ZhilianJobKey.isNumericOnlyJobId(externalJobKey)
+                    || ZhilianJobKey.isBrokenNumericDetailUrl(rawJobUrl))) {
+                return FetchedJobDetail.linkInvalid(
+                        "该智联记录缺少完整职位编号，原链接不可直接打开（请先点击「同步进展」尝试补齐，或前往智联求职进展核对）");
+            }
             return FetchedJobDetail.error("该条动态缺少可用的原岗详情链接");
         }
         String expectedKey = isMatchingPlatformDetailKey(platform, externalJobKey, targetKey)
-                ? externalJobKey.trim() : targetKey;
+                ? (ScoringModels.PLATFORM_ZHILIAN.equals(platform) ? targetKey : externalJobKey.trim())
+                : targetKey;
         try {
             return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform),
                     page -> fetchDetailOnPage(platform, page, targetUrl, targetKey, expectedKey));
@@ -320,10 +328,17 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String targetUrl = resolveSingleJobDetailUrl(platform, rawJobUrl, externalJobKey);
         String targetKey = detailJobKey(platform, targetUrl);
         if (targetKey == null) {
+            if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                    && (ZhilianJobKey.isNumericOnlyJobId(externalJobKey)
+                    || ZhilianJobKey.isBrokenNumericDetailUrl(rawJobUrl))) {
+                return FetchedJobDetail.linkInvalid(
+                        "该智联记录缺少完整职位编号，原链接不可直接打开（请先点击「同步进展」尝试补齐，或前往智联求职进展核对）");
+            }
             return FetchedJobDetail.error("该条动态缺少可用的原岗详情链接");
         }
         String expectedKey = isMatchingPlatformDetailKey(platform, externalJobKey, targetKey)
-                ? externalJobKey.trim() : targetKey;
+                ? (ScoringModels.PLATFORM_ZHILIAN.equals(platform) ? targetKey : externalJobKey.trim())
+                : targetKey;
         try {
             return playwrightManager.callWithHotReadOnlyTab(toManagerPlatformKey(platform), page -> {
                 // 仅在确认后台标签页已创建完成后扣减配额，杜绝后台页不可用时无故消耗额度
@@ -388,6 +403,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
             return com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(key);
         }
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            return ZhilianJobKey.canonicalDetailUrl(key);
+        }
         String keyPattern = ScoringModels.PLATFORM_JOB51.equals(platform)
                 || ScoringModels.PLATFORM_LIEPIN.equals(platform)
                 || ScoringModels.PLATFORM_WPIN.equals(platform)
@@ -395,7 +413,6 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (!key.matches(keyPattern)) return null;
         return switch (platform) {
             case ScoringModels.PLATFORM_BOSS -> "https://www.zhipin.com/job_detail/" + key + ".html";
-            case ScoringModels.PLATFORM_ZHILIAN -> "https://www.zhaopin.com/jobdetail/" + key + ".htm";
             case ScoringModels.PLATFORM_LIEPIN -> "https://www.liepin.com/job/" + key + ".shtml";
             case ScoringModels.PLATFORM_JOB51 -> "https://jobs.51job.com/all/" + key + ".html";
             case ScoringModels.PLATFORM_WPIN -> WPIN_ORIGIN + "/jobs/jobs-show-" + key + "-.htm";
@@ -406,6 +423,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     public static boolean isMatchingPlatformDetailKey(String rawPlatform, String expectedKey, String actualKey) {
         if (expectedKey == null || actualKey == null) return false;
         String platform = ScoringModels.normalizePlatform(rawPlatform);
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            return ZhilianJobKey.matchesKey(expectedKey, actualKey);
+        }
         if (ScoringModels.PLATFORM_LIEPIN.equals(platform)) {
             return LiepinJobKey.matches(expectedKey, actualKey);
         }
@@ -443,8 +463,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String path = uri.getPath();
         return switch (platform) {
             case ScoringModels.PLATFORM_BOSS -> matchedPathId(BOSS_DETAIL_PATH, path);
-            case ScoringModels.PLATFORM_ZHILIAN -> "jobs.zhaopin.com".equals(lower(uri.getHost()))
-                    ? matchedPathId(ZHILIAN_LEGACY_DETAIL_PATH, path) : matchedPathId(ZHILIAN_DETAIL_PATH, path);
+            case ScoringModels.PLATFORM_ZHILIAN -> ZhilianJobKey.extractDetailNumberFromUrl(url);
             case ScoringModels.PLATFORM_LIEPIN -> extractLiepinJobId(path);
             case ScoringModels.PLATFORM_JOB51 -> {
                 if ("jobs.51job.com".equals(lower(uri.getHost()))) yield extractJob51Id(path);
@@ -504,9 +523,32 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 const el = document.querySelector(sel);
                 return el ? (el.innerText || el.textContent || '').trim() : '';
               };
-              const bodyText = (document.body?.innerText || '').slice(0, 600);
-              const jobStatus = txt('.job-status, .job-op .btn-startchat, .error-content');
-              const closed = /职位已关闭|岗位已关闭|该职位已下线|该岗位已下线|职位不存在|岗位不存在|您访问的页面不存在|页面不存在|已停止招聘|停止招聘|已暂停招聘|暂停招聘|职位已失效|岗位已失效/.test(jobStatus + ' ' + bodyText);
+              const isVis = (el) => {
+                if (!el || !el.getClientRects().length) return false;
+                const st = getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+              };
+              const bodyHead = (document.body?.innerText || '').slice(0, 600);
+              const descText = txt('.job-sec-text, .job-detail-section .job-sec-text');
+              const titleText = txt('.info-primary .name h1, .job-primary .name h1, h1');
+              const notFound = !descText && !titleText && /您访问的页面不存在|页面不存在|404\\s*Not\\s*Found/i.test(bodyHead);
+              const activeChatBtns = Array.from(document.querySelectorAll('.job-op .btn-startchat, .btn-startchat, .job-op a, .job-op button'))
+                .filter(el => isVis(el) && !el.matches(':disabled, [aria-disabled="true"], .disabled, [class*="disabled"]'));
+              const hasActiveChat = activeChatBtns.some(el => {
+                const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+                return t === '立即沟通' || t === '继续沟通' || t === '立即投递';
+              });
+              const statusNodes = Array.from(document.querySelectorAll('.job-status, .job-op, .error-content, .error-box, .not-found, .info-primary .job-status'))
+                .filter(el => isVis(el) && !el.closest('.job-sec-text, .job-detail-section'));
+              const statusLines = [];
+              for (const node of statusNodes) {
+                for (const rawLine of (node.innerText || '').split(/\\r?\\n/)) {
+                  const line = rawLine.replace(/^[\\u24B6-\\u24FF\\u2139\\uFE0F\\s•·]+/, '').replace(/\\s+/g, '');
+                  if (line && line.length <= 80) statusLines.push(line);
+                }
+              }
+              const closedPattern = /^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|不存在|结束招聘)|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束|已关闭)(?:[，,。！!：:、~～].*)?$/;
+              const closed = !notFound && !hasActiveChat && statusLines.some(line => closedPattern.test(line));
               const labels = Array.from(document.querySelectorAll('.job-keyword-list li, .job-tags span'))
                 .map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
               const compMeta = Array.from(document.querySelectorAll('.sider-company p'))
@@ -514,7 +556,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               const hrAttr = txt('.boss-info-attr');
               return {
                 closed,
-                jobName: txt('.info-primary .name h1, .job-primary .name h1, h1'),
+                notFound,
+                jobName: titleText,
                 salary: txt('.info-primary .salary, .job-primary .salary'),
                 location: txt('.info-primary .text-city, .text-desc.text-city'),
                 experience: txt('.info-primary .text-experiece, .text-desc.text-experiece'),
@@ -525,7 +568,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 hrName: txt('.job-boss-info .name, .boss-info-attr').split(/[\\n·]/)[0]?.trim() || '',
                 hrPosition: hrAttr,
                 hrActiveStatus: txt('.boss-active-time, .boss-online-tag'),
-                jobDescription: txt('.job-sec-text, .job-detail-section .job-sec-text'),
+                jobDescription: descText,
                 jobLabels: labels.join(',')
               };
             }
@@ -548,25 +591,110 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     }
 
     private FetchedJobDetail fetchZhilianSingleDetail(Page page, String targetUrl, String externalJobKey) {
-        page.navigate(targetUrl, new Page.NavigateOptions()
+        Response navResp = page.navigate(targetUrl, new Page.NavigateOptions()
                 .setTimeout(25_000)
                 .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
         page.waitForTimeout(2500);
         FetchedJobDetail blocked = checkDetailPage(ScoringModels.PLATFORM_ZHILIAN, page);
         if (blocked != null) return blocked;
-        if (!externalJobKey.equals(detailJobKey(ScoringModels.PLATFORM_ZHILIAN, safeUrl(page)))) return wrongJobPage();
+        String landedUrl = safeUrl(page);
+        if (navResp != null && navResp.status() == 404) {
+            return FetchedJobDetail.linkInvalid("原平台链接返回 404（页面不存在），未能确认停招，请前往智联核对");
+        }
+        String landedKey = detailJobKey(ScoringModels.PLATFORM_ZHILIAN, landedUrl);
+        if (landedKey == null || !isMatchingPlatformDetailKey(ScoringModels.PLATFORM_ZHILIAN, externalJobKey, landedKey)) {
+            if (isZhilianHomeOrNotFoundUrl(landedUrl)) {
+                return FetchedJobDetail.linkInvalid("原平台详情页不存在或已跳回首页（404），未能确认停招，请前往智联核对");
+            }
+            return wrongJobPage();
+        }
         Map<String, Object> dom = evaluateDetailMap(page, """
             () => {
               const txt = (sel) => {
                 const el = document.querySelector(sel);
                 return el ? (el.innerText || el.textContent || '').trim() : '';
               };
-              const bodyText = (document.body?.innerText || '').slice(0, 500);
-              const closed = /职位已下线|岗位已失效|停止招聘|该职位不存在/.test(bodyText);
-              const labels = Array.from(document.querySelectorAll('.describtion__skills-item, .summary-plane__tag, .summary-planes__tag, .highlights__content-item'))
-                .map(el => (el.textContent || '').trim()).filter(Boolean);
+              const isVis = (el) => {
+                if (!el || !el.getClientRects().length) return false;
+                const st = getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+              };
               const dp = window.__INITIAL_STATE__?.jobDetail?.detailedPosition || {};
               const dc = window.__INITIAL_STATE__?.jobDetail?.detailedCompany || {};
+              const descText = txt('.describtion-card__detail-content, .job-detail-desc__content, .job-detail-desc, .describtion__detail-content, .job-detail__content, .pos-ul')
+                || dp.description || dp.jobSummary || '';
+              const titleText = txt('.summary-planes__title, .summary-plane__title, h1') || dp.positionName || '';
+              const bodyHead = (document.body?.innerText || '').slice(0, 600);
+              const notFound = !descText && !titleText
+                && /啊哦，页面不小心走丢了|页面不小心走丢了|您访问的页面不存在|页面不存在|404\\s*Not\\s*Found/i.test(bodyHead);
+
+              const descExclude = '.describtion-card__detail-content, .job-detail-desc__content, .job-detail-desc, '
+                + '.describtion__detail-content, .job-detail__content, .pos-ul, [class*="describtion" i], [class*="job-desc" i]';
+              const otherExclude = 'aside, [role="complementary"], [class*="recommend" i], [class*="similar" i], '
+                + '[class*="related" i], [class*="other-job" i], .job-card, .joblist-box__item, [class*="chat" i]';
+              const excludeAll = descExclude + ', ' + otherExclude + ', [hidden], [aria-hidden="true"]';
+
+              const actionBtns = Array.from(document.querySelectorAll(
+                '.summary-planes__action button, .summary-planes__action a, .summary-planes__action .a-button, '
+                + '.summary-plane__action button, .summary-plane__action a, .summary-plane__action .a-button, '
+                + '.job-detail-summary__apply button, .job-detail-summary__apply a, '
+                + 'button.a-job-apply-button, a.a-job-apply-button, button.collect-and-apply__btn'
+              )).filter(el => isVis(el) && !el.closest(otherExclude)
+                && !el.matches(':disabled, [aria-disabled="true"], .is-disabled, [class*="disabled"]'));
+              const hasActiveApply = actionBtns.some(el => {
+                const t = (el.innerText || el.textContent || '').replace(/\\s+/g, '');
+                return t === '立即投递' || t === '申请职位' || t === '立即申请' || t === '同意并投递';
+              });
+
+              const isLoadedVisibleImg = (img) => {
+                if (!img || !isVis(img) || img.closest(excludeAll)) return false;
+                const rect = img.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return false;
+                return Boolean(img.complete && img.naturalWidth > 0);
+              };
+              const hasInvalidImg = Array.from(document.querySelectorAll(
+                'img.summary-planes__invalid-text, img.summary-plane__invalid-text, '
+                + '[class*="summary-plane" i] img[class*="invalid-text" i], [class*="summary-plane" i] img[src*="ic-offline" i], '
+                + '.job-detail-summary img[class*="invalid-text" i], .job-detail-summary img[src*="ic-offline" i], '
+                + '.job-summary img[class*="invalid-text" i], .job-summary img[src*="ic-offline" i]'
+              )).some(isLoadedVisibleImg);
+              const hasInvalidSalary = Array.from(document.querySelectorAll('.summary-planes__salary.invalid, .summary-plane__salary.invalid'))
+                .some(el => isVis(el) && !el.closest(excludeAll));
+              const hasInvalidInfo = Array.from(document.querySelectorAll('.summary-planes__info.invalid, .summary-plane__info.invalid'))
+                .some(el => isVis(el) && !el.closest(excludeAll));
+              const hasInvalidSummaryClass = hasInvalidSalary && hasInvalidInfo;
+
+              const statusLines = [];
+              const pushLines = (el) => {
+                const t = (el.innerText || '').trim();
+                if (!t || t.length > 260) return;
+                for (const rawLine of t.split(/\\r?\\n/)) {
+                  const line = rawLine.replace(/^[\\u24B6-\\u24FF\\u2139\\uFE0F\\s•·]+/, '').replace(/\\s+/g, '');
+                  if (line && line.length <= 80) statusLines.push(line);
+                }
+              };
+              const scopeSelectors = '.summary-planes__action, .summary-plane__action, .job-detail-summary__actions, '
+                + '.summary-planes__top, .summary-plane__top, .summary-planes__status, .summary-plane__status, '
+                + '.summary-planes__tip, .summary-plane__tip, .summary-planes, .summary-plane, .job-detail-summary, '
+                + '.job-detail-header, .job-detail-status, .position-status, .job-status, .error-content, .error-box, '
+                + '.not-found, .empty-box, [class*="offline" i], [class*="expired" i], [class*="invalid" i]';
+              for (const el of document.querySelectorAll(scopeSelectors)) {
+                if (el.closest(excludeAll) || !isVis(el)) continue;
+                pushLines(el);
+              }
+              if (!statusLines.length) {
+                const topNodes = Array.from(document.querySelectorAll('main > div, #root > div, #app > div, header, [class*="tip" i], [class*="notice" i]'));
+                for (const el of topNodes) {
+                  if (el.closest(excludeAll) || el.querySelector(descExclude) || !isVis(el)) continue;
+                  pushLines(el);
+                }
+              }
+              const closedPattern = /^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|不存在|结束招聘)|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)(?:[或/、](?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|不存在|结束招聘))*(?:了|啦)?(?:[，,。！!：:、~～].*)?$/;
+              const closed = !notFound && !hasActiveApply
+                && (hasInvalidImg || hasInvalidSummaryClass || statusLines.some(line => closedPattern.test(line)));
+
+              const labels = Array.from(document.querySelectorAll('.describtion__skills-item, .summary-plane__tag, .summary-planes__tag, .highlights__content-item'))
+                .map(el => (el.textContent || '').trim()).filter(Boolean);
               for (const arr of [dp.welfareTags, dp.labels]) {
                 if (Array.isArray(arr)) {
                   for (const t of arr) {
@@ -583,7 +711,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               const infoItems = Array.from(document.querySelectorAll('.summary-planes__info li, .summary-plane__info li')).map(el => (el.innerText || '').trim());
               return {
                 closed,
-                jobName: txt('.summary-planes__title, .summary-plane__title, h1') || dp.positionName || '',
+                notFound,
+                jobName: titleText,
                 salary: txt('.summary-planes__salary, .summary-plane__salary') || dp.salary || '',
                 location: infoItems[0] || dp.positionWorkCity || '',
                 experience: infoItems[1] || dp.positionWorkingExp || '',
@@ -596,12 +725,21 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 hrName: txt('.manager__detail-name'),
                 hrPosition: txt('.manager__detail-job'),
                 hrActiveStatus: txt('.manager__detail-active'),
-                jobDescription: txt('.describtion__detail-content, .job-detail__content') || dp.description || '',
+                jobDescription: descText,
                 jobLabels: labels.slice(0, 20).join(',')
               };
             }
             """);
-        return parseSingleJobDetailDom(ScoringModels.PLATFORM_ZHILIAN, dom, safeUrl(page), externalJobKey);
+        return parseSingleJobDetailDom(ScoringModels.PLATFORM_ZHILIAN, dom, landedUrl, externalJobKey);
+    }
+
+    private static boolean isZhilianHomeOrNotFoundUrl(String rawUrl) {
+        URI uri = parseUri(rawUrl);
+        if (uri == null) return false;
+        String host = lower(uri.getHost());
+        if (!host.equals("zhaopin.com") && !host.endsWith(".zhaopin.com")) return false;
+        String path = uri.getPath() == null ? "" : uri.getPath().trim().toLowerCase(Locale.ROOT);
+        return path.isEmpty() || "/".equals(path) || path.contains("404") || path.contains("notfound") || path.contains("error");
     }
 
     private FetchedJobDetail fetchLiepinSingleDetail(Page page, String targetUrl, String externalJobKey) {
@@ -618,14 +756,34 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 const el = document.querySelector(sel);
                 return el ? (el.innerText || el.textContent || '').trim() : '';
               };
-              const bodyText = (document.body?.innerText || '').slice(0, 500);
-              const closed = /职位已下线|该职位已暂停|职位已关闭|抱歉，该职位不存在/.test(bodyText);
+              const isVis = (el) => {
+                if (!el || !el.getClientRects().length) return false;
+                const st = getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+              };
+              const descText = txt('.job-intro-container dd[data-selector="job-intro-content"], .job-intro-container dd');
+              const titleText = txt('.name-box .name, .job-apply-content .name, h1');
+              const bodyHead = (document.body?.innerText || '').slice(0, 600);
+              const notFound = !descText && !titleText && /页面不存在|404\\s*Not\\s*Found|抱歉，您访问的页面/i.test(bodyHead);
+              const hasActiveChat = Array.from(document.querySelectorAll('.job-apply-container button, .job-apply-container a, .btn-box button, .btn-box a'))
+                .filter(el => isVis(el) && !el.matches(':disabled, [aria-disabled="true"], .disabled'))
+                .some(el => /聊一聊|立即沟通|投递简历|立即申请/.test((el.innerText || el.textContent || '').replace(/\\s+/g, '')));
+              const statusLines = [];
+              for (const el of document.querySelectorAll('.job-apply-container, .name-box, .job-status, .error-content, .not-found, [class*="offline" i], [class*="expired" i]')) {
+                if (el.closest('.job-intro-container') || !isVis(el)) continue;
+                for (const rawLine of (el.innerText || '').split(/\\r?\\n/)) {
+                  const line = rawLine.replace(/^[\\u24B6-\\u24FF\\u2139\\uFE0F\\s•·]+/, '').replace(/\\s+/g, '');
+                  if (line && line.length <= 80) statusLines.push(line);
+                }
+              }
+              const closedPattern = /^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|不存在|结束招聘)|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)(?:[，,。！!：:、~～].*)?$/;
+              const closed = !notFound && !hasActiveChat && statusLines.some(line => closedPattern.test(line));
               const labels = Array.from(document.querySelectorAll('.job-apply-container-desc .labels span, .job-intro-container .labels span, .tag-box span'))
                 .map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 20);
               const props = Array.from(document.querySelectorAll('.job-properties span')).map(el => (el.innerText || '').trim()).filter(Boolean);
               const readCompanyOther = (...keys) => {
                 for (const box of document.querySelectorAll('.company-other .label-box')) {
-                  const lb = (box.querySelector('.label')?.textContent || '').replace(/[：:\s]+/g, '');
+                  const lb = (box.querySelector('.label')?.textContent || '').replace(/[：:\\s]+/g, '');
                   if (keys.some(k => lb.includes(k))) {
                     const val = (box.querySelector('.text')?.textContent || '').trim();
                     if (val) return val;
@@ -635,7 +793,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               };
               return {
                 closed,
-                jobName: txt('.name-box .name, .job-apply-content .name, h1'),
+                notFound,
+                jobName: titleText,
                 salary: txt('.name-box .salary, .job-apply-content .salary'),
                 location: props[0] || '',
                 experience: props[1] || '',
@@ -648,7 +807,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 hrName: txt('.recruiter-info-box .name'),
                 hrPosition: txt('.recruiter-info-box .title'),
                 hrActiveStatus: txt('.recruiter-info-box .active-text'),
-                jobDescription: txt('.job-intro-container dd[data-selector="job-intro-content"], .job-intro-container dd'),
+                jobDescription: descText,
                 jobLabels: labels.join(',')
               };
             }
@@ -670,13 +829,34 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 const el = document.querySelector(sel);
                 return el ? (el.innerText || el.textContent || '').trim() : '';
               };
-              const bodyText = (document.body?.innerText || '').slice(0, 500);
-              const closed = /很抱歉，你选择的职位目前已经暂停招聘|该职位已下线|职位不存在/.test(bodyText);
+              const isVis = (el) => {
+                if (!el || !el.getClientRects().length) return false;
+                const st = getComputedStyle(el);
+                return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+              };
+              const descText = txt('.bmsg.job_msg.inbox, .job_msg');
+              const titleText = txt('.cn h1, h1');
+              const bodyHead = (document.body?.innerText || '').slice(0, 600);
+              const notFound = !descText && !titleText && /页面不存在|404\\s*Not\\s*Found|访问的页面走丢了/i.test(bodyHead);
+              const hasActiveApply = Array.from(document.querySelectorAll('.op a, .op button, .apply-btn-new, #app_ck, .but_sq'))
+                .filter(el => isVis(el) && !el.matches(':disabled, [aria-disabled="true"], .disabled'))
+                .some(el => /申请职位|立即申请|立即投递/.test((el.innerText || el.textContent || '').replace(/\\s+/g, '')));
+              const statusLines = [];
+              for (const el of document.querySelectorAll('.op, .cn, .tHeader, .research, .job-status, .error-content, .not-found, [class*="offline" i], [class*="expired" i]')) {
+                if (el.closest('.bmsg, .job_msg') || !isVis(el)) continue;
+                for (const rawLine of (el.innerText || '').split(/\\r?\\n/)) {
+                  const line = rawLine.replace(/^[\\u24B6-\\u24FF\\u2139\\uFE0F\\s•·]+/, '').replace(/\\s+/g, '');
+                  if (line && line.length <= 100) statusLines.push(line);
+                }
+              }
+              const closedPattern = /很抱歉，你选择的职位目前已经暂停招聘|^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|过期|不存在|结束招聘)|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)(?:[，,。！!：:、~～].*)?$/;
+              const closed = !notFound && !hasActiveApply && statusLines.some(line => closedPattern.test(line));
               const labels = Array.from(document.querySelectorAll('.t1 span, .jtag span')).map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
               const msgParts = txt('.msg.ltype').split('|').map(s => s.trim()).filter(Boolean);
               return {
                 closed,
-                jobName: txt('.cn h1, h1'),
+                notFound,
+                jobName: titleText,
                 salary: txt('.cn strong'),
                 location: msgParts[0] || '',
                 experience: msgParts[1] || '',
@@ -686,7 +866,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 hrName: txt('.hr-name'),
                 hrPosition: txt('.hr-title'),
                 hrActiveStatus: txt('.hr-active'),
-                jobDescription: txt('.bmsg.job_msg.inbox, .job_msg'),
+                jobDescription: descText,
                 jobLabels: labels.join(',')
               };
             }
@@ -788,11 +968,18 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (dom == null || dom.isEmpty()) {
             return FetchedJobDetail.error("未能读取到岗位详情内容");
         }
+        boolean notFound = Boolean.TRUE.equals(dom.get("notFound"));
         boolean closed = Boolean.TRUE.equals(dom.get("closed"));
         String jobName = strVal(dom.get("jobName"));
         String jd = strVal(dom.get("jobDescription"));
+        if (notFound) {
+            return FetchedJobDetail.linkInvalid("原平台链接已失效或页面不存在（404），未能确认停招，请前往原平台核对");
+        }
         if (closed) {
-            return FetchedJobDetail.closed("该岗位在原平台已关闭或下线，无法拉取 JD");
+            return FetchedJobDetail.closed(
+                    "该岗位在原平台已关闭或下线，无法拉取 JD",
+                    firstNonBlank(externalJobKey, actualJobKey),
+                    targetUrl);
         }
         String jdPlainCheck = com.zeqi.application.util.JobTextSanitizer.cleanRichText(jd);
         if (isBlank(jdPlainCheck) || jdPlainCheck.matches("(?s)^(?:(?:职位描述|岗位职责)[\\s：:]*)+$")) {
@@ -1006,6 +1193,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         List<String> feedbackPayloads = new CopyOnWriteArrayList<>();
         List<String> interviewPayloads = new CopyOnWriteArrayList<>();
         List<String> talkPayloads = new CopyOnWriteArrayList<>();
+        List<ZhilianFeedbackDomHint> domHints = new ArrayList<>();
         AtomicInteger reportedUnread = new AtomicInteger(-1);
 
         page.onResponse((Response resp) -> {
@@ -1037,8 +1225,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
 
         int initialFeedbackBatches = feedbackPayloads.size();
+        collectZhilianScheduleDomHints(page, domHints);
         List<String> tabTrace = new ArrayList<>();
-        blocked = readMoreZhilianFeedback(page, feedbackPayloads, initialFeedbackBatches);
+        blocked = readMoreZhilianFeedback(page, feedbackPayloads, initialFeedbackBatches, domHints);
         if (blocked != null) return blocked;
         // 智联「求职进展」按状态分栏（默认仅拉取 status=send 投递成功），顺手只读切换「被查看 / 有意向 / 不合适」以补全已流转的投递反馈
         for (String statusTab : List.of("被查看", "有意向", "不合适")) {
@@ -1054,7 +1243,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     waitUntil(page, () -> feedbackPayloads.size() > before || isZhilianLoginOrVerify(page), 2_000);
                     int received = feedbackPayloads.size() - before;
                     if (received > 0) {
-                        blocked = readMoreZhilianFeedback(page, feedbackPayloads, received);
+                        collectZhilianScheduleDomHints(page, domHints);
+                        blocked = readMoreZhilianFeedback(page, feedbackPayloads, received, domHints);
                         if (blocked != null) return blocked;
                     }
                     tabTrace.add(statusTab + ":" + (received > 0 ? feedbackPayloads.size() - before : "noResp"));
@@ -1146,12 +1336,119 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     feedbackItemsCount, talkDeliveredCount, talkChatOnlyCount, interviewPayloads.size(), 0);
             return missingList(ScoringModels.PLATFORM_ZHILIAN);
         }
+        reconcileZhilianFeedbackWithDomHints(merged, domHints);
         reconcileZhilianFeedback(merged);
         recordZhilianCommSyncDiag(STATUS_SUCCESS, initialFeedbackBatches, String.join(",", tabTrace),
                 feedbackItemsCount, talkDeliveredCount, talkChatOnlyCount, interviewPayloads.size(), merged.size());
         int unreadSum = merged.values().stream().mapToInt(FetchedCommItem::unreadCount).sum();
         return new FetchedCommBatch(ScoringModels.PLATFORM_ZHILIAN, STATUS_SUCCESS,
                 "智联招聘同步成功", reportedUnread.get() >= 0 ? reportedUnread.get() : unreadSum, new ArrayList<>(merged.values()));
+    }
+
+    public record ZhilianFeedbackDomHint(String jobNumber, String jobName, String companyName, String jobUrl) {}
+
+    public static void collectZhilianScheduleDomHints(Page page, List<ZhilianFeedbackDomHint> sink) {
+        if (page == null || sink == null) return;
+        try {
+            Object raw = page.evaluate("""
+                () => {
+                  const out = [];
+                  const seen = new Set();
+                  const exclude = 'aside, [role="complementary"], [class*="recommend" i], [class*="similar" i], '
+                    + '[class*="related" i], [class*="guess" i], [hidden], [aria-hidden="true"]';
+                  const rowSelector = '.ji-item, .schedule-item, .feedback-item, .delivery-item';
+                  const anchors = document.querySelectorAll(
+                    '.ji-item-info-jobName[href], .ji-item-info-jobName a[href], '
+                    + '.ji-item a[href*="/jobdetail/"], .ji-item a[href*="jobs.zhaopin.com/"], '
+                    + '.schedule-item a[href*="/jobdetail/"], .schedule-item a[href*="jobs.zhaopin.com/"], '
+                    + '.feedback-item a[href*="/jobdetail/"], .feedback-item a[href*="jobs.zhaopin.com/"], '
+                    + '.delivery-item a[href*="/jobdetail/"], .delivery-item a[href*="jobs.zhaopin.com/"]'
+                  );
+                  for (const a of anchors) {
+                    if (a.closest(exclude)) continue;
+                    const card = a.closest(rowSelector);
+                    if (!card || card.closest(exclude)) continue;
+                    const href = a.href || a.getAttribute('href') || '';
+                    if (!href || seen.has(href)) continue;
+                    const compEl = card.querySelector('.ji-item-info-companyName, a[href*="company.zhaopin.com"], [class*="companyName" i]');
+                    const jobName = (a.innerText || a.textContent || '').trim();
+                    const companyName = compEl ? (compEl.innerText || compEl.textContent || '').trim() : '';
+                    seen.add(href);
+                    out.push({ href, jobName, companyName });
+                    if (out.length >= 200) break;
+                  }
+                  return out;
+                }
+                """);
+            if (!(raw instanceof List<?> rows)) return;
+            for (Object row : rows) {
+                if (!(row instanceof Map<?, ?> m)) continue;
+                String href = strVal(m.get("href"));
+                String fullNumber = ZhilianJobKey.extractDetailNumberFromUrl(href);
+                if (fullNumber == null) continue;
+                String canonicalUrl = ZhilianJobKey.canonicalDetailUrl(fullNumber);
+                sink.add(new ZhilianFeedbackDomHint(
+                        fullNumber,
+                        strVal(m.get("jobName")),
+                        strVal(m.get("companyName")),
+                        canonicalUrl != null ? canonicalUrl : href
+                ));
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 智联求职进展页面 DOM 卡片（.ji-item-info-jobName / .ji-item-info-companyName）直接包含完整 CC/CCL…J… 职位链接与公司名，
+     * 优先用于将仅含纯数字 jobId 的投递反馈原地升级为完整编号与合法详情链接。
+     */
+    public static void reconcileZhilianFeedbackWithDomHints(
+            Map<String, FetchedCommItem> items,
+            List<ZhilianFeedbackDomHint> hints
+    ) {
+        if (items == null || items.isEmpty() || hints == null || hints.isEmpty()) return;
+        Map<String, Map<String, ZhilianFeedbackDomHint>> byNumber = new HashMap<>();
+        for (ZhilianFeedbackDomHint hint : hints) {
+            if (hint == null || !ZhilianJobKey.isValidDetailJobNumber(hint.jobNumber())) continue;
+            String suffix = ZhilianJobKey.extractNumericSuffix(hint.jobNumber());
+            if (suffix == null) continue;
+            byNumber.computeIfAbsent(suffix, ignored -> new LinkedHashMap<>())
+                    .putIfAbsent(hint.jobNumber().trim(), hint);
+        }
+        List<String> numericKeys = new ArrayList<>();
+        for (Map.Entry<String, FetchedCommItem> entry : items.entrySet()) {
+            FetchedCommItem fb = entry.getValue();
+            if (fb != null && "ZHILIAN_FEEDBACK".equals(fb.rawSource())
+                    && ZhilianJobKey.isNumericOnlyJobId(fb.externalJobKey())
+                    && entry.getKey().equals(fb.externalJobKey())) {
+                numericKeys.add(entry.getKey());
+            }
+        }
+        for (String number : numericKeys) {
+            FetchedCommItem feedback = items.get(number);
+            if (feedback == null || isBlank(feedback.jobName())) continue;
+            Map<String, ZhilianFeedbackDomHint> candidates = byNumber.get(number);
+            if (candidates == null || candidates.size() != 1) continue;
+            ZhilianFeedbackDomHint hint = candidates.values().iterator().next();
+            if (!isBlank(hint.jobName()) && !feedback.jobName().trim().equalsIgnoreCase(hint.jobName().trim())) {
+                continue;
+            }
+            if (!isBlank(feedback.companyName()) && !isBlank(hint.companyName())
+                    && !feedback.companyName().trim().equalsIgnoreCase(hint.companyName().trim())) {
+                continue;
+            }
+            String fullKey = hint.jobNumber().trim();
+            String fullUrl = firstNonBlank(ZhilianJobKey.canonicalDetailUrl(fullKey), hint.jobUrl(), feedback.externalUrl());
+            items.remove(number);
+            mergeItem(items, new FetchedCommItem(
+                    feedback.platform(), fullKey, fullKey,
+                    firstNonBlank(feedback.companyName(), hint.companyName()),
+                    feedback.jobName(), feedback.salaryText(),
+                    feedback.hrName(), feedback.hrTitle(), feedback.commStatus(), feedback.commStatusLabel(),
+                    feedback.unreadCount(), feedback.lastMessagePreview(), feedback.lastMessageFromHr(),
+                    feedback.lastActivityAt(), feedback.lastActivityLabel(),
+                    fullUrl, feedback.rawSource(), feedback.cardType()));
+        }
     }
 
     /**
@@ -1161,10 +1458,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     private static void reconcileZhilianFeedback(Map<String, FetchedCommItem> items) {
         Map<String, List<FetchedCommItem>> byNumber = new HashMap<>();
         for (FetchedCommItem item : items.values()) {
-            if (isBlank(item.externalJobKey())) continue;
-            Matcher match = ZHILIAN_FULL_NUMBER.matcher(item.externalJobKey());
-            if (match.matches()) {
-                byNumber.computeIfAbsent(match.group(1), ignored -> new ArrayList<>()).add(item);
+            if (!ZhilianJobKey.isValidDetailJobNumber(item.externalJobKey())) continue;
+            String suffix = ZhilianJobKey.extractNumericSuffix(item.externalJobKey());
+            if (suffix != null) {
+                byNumber.computeIfAbsent(suffix, ignored -> new ArrayList<>()).add(item);
             }
         }
         byNumber.forEach((number, candidates) -> {
@@ -1176,20 +1473,30 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             if (!feedback.jobName().equals(full.jobName())
                     || (!isBlank(feedback.companyName()) && !isBlank(full.companyName())
                     && !feedback.companyName().equals(full.companyName()))) return;
-            String key = full.externalJobKey();
+            String key = full.externalJobKey().trim();
             if (!key.equals(full.externalThreadKey())) return;
+            String detailUrl = firstNonBlank(ZhilianJobKey.canonicalDetailUrl(key), "https://i.zhaopin.com/schedule");
             items.remove(number);
             mergeItem(items, new FetchedCommItem(
-                    feedback.platform(), key, key, feedback.companyName(), feedback.jobName(), feedback.salaryText(),
+                    feedback.platform(), key, key,
+                    firstNonBlank(feedback.companyName(), full.companyName()),
+                    feedback.jobName(), feedback.salaryText(),
                     feedback.hrName(), feedback.hrTitle(), feedback.commStatus(), feedback.commStatusLabel(),
                     feedback.unreadCount(), feedback.lastMessagePreview(), feedback.lastMessageFromHr(),
                     feedback.lastActivityAt(), feedback.lastActivityLabel(),
-                    "https://www.zhaopin.com/jobdetail/" + key + ".htm", feedback.rawSource(), feedback.cardType()));
+                    detailUrl, feedback.rawSource(), feedback.cardType()));
+            FetchedCommItem mergedItem = items.get(key);
+            if (mergedItem != null) {
+                items.put(key, mergedItem.withNumericReconcileOrigin(
+                        new PlatformCommFetcher.NumericReconcileOrigin(feedback, full)));
+            }
         });
     }
 
     // 每个分栏最多三页。仅在进展区操作明确的下一页，重复页、未收到列表和验证页立即停止。
-    private FetchedCommBatch readMoreZhilianFeedback(Page page, List<String> payloads, int received) {
+    private FetchedCommBatch readMoreZhilianFeedback(
+            Page page, List<String> payloads, int received, List<ZhilianFeedbackDomHint> domHints
+    ) {
         if (received <= 0 || payloads.isEmpty()) return null;
         for (int n = 1; n < 3; n++) {
             FetchedCommBatch blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
@@ -1208,6 +1515,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 blocked = checkSyncPage(ScoringModels.PLATFORM_ZHILIAN, page);
                 if (blocked != null) return blocked;
                 if (payloads.size() == before || last.equals(payloads.getLast())) break;
+                collectZhilianScheduleDomHints(page, domHints);
             } catch (RuntimeException unavailable) {
                 break;
             }
@@ -1252,6 +1560,30 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
     }
 
+    private static String extractZhilianJsonJobNumber(JsonNode item) {
+        if (item == null || !item.isObject()) return null;
+        for (String urlField : new String[]{"positionUrl", "positionDetailUrl", "jobUrl", "detailUrl", "url"}) {
+            String rawUrl = readText(item, urlField);
+            String extracted = ZhilianJobKey.extractDetailNumberFromUrl(rawUrl);
+            if (extracted != null) return extracted;
+        }
+        for (String codeField : new String[]{"jobNumber", "positionNumber", "positionCode", "number"}) {
+            String candidate = readText(item, codeField);
+            if (ZhilianJobKey.isValidDetailJobNumber(candidate)) return candidate.trim();
+        }
+        return readText(item, "jobNumber", "positionNumber", "positionCode", "number", "jobId");
+    }
+
+    private static String readZhilianCompanyName(JsonNode item) {
+        String direct = readText(item, "companyName", "orgName", "corpName");
+        if (!isBlank(direct)) return direct;
+        JsonNode comp = item.path("company");
+        if (comp.isObject()) {
+            return readText(comp, "name", "companyName", "orgName");
+        }
+        return null;
+    }
+
     public static List<FetchedCommItem> parseZhilianFeedbackJson(String json) {
         List<FetchedCommItem> out = new ArrayList<>();
         if (isBlank(json)) return out;
@@ -1261,8 +1593,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             if (list == null) return out;
             for (JsonNode item : list) {
                 if (item == null || !item.isObject()) continue;
-                String jobNumber = readText(item, "jobNumber", "positionNumber", "number", "jobId");
-                String companyName = readText(item, "companyName", "orgName");
+                String jobNumber = extractZhilianJsonJobNumber(item);
+                String companyName = readZhilianCompanyName(item);
                 String jobName = readText(item, "jobName", "positionName", "title");
                 String threadKey = firstNonBlank(jobNumber, buildSyntheticKey("zl", companyName, jobName));
                 if (isBlank(threadKey)) continue;
@@ -1271,9 +1603,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 String commStatus = classifyZhilianFeedbackStatus(statusText);
                 String timeText = readText(item, "updateTime", "feedbackTime", "deliveryTime", "createTime");
                 LocalDateTime activityAt = parseFlexibleDateTime(timeText);
-                String jobUrl = !isBlank(jobNumber)
-                        ? "https://www.zhaopin.com/jobdetail/" + jobNumber + ".htm"
-                        : "https://i.zhaopin.com/schedule";
+                String jobUrl = firstNonBlank(
+                        ZhilianJobKey.canonicalDetailUrl(jobNumber),
+                        "https://i.zhaopin.com/schedule");
 
                 out.add(new FetchedCommItem(
                         ScoringModels.PLATFORM_ZHILIAN,
@@ -1310,8 +1642,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             if (list == null) return out;
             for (JsonNode item : list) {
                 if (item == null || !item.isObject()) continue;
-                String jobNumber = readText(item, "jobNumber", "positionNumber", "number", "jobId");
-                String companyName = readText(item, "companyName", "orgName");
+                String jobNumber = extractZhilianJsonJobNumber(item);
+                String companyName = readZhilianCompanyName(item);
                 String jobName = readText(item, "jobName", "positionName", "title");
                 String threadKey = firstNonBlank(jobNumber, readText(item, "interviewId", "id"),
                         buildSyntheticKey("zl-iv", companyName, jobName));
@@ -1325,6 +1657,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 String preview = (rejected ? statusText : "面试邀请")
                         + (!isBlank(interviewTime) ? " · 时间：" + interviewTime : "")
                         + (!isBlank(addr) ? " · 地点：" + addr : "");
+                String interviewJobUrl = firstNonBlank(
+                        ZhilianJobKey.canonicalDetailUrl(jobNumber),
+                        "https://i.zhaopin.com/schedule?component=interview");
                 out.add(new FetchedCommItem(
                         ScoringModels.PLATFORM_ZHILIAN,
                         threadKey,
@@ -1341,8 +1676,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         true,
                         parseFlexibleDateTime(updatedTime),
                         updatedTime,
-                        jobNumber != null ? "https://www.zhaopin.com/jobdetail/" + jobNumber + ".htm"
-                                : "https://i.zhaopin.com/schedule?component=interview",
+                        interviewJobUrl,
                         "ZHILIAN_INTERVIEW",
                         rejected ? PlatformCommSyncService.CARD_NONE : PlatformCommSyncService.CARD_INTERVIEW_CARD
                 ));
@@ -1362,9 +1696,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             if (list == null) return out;
             for (JsonNode item : list) {
                 if (item == null || !item.isObject()) continue;
-                String jobNumber = readText(item, "jobNumber", "positionNumber", "number", "jobId");
+                String jobNumber = extractZhilianJsonJobNumber(item);
                 String talkId = readText(item, "talkId", "sessionId", "sessionid", "chatId", "id");
-                String companyName = readText(item, "companyName", "orgName");
+                String companyName = readZhilianCompanyName(item);
                 String jobName = readText(item, "jobName", "positionName", "jobTitle");
                 String threadKey = firstNonBlank(jobNumber, talkId, buildSyntheticKey("zl-im", companyName, jobName));
                 if (isBlank(threadKey)) continue;
@@ -2075,7 +2409,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 latest.lastActivityLabel(),
                 url,
                 source,
-                mergedCardType
+                mergedCardType,
+                firstNonBlank(incoming.deliveryEventId(), prev.deliveryEventId()),
+                incoming.numericReconcileOrigin() != null ? incoming.numericReconcileOrigin() : prev.numericReconcileOrigin()
         ));
     }
 
