@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { BiRadar, BiSave } from 'react-icons/bi'
 import {
+  AlertTriangle,
   ArrowRight,
   ExternalLink,
   Filter,
@@ -611,48 +612,103 @@ export default function GxrcPage() {
           )}
         </Button>
       )}
-      renderMonitorNotice={({ monitorStatus, triggerMonitorRefresh }) =>
-        monitorStatus?.pausedByRisk ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-card px-4 py-3 text-xs shadow-xs">
-            <div className="space-y-0.5 text-rose-900 dark:text-rose-200">
-              <div className="font-semibold">广西人才网触发安全验证或登录过期，采集已安全暂停</div>
-              <div className="text-[11.5px] opacity-85">
-                已采集的岗位数据均已保留。请先在受控浏览器中完成验证或重新登录，随后点击右侧按钮恢复采集。
+      renderMonitorNotice={({ monitorStatus, triggerMonitorRefresh }) => {
+        const hasAccountMismatch = Boolean(
+          monitorStatus?.accountMismatchWarning || monitorStatus?.lastRun?.status === 'ACCOUNT_MISMATCH'
+        )
+        return (
+          <>
+            {monitorStatus?.pausedByRisk && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-card px-4 py-3 text-xs shadow-xs">
+                <div className="space-y-0.5 text-rose-900 dark:text-rose-200">
+                  <div className="font-semibold">广西人才网触发安全验证或登录过期，采集已安全暂停</div>
+                  <div className="text-[11.5px] opacity-85">
+                    已采集的岗位数据均已保留。请先在受控浏览器中完成验证或重新登录，随后点击右侧按钮恢复采集。
+                  </div>
+                  {resumeError && (
+                    <p role="alert" className="mt-1">
+                      {resumeError}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      void openInControlledBrowser(monitorStatus.riskVerifyUrl || 'https://s.gxrc.com/', 'gxrc')
+                    }
+                    className="h-8 text-xs border-rose-500/40 text-rose-700 dark:text-rose-200"
+                  >
+                    <ExternalLink className="mr-1 h-3.5 w-3.5" />
+                    打开验证页
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={resuming}
+                    onClick={() => void handleResumeAfterRisk(triggerMonitorRefresh)}
+                    className="h-8 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                  >
+                    <Play className="mr-1 h-3.5 w-3.5" />
+                    {resuming ? '恢复中…' : '已完成验证，继续采集'}
+                  </Button>
+                </div>
               </div>
-              {resumeError && (
-                <p role="alert" className="mt-1">
-                  {resumeError}
-                </p>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  void openInControlledBrowser(monitorStatus.riskVerifyUrl || 'https://s.gxrc.com/', 'gxrc')
-                }
-                className="h-8 text-xs border-rose-500/40 text-rose-700 dark:text-rose-200"
-              >
-                <ExternalLink className="mr-1 h-3.5 w-3.5" />
-                打开验证页
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={resuming}
-                onClick={() => void handleResumeAfterRisk(triggerMonitorRefresh)}
-                className="h-8 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
-              >
-                <Play className="mr-1 h-3.5 w-3.5" />
-                {resuming ? '恢复中…' : '已完成验证，继续采集'}
-              </Button>
-            </div>
-          </div>
-        ) : null
-      }
-      renderConfigPanel={({ monitorStatus }) => (
+            )}
+
+            {hasAccountMismatch && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/45 bg-card px-4 py-3 text-xs shadow-xs">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <span className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                    <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  <div className="space-y-0.5 text-amber-950 dark:text-amber-100">
+                    <div className="font-semibold">检测到广西人才网登录账号发生变化，个人同步已暂停</div>
+                    <div className="text-[11.5px] opacity-85">
+                      为避免混淆不同账号的收藏、意向与投递记录，请核对当前登录账号并完成切换，或切回原账号继续使用。
+                    </div>
+                    {switchMessage && (
+                      <p role="status" className="mt-1 font-medium text-foreground">
+                        {switchMessage}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={switchBusy || saving || hasUnsavedChanges}
+                  onClick={() => void switchAccount()}
+                  className="h-8 shrink-0 border-amber-500/45 text-xs text-amber-800 hover:bg-amber-500/10 dark:text-amber-200"
+                >
+                  {switchBusy ? '核对中…' : hasUnsavedChanges ? '请先保存配置' : '核对并切换账号'}
+                </Button>
+              </div>
+            )}
+
+            <ConfirmDialog
+              open={Boolean(switchToken)}
+              title="切换广西人才网同步账号？"
+              description="原账号的收藏、意向和投后记录会在本机保留，切回后恢复。原简历保留为本地母版。已有求职方向、岗位和本地星标仍可使用。切换后定时监控和推荐流将关闭，请先核对方向及绑定的简历。"
+              tone="warning"
+              confirmLabel="确认切换"
+              loading={switchBusy}
+              onClose={() => setSwitchToken(null)}
+              onConfirm={() => {
+                if (switchToken) void switchAccount(switchToken)
+              }}
+            />
+          </>
+        )
+      }}
+      renderConfigPanel={({ monitorStatus }) => {
+        const hasAccountMismatch = Boolean(
+          monitorStatus?.accountMismatchWarning || monitorStatus?.lastRun?.status === 'ACCOUNT_MISMATCH'
+        )
+        return (
         <div className="space-y-4">
           {/* 顶部紧凑不透明说明条（纯白/玉瓷实底，绝不透出背景立绘） */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-card px-4 py-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.05)]">
@@ -674,28 +730,6 @@ export default function GxrcPage() {
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </Link>
           </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3 text-xs">
-            <div className="space-y-1">
-              <div className="font-medium">换了广西人才网账号？</div>
-              <div className="text-muted-foreground">先在顶栏登录新账号，再核对并切换本机同步记录。</div>
-              {switchMessage && <p role="status" className="text-foreground">{switchMessage}</p>}
-            </div>
-            <Button type="button" variant="outline" size="sm" disabled={switchBusy || saving || hasUnsavedChanges}
-              onClick={() => void switchAccount()} className="text-xs">
-              {switchBusy ? '核对中…' : hasUnsavedChanges ? '请先保存配置' : '核对并切换账号'}
-            </Button>
-          </div>
-          <ConfirmDialog
-            open={Boolean(switchToken)}
-            title="切换广西人才网同步账号？"
-            description="原账号的收藏、意向和投后记录会在本机保留，切回后恢复。原简历保留为本地母版。已有求职方向、岗位和本地星标仍可使用。切换后定时监控和推荐流将关闭，请先核对方向及绑定的简历。"
-            tone="warning"
-            confirmLabel="确认切换"
-            loading={switchBusy}
-            onClose={() => setSwitchToken(null)}
-            onConfirm={() => { if (switchToken) void switchAccount(switchToken) }}
-          />
 
           {loadError && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/40 bg-card px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200 shadow-xs">
@@ -1360,8 +1394,35 @@ export default function GxrcPage() {
               </CollapsibleSection>
             </CardContent>
           </Card>
+
+          {!hasAccountMismatch && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#d7e0ec] dark:border-white/[0.11] bg-card px-4 py-3 text-xs shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+              <div className="space-y-0.5 min-w-0 flex-1">
+                <div className="font-medium text-foreground/90">切换广西人才网同步账号</div>
+                <div className="text-[11.5px] text-muted-foreground">
+                  仅在更换广西人才网登录账号时使用：先在顶栏登录新账号，再核对并按账号隔离本机收藏、意向与投递记录。
+                </div>
+                {switchMessage && (
+                  <p role="status" className="pt-0.5 text-foreground">
+                    {switchMessage}
+                  </p>
+                )}
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={switchBusy || saving || hasUnsavedChanges}
+                onClick={() => void switchAccount()}
+                className="h-8 shrink-0 text-xs"
+              >
+                {switchBusy ? '核对中…' : hasUnsavedChanges ? '请先保存配置' : '核对并切换账号'}
+              </Button>
+            </div>
+          )}
         </div>
-      )}
+        )
+      }}
     />
   )
 }

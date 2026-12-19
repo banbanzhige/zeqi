@@ -247,6 +247,12 @@ class OnboardingWizardAndPlatformResumeTest {
             assertEquals("REVIEW_REQUIRED",tasks.getSnapshot().latestResumeSync().stage());
             var preview = env.resumeService.getPendingResumeReview("gxrc");
             assertNotNull(preview);
+            var controller = new com.zeqi.application.scoring.controller.ResumeController(env.resumeService);
+            ReflectionTestUtils.setField(controller, "onboardingTaskService", tasks);
+            var aliasResp = controller.pendingReview("GXRC");
+            assertEquals(org.springframework.http.HttpStatus.OK, aliasResp.getStatusCode());
+            assertEquals(preview.reviewToken(), aliasResp.getBody().get("reviewToken"));
+            assertEquals(org.springframework.http.HttpStatus.BAD_REQUEST, controller.pendingReview("unknown_platform").getStatusCode());
             assertTrue(tasks.runResumeSyncBlocking("gxrc",false,List.of(),preview.reviewToken()).result().success());
             assertEquals("DONE",tasks.getSnapshot().latestResumeSync().stage());
             verify(provider,times(3)).fetchOnlineResume("gxrc");

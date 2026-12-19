@@ -2,6 +2,7 @@ package com.zeqi.application.scoring.controller;
 
 import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.application.scoring.dto.ResumeModels;
+import com.zeqi.application.scoring.dto.ScoringModels;
 import jakarta.servlet.http.HttpServletRequest;
 import com.zeqi.application.scoring.service.OnboardingTaskService;
 import com.zeqi.application.scoring.service.ResumeSanitizer;
@@ -142,11 +143,17 @@ public class ResumeController {
 
     @GetMapping("/sync-platform/{platform}/review")
     public ResponseEntity<Map<String, Object>> pendingReview(@PathVariable String platform) {
-        var result = userResumeService.getPendingResumeReview(platform);
+        final String normalizedPlatform;
+        try {
+            normalizedPlatform = ScoringModels.normalizePlatform(platform);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        }
+        var result = userResumeService.getPendingResumeReview(normalizedPlatform);
         if (result == null) return ResponseEntity.status(HttpStatus.GONE)
                 .body(errorBody("待核对内容已过期，请从对应平台重新同步"));
         var body = buildResumeSyncResponse(result);
-        var task = onboardingTaskService == null ? null : onboardingTaskService.getSnapshot().resumeSyncs().get(platform);
+        var task = onboardingTaskService == null ? null : onboardingTaskService.getSnapshot().resumeSyncs().get(normalizedPlatform);
         body.put("useAi", task != null && task.useAi());
         return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore()).body(body);
     }

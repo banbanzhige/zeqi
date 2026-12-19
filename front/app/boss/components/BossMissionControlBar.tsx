@@ -50,6 +50,7 @@ export interface MonitorStatus {
   pausedByRisk: boolean
   pauseReason?: string | null
   riskVerifyUrl?: string | null
+  accountMismatchWarning?: boolean
   pausedByWaterline?: boolean
   pendingQueueCount?: number
   waterlineLimit?: number

@@ -89,7 +89,7 @@ public class GxrcAccountService {
         List<Map<String,Object>> rows = jdbc.queryForList(query);
         if (rows.isEmpty()) return;
         try {
-            jdbc.update("INSERT INTO gxrc_account_state(owner,kind,rows_json) VALUES(?,?,?)",
+            jdbc.update("INSERT OR REPLACE INTO gxrc_account_state(owner,kind,rows_json) VALUES(?,?,?)",
                     owner, table, JSON.writeValueAsString(rows));
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
             throw new IllegalStateException("旧账号记录无法保存，已取消切换");

@@ -231,6 +231,8 @@ class GxrcAcceptanceTest {
         jdbc.update("INSERT INTO user_resume(title,file_name,file_ext,file_sha256,relative_path,platform_sync_source,target_platform) VALUES('A','a.md','md','hash','file','gxrc','gxrc')");
         jdbc.update("INSERT INTO job_application_tracker(platform,job_key,user_notes) VALUES('gxrc','job','A备注'),('boss','job','不变')");
         jdbc.update("INSERT INTO platform_expectation_binding(platform,expect_id,expect_label,created_at,updated_at) VALUES('gxrc','A','A方向','2026-01-01','2026-01-01')");
+        // 即使归档表意外残留旧快照，再次归档也应通过 INSERT OR REPLACE 安全覆盖而不冲突。
+        jdbc.update("INSERT INTO gxrc_account_state(owner,kind,rows_json) VALUES(?,'job_application_tracker','[]')", a);
         var session = PlatformSyncSession.capture("gxrc");
         String token = service.prepare(b,session);
         assertThrows(IllegalStateException.class, () -> service.confirm(token,a));
