@@ -456,6 +456,13 @@ class PlatformExpectationP2ATest {
                     "https://www.zhipin.com/job_detail/new_fav_" + i + ".html", null));
         }
 
+        var capDiagProps = new java.util.Properties();
+        capDiagProps.setProperty("version", "1.2.4");
+        var capBasicDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                Optional.of(new org.springframework.boot.info.BuildProperties(capDiagProps)));
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "diagnosticsService", capBasicDiag);
+
         FavoriteSyncResponse resp = service.reconcileBossFavorites(fetched);
         assertTrue(resp.success());
         assertEquals(36, resp.totalFetched());
@@ -463,6 +470,11 @@ class PlatformExpectationP2ATest {
         assertEquals(1, resp.existingMarked());
         assertEquals(PlatformExpectationService.FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC, resp.detailsBackfilled());
         assertEquals(5, resp.remainingMissingDetails());
+        assertTrue(capBasicDiag.getRecentEvents(10).stream().anyMatch(ev -> "FAVORITE_SYNC_SUMMARY".equals(ev.code())
+                        && Long.valueOf(30L).equals(ev.meta().get("success"))
+                        && Long.valueOf(0L).equals(ev.meta().get("failed"))
+                        && Long.valueOf(5L).equals(ev.meta().get("remaining"))),
+                "达到单轮上限且全部成功时，诊断应记 failed=0、remaining=5，不将未轮到的岗位误计为失败");
 
         // 老岗 0 点击打标，绝不触发详情补抓，也绝不改 updated_at / source_type
         verify(bossService, times(1)).markBossJobFavorite(100L, true);
@@ -605,8 +617,10 @@ class PlatformExpectationP2ATest {
         verify(bossService, times(1)).touchBossDetailAttempted(301L);
         assertTrue(basicDiag.getRecentEvents(10).stream().anyMatch(ev -> "FAVORITE_SYNC_SUMMARY".equals(ev.code())
                 && Long.valueOf(2L).equals(ev.meta().get("total"))
-                && Long.valueOf(1L).equals(ev.meta().get("success"))),
-                "基础诊断模式下应记录 FAVORITE_SYNC_SUMMARY 数值汇总");
+                && Long.valueOf(1L).equals(ev.meta().get("success"))
+                && Long.valueOf(1L).equals(ev.meta().get("failed"))
+                && Long.valueOf(0L).equals(ev.meta().get("remaining"))),
+                "基础诊断模式下应记录 FAVORITE_SYNC_SUMMARY 数值汇总并准确区分实际失败数与剩余待补数");
 
         // 真实 SQLite 验证 touchBossDetailAttempted 仅更新 last_detail_fetched_at，绝不污染 updated_at / 在招核验 / 投递状态
         java.nio.file.Path dbFile = java.nio.file.Files.createTempFile("boss-touch-attempt-", ".db");

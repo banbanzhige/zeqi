@@ -1879,12 +1879,45 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
+  const RISK_COOLDOWN_AUTO_PAUSE_MS = 15 * 60 * 1000
+
+  const getLocalCalendarDay = (nowMs = Date.now()) => {
+    const d = new Date(nowMs)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+  }
+
+  const isAutoFavoriteJdPaused = (reqPlatform: string, nowMs = Date.now()) => {
+    const state = autoFetchFavoriteJdPausedRef.current[reqPlatform]
+    if (!state) return false
+    if (state.reason === "QUOTA_EXHAUSTED") {
+      if (getLocalCalendarDay(nowMs) !== state.day) {
+        delete autoFetchFavoriteJdPausedRef.current[reqPlatform]
+        return false
+      }
+      return true
+    }
+    if (nowMs >= state.untilMs) {
+      delete autoFetchFavoriteJdPausedRef.current[reqPlatform]
+      return false
+    }
+    return true
+  }
+
+  const pauseAutoFavoriteJd = (reqPlatform: string, reason: "RISK_COOLDOWN" | "QUOTA_EXHAUSTED") => {
+    const nowMs = Date.now()
+    autoFetchFavoriteJdPausedRef.current[reqPlatform] = {
+      reason,
+      day: getLocalCalendarDay(nowMs),
+      untilMs: reason === "RISK_COOLDOWN" ? nowMs + RISK_COOLDOWN_AUTO_PAUSE_MS : Number.MAX_SAFE_INTEGER,
+    }
+  }
+
   const isEligibleForAutoFavoriteJd = (job: BossJob | null | undefined, reqPlatform: PlatformId) => {
     if (!job || reqPlatform === "soe") return false
-    if (autoFetchFavoriteJdPausedRef.current[reqPlatform]) return false
+    if (isAutoFavoriteJdPaused(reqPlatform)) return false
     const hasJd = Boolean(job.jobDescription && job.jobDescription.trim().length > 0)
     if (hasJd) return false
-    const isFavOrStarred = Boolean(job.platformFavorite || job.starred || job.sourceType === "PLATFORM_FAVORITE")
+    const isFavOrStarred = Boolean(job.starred || (job.platformFavorite ?? (job.sourceType === "PLATFORM_FAVORITE")))
     if (!isFavOrStarred) return false
     const isClosed =
       Boolean(job.platformClosed) ||
@@ -1942,7 +1975,9 @@ const AnalysisContent = memo(function AnalysisContent({
       if (res.ok && data.success && data.autoSkipped) {
         const reason = String(data.skipReason || "")
         if (reason === "RISK_COOLDOWN" || reason === "QUOTA_EXHAUSTED") {
-          autoFetchFavoriteJdPausedRef.current[reqPlatform] = true
+          pauseAutoFavoriteJd(reqPlatform, reason)
+          // 移除单岗已试标记：暂停期间由 isAutoFavoriteJdPaused 拦截，冷却到期或跨天恢复后重开该岗可重新尝试
+          autoFetchedFavoriteJdRef.current.delete(reqKey)
         } else if (reason === "NOT_ONLINE" || reason === "BROWSER_BUSY" || reason === "SYNC_RUNNING") {
           // 暂态避让绝不永久锁死，也不自循环重试；移除已试标记，供用户稍后重开或切换回来时再自动尝试
           autoFetchedFavoriteJdRef.current.delete(reqKey)
@@ -1959,7 +1994,10 @@ const AnalysisContent = memo(function AnalysisContent({
       if (!res.ok || !data.success) {
         const errText = String(data.message || "拉取原岗 JD 失败，请确认平台登录状态后重试")
         if (/安全验证|滑块|风控/.test(errText)) {
-          autoFetchFavoriteJdPausedRef.current[reqPlatform] = true
+          pauseAutoFavoriteJd(reqPlatform, "RISK_COOLDOWN")
+          if (isAuto) {
+            autoFetchedFavoriteJdRef.current.delete(reqKey)
+          }
         } else if (isAuto && /未登录|登录.*失效|重新登录/.test(errText)) {
           autoFetchedFavoriteJdRef.current.delete(reqKey)
         }
@@ -1979,7 +2017,7 @@ const AnalysisContent = memo(function AnalysisContent({
         return
       }
       if (isAuto) {
-        autoFetchFavoriteJdPausedRef.current[reqPlatform] = false
+        delete autoFetchFavoriteJdPausedRef.current[reqPlatform]
       }
       const curView = latestViewRef.current
       const samePlatform = curView.platform === reqPlatform
@@ -2323,7 +2361,9 @@ const AnalysisContent = memo(function AnalysisContent({
   )
   const drawerJob = drawerIndex >= 0 ? items[drawerIndex] : externalDrawerJob
   const autoFetchedFavoriteJdRef = useRef<Set<string>>(new Set())
-  const autoFetchFavoriteJdPausedRef = useRef<Record<string, boolean>>({})
+  const autoFetchFavoriteJdPausedRef = useRef<
+    Record<string, { reason: "RISK_COOLDOWN" | "QUOTA_EXHAUSTED"; day: string; untilMs: number } | undefined>
+  >({})
   const inFlightJdFetchRef = useRef(false)
   const pendingAutoFetchJobRef = useRef<{ platform: PlatformId; job: BossJob; fromStar: boolean } | null>(null)
 

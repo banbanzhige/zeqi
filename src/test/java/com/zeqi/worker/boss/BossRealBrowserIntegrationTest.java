@@ -446,6 +446,58 @@ class BossRealBrowserIntegrationTest {
                             .setStatus(200)
                             .setContentType("application/json; charset=utf-8")
                             .setBody("{\"code\":0,\"zpData\":{\"url\":\"https://img.bosszhipin.com/demo-resume.png\"}}"));
+                } else if (url.contains("/web/geek/chat-hidden-delivered-status")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list">
+                                        <li class="message-item item-myself" data-mid="text-h1">
+                                          <div class="message-content"><p class="text">您好，沟通一下岗位</p></div>
+                                          <span class="read-tag">送达</span>
+                                        </li>
+                                        <li class="message-item item-myself" data-mid="hist-hidden-1">
+                                          <div class="message-content"><img src="https://img.bosszhipin.com/old-resume.png" /></div>
+                                          <span class="message-status" style="display:none">送达</span>
+                                          <span class="read-status">已读</span>
+                                        </li>
+                                      </ul></div>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/web/geek/chat-delivered-then-fail-2600")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list">
+                                        <li class="message-item item-myself" data-mid="text-f1">
+                                          <div class="message-content"><p class="text">您好，附图片简历</p></div>
+                                          <span class="read-tag">送达</span>
+                                        </li>
+                                      </ul></div>
+                                      <div class="btn-sendimg" aria-label="发送图片">
+                                        <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                                      </div>
+                                      <script>
+                                        // 0.1s 先显示送达，2.6s 后转为发送失败（检验必须真实稳定满 3 秒，不能在 ~2.0s 误判 SENT）
+                                        document.getElementById('imgInput').addEventListener('change', (e) => {
+                                          if (e.target.files && e.target.files.length > 0) {
+                                            setTimeout(() => {
+                                              const li = document.createElement('li');
+                                              li.className = 'message-item item-myself';
+                                              li.setAttribute('data-mid', 'srv-fail-2600');
+                                              li.innerHTML = '<div class="message-content"><img src="https://img.bosszhipin.com/fail-2600.png" /></div><span class="read-tag">送达</span>';
+                                              document.querySelector('.chat-message .im-list').appendChild(li);
+                                              setTimeout(() => {
+                                                li.classList.add('message-fail');
+                                                li.querySelector('.read-tag').textContent = '发送失败';
+                                              }, 2500);
+                                            }, 100);
+                                          }
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
                 } else if (url.contains("/web/geek/chat-direct-delivered-span")) {
                     route.fulfill(new Route.FulfillOptions()
                             .setContentType("text/html; charset=utf-8")
@@ -851,18 +903,67 @@ class BossRealBrowserIntegrationTest {
                 blobToRemotePage.close();
             }
 
-            // 9. 真 Chromium 端到端回归：无 blob 预览、无匹配 HTTP 上传、状态标签非 .message-status（普通 <span>送达</span>）-> 3 秒稳定确认 SENT
+            // 9. 真 Chromium 端到端回归：无 blob 预览、无匹配 HTTP 上传、状态标签非 .message-status（普通 <span>送达</span>）-> 真实稳定满 3 秒确认 SENT
             Page directDeliveredPage = context.newPage();
             try {
                 directDeliveredPage.navigate("https://www.zhipin.com/web/geek/chat-direct-delivered-span");
                 directDeliveredPage.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
                         .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                long directStartNs = System.nanoTime();
                 Boss.ImageResumeOutcome directOutcome = ReflectionTestUtils.invokeMethod(
                         boss, "sendImageResume", directDeliveredPage, null, null, null);
+                long directElapsedMs = (System.nanoTime() - directStartNs) / 1_000_000L;
                 assertEquals(Boss.ImageResumeOutcome.SENT, directOutcome,
                         "真实 Boss 无 blob 预览且使用自定义类名显示「送达」时，必须稳定识别为 SENT");
+                assertTrue(directElapsedMs >= 2900L,
+                        "确认 SENT 前必须经历真实连续稳定 3 秒窗口，实际耗时仅 " + directElapsedMs + "ms");
             } finally {
                 directDeliveredPage.close();
+            }
+
+            // 10. 真 Chromium 端到端回归：隐藏 .message-status 含「送达」而可见节点显示「已读」 -> 必须忽略隐藏节点并返回「已读」，绝不误判为送达回执
+            Page hiddenStatusPage = context.newPage();
+            try {
+                hiddenStatusPage.navigate("https://www.zhipin.com/web/geek/chat-hidden-delivered-status");
+                hiddenStatusPage.waitForSelector(".chat-message .im-list");
+                org.json.JSONObject hiddenState = ReflectionTestUtils.invokeMethod(boss, "readOwnImageMessageState", hiddenStatusPage);
+                assertNotNull(hiddenState);
+                assertEquals("已读", hiddenState.optString("status", ""),
+                        "隐藏的「送达」节点必须被过滤，只能读取当前可见的状态文案「已读」");
+                org.json.JSONObject oneOwnBaseline = new org.json.JSONObject()
+                        .put("rootFound", true).put("imageCount", 0).put("totalOwnCount", 1).put("totalMessageCount", 1);
+                Boolean hiddenCandidate = ReflectionTestUtils.invokeMethod(
+                        Boss.class, "isCandidateNewTailImage", oneOwnBaseline, Set.of(), hiddenState, false, false, false);
+                assertEquals(Boolean.FALSE, hiddenCandidate,
+                        "可见状态为「已读」且无上传/预览证据时，绝不能因隐藏的「送达」节点误判为成功");
+
+                // 嵌套场景：同一 .message-status 容器内含隐藏「送达」与可见「已读」
+                hiddenStatusPage.evaluate("""
+                    () => {
+                      const li = document.querySelector('li[data-mid="hist-hidden-1"]');
+                      li.innerHTML = '<div class="message-content"><img src="https://img.bosszhipin.com/old-resume.png" /></div>'
+                        + '<div class="message-status"><span style="display:none">送达</span><span>已读</span></div>';
+                    }
+                    """);
+                org.json.JSONObject nestedState = ReflectionTestUtils.invokeMethod(boss, "readOwnImageMessageState", hiddenStatusPage);
+                assertEquals("已读", nestedState.optString("status", ""),
+                        "嵌套在 .message-status 中的隐藏「送达」也必须被过滤，只取可见的「已读」");
+            } finally {
+                hiddenStatusPage.close();
+            }
+
+            // 11. 真 Chromium 端到端回归：0.1s 先显示「送达」，2.6s 转为「发送失败」 -> 必须拦截并返回 FAILED，绝不能在 ~2s 提前误判 SENT
+            Page failAt2600Page = context.newPage();
+            try {
+                failAt2600Page.navigate("https://www.zhipin.com/web/geek/chat-delivered-then-fail-2600");
+                failAt2600Page.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome fail2600Outcome = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", failAt2600Page, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.FAILED, fail2600Outcome,
+                        "先闪送达、2.6 秒后变「发送失败」时，真实 3 秒稳定窗口必须捕获失败并返回 FAILED");
+            } finally {
+                failAt2600Page.close();
             }
         } finally {
             context.close();

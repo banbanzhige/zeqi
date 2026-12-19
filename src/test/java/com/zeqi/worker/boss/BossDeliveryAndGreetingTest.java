@@ -591,6 +591,61 @@ class BossDeliveryAndGreetingTest {
         } finally {
             boss.setDiagnosticsService(null);
         }
+
+        // 15. 连续观察 3 次（约 2 秒）后在第 4 次轮询翻红失败 -> 绝不能提前确认 SENT，必须识别为 FAILED
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick <= 3) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:late-fail-1\",\"lastImageMsgId\":\"id:late-fail-1\",\"lastImageDomId\":\"dom:20\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:late-fail-1\"]}";
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":true,\"status\":\"发送失败\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:late-fail-1\",\"lastImageMsgId\":\"id:late-fail-1\",\"lastImageDomId\":\"dom:20\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:late-fail-1\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome lateFailOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.FAILED, lateFailOutcome,
+                    "第 1~3 次观察显示送达、第 4 次转为发送失败时，必须拦截并返回 FAILED");
+        }
+
+        // 16. 同一新气泡先亮出「送达」，稳定等待期间 HR 秒读变为「已读」 -> 绑定气泡身份后仍应正常确认为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            String st = tick == 1 ? "送达" : "已读";
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"" + st + "\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:instant-read-1\",\"lastImageMsgId\":\"id:instant-read-1\",\"lastImageDomId\":\"dom:21\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:instant-read-1\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome readAfterDeliveredOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.SENT, readAfterDeliveredOutcome,
+                    "同一新气泡观察到送达后被 HR 秒读为已读并稳定满 3 秒，应正常确认为 SENT");
+        }
+
+        // 17. 「送达」气泡在稳定窗口内被另一条不同身份的「已读」图片替换 -> 必须立即清空送达回执证据并返回 UNCONFIRMED
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            int tick = pollTick.incrementAndGet();
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:del-orig\",\"lastImageMsgId\":\"id:del-orig\",\"lastImageDomId\":\"dom:22\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:del-orig\"]}";
+            }
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:hist-swap\",\"lastImageMsgId\":\"id:hist-swap\",\"lastImageDomId\":\"dom:23\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:hist-swap\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome swappedDeliveredOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, swappedDeliveredOutcome,
+                    "送达气泡被不同身份的历史已读图替代后，必须重置证据并返回 UNCONFIRMED");
+        }
     }
 
     @Test

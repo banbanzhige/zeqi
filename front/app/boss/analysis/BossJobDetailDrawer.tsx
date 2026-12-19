@@ -1213,7 +1213,7 @@ export default function BossJobDetailDrawer({
                     <p>
                       {fetchingOriginalJd
                         ? "正在拉取原岗完整 JD 正文并重算规则评分..."
-                        : (job.platformFavorite || job.starred || job.sourceType === "PLATFORM_FAVORITE")
+                        : (job.starred || (job.platformFavorite ?? (job.sourceType === "PLATFORM_FAVORITE")))
                         ? "该收藏/关注岗位暂未拉取到完整 JD 正文"
                         : "该岗位暂无抓取到完整 JD 正文"}
                     </p>

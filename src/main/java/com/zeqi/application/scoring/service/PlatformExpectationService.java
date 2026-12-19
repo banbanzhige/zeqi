@@ -934,6 +934,7 @@ public class PlatformExpectationService {
         // 阶段 2：受限补抓缺失 JD（单次最多 30 条；优先消耗共享日桶，耗尽后自动启用收藏专属每日保底额度）
         int detailsBackfilled = 0;
         int detailsClosedInStage2 = 0;
+        int detailsFailed = 0;
         boolean stoppedByBudget = false;
         boolean stoppedByAuthOrRisk = false;
         if (!missingJdQueue.isEmpty() && commFetcher != null) {
@@ -959,6 +960,7 @@ public class PlatformExpectationService {
                         ScoringModels.PLATFORM_BOSS, cand.item().jobUrl(), cand.item().externalJobKey());
                 if (detail == null) {
                     bossService.touchBossDetailAttempted(cand.rowId());
+                    detailsFailed++;
                     continue;
                 }
                 if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())
@@ -979,6 +981,7 @@ public class PlatformExpectationService {
                             && !cand.recruiterId().equals(detailRecruiterId))
                         || (ambiguousId && (cand.recruiterId() == null || detailRecruiterId == null))) {
                     bossService.touchBossDetailAttempted(cand.rowId());
+                    detailsFailed++;
                     continue;
                 }
                 if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
@@ -995,6 +998,7 @@ public class PlatformExpectationService {
                     touchedRowIds.add(cand.rowId());
                 } else {
                     bossService.touchBossDetailAttempted(cand.rowId());
+                    detailsFailed++;
                 }
             }
         }
@@ -1039,9 +1043,10 @@ public class PlatformExpectationService {
             msg.append("；其余 ").append(remainingMissing).append(" 条暂未读到完整 JD，可打开原岗位链接查看");
         }
 
+        int remainingDeferred = Math.max(0, missingJdQueue.size() - detailsBackfilled - detailsClosedInStage2 - detailsFailed);
         recordFavoriteSyncSummaryDiag(
                 ScoringModels.PLATFORM_BOSS, items.size(), missingJdQueue.size(),
-                detailsBackfilled, closedSkipped, remainingMissing);
+                detailsBackfilled, closedSkipped, detailsFailed, remainingDeferred);
 
         return new FavoriteSyncResponse(
                 true,
@@ -1266,6 +1271,7 @@ public class PlatformExpectationService {
 
         int detailsBackfilled = 0;
         int detailsClosedInStage2 = 0;
+        int detailsFailed = 0;
         boolean stoppedByBudget = false;
         boolean stoppedByAuthOrRisk = false;
         if (!missingJdQueue.isEmpty() && commFetcher != null) {
@@ -1316,6 +1322,7 @@ public class PlatformExpectationService {
                     touchedRowIds.add(row.rowId());
                 } else {
                     store.touchDetailAttempted(row.rowId());
+                    detailsFailed++;
                 }
             }
         }
@@ -1357,9 +1364,10 @@ public class PlatformExpectationService {
             msg.append("；其余 ").append(remainingMissing).append(" 条暂未读到完整 JD，可打开原岗位链接查看");
         }
 
+        int remainingDeferred = Math.max(0, missingJdQueue.size() - detailsBackfilled - detailsClosedInStage2 - detailsFailed);
         recordFavoriteSyncSummaryDiag(
                 platform, items.size(), missingJdQueue.size(),
-                detailsBackfilled, closedSkipped, remainingMissing);
+                detailsBackfilled, closedSkipped, detailsFailed, remainingDeferred);
 
         return new FavoriteSyncResponse(
                 true, platform, STATUS_SUCCESS, msg.toString(),
@@ -1369,7 +1377,7 @@ public class PlatformExpectationService {
 
     private void recordFavoriteSyncSummaryDiag(
             String platform, int totalFetched, int missingCount,
-            int backfilled, int closedSkipped, int remainingMissing
+            int backfilled, int closedSkipped, int failedCount, int remainingDeferred
     ) {
         if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
         try {
@@ -1379,14 +1387,16 @@ public class PlatformExpectationService {
             meta.put("processed", missingCount);
             meta.put("success", backfilled);
             meta.put("skipped", closedSkipped);
-            meta.put("failed", remainingMissing);
+            meta.put("failed", Math.max(0, failedCount));
+            meta.put("remaining", Math.max(0, remainingDeferred));
             diagnosticsService.record(
                     diagPlatform,
                     com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
                     "INFO",
                     "FAVORITE_SYNC_SUMMARY",
                     diagPlatform + " 收藏同步汇总（收藏=" + totalFetched + "，待补=" + missingCount
-                            + "，补齐=" + backfilled + "，剩余=" + remainingMissing + "）",
+                            + "，补齐=" + backfilled + "，失败=" + Math.max(0, failedCount)
+                            + "，待后续=" + Math.max(0, remainingDeferred) + "）",
                     meta
             );
         } catch (Exception ignored) {

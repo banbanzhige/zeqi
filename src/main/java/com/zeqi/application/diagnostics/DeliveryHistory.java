@@ -17,7 +17,7 @@ final class DeliveryHistory {
     private static final long RETENTION = Duration.ofDays(3).toMillis();
     private static final Set<String> PLATFORMS = Set.of("boss", "zhilian", "liepin", "51job", "wpin", "gxrc");
     private static final Set<String> COUNTERS = Set.of("index", "elapsedMs", "total", "processed", "success",
-            "skipped", "failed", "consecutiveFailures", "matchedLocal", "unmatchedLocal", "deliveryBackfilled",
+            "skipped", "failed", "remaining", "consecutiveFailures", "matchedLocal", "unmatchedLocal", "deliveryBackfilled",
             "fetched", "feedbackItems", "talkDelivered", "talkChatOnly", "mergedCount", "parsedItems",
             "reasonCode", "beforeImgCount", "afterImgCount", "rootFound", "statusDelivered", "uploadRespSeen",
             "localPreview");
