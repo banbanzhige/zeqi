@@ -621,7 +621,8 @@ public class GxrcPlatformFeedProvider implements PlatformExpectationProvider, Pl
             return new ParsedFavoritesPage(true, false, pageIndex, totalPages, totalCount, hasNext,
                     arr.length() == out.size() && data.optInt("pageIndex", -1) > 0
                             && data.optInt("totalCount", -1) >= 0 && data.optInt("totalPages", -1) >= 0
-                            && data.opt("hasNextPages") instanceof Boolean, out);
+                            && (!data.has("hasNextPages") || (data.opt("hasNextPages") instanceof Boolean
+                            && hasNext == (pageIndex < totalPages))), out);
         } catch (Exception e) {
             return new ParsedFavoritesPage(false, false, 0, 0, 0, false, false, List.of());
         }

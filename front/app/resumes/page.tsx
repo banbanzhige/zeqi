@@ -495,6 +495,24 @@ export default function ResumesCenterPage() {
       }
     }
     void loadList({ urlResumeId, urlTab, urlTrackId, hasUrlJobIntent })
+    if (new URLSearchParams(window.location.search).get('review') === 'gxrc') {
+      const controller = new AbortController()
+      void fetch(API_BASE + '/api/resumes/sync-platform/gxrc/review', { cache: 'no-store', signal: controller.signal })
+        .then((res) => res.json())
+        .then((data) => {
+          if (controller.signal.aborted) return
+          if (data.status !== 'REVIEW_REQUIRED' || data.platform !== 'gxrc' || !data.reviewToken || !data.sanitizedText) {
+            setNotice({ type: 'warning', text: data.message || '核对内容已过期，请重新同步广西人才网简历' })
+            return
+          }
+          setUseAi(data.useAi === true)
+          setSyncReview({ platform: 'gxrc', token: data.reviewToken, previous: data.previousText ?? '', incoming: data.sanitizedText })
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setNotice({ type: 'warning', text: '暂时无法读取待核对的简历，请重新同步' })
+        })
+      return () => controller.abort()
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -2858,7 +2876,9 @@ export default function ResumesCenterPage() {
         onClose={() => setSyncReview(null)}
         onConfirm={() => { if (syncReview) void handleSyncPlatformResume(syncReview.platform, syncReview.token) }}
         title="更新广西人才网在线简历？"
-        description="请核对两份脱敏正文。确认后将更新这份母版及其画像，取消则保留原内容。"
+        description={useAi && aiConfigured
+          ? '确认后会用本次预览的脱敏正文更新母版，并交给已配置的模型整理画像。取消则保留原内容。'
+          : '确认后会用本次预览的脱敏正文更新母版和本地画像。取消则保留原内容。'}
         confirmLabel="确认更新"
         tone="warning"
       >

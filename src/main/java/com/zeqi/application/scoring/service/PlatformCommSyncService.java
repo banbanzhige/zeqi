@@ -348,9 +348,9 @@ public class PlatformCommSyncService {
             for (String platform : eligible) {
                 if (!isAutoSyncPlatformAvailable(platform)) continue;
                 LocalDateTime now = LocalDateTime.now();
+                var session = PlatformSyncSession.capture(platform);
                 PlatformCommSyncStateEntity prevState = syncStateMapper.selectById(platform);
                 lastAutoAttemptAt.put(platform, now);
-                long epoch = gxrcEpoch(platform);
                 FetchedCommBatch batch;
                 try {
                     batch = commFetcher.fetchPlatformCommHot(platform);
@@ -360,10 +360,10 @@ public class PlatformCommSyncService {
                     continue;
                 }
                 if (batch == null) continue;
-                if (epoch >= 0 && epoch != gxrcService.sessionEpoch()) continue;
+                if (!session.current()) continue;
                 if (!PlatformCommFetcher.STATUS_SUCCESS.equals(batch.status())) {
-                    if (epoch >= 0 && batch.items() != null && !batch.items().isEmpty()) {
-                        ingestPlatformBatch(platform, batch, now, epoch);
+                    if (ScoringModels.PLATFORM_GXRC.equals(platform) && batch.items() != null && !batch.items().isEmpty()) {
+                        ingestPlatformBatch(platform, batch, now, session);
                     }
                     LocalDateTime completedAt = LocalDateTime.now();
                     if (!PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
@@ -371,20 +371,21 @@ public class PlatformCommSyncService {
                     }
                     int keptFetched = prevState != null && prevState.getFetchedCount() != null ? prevState.getFetchedCount() : 0;
                     int keptUnread = prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0;
-                    saveSyncState(platform, prevState, batch.status(), batch.message(),
+                    saveSyncState(session, platform, prevState, batch.status(), batch.message(),
                             keptFetched, keptUnread, 0, countPendingByPlatform(platform), completedAt, false);
                     continue;
                 }
 
-                IngestStats stats = ingestPlatformBatch(platform, batch, now, epoch);
+                IngestStats stats = ingestPlatformBatch(platform, batch, now, session);
                 lastFailedAttempt.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
                 totalAutoAdvanced += stats.autoAdvancedCount();
                 totalNewPending += stats.newPendingCount();
 
-                String msg = buildPlatformSuccessMessage(stats);
-                saveSyncState(platform, prevState, PlatformCommFetcher.STATUS_SUCCESS, msg,
+                String msg = ScoringModels.PLATFORM_GXRC.equals(platform) && !isBlank(batch.message())
+                        ? batch.message() : buildPlatformSuccessMessage(stats);
+                saveSyncState(session, platform, prevState, PlatformCommFetcher.STATUS_SUCCESS, msg,
                         stats.fetchedCount(), stats.unreadTotal(), stats.autoAdvancedCount(),
                         countPendingByPlatform(platform), LocalDateTime.now(), true);
                 notes.add(ScoringModels.platformLabel(platform) + "：" + msg);
@@ -479,6 +480,7 @@ public class PlatformCommSyncService {
 
             for (String platform : targets) {
                 LocalDateTime now = LocalDateTime.now();
+                var session = PlatformSyncSession.capture(platform);
                 PlatformCommSyncStateEntity prevState = syncStateMapper.selectById(platform);
                 long remain = computeCooldownRemainingSeconds(prevState, now);
                 if (remain > 0) {
@@ -487,13 +489,12 @@ public class PlatformCommSyncService {
                 }
                 if (!commFetcher.isPlatformLoggedIn(platform) && !commFetcher.hasPlatformSavedSession(platform)) {
                     lastFailedAttempt.remove(platform);
-                    saveSyncState(platform, prevState, PlatformCommFetcher.STATUS_NOT_LOGGED_IN,
+                    saveSyncState(session, platform, prevState, PlatformCommFetcher.STATUS_NOT_LOGGED_IN,
                             "未登录，已跳过", 0, prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0,
                             0, countPendingByPlatform(platform), now, false);
                     continue;
                 }
 
-                long epoch = gxrcEpoch(platform);
                 FetchedCommBatch batch;
                 try {
                     batch = commFetcher.fetchPlatformComm(platform);
@@ -507,10 +508,10 @@ public class PlatformCommSyncService {
                     batch = FetchedCommBatch.error(platform, "拉取结果为空");
                 }
 
-                if (epoch >= 0 && epoch != gxrcService.sessionEpoch()) continue;
+                if (!session.current()) continue;
                 if (!PlatformCommFetcher.STATUS_SUCCESS.equals(batch.status())) {
-                    if (epoch >= 0 && batch.items() != null && !batch.items().isEmpty()) {
-                        ingestPlatformBatch(platform, batch, now, epoch);
+                    if (ScoringModels.PLATFORM_GXRC.equals(platform) && batch.items() != null && !batch.items().isEmpty()) {
+                        ingestPlatformBatch(platform, batch, now, session);
                     }
                     LocalDateTime completedAt = LocalDateTime.now();
                     if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
@@ -520,13 +521,13 @@ public class PlatformCommSyncService {
                     }
                     int keptFetched = prevState != null && prevState.getFetchedCount() != null ? prevState.getFetchedCount() : 0;
                     int keptUnread = prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0;
-                    saveSyncState(platform, prevState, batch.status(), batch.message(),
+                    saveSyncState(session, platform, prevState, batch.status(), batch.message(),
                             keptFetched, keptUnread, 0, countPendingByPlatform(platform), completedAt, false);
                     notes.add(ScoringModels.platformLabel(platform) + "：" + batch.message());
                     continue;
                 }
 
-                IngestStats stats = ingestPlatformBatch(platform, batch, now, epoch);
+                IngestStats stats = ingestPlatformBatch(platform, batch, now, session);
                 lastFailedAttempt.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
@@ -534,7 +535,7 @@ public class PlatformCommSyncService {
                 totalNewPending += stats.newPendingCount();
 
                 String msg = buildPlatformSuccessMessage(stats);
-                saveSyncState(platform, prevState, PlatformCommFetcher.STATUS_SUCCESS, msg,
+                saveSyncState(session, platform, prevState, PlatformCommFetcher.STATUS_SUCCESS, msg,
                         stats.fetchedCount(), stats.unreadTotal(), stats.autoAdvancedCount(),
                         countPendingByPlatform(platform), LocalDateTime.now(), true);
                 notes.add(ScoringModels.platformLabel(platform) + "：" + msg);
@@ -563,15 +564,11 @@ public class PlatformCommSyncService {
     /**
      * 将单平台拉取到的规范化只读条目入库、匹配本地岗位、执行单向推进并分拣待认领收件箱。
      */
-    private long gxrcEpoch(String platform) {
-        return ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null ? gxrcService.sessionEpoch() : -1;
-    }
-
     public IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now) {
-        return ingestPlatformBatch(rawPlatform, batch, now, gxrcEpoch(rawPlatform));
+        return ingestPlatformBatch(rawPlatform, batch, now, PlatformSyncSession.capture(rawPlatform));
     }
 
-    private IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now, long epoch) {
+    private IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now, PlatformSyncSession session) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         List<FetchedCommItem> items = batch != null && batch.items() != null ? batch.items() : List.of();
         LocalDateTime ts = now != null ? now : LocalDateTime.now();
@@ -582,25 +579,12 @@ public class PlatformCommSyncService {
         int matchedCount = 0;
         int unmatchedCount = 0;
         int deliveryBackfilledCount = 0;
-        Map<String, List<FetchedCommItem>> events = new HashMap<>();
-        if (epoch >= 0 && batch != null && batch.deliveryEvents() != null) {
-            for (var event : batch.deliveryEvents()) {
-                if (isGxrcDeliveryHistory(event.rawSource()) && platform.equals(event.platform())) {
-                    events.computeIfAbsent(event.externalThreadKey(), k -> new ArrayList<>()).add(event);
-                }
-            }
-        }
 
         for (FetchedCommItem item : items) {
             if (item == null || isBlank(item.externalThreadKey())) continue;
             IngestedItem result = ScoringWriteLock.executeInWriteTransaction(transactionManager,
                     this::primeSnapshotWriteLock, () -> {
-                        if (epoch >= 0) {
-                            gxrcService.requireSession(epoch);
-                            for (var event : events.getOrDefault(item.externalThreadKey(), List.of())) {
-                                gxrcService.recordDeliveryEvent(event, extractGxrcDeliverTimeFromActivityLabel(event.lastActivityLabel())[0]);
-                            }
-                        }
+                        session.check();
                         return ingestItem(platform, jobIndex, item, ts);
                     });
             if (result.advanced()) autoAdvanced++;
@@ -2207,6 +2191,7 @@ public class PlatformCommSyncService {
     }
 
     private void saveSyncState(
+            PlatformSyncSession session,
             String platform,
             PlatformCommSyncStateEntity prev,
             String status,
@@ -2223,6 +2208,8 @@ public class PlatformCommSyncService {
                 transactionManager,
                 this::primeSnapshotWriteLock,
                 () -> {
+                    // 可能在最后一条记录入库与统计写回之间换号。
+                    if (!session.current()) return 0;
                     PlatformCommSyncStateEntity entity = prev != null ? prev : new PlatformCommSyncStateEntity();
                     entity.setPlatform(platform);
                     if (updateLastSyncedAt) {

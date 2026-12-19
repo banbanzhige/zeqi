@@ -140,6 +140,17 @@ public class ResumeController {
         LocalAccessGuard.requireLocalAccess(request, "在线简历同步仅支持本机或已解锁的访问会话");
     }
 
+    @GetMapping("/sync-platform/{platform}/review")
+    public ResponseEntity<Map<String, Object>> pendingReview(@PathVariable String platform) {
+        var result = userResumeService.getPendingResumeReview(platform);
+        if (result == null) return ResponseEntity.status(HttpStatus.GONE)
+                .body(errorBody("待核对内容已过期，请从对应平台重新同步"));
+        var body = buildResumeSyncResponse(result);
+        var task = onboardingTaskService == null ? null : onboardingTaskService.getSnapshot().resumeSyncs().get(platform);
+        body.put("useAi", task != null && task.useAi());
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore()).body(body);
+    }
+
     @PostMapping("/sync-platform/{platform}")
     public ResponseEntity<Map<String, Object>> syncPlatformOnlineResume(
             @PathVariable String platform,

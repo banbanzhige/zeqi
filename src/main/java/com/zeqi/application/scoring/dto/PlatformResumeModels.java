@@ -28,8 +28,14 @@ public final class PlatformResumeModels {
             String title,
             String rawText,
             String sourceType,
-            List<String> detectedAttachments
+            List<String> detectedAttachments,
+            String sourceIdentity
     ) {
+        public PlatformResumeFetchResult(String platform, String status, String message, String title, String rawText,
+                                         String sourceType, List<String> detectedAttachments) {
+            this(platform, status, message, title, rawText, sourceType, detectedAttachments, null);
+        }
+
         public static PlatformResumeFetchResult success(
                 String platform,
                 String message,

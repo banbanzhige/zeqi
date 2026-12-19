@@ -1791,8 +1791,10 @@ class GxrcPlatformTest {
         client.setPlaywrightManagerForTesting(pm);
 
         var emptyCity = client.searchPlatformFirstPage(ScoringModels.PLATFORM_GXRC, "运营", "", 20);
-        assertEquals(com.zeqi.application.scoring.dto.ExploreSearchModels.STATUS_SKIPPED, emptyCity.status());
-        verify(sPage, never()).evaluate(anyString(), any());
+        assertEquals(com.zeqi.application.scoring.dto.ExploreSearchModels.STATUS_SUCCESS, emptyCity.status());
+        assertTrue(emptyCity.message().contains("全广西"));
+        assertFalse(GxrcDictionaries.resolveSearchLocations(List.of(), List.of()).hasValidTarget(),
+                "手动探索留空不限，不得改变监控的地区守卫");
         var liveResAll = client.searchPlatformFirstPage(ScoringModels.PLATFORM_GXRC, "运营", "全广西", 20);
         assertEquals(com.zeqi.application.scoring.dto.ExploreSearchModels.STATUS_SUCCESS, liveResAll.status());
         assertEquals(2, liveResAll.items().size());

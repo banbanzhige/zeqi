@@ -1,14 +1,11 @@
 package com.zeqi.worker.gxrc;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 广西人才网（s.gxrc.com）广西区内城市/区县及筛选字典（离线内置 + 可选运行时刷新缓存）。
+ * 广西人才网（s.gxrc.com）广西区内城市/区县及筛选字典（随版本更新的站内地区编码）。
  * <p>
  * 地区红线（调研 3.3 / M2.2）：
  * 1. 区分行政层级与平台层级：广西 15 个站内一级选项含 14 个地级市 + 单列叶节点「凭祥市(150)」（崇左 77 下不含凭祥）；
@@ -21,8 +18,6 @@ public final class GxrcDictionaries {
     public static final String ALL_GUANGXI_CODE = "1";
     public static final String ALL_GUANGXI_NAME = "全广西";
     public static final int DEFAULT_ORDER_TYPE = 2;
-
-    private static final long CACHE_TTL_MS = 6L * 3600_000L;
 
     public record DistrictOption(String code, String name, String parentCityCode, String parentCityName) {}
 
@@ -73,8 +68,6 @@ public final class GxrcDictionaries {
         }
     }
 
-    private record CachedDistricts(List<DistrictOption> districts, long expiresAtMs) {}
-
     private static final List<CityOption> BUILTIN_CITIES = buildBuiltinCities();
     private static final Map<String, CityOption> CITY_BY_CODE;
     private static final Map<String, CityOption> CITY_BY_NORMALIZED_NAME;
@@ -83,8 +76,6 @@ public final class GxrcDictionaries {
     private static final Set<String> VALID_SALARY_CODES;
     private static final Set<String> VALID_WORK_AGES;
     private static final Set<String> VALID_FIRST_DAYS;
-
-    private static final ConcurrentHashMap<String, CachedDistricts> LIVE_DISTRICT_CACHE = new ConcurrentHashMap<>();
 
     static {
         Map<String, CityOption> byCode = new LinkedHashMap<>();
@@ -123,17 +114,7 @@ public final class GxrcDictionaries {
     }
 
     public static List<CityOption> listCities() {
-        List<CityOption> out = new ArrayList<>(BUILTIN_CITIES.size());
-        long now = System.currentTimeMillis();
-        for (CityOption base : BUILTIN_CITIES) {
-            CachedDistricts cached = LIVE_DISTRICT_CACHE.get(base.code());
-            if (cached != null && cached.expiresAtMs() > now && !cached.districts().isEmpty()) {
-                out.add(new CityOption(base.code(), base.name(), false, cached.districts()));
-            } else {
-                out.add(base);
-            }
-        }
-        return out;
+        return BUILTIN_CITIES;
     }
 
     /**
@@ -271,46 +252,6 @@ public final class GxrcDictionaries {
         return out;
     }
 
-    public static boolean updateCachedDistricts(String parentCityCode, String jsonBody) {
-        if (parentCityCode == null || jsonBody == null || jsonBody.isBlank()) return false;
-        CityOption city = CITY_BY_CODE.get(parentCityCode.trim());
-        if (city == null || city.leaf()) return false;
-        try {
-            JSONObject root = new JSONObject(jsonBody);
-            if (root.optInt("code", 0) != 1) return false;
-            JSONArray data = root.optJSONArray("data");
-            if (data == null || data.isEmpty()) return false;
-            List<DistrictOption> parsed = new ArrayList<>();
-            for (int i = 0; i < data.length(); i++) {
-                JSONObject item = data.optJSONObject(i);
-                if (item == null) continue;
-                if (item.has("parentID") && !city.code().equals(item.optString("parentID"))) return false;
-                String id = item.optString("keywordID", item.optString("id", item.optString("districtID", ""))).trim();
-                String name = item.optString("keywordName", item.optString("name", item.optString("districtName", ""))).trim();
-                if (!id.isEmpty() && id.matches("\\d+") && !name.isEmpty()) {
-                    parsed.add(new DistrictOption(id, name, city.code(), city.name()));
-                }
-            }
-            // 只接受完整的同城字典，响应缺项不能移除用户已经勾选的区县。
-            Set<String> codes = new HashSet<>();
-            for (DistrictOption d : parsed) {
-                DistrictOption known = DISTRICT_BY_CODE.get(d.code());
-                if (known != null && !known.parentCityCode().equals(city.code())) return false;
-                if (d.name().length() > 40 || !codes.add(d.code())) return false;
-            }
-            if (city.districts().stream().anyMatch(d -> !codes.contains(d.code()))) return false;
-            if (!parsed.isEmpty() && parsed.size() == data.length()) {
-                LIVE_DISTRICT_CACHE.put(city.code(), new CachedDistricts(
-                        Collections.unmodifiableList(parsed),
-                        Instant.now().toEpochMilli() + CACHE_TTL_MS
-                ));
-                return true;
-            }
-        } catch (Exception ignored) {
-        }
-        return false;
-    }
-
     /**
      * 按广西城市守卫解析搜索地区：
      * - 指定区县 -> businessDistinct:["230","234"] 且 workPlace:[]（同时记录父级城市名）；
@@ -319,6 +260,16 @@ public final class GxrcDictionaries {
      * - 空值、未知或区外城市 -> skippedInputs 记录跳过项，绝不静默回退到南宁或全广西。
      */
     public static LocationResolution resolveSearchLocations(List<String> targetCities, List<String> targetDistricts) {
+        return resolveLocations(targetCities, targetDistricts, false);
+    }
+
+    /** 工作台选择器允许同时选整座城市及另一座城市的区县；方向偏好只允许本城下属区县。 */
+    public static LocationResolution resolvePickerLocations(List<String> targetCities, List<String> targetDistricts) {
+        return resolveLocations(targetCities, targetDistricts, true);
+    }
+
+    private static LocationResolution resolveLocations(List<String> targetCities, List<String> targetDistricts,
+                                                       boolean independentDistricts) {
         LinkedHashSet<Integer> workPlaces = new LinkedHashSet<>();
         LinkedHashSet<String> businessDistincts = new LinkedHashSet<>();
         LinkedHashSet<String> refinedParentCityCodes = new LinkedHashSet<>();
@@ -339,10 +290,7 @@ public final class GxrcDictionaries {
             for (String raw : expandedDistricts) {
                 if (raw == null || raw.isBlank()) continue;
                 DistrictOption dist = resolveDistrict(raw, expandedCities);
-                // 平台选择器只存“整市 + 其他市的区县”，方向偏好则使用城市名称限定区县。
-                boolean separateCityCodes = !expandedCities.isEmpty() && expandedCities.stream()
-                        .allMatch(token -> token.matches("[0-9]+")) && raw.matches("[0-9]+");
-                if (dist != null && (cityScope.isEmpty() || separateCityCodes || cityScope.contains(dist.parentCityCode()))) {
+                if (dist != null && (cityScope.isEmpty() || independentDistricts || cityScope.contains(dist.parentCityCode()))) {
                     businessDistincts.add(dist.code());
                     refinedParentCityCodes.add(dist.parentCityCode());
                     matchedCityNames.add(dist.parentCityName());
@@ -446,25 +394,11 @@ public final class GxrcDictionaries {
                 }
             }
         }
-        for (CachedDistricts cached : LIVE_DISTRICT_CACHE.values()) {
-            if (cached.expiresAtMs() <= System.currentTimeMillis()) continue;
-            for (DistrictOption d : cached.districts()) {
-                if (d.code().equals(t)) return d;
-            }
-        }
         String norm = normalizeRegionToken(t);
         if (norm.isEmpty()) return null;
         List<DistrictOption> candidates = new ArrayList<>();
         List<DistrictOption> builtin = DISTRICTS_BY_NORMALIZED_NAME.get(norm);
         if (builtin != null) candidates.addAll(builtin);
-        for (CachedDistricts cached : LIVE_DISTRICT_CACHE.values()) {
-            if (cached.expiresAtMs() <= System.currentTimeMillis()) continue;
-            for (DistrictOption d : cached.districts()) {
-                if (normalizeRegionToken(d.name()).equals(norm) && candidates.stream().noneMatch(c -> c.code().equals(d.code()))) {
-                    candidates.add(d);
-                }
-            }
-        }
         if (candidates.size() == 1) {
             return candidates.get(0);
         }

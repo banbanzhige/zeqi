@@ -1432,13 +1432,17 @@ export default function HomeOverviewPage() {
                 </span>
               </span>
               <div className="flex items-center gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => handleOpenWizardAtStep({ step: 3, resumeId: latestResumeSync.resumeId })}
-                  className="font-semibold hover:underline cursor-pointer"
-                >
-                  {latestResumeSync.stage === 'DONE' ? '查看结果 / 填充方向 →' : '回向导重试 →'}
-                </button>
+                {latestResumeSync.stage === 'REVIEW_REQUIRED' && latestResumeSync.platform === 'gxrc' ? (
+                  <Link href="/resumes?review=gxrc" className="font-semibold hover:underline">核对简历变化 →</Link>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenWizardAtStep({ step: 3, resumeId: latestResumeSync.resumeId })}
+                    className="font-semibold hover:underline cursor-pointer"
+                  >
+                    {latestResumeSync.stage === 'DONE' ? '查看结果 / 填充方向 →' : '回向导重试 →'}
+                  </button>
+                )}
                 <button
                   type="button"
                   aria-label="关闭简历同步结果提示"

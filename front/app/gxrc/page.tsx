@@ -16,6 +16,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { Input } from '@/components/ui/input'
@@ -358,7 +359,6 @@ export default function GxrcPage() {
   const [configLoaded, setConfigLoaded] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-  const [refreshingDistricts, setRefreshingDistricts] = useState(false)
   const [saveNotice, setSaveNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [configSavedSeq, setConfigSavedSeq] = useState(0)
   const [showAdvancedTags, setShowAdvancedTags] = useState(false)
@@ -366,20 +366,38 @@ export default function GxrcPage() {
 
   const [resumeError, setResumeError] = useState<string | null>(null)
   const [resuming, setResuming] = useState(false)
+  const [switchToken, setSwitchToken] = useState<string | null>(null)
+  const [switchBusy, setSwitchBusy] = useState(false)
+  const [switchMessage, setSwitchMessage] = useState('')
 
-  const refreshDistricts = async (city: GxrcCityOption) => {
-    if (refreshingDistricts) return
-    setRefreshingDistricts(true)
+  const switchAccount = async (confirmation?: string) => {
+    if (switchBusy) return
+    setSwitchBusy(true)
+    setSwitchMessage('')
     try {
-      const res = await fetch(API_BASE + '/api/gxrc/districts/' + encodeURIComponent(city.code) + '/refresh', { method: 'POST' })
-      const data = await res.json()
-      if (!res.ok || !data.success || !Array.isArray(data.cityOptions)) throw new Error()
-      setCityOptions(mergeGxrcCityOptions(data.cityOptions))
-      setSaveNotice({ ok: true, text: city.name + '区县已更新，已保留当前选择' })
-    } catch {
-      setSaveNotice({ ok: false, text: '区县暂时无法更新，已保留现有选项' })
+      const res = await fetch(API_BASE + '/api/gxrc/account/switch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmation }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) throw new Error(data.message || '暂时无法核对账号，请稍后重试')
+      if (data.confirmation) {
+        setSwitchToken(data.confirmation)
+      } else {
+        setSwitchToken(null)
+        if (data.switched) {
+          // 清理旧账号仍在前端内存中的卡片、意向和任务快照。
+          window.location.reload()
+          return
+        }
+        setSwitchMessage(data.message)
+      }
+    } catch (error) {
+      setSwitchToken(null)
+      setSwitchMessage(error instanceof Error ? error.message : '核对账号失败，请重试')
     } finally {
-      setRefreshingDistricts(false)
+      setSwitchBusy(false)
     }
   }
 
@@ -657,6 +675,28 @@ export default function GxrcPage() {
             </Link>
           </div>
 
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3 text-xs">
+            <div className="space-y-1">
+              <div className="font-medium">换了广西人才网账号？</div>
+              <div className="text-muted-foreground">先在顶栏登录新账号，再核对并切换本机同步记录。</div>
+              {switchMessage && <p role="status" className="text-foreground">{switchMessage}</p>}
+            </div>
+            <Button type="button" variant="outline" size="sm" disabled={switchBusy || saving || hasUnsavedChanges}
+              onClick={() => void switchAccount()} className="text-xs">
+              {switchBusy ? '核对中…' : hasUnsavedChanges ? '请先保存配置' : '核对并切换账号'}
+            </Button>
+          </div>
+          <ConfirmDialog
+            open={Boolean(switchToken)}
+            title="切换广西人才网同步账号？"
+            description="原账号的收藏、意向和投后记录会在本机保留，切回后恢复。原简历保留为本地母版。已有求职方向、岗位和本地星标仍可使用。切换后定时监控和推荐流将关闭，请先核对方向及绑定的简历。"
+            tone="warning"
+            confirmLabel="确认切换"
+            loading={switchBusy}
+            onClose={() => setSwitchToken(null)}
+            onConfirm={() => { if (switchToken) void switchAccount(switchToken) }}
+          />
+
           {loadError && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/40 bg-card px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200 shadow-xs">
               <span>{loadError}</span>
@@ -696,8 +736,6 @@ export default function GxrcPage() {
             </CardHeader>
             <CardContent className="space-y-5">
               <GxrcRegionPicker
-                refreshing={refreshingDistricts}
-                onRefresh={(city) => void refreshDistricts(city)}
                 cityOptions={cityOptions}
                 allGuangxiOption={allGuangxiOption}
                 selectedCities={config.targetCities}
@@ -1317,7 +1355,7 @@ export default function GxrcPage() {
                 </div>
 
                 <p className="text-[11px] text-muted-foreground leading-relaxed">
-                  仅对新发现或缺少完整描述的岗位按限额读取详情页；已有完整信息的老岗位复扫不消耗详情额度，且不会自动点击查看联系方式。
+                  新岗位、描述不完整或薪资等条件有变化时，会按额度核对详情。普通复扫不重复读取详情，也不会自动查看联系方式。
                 </p>
               </CollapsibleSection>
             </CardContent>

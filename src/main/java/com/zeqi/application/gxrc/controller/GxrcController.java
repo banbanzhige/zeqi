@@ -3,6 +3,13 @@ package com.zeqi.application.gxrc.controller;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.gxrc.dto.GxrcModels.GxrcConfigDto;
 import com.zeqi.application.gxrc.service.GxrcService;
+import com.zeqi.application.gxrc.service.GxrcAccountService;
+import com.zeqi.application.scoring.service.PlatformSyncSession;
+import com.zeqi.application.security.LocalAccessGuard;
+import com.zeqi.worker.gxrc.GxrcCollector;
+import com.zeqi.worker.gxrc.GxrcReadPage;
+import jakarta.servlet.http.HttpServletRequest;
+import org.json.JSONObject;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.dto.JobProgressMessage;
@@ -22,11 +29,6 @@ import org.springframework.web.context.request.async.AsyncRequestNotUsableExcept
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -45,6 +47,9 @@ public class GxrcController {
 
     @Autowired
     private GxrcService gxrcService;
+
+    @Autowired
+    private GxrcAccountService accountService;
 
     @Autowired
     private GxrcMonitorScheduler monitorScheduler;
@@ -132,30 +137,6 @@ public class GxrcController {
         body.put("cityOptions", GxrcDictionaries.toCityOptionsPayload());
         body.put("filterOptions", GxrcDictionaries.toFilterOptionsPayload());
         return ResponseEntity.ok(body);
-    }
-
-    /** 仅从固定公开地址刷新一个已知城市，不携带登录凭据，失败保留内置字典。 */
-    @PostMapping("/districts/{cityCode}/refresh")
-    public ResponseEntity<Map<String, Object>> refreshDistricts(@PathVariable String cityCode) {
-        var city = GxrcDictionaries.resolveCity(cityCode);
-        if (city == null || city.leaf() || !city.code().equals(cityCode)) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请选择可查询区县的城市"));
-        }
-        URI url = URI.create("https://s.gxrc.com/api/Data/District?parentID=" + city.code()
-                + "&withCache=true&districtId=0&from=0");
-        try (HttpClient client = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY)
-                .connectTimeout(Duration.ofSeconds(5)).followRedirects(HttpClient.Redirect.NEVER).build()) {
-            var request = HttpRequest.newBuilder(url).timeout(Duration.ofSeconds(10)).GET().build();
-            var response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() == 200 && GxrcDictionaries.updateCachedDistricts(city.code(), response.body())) {
-                return ResponseEntity.ok(Map.of("success", true, "cityOptions", GxrcDictionaries.toCityOptionsPayload()));
-            }
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        } catch (IOException ignored) {
-            // 网络不可用时不清空已有地区。
-        }
-        return ResponseEntity.ok(Map.of("success", false, "message", "区县暂时无法更新，已保留现有选项"));
     }
 
     @PostMapping("/config")
@@ -248,6 +229,44 @@ public class GxrcController {
             response.put("success", false);
             response.put("message", UserFriendlyErrorTranslator.translate(e, "检查广西人才网登录状态失败"));
             return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    @PostMapping("/account/switch")
+    public ResponseEntity<Map<String,Object>> switchAccount(HttpServletRequest request,
+            @RequestBody(required = false) Map<String,String> body) {
+        LocalAccessGuard.requireLocalAccess(request, "仅支持本机或已解锁的会话切换账号");
+        if (playwrightManager == null || !playwrightManager.isLoggedIn("gxrc"))
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录要使用的广西人才网账号"));
+        if (monitorScheduler.isRunning() || monitorScheduler.isRiskPausedForAccountSwitch())
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", "请先停止采集并完成安全验证"));
+        try {
+            var session = PlatformSyncSession.capture("gxrc");
+            String verified = playwrightManager.callWithReadOnlyTab("gxrc", page -> {
+                if (!GxrcReadPage.isSameOriginHost(page.url(), GxrcReadPage.HOST_SEARCH)) {
+                    var nav = GxrcReadPage.navigateSameOrigin(page, "https://s.gxrc.com/", GxrcReadPage.HOST_SEARCH, 400);
+                    if (!nav.ok()) return null;
+                }
+                var result = GxrcReadPage.getJsonSameOrigin(page, GxrcCollector.IDENTITY_API_URL, GxrcReadPage.HOST_SEARCH);
+                if (!result.ok() || result.statusCode() != 200) return null;
+                JSONObject root = new JSONObject(result.body());
+                if (root.optInt("code") != 1) return null;
+                String id = root.getJSONObject("data").optString("jobSeekerID", "");
+                return id.matches("[1-9][0-9]*") ? GxrcService.hashAccountIdentity(id) : null;
+            });
+            session.check();
+            if (verified == null) throw new IllegalStateException();
+            String token = body == null ? null : body.get("confirmation");
+            if (token == null) {
+                String challenge = accountService.prepare(verified, session);
+                if (challenge == null) return ResponseEntity.ok(Map.of("success", true, "message", "当前账号可直接使用，无需切换"));
+                return ResponseEntity.ok(Map.of("success", true, "confirmation", challenge));
+            }
+            accountService.confirm(token, verified);
+            monitorScheduler.onAccountSwitched();
+            return ResponseEntity.ok(Map.of("success", true, "switched", true, "message", "已切换账号，请核对方向并按需开启监控"));
+        } catch (RuntimeException e) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", "无法确认账号或本地数据已变化，请刷新后重新核对"));
         }
     }
 

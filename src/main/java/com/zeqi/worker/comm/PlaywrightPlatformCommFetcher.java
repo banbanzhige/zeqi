@@ -149,7 +149,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 return zeroTab.get();
             }
         }
-        return playwrightManager.callWithHotReadOnlyTab(toManagerPlatformKey(platform), page -> fetchCommInTab(platform, page))
+        return playwrightManager.callWithHotReadOnlyTab(toManagerPlatformKey(platform), page ->
+                ScoringModels.PLATFORM_GXRC.equals(platform) ? fetchGxrcComm(page, true) : fetchCommInTab(platform, page))
                 .orElseGet(() -> FetchedCommBatch.skippedNotLoggedIn(platform, "平台会话未在线，已跳过"));
     }
 
@@ -2480,6 +2481,13 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     public static final String GXRC_CHAT_DIALOGUE_POS_PREFIX = "https://my.gxrc.com/chat/api/im/dialogueposition/ent";
 
     FetchedCommBatch fetchGxrcComm(Page page) {
+        return fetchGxrcComm(page, false);
+    }
+
+    // 后台每次刷新首页，另轮转一页历史。手动同步完整翻页，达到上限明确告知。
+    private final Map<String, Integer> gxrcNextPages = new java.util.concurrent.ConcurrentHashMap<>();
+
+    FetchedCommBatch fetchGxrcComm(Page page, boolean recentOnly) {
         String platform = ScoringModels.PLATFORM_GXRC;
         if (page == null) {
             return FetchedCommBatch.error(platform, "浏览器标签页未就绪");
@@ -2540,63 +2548,76 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
         // 每个来源独立翻页。异常时保留已核实的正向记录，不得把未读完的部分当成全量。
         Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
-        Map<String, FetchedCommItem> events = new LinkedHashMap<>();
+        boolean sampled = false;
         for (boolean delivery : new boolean[]{true, false}) {
             Set<String> pageKeys = new HashSet<>();
             int received = 0;
-            for (int p = 1; p <= GXRC_COMM_PAGE_LIMIT; p++) {
+            String cursorKey = accountScope + (delivery ? ":delivery" : ":visit");
+            int historyPage = 2;
+            for (int step = 1; step <= (recentOnly ? 2 : GXRC_COMM_PAGE_LIMIT); step++) {
+                int p = recentOnly && step == 2 ? historyPage : step;
                 String url = delivery ? GXRC_DELIVERY_API_PREFIX + p + "&pagesize=20"
                         : GXRC_VISIT_API_URL.replace("page=1&", "page=" + p + "&");
                 var response = com.zeqi.worker.gxrc.GxrcReadPage.getJsonSameOrigin(
                         page, url, com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY);
                 interrupt = checkGxrcCommInterrupt(response);
-                if (interrupt != null) return gxrcIncomplete(merged, events, interrupt.status(), interrupt.message());
+                if (interrupt != null) return gxrcIncomplete(merged, interrupt.status(), interrupt.message());
                 if (!response.ok() || response.statusCode() != 200) {
-                    return gxrcIncomplete(merged, events, STATUS_ERROR, "进展列表读取失败");
+                    return gxrcIncomplete(merged, STATUS_ERROR, "进展列表读取失败");
                 }
                 try {
                     JsonNode root = MAPPER.readTree(response.body());
                     int code = root.path("code").asInt(-1);
                     if (code == 401) {
                         if (playwrightManager != null) playwrightManager.invalidateGxrcLogin();
-                        return gxrcIncomplete(merged, events, STATUS_NOT_LOGGED_IN, "登录失效，请重新登录");
+                        return gxrcIncomplete(merged, STATUS_NOT_LOGGED_IN, "登录失效，请重新登录");
                     }
                     if (code == 429 || code == 403) {
                         if (platformRiskCooldown != null) platformRiskCooldown.recordPause(platform, Instant.now());
-                        return gxrcIncomplete(merged, events, STATUS_RISK_PAUSED, "需要安全验证，已暂停读取");
+                        return gxrcIncomplete(merged, STATUS_RISK_PAUSED, "需要安全验证，已暂停读取");
                     }
                     JsonNode data = root.path("data");
                     JsonNode rows = data.path("items");
                     if (code != 1 || !rows.isArray() || data.path("pageIndex").asInt(1) != p)
-                        return gxrcIncomplete(merged, events, STATUS_ERROR, "进展列表或页码异常");
+                        return gxrcIncomplete(merged, STATUS_ERROR, "进展列表或页码异常");
                     int total = data.path("totalPages").asInt(0);
                     boolean more = data.path("hasNextPages").asBoolean(total > p);
                     if (rows.isEmpty() && (more || data.path("totalCount").asInt(0) > 0)
                             || total > 0 && more != (p < total)
                             || !pageKeys.add(rows.toString())) {
-                        return gxrcIncomplete(merged, events, STATUS_PARTIAL, "进展分页不完整或重复");
+                        return gxrcIncomplete(merged, STATUS_PARTIAL, "进展分页不完整或重复");
                     }
                     if (delivery) {
-                        var parsed = parseGxrcDeliveryPageJson(response.body(), accountScope, null, events);
+                        var parsed = parseGxrcDeliveryPageJson(response.body(), accountScope, null);
                         if (!parsed.valid() || (!rows.isEmpty() && parsed.items().isEmpty()))
-                            return gxrcIncomplete(merged, events, STATUS_PARTIAL, "投递记录未能完整识别");
+                            return gxrcIncomplete(merged, STATUS_PARTIAL, "投递记录未能完整识别");
                         for (var item : parsed.items())
                             merged.merge(item.externalThreadKey(), item, PlaywrightPlatformCommFetcher::mergeGxrcDeliveryItem);
                     } else {
                         var visits = parseGxrcEnterpriseVisitJson(response.body(), accountScope);
-                        if (!rows.isEmpty() && visits.isEmpty()) return gxrcIncomplete(merged, events, STATUS_PARTIAL, "企业访问记录未能完整识别");
+                        if (!rows.isEmpty() && visits.isEmpty()) return gxrcIncomplete(merged, STATUS_PARTIAL, "企业访问记录未能完整识别");
                         for (var visit : visits) merged.putIfAbsent(visit.externalThreadKey(), visit);
                     }
                     received += rows.size();
+                    if (recentOnly && step == 2) {
+                        gxrcNextPages.put(cursorKey, more && p < GXRC_COMM_PAGE_LIMIT ? p + 1 : 2);
+                        sampled |= more || p > 2;
+                        if (more || p > 2) break;
+                    }
+                    if (recentOnly && step == 1 && more) {
+                        int next = gxrcNextPages.getOrDefault(cursorKey, 2);
+                        historyPage = total <= 0 || total >= next ? next : 2;
+                    }
                     if (!more) {
+                        gxrcNextPages.remove(cursorKey);
                         if (data.has("totalCount") && data.path("totalCount").asInt(-1) != received)
-                            return gxrcIncomplete(merged, events, STATUS_PARTIAL, "记录总数与分页不符");
+                            return gxrcIncomplete(merged, STATUS_PARTIAL, "记录总数与分页不符");
                         break;
                     }
-                    if (p == GXRC_COMM_PAGE_LIMIT) return gxrcIncomplete(merged, events, STATUS_PARTIAL, "本轮达到读取上限");
+                    if (p == GXRC_COMM_PAGE_LIMIT) return gxrcIncomplete(merged, STATUS_PARTIAL, "本轮达到读取上限");
                     page.waitForTimeout(800);
                 } catch (Exception ex) {
-                    return gxrcIncomplete(merged, events, STATUS_ERROR, "进展列表格式异常");
+                    return gxrcIncomplete(merged, STATUS_ERROR, "进展列表格式异常");
                 }
             }
         }
@@ -2614,28 +2635,29 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             }
         }
 
-        return buildGxrcSuccessBatch(merged, events);
+        return buildGxrcSuccessBatch(merged, sampled);
     }
 
     private static final int GXRC_COMM_PAGE_LIMIT = 20;
 
     private static FetchedCommBatch gxrcIncomplete(Map<String, FetchedCommItem> merged,
-                                                    Map<String, FetchedCommItem> events, String status, String reason) {
+                                                    String status, String reason) {
         if (!merged.isEmpty() && STATUS_ERROR.equals(status)) status = STATUS_PARTIAL;
         return new FetchedCommBatch(ScoringModels.PLATFORM_GXRC, status,
-                reason + "，未完整同步，已读取 " + merged.size() + " 项", 0, List.copyOf(merged.values()), List.copyOf(events.values()));
+                reason + "，未完整同步，已读取 " + merged.size() + " 项", 0, List.copyOf(merged.values()));
     }
 
     private static FetchedCommBatch buildGxrcSuccessBatch(Map<String, FetchedCommItem> merged,
-                                                          Map<String, FetchedCommItem> events) {
+                                                          boolean sampled) {
         List<FetchedCommItem> items = new ArrayList<>(merged.values());
         int unread = items.stream().mapToInt(FetchedCommItem::unreadCount).sum();
         return new FetchedCommBatch(
                 ScoringModels.PLATFORM_GXRC,
                 STATUS_SUCCESS,
-                items.isEmpty() ? "暂无广西人才网投递或企业访问记录" : ("读取 " + items.size() + " 条"),
+                sampled ? "已同步近期进展，手动同步可查更多历史" :
+                        items.isEmpty() ? "暂无广西人才网投递或企业访问记录" : ("读取 " + items.size() + " 条"),
                 unread,
-                items, List.copyOf(events.values())
+                items
         );
     }
 
@@ -2672,12 +2694,6 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             String jsonBody,
             String accountScope,
             Set<String> seenDeliveryIds
-    ) {
-        return parseGxrcDeliveryPageJson(jsonBody, accountScope, seenDeliveryIds, new LinkedHashMap<>());
-    }
-
-    private static GxrcDeliveryPageResult parseGxrcDeliveryPageJson(
-            String jsonBody, String accountScope, Set<String> seenDeliveryIds, Map<String, FetchedCommItem> events
     ) {
         if (isBlank(jsonBody)) {
             return new GxrcDeliveryPageResult(false, false, false, List.of());
@@ -2766,10 +2782,6 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         "GXRC_DELIVERY",
                         "NONE", deliveryId
                 );
-                if (!isBlank(deliveryId)) {
-                    candidate = events.merge(threadKey + ":" + deliveryId, candidate,
-                            PlaywrightPlatformCommFetcher::mergeGxrcDeliveryItem);
-                }
                 grouped.merge(threadKey, candidate, PlaywrightPlatformCommFetcher::mergeGxrcDeliveryItem);
             }
 

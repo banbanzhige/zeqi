@@ -1993,6 +1993,11 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
                 >
                   <span className="privacy-mask-strong leading-snug">
                     {latestResumeSync.message}
+                    {latestResumeSync.stage === 'REVIEW_REQUIRED' && latestResumeSync.platform === 'gxrc' && (
+                      <Link href="/resumes?review=gxrc" className="ml-2 font-semibold text-primary underline">
+                        去简历中心核对
+                      </Link>
+                    )}
                     {Array.isArray(latestResumeSync.detectedAttachments) && latestResumeSync.detectedAttachments.length > 0
                       ? `（检测到 ${latestResumeSync.detectedAttachments.length} 份平台附件）`
                       : ''}

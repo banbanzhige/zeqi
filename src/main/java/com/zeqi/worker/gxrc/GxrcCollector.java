@@ -11,6 +11,7 @@ import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.service.GeoLocationService;
+import com.zeqi.application.scoring.service.PlatformSyncSession;
 import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PlatformExpectationService;
@@ -276,6 +277,7 @@ public class GxrcCollector {
         private int newJobCount;
         private int detailFetchedCount;
         private boolean stoppedByUser;
+        private boolean partial;
         private boolean failed;
         private boolean loginExpired;
         private boolean riskPaused;
@@ -398,6 +400,7 @@ public class GxrcCollector {
                 return new RecommendPageResult(false, true, List.of());
             }
             Object dataObj = root.opt("data");
+            if (code == 1 && dataObj == JSONObject.NULL) return new RecommendPageResult(true, false, List.of());
             if (code != 1 || !(dataObj instanceof JSONArray arr)) {
                 return new RecommendPageResult(false, false, List.of());
             }
@@ -941,7 +944,7 @@ public class GxrcCollector {
         private final Consumer<JobProgressMessage> emit;
         private final int scanLimit;
         private final int detailLimit;
-        private final long epoch = gxrcService.sessionEpoch();
+        private final PlatformSyncSession session = PlatformSyncSession.capture(ScoringModels.PLATFORM_GXRC);
         private final Map<String, GxrcService.UpsertOutcome> seen = new HashMap<>();
         private final Set<String> closed = new HashSet<>();
         private final Set<String> baselineScopes = new HashSet<>();
@@ -957,6 +960,9 @@ public class GxrcCollector {
         private int added;
         private int fetched;
         private int used;
+        private int skippedDetails;
+        private int incompleteLists;
+        private int scoringFailures;
 
         ScanRun(GxrcConfigDto cfg, BooleanSupplier stop, Consumer<JobProgressMessage> emit, int scanLimit, int detailLimit) {
             this.cfg = cfg;
@@ -968,7 +974,7 @@ public class GxrcCollector {
 
         private void checkpoint() {
             if (stop.getAsBoolean()) throw new ScanInterrupted(StopReason.USER, "已安全停止本轮采集", null);
-            if (epoch != gxrcService.sessionEpoch()) throw new ScanInterrupted(StopReason.ACCOUNT, "账号状态已变化，已停止本轮采集", null);
+            if (!session.current()) throw new ScanInterrupted(StopReason.ACCOUNT, "账号状态已变化，已停止本轮采集", null);
         }
 
         private void failed(String message) {
@@ -1033,32 +1039,8 @@ public class GxrcCollector {
                     keywords(page, plan, fullMode);
                 }
                 checkpoint();
-                if (preScreenScoringService != null && !rescore.isEmpty()) {
-                    var profile = preferenceProfileService == null ? null : preferenceProfileService.getOrCreateActiveProfile();
-                    for (Long id : rescore) {
-                        checkpoint();
-                        // 公共评分服务按每一行的归属分别加载各方向的偏好。
-                        preScreenScoringService.rescoreJob(ScoringModels.PLATFORM_GXRC, id, profile);
-                    }
-                }
-                checkpoint();
-                gxrcService.completeScanBaselines(baselineScopes, epoch);
-                for (Long id : finishedTracks) {
-                    checkpoint();
-                    jobTrackService.markTrackRunCompleted(id);
-                }
-                checkpoint();
-                fallback.removeAll(applied);
-                reminders.values().forEach(ids -> ids.removeAll(applied));
-                reminders.values().removeIf(List::isEmpty);
-                if ((!reminders.isEmpty() || !fallback.isEmpty()) && notificationRhythmService != null) {
-                    notificationRhythmService.onPlatformScanCompletedAsync(ScoringModels.PLATFORM_GXRC, reminders, fallback);
-                }
-                checkpoint();
-                if (commAutoSyncScheduler != null) commAutoSyncScheduler.notifyScanCompleted(ScoringModels.PLATFORM_GXRC);
             } catch (ScanInterrupted e) {
                 failure = e;
-                if (e.reason == StopReason.LOGIN) playwrightManager.invalidateGxrcLogin();
                 if (e.reason == StopReason.RISK && platformRiskCooldown != null) {
                     platformRiskCooldown.recordPause(ScoringModels.PLATFORM_GXRC, Instant.now());
                 }
@@ -1066,15 +1048,64 @@ public class GxrcCollector {
                 if (recommendPage != null) try { recommendPage.close(); } catch (Exception ignored) {}
                 if (detailPage != null) try { detailPage.close(); } catch (Exception ignored) {}
                 if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(ScoringModels.PLATFORM_GXRC, null, null);
+                scoreSavedRows();
+            }
+            // 已完成方向独立结算。停止、会话变化和未读完的查询均不得推进未完成的水位。
+            if (!session.current()) {
+                if (failure == null) failure = new ScanInterrupted(StopReason.ACCOUNT, "登录状态已变化，已停止采集", null);
+            } else {
+                if (jobTrackService != null) {
+                    for (Long id : finishedTracks) jobTrackService.markTrackRunCompleted(id);
+                }
+                if (failure == null && stop.getAsBoolean()) failure = new ScanInterrupted(StopReason.USER, "已安全停止本轮采集", null);
+                if (failure == null && incompleteLists == 0 && scoringFailures == 0) {
+                    gxrcService.completeScanBaselines(baselineScopes, session);
+                    fallback.removeAll(applied);
+                    reminders.values().forEach(ids -> ids.removeAll(applied));
+                    reminders.values().removeIf(List::isEmpty);
+                    if (!stop.getAsBoolean() && session.current() && notificationRhythmService != null
+                            && (!reminders.isEmpty() || !fallback.isEmpty())) {
+                        notificationRhythmService.onPlatformScanCompletedAsync(ScoringModels.PLATFORM_GXRC, reminders, fallback);
+                    }
+                    if (!stop.getAsBoolean() && session.current() && commAutoSyncScheduler != null) {
+                        commAutoSyncScheduler.notifyScanCompleted(ScoringModels.PLATFORM_GXRC);
+                    }
+                }
             }
             StopReason reason = failure == null ? null : failure.reason;
-            String message = failure == null ? "广西人才网采集完成" : failure.getMessage();
+            // 登录失效会同步废弃本轮会话。先结算已入库岗位，且不可注销刚切换的新会话。
+            if (reason == StopReason.LOGIN && session.current()) playwrightManager.invalidateGxrcLogin();
+            boolean partial = incompleteLists > 0 || scoringFailures > 0 || skippedDetails > 0;
+            String message = failure != null ? failure.getMessage() : partial ? "广西人才网部分完成" : "广西人才网采集完成";
+            if (incompleteLists > 0) message += "，" + incompleteLists + " 组列表未读完";
+            if (skippedDetails > 0) message += "，" + skippedDetails + " 条详情待补";
+            if (scoringFailures > 0) message += "，" + scoringFailures + " 岗待补评分";
             return CollectionResult.builder().scannedCount(scanned).newJobCount(added).detailFetchedCount(fetched)
-                    .stoppedByUser(reason == StopReason.USER).loginExpired(reason == StopReason.LOGIN)
+                    .partial(partial).stoppedByUser(reason == StopReason.USER).loginExpired(reason == StopReason.LOGIN)
                     .failed(reason == StopReason.ERROR).riskPaused(reason == StopReason.RISK)
                     .accountMismatchPaused(reason == StopReason.ACCOUNT).riskVerifyUrl(failure == null ? null : failure.url)
                     .summaryMessage(message + "，扫描 " + scanned + " 岗，新增 " + added + " 岗，补详情 " + fetched + " 岗")
                     .newJobIdsByTrack(reminders).fallbackNewJobIds(fallback).build();
+        }
+
+        private void scoreSavedRows() {
+            if (rescore.isEmpty() || preScreenScoringService == null || !session.current()) return;
+            ScoringModels.PreferenceProfileDto profile;
+            try {
+                profile = preferenceProfileService == null ? null : preferenceProfileService.getOrCreateActiveProfile();
+            } catch (RuntimeException ex) {
+                scoringFailures = rescore.size();
+                return;
+            }
+            for (Long id : rescore) {
+                if (!session.current()) break;
+                try {
+                    preScreenScoringService.rescoreJob(ScoringModels.PLATFORM_GXRC, id, profile);
+                } catch (RuntimeException ex) {
+                    scoringFailures++;
+                    log.warn("广西人才网本地评分未完成，待后续补评：{}", ex.getClass().getSimpleName());
+                }
+            }
         }
 
         private boolean baseline(String signature) {
@@ -1090,6 +1121,7 @@ public class GxrcCollector {
             Long track = plan.track() == null ? null : plan.track().getId();
             String name = track == null ? "平台配置" : plan.track().getName();
             if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(ScoringModels.PLATFORM_GXRC, track, name);
+            int beforeFailures = incompleteLists;
             int end = Math.min(scanLimit, scanned + plan.scanBudget());
             int detailEnd = Math.min(detailLimit, used + plan.detailBudget());
             List<Long> tracks = track == null ? List.of() : List.of(track);
@@ -1098,7 +1130,7 @@ public class GxrcCollector {
                 for (var slice : plan.location().toQuerySlices()) {
                     checkpoint();
                     if (scanned >= keywordEnd) break;
-                    boolean initial = baseline("search|" + track + "|" + buildQuerySignature(keyword, slice, cfg));
+                    boolean initial = baseline("search|" + track + "|" + buildQuerySignature(keyword, slice));
                     Set<String> signatures = new HashSet<>();
                     int overlap = 0;
                     // 监控始终查首页。页码会随新增、置顶和下架漂移，不能当作下一轮的起点。
@@ -1114,13 +1146,19 @@ public class GxrcCollector {
                         checkResponse(response);
                         var parsed = parseSearchResponse(response.body(), slice.parentCityHint());
                         if (parsed.isLoginRequired()) expired();
-                        if (!parsed.isValidResponse() || parsed.getPageIndex() != n) failed("搜索结果或页码异常，本轮未完成");
-                        if (parsed.getItems().isEmpty()) {
-                            if (parsed.isHasNextPages() || parsed.getFilteredNonJobCount() > 0 || parsed.getTotalCount() > 0)
-                                failed("未能完整读取本页岗位，已保留原有数据");
+                        if (!parsed.isValidResponse()) failed("搜索结果格式异常，本轮未完成");
+                        if (parsed.getPageIndex() != n) {
+                            incompleteLists++;
                             break;
                         }
-                        if (!signatures.add(buildPageSignature(parsed.getItems()))) failed("搜索结果重复，已停止翻页");
+                        if (parsed.getItems().isEmpty()) {
+                            if (parsed.isHasNextPages() || (n == 1 && parsed.getTotalCount() > 0)) incompleteLists++;
+                            break;
+                        }
+                        if (!signatures.add(buildPageSignature(parsed.getItems()))) {
+                            incompleteLists++;
+                            break;
+                        }
                         for (var card : parsed.getItems()) {
                             checkpoint();
                             if (scanned >= keywordEnd) break;
@@ -1137,7 +1175,7 @@ public class GxrcCollector {
                 if (scanned >= end) break;
             }
             checkpoint();
-            if (track != null) finishedTracks.add(track);
+            if (track != null && beforeFailures == incompleteLists) finishedTracks.add(track);
         }
 
         private void recommendations(List<PlatformExpectationBindingEntity> bindings, int limit, int detailEnd) {
@@ -1167,15 +1205,15 @@ public class GxrcCollector {
                 Set<String> signatures = new HashSet<>();
                 var owners = group.getValue();
                 Map<Long, GxrcDictionaries.LocationResolution> locations = new HashMap<>();
-                var configured = GxrcDictionaries.resolveSearchLocations(cfg.getTargetCities(), cfg.getTargetDistricts());
+                var configured = GxrcDictionaries.resolvePickerLocations(cfg.getTargetCities(), cfg.getTargetDistricts());
                 Map<Long, Boolean> initialByTrack = new HashMap<>();
                 for (var binding : owners) {
                     var area = resolveTrackLocation(jobTrackService.getProfileForTrack(binding.getTrackId()), configured);
                     locations.put(binding.getTrackId(), area);
                     initialByTrack.put(binding.getTrackId(), baseline("recommend|" + area.toQuerySlices() + "|" + binding.getTrackId() + "|"
-                            + binding.getExpectId() + "|" + cfg.getSalaryCodes()));
+                            + binding.getExpectId()));
                 }
-                boolean accountInitial = owners.isEmpty() && baseline("account|" + configured.toQuerySlices() + "|" + cfg.getSalaryCodes());
+                boolean accountInitial = owners.isEmpty() && baseline("account|" + configured.toQuerySlices());
                 for (int n = 1; n <= 5 && scanned < end; n++) {
                     checkpoint();
                     var response = GxrcReadPage.postJsonSameOrigin(recommendPage, RECOMMEND_BY_CAREE_API_URL,
@@ -1184,11 +1222,11 @@ public class GxrcCollector {
                     var parsed = parseRecommendResponse(response.body());
                     if (parsed.loginRequired()) expired();
                     if (!parsed.validResponse()) failed("推荐岗位格式异常，本轮未完成");
-                    if (parsed.items().isEmpty()) {
-                        if (!new JSONObject(response.body()).getJSONArray("data").isEmpty()) failed("推荐列表无法识别，本轮未完成");
+                    if (parsed.items().isEmpty()) break;
+                    if (!signatures.add(buildPageSignature(parsed.items()))) {
+                        incompleteLists++;
                         break;
                     }
-                    if (!signatures.add(buildPageSignature(parsed.items()))) failed("推荐结果重复，已停止翻页");
                     for (var card : parsed.items()) {
                         checkpoint();
                         if (scanned >= end) break;
@@ -1292,7 +1330,7 @@ public class GxrcCollector {
             if (detailPage == null || detailPage.isClosed() || !gxrcService.reserveDetailAttempt(cfg.getDailyDetailBudget())) return null;
             used++;
             var response = GxrcReadPage.fetchHtmlSameOrigin(detailPage, card.getSourceUrl(), GxrcReadPage.HOST_WWW);
-            checkResponse(response);
+            checkpoint();
             var verdict = GxrcReadPage.evaluateDetailAvailability(card.getExternalJobId(), card.getNumericPositionId(),
                     response.finalUrl(), response.statusCode(), response.title(), response.body());
             switch (verdict) {
@@ -1303,12 +1341,15 @@ public class GxrcCollector {
                     if (existing != null) gxrcService.markJobClosedWithoutTouchingUpdatedAt(existing.getId());
                 }
                 case ACTIVE -> {
-                    return parseDetailPageHtml(response.body(), response.finalUrl(),
+                    var parsed = parseDetailPageHtml(response.body(), response.finalUrl(),
                             card.getRawZoomX(), card.getRawZoomY(), card.getLocation());
+                    if (!isNonBlank(parsed.getJobDescription())) skippedDetails++;
+                    return parsed;
                 }
                 case UNKNOWN -> {
                     if (existing != null) gxrcService.touchDetailAttempted(existing.getId());
-                    failed("职位详情暂时无法确认，已保留之前的记录");
+                    skippedDetails++;
+                    // 详情超时、空壳或标识不符时保留列表证据，不覆盖旧正文，不影响下一岗。
                 }
             }
             return null;
@@ -1334,7 +1375,7 @@ public class GxrcCollector {
             int totalDetailBudget
     ) {
         if (cfg == null || totalScanLimit <= 0 || !cfg.isEnableKeywordSearch()) return List.of();
-        GxrcDictionaries.LocationResolution platformLoc = GxrcDictionaries.resolveSearchLocations(
+        GxrcDictionaries.LocationResolution platformLoc = GxrcDictionaries.resolvePickerLocations(
                 cfg.getTargetCities(), cfg.getTargetDistricts());
 
         List<JobTrackEntity> rawTracks = List.of();
@@ -1535,21 +1576,10 @@ public class GxrcCollector {
         return loc;
     }
 
-    private static String buildQuerySignature(String keyword, GxrcDictionaries.LocationQuerySlice loc, GxrcConfigDto cfg) {
-        return (keyword != null ? keyword.trim() : "")
-                + "|wp=" + loc.workPlaceCodes()
-                + "|bd=" + loc.businessDistinctCodes()
-                + "|ord=" + cfg.getOrderType()
-                + "|prop=" + cfg.getWorkProperty()
-                + "|sal=" + cfg.getSalaryCodes()
-                + "|deg=" + cfg.getDegreeCode()
-                + "|age=" + cfg.getWorkAge()
-                + "|fd=" + cfg.getFirstDay()
-                + "|on=" + cfg.getOnlyOnlineHr()
-                + "|em=" + cfg.getEmergencyOnly()
-                + "|companies=" + cfg.getEnterpriseProperties()
-                + "|scale=" + cfg.getEmployeeNumbers()
-                + "|welfare=" + cfg.getWelfares();
+    // 首轮基线只跟随账号、方向、关键词和搜索地域；薪资、福利、排序等只是筛选条件。
+    static String buildQuerySignature(String keyword, GxrcDictionaries.LocationQuerySlice loc) {
+        return (keyword == null ? "" : keyword.trim()) + "|wp=" + new TreeSet<>(loc.workPlaceCodes())
+                + "|bd=" + new TreeSet<>(loc.businessDistinctCodes());
     }
 
     private static String buildPageSignature(List<GxrcCardDraft> items) {

@@ -144,13 +144,8 @@ public interface PlatformCommFetcher {
             String status,
             String message,
             int unreadTotal,
-            List<FetchedCommItem> items,
-            List<FetchedCommItem> deliveryEvents
+            List<FetchedCommItem> items
     ) {
-        public FetchedCommBatch(String platform, String status, String message, int unreadTotal, List<FetchedCommItem> items) {
-            this(platform, status, message, unreadTotal, items, List.of());
-        }
-
         public static FetchedCommBatch skippedNotLoggedIn(String platform, String message) {
             return new FetchedCommBatch(platform, STATUS_NOT_LOGGED_IN, message, 0, List.of());
         }

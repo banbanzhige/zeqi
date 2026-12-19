@@ -518,6 +518,7 @@ public class ScoringSchemaInitializer {
         if (!cols.contains("target_platform")) {
             stmt.executeUpdate("ALTER TABLE user_resume ADD COLUMN target_platform TEXT");
         }
+        addColumnIfMissing(stmt, cols, "user_resume", "platform_resume_identity", "TEXT");
         if (!cols.contains("platform_sync_source")) {
             stmt.executeUpdate("ALTER TABLE user_resume ADD COLUMN platform_sync_source TEXT");
             // 旧版同步同时写入平台、固定文件名和母版类型。本地同名上传没有平台标记。
@@ -1745,13 +1746,11 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "full_max_scan", "INTEGER NOT NULL DEFAULT 120");
         addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "account_fingerprint", "TEXT");
         stmt.executeUpdate("""
-                CREATE TABLE IF NOT EXISTS gxrc_delivery_event (
-                    account_job_key TEXT NOT NULL,
-                    delivery_id TEXT NOT NULL,
-                    delivered_at TEXT,
-                    status_at TEXT,
-                    status TEXT NOT NULL,
-                    PRIMARY KEY (account_job_key, delivery_id)
+                CREATE TABLE IF NOT EXISTS gxrc_account_state (
+                    owner TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    rows_json TEXT NOT NULL,
+                    PRIMARY KEY (owner, kind)
                 )
                 """);
         stmt.executeUpdate("""

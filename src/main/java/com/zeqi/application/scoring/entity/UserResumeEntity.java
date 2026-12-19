@@ -55,6 +55,9 @@ public class UserResumeEntity {
     private String targetPlatform; // boss | liepin | zhilian | 51job | custom
     private String platformSyncSource; // 来源于在线简历同步时才设置
 
+    @TableField("platform_resume_identity")
+    private String platformResumeIdentity; // 线上简历的本地指纹，不保存原始编号
+
     @TableField("target_job_id")
     private Long targetJobId; // 绑定的本地岗位 ID（外部粘贴 JD 时为空）
 

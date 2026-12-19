@@ -600,11 +600,8 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
     LivePlatformSearchResult searchGxrcFirstPage(Page page, String query, String city, int limit, long start) {
         String trimmedCity = safeTrim(city);
         GxrcDictionaries.LocationResolution loc;
-        if (trimmedCity.isEmpty() || "全国".equals(trimmedCity) || "不限".equals(trimmedCity)) {
-            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_SKIPPED,
-                    "请选择广西的城市、区县或明确选择全广西后再查询", elapsed(start), List.of());
-        }
-        if ("全广西".equals(trimmedCity) || "广西".equals(trimmedCity)) {
+        if (trimmedCity.isEmpty() || "全国".equals(trimmedCity) || "不限".equals(trimmedCity)
+                || "全广西".equals(trimmedCity) || "广西".equals(trimmedCity)) {
             loc = GxrcDictionaries.resolveSearchLocations(List.of(GxrcDictionaries.ALL_GUANGXI_CODE), List.of());
         } else {
             loc = GxrcDictionaries.resolveSearchLocations(List.of(trimmedCity), List.of());

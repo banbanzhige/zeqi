@@ -59,6 +59,7 @@ export type ResumeSyncStage =
   | 'SAVED_LOCAL'
   | 'AI_PARSING'
   | 'AUTO_FILLING'
+  | 'REVIEW_REQUIRED'
   | 'DONE'
   | 'FAILED'
   | string
@@ -180,6 +181,8 @@ export function formatResumeSyncStageShort(stage: ResumeSyncStage): string {
       return '自动填充中…'
     case 'DONE':
       return '已完成'
+    case 'REVIEW_REQUIRED':
+      return '待核对'
     case 'FAILED':
       return '未完成'
     default:

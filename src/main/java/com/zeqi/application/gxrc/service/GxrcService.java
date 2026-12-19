@@ -20,6 +20,7 @@ import com.zeqi.application.scoring.service.GeoLocationService;
 import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PlatformCommFetcher;
+import com.zeqi.application.scoring.service.PlatformSyncSession;
 import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.service.BossService;
 import com.zeqi.worker.gxrc.GxrcDictionaries;
@@ -293,7 +294,7 @@ public class GxrcService {
             invalidateSession();
             log.warn("检测到广西人才网登录账号发生变化，已暂停个人数据同步（保留已有本地岗位与跟踪记录）");
             return new AccountGuardResult(AccountGuardStatus.MISMATCH, fingerprint,
-                    "检测到当前登录的广西人才网账号与之前不同，已暂停个人同步以防串号，本地历史数据已完整保留");
+                    "广西人才网账号已变化，个人同步已暂停。请到广西人才网配置页核对并切换账号，或重新登录原账号");
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }
@@ -305,26 +306,8 @@ public class GxrcService {
         return row != null && isNonBlank(row.getAccountFingerprint()) ? row.getAccountFingerprint().trim() : null;
     }
 
-    // 登录凭据可注销，历史母版、收藏与岗位的归属不能随之清空。
-    private final java.util.concurrent.atomic.AtomicLong sessionEpoch = new java.util.concurrent.atomic.AtomicLong();
-
-    public long sessionEpoch() {
-        return sessionEpoch.get();
-    }
-
     public void invalidateSession() {
-        ScoringWriteLock.LOCK.lock();
-        try {
-            sessionEpoch.incrementAndGet();
-        } finally {
-            ScoringWriteLock.LOCK.unlock();
-        }
-    }
-
-    public void requireSession(long expected) {
-        if (expected != sessionEpoch()) {
-            throw new IllegalStateException("广西人才网登录状态已变化，已丢弃旧会话的同步结果");
-        }
+        PlatformSyncSession.invalidate(ScoringModels.PLATFORM_GXRC);
     }
 
     @Autowired(required = false)
@@ -342,21 +325,6 @@ public class GxrcService {
         }
     }
 
-    /** 仅保存可对账的批次和状态，不落原始响应、消息或简历内容。由调用方在快照写事务内执行。 */
-    public void recordDeliveryEvent(PlatformCommFetcher.FetchedCommItem event, String date) {
-        if (jdbc == null || !isNonBlank(event.deliveryEventId()) || !"GXRC_DELIVERY".equals(event.rawSource())) return;
-        jdbc.update("""
-                INSERT INTO gxrc_delivery_event(account_job_key,delivery_id,delivered_at,status_at,status)
-                VALUES (?,?,?,?,?)
-                ON CONFLICT(account_job_key,delivery_id) DO UPDATE SET
-                    delivered_at=COALESCE(excluded.delivered_at, gxrc_delivery_event.delivered_at),
-                    status_at=excluded.status_at, status=excluded.status
-                WHERE COALESCE(excluded.status_at,'') >= COALESCE(gxrc_delivery_event.status_at,'')
-                  AND NOT (gxrc_delivery_event.status='REJECTED' AND excluded.status IN ('APPLIED','VIEWED'))
-                """, event.externalThreadKey(), event.deliveryEventId(), date,
-                event.lastActivityAt() == null ? null : event.lastActivityAt().toString(), event.commStatus());
-    }
-
     public boolean needsScanBaseline(String scope) {
         if (jdbc == null) return true;
         return !Boolean.TRUE.equals(jdbc.queryForObject(
@@ -364,11 +332,11 @@ public class GxrcService {
                 Boolean.class, hashAccountIdentity(scope)));
     }
 
-    public void completeScanBaselines(Set<String> scopes, long epoch) {
+    public void completeScanBaselines(Set<String> scopes, PlatformSyncSession session) {
         if (jdbc == null || scopes.isEmpty()) return;
         ScoringWriteLock.LOCK.lock();
         try {
-            requireSession(epoch);
+            session.check();
             for (String scope : scopes) {
                 jdbc.update("INSERT OR IGNORE INTO gxrc_scan_baseline(scope_hash,completed_at) VALUES (?,?)",
                         hashAccountIdentity(scope), LocalDateTime.now().toString());

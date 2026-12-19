@@ -38,6 +38,7 @@ public class OnboardingTaskService {
     public static final String STAGE_RUNNING = "RUNNING";
     public static final String STAGE_DONE = "DONE";
     public static final String STAGE_FAILED = "FAILED";
+    public static final String STAGE_REVIEW_REQUIRED = "REVIEW_REQUIRED";
     private static final String SMART_FILL_BUSY_TIP = "已有方向分析正在运行，请稍后手动点击一键填充。";
 
     public record ResumeSyncTaskSnapshot(
@@ -240,6 +241,10 @@ public class OnboardingTaskService {
         List<Long> cleanTrackIds = sanitizeIds(autoFillTrackIds);
         boolean effectiveAi = useAi && userResumeService.isAiConfigured();
         AtomicBoolean lock = resumeSyncLocks.computeIfAbsent(platform, k -> new AtomicBoolean(false));
+        if (reviewToken != null && cleanTrackIds.isEmpty()) {
+            PendingAutoFill pending = pendingAutoFillByPlatform.get(platform);
+            if (pending != null) cleanTrackIds = pending.trackIds();
+        }
         ResumeSyncReservation reservation = reserveResumeSync(platform, effectiveAi, cleanTrackIds, lock);
         if (reservation.alreadyRunning()) {
             return new BlockingResumeSyncOutcome(true, null, reservation.task());
@@ -408,6 +413,15 @@ public class OnboardingTaskService {
 
             List<String> attachments = res != null && res.detectedAttachments() != null
                     ? List.copyOf(res.detectedAttachments()) : List.of();
+            if (res != null && STAGE_REVIEW_REQUIRED.equals(res.status())) {
+                PendingAutoFill pending = pendingAutoFillByPlatform.get(platform);
+                putResumeSyncSnapshot(platform, new ResumeSyncTaskSnapshot(
+                        taskId, platform, false, STAGE_REVIEW_REQUIRED, effectiveAi, res.message(),
+                        null, null, null, null, false, false, List.of(), pending != null,
+                        pending == null ? List.of() : pending.trackIds(), pending != null && pending.useAi(),
+                        System.currentTimeMillis()));
+                return res;
+            }
             if (res == null || !res.success() || res.resume() == null) {
                 String failMsg = res != null && res.message() != null && !res.message().isBlank()
                         ? res.message()

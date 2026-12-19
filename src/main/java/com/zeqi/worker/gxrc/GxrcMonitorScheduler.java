@@ -122,6 +122,16 @@ public class GxrcMonitorScheduler {
         }
     }
 
+    public boolean isRiskPausedForAccountSwitch() { return isRiskPaused(); }
+
+    public void onAccountSwitched() {
+        accountMismatchWarning = false;
+        nextScanAt = null;
+        monitorEnabledSnapshot = false;
+        lastMessage = "已切换账号，请重新核对求职方向";
+        if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
+    }
+
     public boolean requestStop() {
         if (!running.get()) return false;
         stopRequested.set(true);
@@ -389,7 +399,7 @@ public class GxrcMonitorScheduler {
                 : result.isAccountMismatchPaused() ? "ACCOUNT_MISMATCH"
                 : (result.isRiskPaused() ? "RISK_PAUSED"
                 : (result.isLoginExpired() ? "LOGIN_EXPIRED"
-                : (result.isStoppedByUser() ? "STOPPED" : "COMPLETED")));
+                : (result.isStoppedByUser() ? "STOPPED" : result.isPartial() ? "PARTIAL" : "COMPLETED")));
         BossJobService.RunHistoryItem item = new BossJobService.RunHistoryItem(
                 mode,
                 trigger != null ? trigger : "MANUAL",

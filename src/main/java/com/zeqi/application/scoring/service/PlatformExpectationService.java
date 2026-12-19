@@ -328,13 +328,13 @@ public class PlatformExpectationService {
         String syncStatus = STATUS_ERROR;
         int detectedCount = 0;
         boolean autoEnabledNow = false;
+        var session = PlatformSyncSession.capture(platform);
         try {
-            long epoch = gxrcEpoch(platform);
             ExpectationDetectionResult detected = provider.detectExpectations(platform);
             if (detected == null) {
                 detected = ExpectationDetectionResult.ofError(platform, STATUS_ERROR, "未能读取到平台自选求职期望");
             }
-            ReconcileOutcome outcome = reconcileDetectedExpectations(platform, detected, epoch);
+            ReconcileOutcome outcome = reconcileDetectedExpectations(platform, detected, session);
             autoEnabledNow = outcome.autoEnabledNow();
             overview = buildOverview(platform, autoEnabledNow, outcome.message());
             ExpectationSyncStateDto state = overview.syncState();
@@ -344,7 +344,7 @@ public class PlatformExpectationService {
             detectedCount = outcome.detectedCount();
         } catch (Exception e) {
             log.warn("探测平台 {} 自选求职期望异常: {}", platform, e.getMessage());
-            recordSyncFailure(platform, STATUS_ERROR, "同步失败：" + (e.getMessage() != null ? e.getMessage() : "网络或页面异常"));
+            recordSyncFailure(session, platform, STATUS_ERROR, "同步失败：" + (e.getMessage() != null ? e.getMessage() : "网络或页面异常"));
             overview = buildOverview(platform, false, "同步平台自选期望失败，请确认登录状态后重试");
         } finally {
             guard.set(false);
@@ -366,22 +366,18 @@ public class PlatformExpectationService {
      * 3. 保留用户既有自定义方向（如 ai）不覆盖；若用户手动删除/关闭某导入方向（dismissed=1），下次同步绝不强行重建；
      * 4. 平台侧删除期望仅标 removed_on_platform=1 并停采，绝不删除本地方向与历史岗位。
      */
-    private long gxrcEpoch(String platform) {
-        return ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null ? gxrcService.sessionEpoch() : -1;
-    }
-
     public ReconcileOutcome reconcileDetectedExpectations(String rawPlatform, ExpectationDetectionResult result) {
-        return reconcileDetectedExpectations(rawPlatform, result, gxrcEpoch(rawPlatform));
+        return reconcileDetectedExpectations(rawPlatform, result, PlatformSyncSession.capture(rawPlatform));
     }
 
-    private ReconcileOutcome reconcileDetectedExpectations(String rawPlatform, ExpectationDetectionResult result, long epoch) {
+    private ReconcileOutcome reconcileDetectedExpectations(String rawPlatform, ExpectationDetectionResult result, PlatformSyncSession session) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (result == null) {
             return new ReconcileOutcome(false, 0, "未返回探测结果");
         }
         String status = result.status() != null ? result.status() : STATUS_ERROR;
         if (!STATUS_SUCCESS.equals(status) && !STATUS_EMPTY.equals(status)) {
-            recordSyncFailure(platform, status, result.message());
+            recordSyncFailure(session, platform, status, result.message());
             return new ReconcileOutcome(false, 0, result.message());
         }
 
@@ -391,14 +387,14 @@ public class PlatformExpectationService {
         if (result.expectations() == null || detected.isEmpty() != STATUS_EMPTY.equals(status)
                 || (detected.isEmpty() && !authoritative)) {
             String message = "平台返回的期望列表无效，请稍后重试";
-            recordSyncFailure(platform, STATUS_ERROR, message);
+            recordSyncFailure(session, platform, STATUS_ERROR, message);
             return new ReconcileOutcome(false, 0, message);
         }
         LocalDateTime now = LocalDateTime.now();
 
         record AppliedExpectations(Set<Long> tracksToRescore, ReconcileOutcome outcome) {}
         AppliedExpectations applied = ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeWriteLock, () -> {
-            if (epoch >= 0) gxrcService.requireSession(epoch);
+            session.check();
             List<PlatformExpectationBindingEntity> existingRows = bindingMapper.selectList(
                     new QueryWrapper<PlatformExpectationBindingEntity>().eq("platform", platform));
             Map<String, String> cities = loadExpectationCities(platform, existingRows, detected);
@@ -875,7 +871,7 @@ public class PlatformExpectationService {
             return new FavoriteSyncResponse(false, platform, STATUS_ERROR, "正在同步收藏岗位，请稍候", 0, 0, 0, 0, 0, 0);
         }
         try {
-            long epoch = gxrcEpoch(platform);
+            var session = PlatformSyncSession.capture(platform);
             FavoriteListFetchResult fetched = syncer.fetchFavoriteList(platform);
             if (fetched == null) {
                 return new FavoriteSyncResponse(false, platform, STATUS_ERROR, "未获取到收藏列表", 0, 0, 0, 0, 0, 0);
@@ -887,7 +883,7 @@ public class PlatformExpectationService {
             if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
                 return reconcileBossFavorites(fetched.items(), fetched.confirmedApiOk(), fetched.truncated());
             }
-            return reconcilePlatformFavorites(platform, fetched.items(), fetched.confirmedApiOk(), fetched.truncated(), epoch);
+            return reconcilePlatformFavorites(platform, fetched.items(), fetched.confirmedApiOk(), fetched.truncated(), session);
         } catch (Exception e) {
             log.warn("同步平台 {} 收藏岗位异常: {}", platform, e.getMessage());
             return new FavoriteSyncResponse(false, platform, STATUS_ERROR, "同步收藏失败：" + (e.getMessage() != null ? e.getMessage() : "异常"), 0, 0, 0, 0, 0, 0);
@@ -1226,11 +1222,11 @@ public class PlatformExpectationService {
             boolean confirmedApiOk,
             boolean truncated
     ) {
-        return reconcilePlatformFavorites(rawPlatform, rawItems, confirmedApiOk, truncated, gxrcEpoch(rawPlatform));
+        return reconcilePlatformFavorites(rawPlatform, rawItems, confirmedApiOk, truncated, PlatformSyncSession.capture(rawPlatform));
     }
 
     private FavoriteSyncResponse reconcilePlatformFavorites(String rawPlatform, List<PlatformFavoriteItem> rawItems,
-                                                            boolean confirmedApiOk, boolean truncated, long epoch) {
+                                                            boolean confirmedApiOk, boolean truncated, PlatformSyncSession session) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
             return reconcileBossFavorites(rawItems, confirmedApiOk, truncated);
@@ -1254,7 +1250,7 @@ public class PlatformExpectationService {
         String defaultTrackJson = "[" + defaultTrackId + "]";
         FavoriteListChanges changes = ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeWriteLock,
                 () -> {
-                    if (epoch >= 0) gxrcService.requireSession(epoch);
+                    session.check();
                     return applyFavoriteSnapshot(platform, store, items, defaultTrackJson, canRemove);
                 });
         List<GenericBackfillCandidate> missingJdQueue = changes.detailQueue();
@@ -1284,7 +1280,7 @@ public class PlatformExpectationService {
                     : FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC;
             int cap = Math.min(backfillLimit, missingJdQueue.size());
             for (int i = 0; i < cap; i++) {
-                if (epoch >= 0) gxrcService.requireSession(epoch);
+                session.check();
                 GenericBackfillCandidate candidate = missingJdQueue.get(i);
                 if (!reserveFavoriteDetailAttempt(platform, today, dailyLimit, () -> store.reserveDetailAttempt(dailyLimit))) {
                     stoppedByBudget = true;
@@ -1293,7 +1289,7 @@ public class PlatformExpectationService {
                 StoredFavoriteRow row = candidate.row();
                 PlatformCommFetcher.FetchedJobDetail detail = commFetcher.fetchSingleJobDetail(
                         platform, candidate.item().jobUrl(), row.externalKey());
-                if (epoch >= 0) gxrcService.requireSession(epoch);
+                session.check();
                 if (detail != null && (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())
                         || PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status()))) {
                     stoppedByAuthOrRisk = true;
@@ -2329,8 +2325,10 @@ public class PlatformExpectationService {
         }
     }
 
-    private void recordSyncFailure(String platform, String status, String message) {
+    private void recordSyncFailure(PlatformSyncSession session, String platform, String status, String message) {
+        ScoringWriteLock.LOCK.lock();
         try {
+            if (!session.current()) return;
             LocalDateTime now = LocalDateTime.now();
             PlatformExpectationSyncStateEntity state = syncStateMapper.selectById(platform);
             if (state == null) {
@@ -2348,7 +2346,10 @@ public class PlatformExpectationService {
                 state.setUpdatedAt(now);
                 syncStateMapper.updateById(state);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
     }
 
     private void primeWriteLock() {

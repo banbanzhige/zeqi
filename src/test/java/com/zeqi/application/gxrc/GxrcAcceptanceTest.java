@@ -8,6 +8,7 @@ import com.zeqi.application.scoring.dto.PlatformExpectationModels.FavoriteListFe
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
+import com.zeqi.application.scoring.service.PlatformSyncSession;
 import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
 import com.zeqi.worker.gxrc.*;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -39,6 +40,31 @@ class GxrcAcceptanceTest {
         }
     }
 
+    @Test void emptyRecommendationIsValidOnlyWithSuccessAndExplicitNullOrArray() {
+        for (String data : List.of("null", "[]")) {
+            var result = GxrcCollector.parseRecommendResponse("{code:1,data:" + data + "}");
+            assertTrue(result.validResponse());
+            assertTrue(result.items().isEmpty());
+        }
+        assertFalse(GxrcCollector.parseRecommendResponse("{code:1}").validResponse());
+        assertFalse(GxrcCollector.parseRecommendResponse("{code:0,data:null}").validResponse());
+    }
+
+    @Test void lateFailuresAndReadCountsCannotOverwriteAnotherAccountsSyncState() {
+        var stale = PlatformSyncSession.capture("gxrc");
+        var boss = PlatformSyncSession.capture("boss");
+        PlatformSyncSession.invalidate("gxrc");
+        assertTrue(boss.current());
+        var intents = mock(com.zeqi.application.scoring.mapper.PlatformExpectationSyncStateMapper.class);
+        var expectations = new com.zeqi.application.scoring.service.PlatformExpectationService(null, intents);
+        ReflectionTestUtils.invokeMethod(expectations, "recordSyncFailure", stale, "gxrc", "ERROR", "旧账号");
+        var counts = mock(com.zeqi.application.scoring.mapper.PlatformCommSyncStateMapper.class);
+        var comm = new PlatformCommSyncService(null, counts, null, null);
+        ReflectionTestUtils.invokeMethod(comm, "saveSyncState", stale, "gxrc", null, "SUCCESS", "旧账号",
+                12, 8, 1, 2, java.time.LocalDateTime.now(), true);
+        verifyNoInteractions(intents, counts);
+    }
+
     @Test void contradictoryCareerIsNotAuthoritative() {
         for (String data : List.of("{}", "null")) {
             var r = GxrcPlatformFeedProvider.parseCareerExpectations("{code:1,data:" + data + "}",
@@ -61,18 +87,54 @@ class GxrcAcceptanceTest {
         assertFalse(result.confirmedApiOk());
     }
 
+    @Test void favoritesUsePageCountsWhenTheOptionalFlagIsAbsent() {
+        for (boolean flag : List.of(false, true)) {
+            Page page = mock(Page.class);
+            when(page.url()).thenReturn("https://my.gxrc.com/");
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            when(page.evaluate(anyString(), any())).thenAnswer(inv -> {
+                String url = inv.getArgument(1);
+                if (url.contains("/my/info")) return response(url, 200, "{code:1,data:{jobSeekerID:101}}");
+                int n = calls.incrementAndGet();
+                var data = new JSONObject().put("pageIndex", n).put("totalPages", 2).put("totalCount", 2)
+                        .put("items", new JSONArray().put(new JSONObject().put("positionGuid", String.valueOf(n).repeat(32))
+                                .put("positionName", "测试")));
+                if (flag) data.put("hasNextPages", n == 1);
+                return response(url, 200, new JSONObject().put("code", 1).put("data", data).toString());
+            });
+            FavoriteListFetchResult result = ReflectionTestUtils.invokeMethod(
+                    new GxrcPlatformFeedProvider(null), "fetchFavoritesInTab", page);
+            assertNotNull(result);
+            assertEquals(2, calls.get());
+            assertTrue(result.confirmedApiOk());
+            assertFalse(result.truncated());
+        }
+    }
+
+    @Test void unrelatedDraftAndAttachmentDoNotBlockVerifiedDefault() {
+        String valid = "{resumeId:101,isDefault:true,resumeState:2,resumeGuid:'" + GUID + "'}";
+        for (String extra : List.of("{resumeId:202,resumeState:0}", "{isAttachment:true,attachmentCount:1}")) {
+            var selection = GxrcPlatformResumeProvider.selectTargetResume(
+                    "{code:1,data:{resumeList:[" + valid + "," + extra + "]}}", "101");
+            assertEquals("101", selection.resumeId());
+            assertNull(selection.conflictMessage());
+        }
+    }
+
     @Test void districtSelectionNeverExpandsSilently() {
         var loc = GxrcDictionaries.resolveSearchLocations(List.of("桂林"), List.of("秀峰区"));
         assertEquals(List.of("238"), loc.businessDistinctCodes());
         assertTrue(loc.workPlaceCodes().isEmpty());
         assertFalse(GxrcDictionaries.resolveSearchLocations(List.of("桂林"), List.of("不存在区")).hasValidTarget());
         assertFalse(GxrcDictionaries.resolveSearchLocations(List.of("桂林"), List.of("青秀区")).hasValidTarget());
-        var mixed = GxrcDictionaries.resolveSearchLocations(List.of("3"), List.of("230"));
+        assertFalse(GxrcDictionaries.resolveSearchLocations(List.of("3"), List.of("230")).hasValidTarget());
+        var mixed = GxrcDictionaries.resolvePickerLocations(List.of("3"), List.of("230"));
+        assertEquals(mixed.toQuerySlices(), GxrcDictionaries.resolvePickerLocations(List.of("桂林"), List.of("青秀区")).toQuerySlices());
         assertEquals(List.of(3), mixed.workPlaceCodes());
         assertEquals(List.of("230"), mixed.businessDistinctCodes());
         assertEquals(2, mixed.toQuerySlices().size());
         assertEquals(14, GxrcDictionaries.listCities().stream().filter(c -> !c.districts().isEmpty()).count());
-        assertFalse(GxrcDictionaries.updateCachedDistricts("3", "{code:1,data:[{keywordID:230,keywordName:'青秀区',parentID:2}]}"));
+        assertEquals(113, GxrcDictionaries.listCities().stream().mapToInt(c -> c.districts().size()).sum());
     }
 
     @Test void appliedSignalsSurviveConversionAndConflictCannotRestoreMapPoint() {
@@ -142,7 +204,7 @@ class GxrcAcceptanceTest {
         var jdbc = new org.springframework.jdbc.core.JdbcTemplate(ds);
         var service = new GxrcService(null, null, null);
         ReflectionTestUtils.setField(service, "jdbc", jdbc);
-        long epoch = service.sessionEpoch();
+        var epoch = PlatformSyncSession.capture("gxrc");
         assertTrue(service.needsScanBaseline("A|1|南宁"));
         service.completeScanBaselines(Set.of("A|1|南宁"), epoch);
         assertFalse(service.needsScanBaseline("A|1|南宁"));
@@ -152,13 +214,69 @@ class GxrcAcceptanceTest {
         assertThrows(IllegalStateException.class, () -> service.completeScanBaselines(Set.of("B"), epoch));
         assertTrue(service.needsScanBaseline("B"));
         assertEquals(1, jdbc.queryForObject("select count(*) from gxrc_scan_baseline", Integer.class));
-        for (int id : List.of(10, 11, 10)) {
-            var item = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
-                    "gxrc", "gxrc:del:scope:" + GUID, "gxrc:" + GUID, "示例", "岗位", null, null, null,
-                    "APPLIED", "已投递", 0, null, false, null, null, null, "GXRC_DELIVERY", "NONE", String.valueOf(id));
-            service.recordDeliveryEvent(item, null);
-        }
-        assertEquals(2, jdbc.queryForObject("select count(*) from gxrc_delivery_event", Integer.class));
+        assertEquals(0, jdbc.queryForObject("select count(*) from sqlite_master where name='gxrc_delivery_event'", Integer.class));
+    }
+
+    @Test void explicitAccountSwitchRoundTripsAndRejectsStaleConfirmation(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        var ds = new org.sqlite.SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dir.resolve("switch.db"));
+        new com.zeqi.application.scoring.service.ScoringSchemaInitializer(ds).ensureSchema();
+        var jdbc = new org.springframework.jdbc.core.JdbcTemplate(ds);
+        var service = new com.zeqi.application.gxrc.service.GxrcAccountService(jdbc,
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        String a = GxrcService.hashAccountIdentity("101");
+        String b = GxrcService.hashAccountIdentity("202");
+        jdbc.update("INSERT INTO gxrc_config(id,account_fingerprint,monitor_enabled) VALUES(1,?,1)",a);
+        jdbc.update("INSERT INTO gxrc_data(job_key,external_job_id,job_name,company_name,source_url,created_at,is_platform_favorite,delivery_status,updated_at) VALUES('job','ext','岗','公司','url','2026-01-01',1,'已投递','2026-01-02')");
+        jdbc.update("INSERT INTO user_resume(title,file_name,file_ext,file_sha256,relative_path,platform_sync_source,target_platform) VALUES('A','a.md','md','hash','file','gxrc','gxrc')");
+        jdbc.update("INSERT INTO job_application_tracker(platform,job_key,user_notes) VALUES('gxrc','job','A备注'),('boss','job','不变')");
+        jdbc.update("INSERT INTO platform_expectation_binding(platform,expect_id,expect_label,created_at,updated_at) VALUES('gxrc','A','A方向','2026-01-01','2026-01-01')");
+        var session = PlatformSyncSession.capture("gxrc");
+        String token = service.prepare(b,session);
+        assertThrows(IllegalStateException.class, () -> service.confirm(token,a));
+        assertEquals(a,jdbc.queryForObject("SELECT account_fingerprint FROM gxrc_config",String.class));
+        service.confirm(token,b);
+        assertFalse(session.current());
+        assertEquals(0,jdbc.queryForObject("SELECT monitor_enabled FROM gxrc_config",Integer.class));
+        assertEquals("未投递",jdbc.queryForObject("SELECT delivery_status FROM gxrc_data",String.class));
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM user_resume WHERE platform_sync_source='gxrc'",Integer.class));
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM job_application_tracker WHERE platform='gxrc'",Integer.class));
+        jdbc.update("INSERT INTO job_application_tracker(platform,job_key,user_notes) VALUES('gxrc','job','B备注')");
+        String back = service.prepare(a,PlatformSyncSession.capture("gxrc"));
+        service.confirm(back,a);
+        assertEquals("已投递",jdbc.queryForObject("SELECT delivery_status FROM gxrc_data",String.class));
+        assertEquals(1,jdbc.queryForObject("SELECT is_platform_favorite FROM gxrc_data",Integer.class));
+        assertEquals("2026-01-02",jdbc.queryForObject("SELECT updated_at FROM gxrc_data",String.class));
+        assertEquals("gxrc",jdbc.queryForObject("SELECT platform_sync_source FROM user_resume",String.class));
+        assertEquals("A备注",jdbc.queryForObject("SELECT user_notes FROM job_application_tracker WHERE platform='gxrc'",String.class));
+        assertEquals("不变",jdbc.queryForObject("SELECT user_notes FROM job_application_tracker WHERE platform='boss'",String.class));
+        assertEquals("A方向",jdbc.queryForObject("SELECT expect_label FROM platform_expectation_binding",String.class));
+        assertThrows(IllegalStateException.class, () -> service.confirm(back,a));
+        String again = service.prepare(b,PlatformSyncSession.capture("gxrc"));
+        service.confirm(again,b);
+        assertEquals("B备注",jdbc.queryForObject("SELECT user_notes FROM job_application_tracker WHERE platform='gxrc'",String.class));
+    }
+
+    @Test void failedAccountRestoreRollsBackAllChanges(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
+        var ds = new org.sqlite.SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dir.resolve("rollback.db"));
+        new com.zeqi.application.scoring.service.ScoringSchemaInitializer(ds).ensureSchema();
+        var jdbc = new org.springframework.jdbc.core.JdbcTemplate(ds);
+        var service = new com.zeqi.application.gxrc.service.GxrcAccountService(jdbc,
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        String a = GxrcService.hashAccountIdentity("101");
+        String b = GxrcService.hashAccountIdentity("202");
+        jdbc.update("INSERT INTO gxrc_config(id,account_fingerprint,monitor_enabled) VALUES(1,?,1)", a);
+        jdbc.update("INSERT INTO job_application_tracker(platform,job_key,user_notes) VALUES('gxrc','job','保留')");
+        jdbc.update("INSERT INTO gxrc_account_state(owner,kind,rows_json) VALUES(?,'job_application_tracker','invalid')", b);
+        var session = PlatformSyncSession.capture("gxrc");
+        String token = service.prepare(b, session);
+        assertThrows(IllegalStateException.class, () -> service.confirm(token, b));
+        assertTrue(session.current());
+        assertEquals(a, jdbc.queryForObject("SELECT account_fingerprint FROM gxrc_config", String.class));
+        assertEquals(1, jdbc.queryForObject("SELECT monitor_enabled FROM gxrc_config", Integer.class));
+        assertEquals("保留", jdbc.queryForObject("SELECT user_notes FROM job_application_tracker", String.class));
+        assertEquals(b, jdbc.queryForObject("SELECT owner FROM gxrc_account_state", String.class));
     }
 
     @Test void legacySnapshotAdoptsNewerApplicationAndDoesNotRegress(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) {
@@ -187,14 +305,14 @@ class GxrcAcceptanceTest {
                     state, state, 0, state, false, java.time.LocalDate.parse(date).atStartOfDay(),
                     "投递日期 " + date, null, "GXRC_DELIVERY", "NONE", id.isEmpty() ? null : id);
             var batch = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch(
-                    "gxrc", "SUCCESS", "OK", 0, List.of(item), List.of(item));
+                    "gxrc", "SUCCESS", "OK", 0, List.of(item));
             sync.ingestPlatformBatch("gxrc", batch, java.time.LocalDateTime.now());
             if (!id.isEmpty()) {
                 assertEquals("APPLIED", jdbc.queryForObject("select comm_status from platform_comm_snapshot",String.class));
                 assertEquals("11", jdbc.queryForObject("select delivery_event_id from platform_comm_snapshot",String.class));
             }
         }
-        assertEquals(2, jdbc.queryForObject("select count(*) from gxrc_delivery_event", Integer.class));
+        assertEquals(1, jdbc.queryForObject("select count(*) from platform_comm_snapshot", Integer.class));
     }
 
     @Test void partialHistoryIsNotSuccessAndVisitPaginationIsRead() {
@@ -204,6 +322,7 @@ class GxrcAcceptanceTest {
             var page = mock(Page.class);
             when(page.url()).thenReturn("https://my.gxrc.com/");
             List<String> urls = new ArrayList<>();
+            var omitTotal = new java.util.concurrent.atomic.AtomicBoolean();
             when(page.evaluate(anyString(),any())).thenAnswer(inv -> {
                 String u = inv.getArgument(1);
                 urls.add(u);
@@ -216,7 +335,7 @@ class GxrcAcceptanceTest {
                         .put("statusType",n == 1 ? 5 : 0).put("statusTime","2026-02-0"+n+" 09:00")
                         : new JSONObject().put("enterpriseGuid",String.valueOf(n).repeat(32)).put("enterpriseName","企业"+n);
                 return response(u,200,new JSONObject().put("code",1).put("data",new JSONObject()
-                        .put("pageIndex",n).put("totalPages",lastPage).put("hasNextPages",n < lastPage)
+                        .put("pageIndex",n).put("totalPages",omitTotal.get() ? null : lastPage).put("hasNextPages",n < lastPage)
                         .put("items",new JSONArray().put(row))).toString());
             });
             com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch result =
@@ -225,10 +344,23 @@ class GxrcAcceptanceTest {
             assertEquals(status == 200 ? "SUCCESS" : status == 401 ? "SKIPPED_NOT_LOGGED_IN"
                     : status == 429 ? "RISK_PAUSED" : "PARTIAL", result.status());
             assertEquals(status == 200 ? 3 : 1, result.items().size());
-            assertEquals(status == 200 ? 6 : 1, result.deliveryEvents().size());
+            assertEquals(status == 200 ? 6 : 2, urls.stream().filter(u -> u.contains("/api/my/delivery")).count());
             if (status == 200) assertEquals("6", result.items().getFirst().deliveryEventId());
             assertEquals(status == 200, urls.stream().anyMatch(u -> u.contains("enterprisevisit?page=2")));
             assertTrue(urls.stream().noneMatch(u -> u.contains("/chat/")));
+            if (status == 200) {
+                for (int n : List.of(2,3,4)) {
+                    omitTotal.set(n == 4);
+                    urls.clear();
+                    com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommBatch recent =
+                            ReflectionTestUtils.invokeMethod(fetcher,"fetchGxrcComm",page,true);
+                    assertNotNull(recent);
+                    assertEquals("SUCCESS", recent.status());
+                    assertTrue(recent.message().contains("近期"));
+                    assertEquals(2, urls.stream().filter(u -> u.contains("/api/my/delivery")).count());
+                    assertTrue(urls.stream().anyMatch(u -> u.contains("delivery?") && u.contains("&page=" + n + "&")));
+                }
+            }
         }
     }
 
@@ -283,6 +415,64 @@ class GxrcAcceptanceTest {
         scan.pages.clear();
         scan.run();
         assertEquals(1,scan.pages.getFirst());
+    }
+
+    @Test void savedJobsAreScoredAfterStopExpiryOrRepeatedPageButNoSuccessCallbackRuns() {
+        for (String scenario : List.of("repeat", "stop", "expired")) {
+            boolean stopped = scenario.equals("stop");
+            boolean expired = scenario.equals("expired");
+            var scan = new Scan();
+            doAnswer(inv -> {
+                PlatformSyncSession.invalidate("gxrc");
+                return null;
+            }).when(scan.browser).invalidateGxrcLogin();
+            var scorer = mock(com.zeqi.application.scoring.service.PreScreenScoringService.class);
+            scan.collector.setDependenciesForTesting(scan.browser,scan.db,null,null,scorer,null,null,null);
+            var writes = new java.util.concurrent.atomic.AtomicInteger();
+            doAnswer(inv -> {
+                GxrcJobEntity row = inv.getArgument(0);
+                row.setId((long) writes.incrementAndGet());
+                return new GxrcService.UpsertOutcome(row,true);
+            }).when(scan.db).upsertJob(any(),anyBoolean(),anyBoolean(),anyList(),any());
+            doAnswer(inv -> {
+                Object arg = inv.getArgument(1);
+                if (arg instanceof String url) return response(url,200,"{code:1,data:{jobSeekerID:101}}");
+                int n = new JSONObject(((List<?>)arg).get(1).toString()).getInt("page");
+                if (expired && n == 2) return response(GxrcCollector.SEARCH_API_URL, 401, "");
+                return response(GxrcCollector.SEARCH_API_URL, 200,
+                        "{code:1,data:{pageIndex:"+n+",totalPages:3,hasNextPages:true,items:[{positionGuid:'"
+                                +GUID+"',positionName:'示例',enterpriseName:'公司'}]}}");
+            }).when(scan.page).evaluate(anyString(),any());
+            var result = scan.collector.executeCollection(null,false,()->stopped && writes.get()>0,null);
+            assertEquals(1, result.getNewJobCount());
+            assertEquals(stopped, result.isStoppedByUser());
+            assertEquals(expired, result.isLoginExpired());
+            verify(scan.browser, times(expired ? 1 : 0)).invalidateGxrcLogin();
+            verify(scorer).rescoreJob(eq("gxrc"),eq(1L),any());
+            verifyNoInteractions(scan.comm);
+        }
+    }
+
+    @Test void isolatedDetailFailurePreservesListAndContinues() {
+        var scan = new Scan();
+        when(scan.db.getConfig()).thenReturn(GxrcConfigDto.builder().enableKeywordSearch(true).enableExpectFeed(false)
+                .targetCities(List.of("2")).keywords(List.of("demo")).maxJobsPerKeyword(2).monitorMaxScan(2)
+                .detailBudgetPerRun(2).dailyDetailBudget(10).build());
+        Page detail = mock(Page.class);
+        when(scan.browser.openBackgroundReadOnlySubTab(eq("gxrc"),anyString())).thenReturn(detail);
+        when(scan.db.reserveDetailAttempt(anyInt())).thenReturn(true);
+        when(detail.url()).thenReturn("https://www.gxrc.com/");
+        var count = new java.util.concurrent.atomic.AtomicInteger();
+        when(detail.evaluate(anyString(),any())).thenAnswer(inv -> {
+            String url=inv.getArgument(1);
+            return response(url,200,count.incrementAndGet()==1 ? "<html>加载中</html>"
+                    : "<h1>示例</h1><pre id='examineSensitiveWordsContent'>完整正文</pre>");
+        });
+        var result=scan.run();
+        assertEquals(2,result.getScannedCount());
+        assertEquals(1,result.getDetailFetchedCount());
+        assertFalse(result.isFailed());
+        verify(scan.db,never()).markJobClosedWithoutTouchingUpdatedAt(anyLong());
     }
 
     @Test void failureDoesNotScheduleCommOrPretendToComplete() {

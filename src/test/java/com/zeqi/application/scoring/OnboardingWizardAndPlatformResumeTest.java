@@ -200,7 +200,7 @@ class OnboardingWizardAndPlatformResumeTest {
         var first = PlatformResumeFetchResult.success("gxrc", "ok", "在线简历", text.repeat(12), List.of());
         var changed = PlatformResumeFetchResult.success("gxrc", "ok", "在线简历", text, List.of());
         var wrong = PlatformResumeFetchResult.success("boss", "ok", "其他来源", text, List.of());
-        when(provider.fetchOnlineResume("gxrc")).thenReturn(first, changed, changed, changed, wrong);
+        when(provider.fetchOnlineResume("gxrc")).thenReturn(first, changed, wrong);
         env.resumeService.setPlatformResumeProvidersForTesting(List.of(provider));
         var initial = env.resumeService.syncPlatformOnlineResume("gxrc", false);
         assertTrue(initial.success());
@@ -216,9 +216,43 @@ class OnboardingWizardAndPlatformResumeTest {
         assertTrue(confirmed.success());
         assertEquals(id, confirmed.resume().getId());
         assertNotEquals(before, env.resumeMapper.selectById(id).getFileSha256());
+        verify(provider,times(2)).fetchOnlineResume("gxrc");
+        assertNull(env.resumeService.getPendingResumeReview("gxrc"));
+        assertThrows(IllegalArgumentException.class, () ->
+                env.resumeService.syncPlatformOnlineResume("gxrc", false, null, review.reviewToken()));
         assertThrows(IllegalStateException.class, () -> env.resumeService.syncPlatformOnlineResume("gxrc", false));
         assertEquals(1, env.resumeService.countMasterResumes());
         verify(provider, never()).fetchOnlineResume("boss");
+    }
+
+    @Test
+    void gxrcSmallEditIsSilentAndNewDefaultGetsAReviewTask() throws Exception {
+        Env env = createEnv("gxrc-change.db");
+        var provider = mock(PlatformResumeProvider.class);
+        when(provider.supportsResumeSync("gxrc")).thenReturn(true);
+        String content = "# 测试母版\n## 工作经历\n负责门店管理与活动执行。".repeat(12);
+        when(provider.fetchOnlineResume("gxrc")).thenReturn(
+                new PlatformResumeFetchResult("gxrc","SUCCESS","ok","在线简历",content,"ONLINE_RESUME",List.of(),"A"),
+                new PlatformResumeFetchResult("gxrc","SUCCESS","ok","在线简历",content + "。","ONLINE_RESUME",List.of(),"A"),
+                new PlatformResumeFetchResult("gxrc","SUCCESS","ok","在线简历",content + "更新","ONLINE_RESUME",List.of(),"B"));
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(provider));
+        assertTrue(env.resumeService.syncPlatformOnlineResume("gxrc",false).success());
+        assertTrue(env.resumeService.syncPlatformOnlineResume("gxrc",false).success());
+        assertNull(env.resumeService.getPendingResumeReview("gxrc"));
+        var tasks = new com.zeqi.application.scoring.service.OnboardingTaskService(env.resumeService,null,null,null);
+        try {
+            tasks.startResumeSyncAsync("gxrc",false,List.of());
+            long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+            while (tasks.getSnapshot().latestResumeSync().running() && System.nanoTime() < until) Thread.sleep(20);
+            assertEquals("REVIEW_REQUIRED",tasks.getSnapshot().latestResumeSync().stage());
+            var preview = env.resumeService.getPendingResumeReview("gxrc");
+            assertNotNull(preview);
+            assertTrue(tasks.runResumeSyncBlocking("gxrc",false,List.of(),preview.reviewToken()).result().success());
+            assertEquals("DONE",tasks.getSnapshot().latestResumeSync().stage());
+            verify(provider,times(3)).fetchOnlineResume("gxrc");
+        } finally {
+            ReflectionTestUtils.invokeMethod(tasks,"shutdown");
+        }
     }
 
     @Test

@@ -224,13 +224,10 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
         String successMsg = attachments.isEmpty()
                 ? "已从广西人才网同步在线简历（已完成本地脱敏）"
                 : ("已从广西人才网同步在线简历（检测到 " + attachments.size() + " 份官网附件提示，未自动下载）");
-        return PlatformResumeFetchResult.success(
-                ScoringModels.PLATFORM_GXRC,
-                successMsg,
-                title,
-                markdown,
-                attachments
-        );
+        String identity = GxrcService.hashAccountIdentity("resume:" +
+                com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(selection.resumeGuid()));
+        return new PlatformResumeFetchResult(ScoringModels.PLATFORM_GXRC, PlatformResumeModels.STATUS_SUCCESS,
+                successMsg, title, markdown, PlatformResumeModels.SOURCE_ONLINE_RESUME, List.copyOf(attachments), identity);
     }
 
     // ==================== 纯函数解析与脱敏（可离线单测） ====================
@@ -268,6 +265,7 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
                 return new ResumeSelection(false, false, null, null, null, 0, null);
             }
             int totalAttachHint = 0;
+            boolean invalidDefault = false;
             List<JSONObject> validItems = new ArrayList<>();
             List<JSONObject> defaultItems = new ArrayList<>();
             JSONObject myInfoMatched = null;
@@ -277,7 +275,11 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
                 if (item == null) continue;
                 totalAttachHint += Math.max(0, item.optInt("attachmentCount", 0));
                 String rid = firstPositiveNumeric(item.opt("resumeId"), item.opt("resumeID"), item.opt("id"));
-                if (!isNonBlank(rid)) continue;
+                boolean markedDefault = isTruthyFlag(item.opt("isDefault")) || isTruthyFlag(item.opt("defaultFlag"));
+                if (!isNonBlank(rid)) {
+                    if (markedDefault) invalidDefault = true;
+                    continue;
+                }
                 validItems.add(item);
                 if (isNonBlank(myInfoDefaultResumeId) && myInfoDefaultResumeId.trim().equals(rid)) {
                     myInfoMatched = item;
@@ -287,15 +289,16 @@ public class GxrcPlatformResumeProvider implements PlatformResumeProvider {
                 }
             }
 
-            if (validItems.isEmpty()) {
+            if (validItems.isEmpty() && !invalidDefault) {
                 return new ResumeSelection(true, false, null, null, null, totalAttachHint, null);
             }
-            if (validItems.size() != list.length() || defaultItems.size() > 1 || (isNonBlank(myInfoDefaultResumeId)
+            if (invalidDefault || defaultItems.size() > 1 || (isNonBlank(myInfoDefaultResumeId)
                     && (myInfoMatched == null || (!defaultItems.isEmpty() && defaultItems.getFirst() != myInfoMatched)))) {
                 return new ResumeSelection(true, false, null, null, null, totalAttachHint,
                         "官网的默认简历信息有冲突，请确认唯一默认简历后再同步。原有母版已保留");
             }
-            JSONObject chosen = defaultItems.isEmpty() ? null : defaultItems.getFirst();
+            JSONObject chosen = defaultItems.isEmpty() ? myInfoMatched : defaultItems.getFirst();
+            // 已验证 0 为未完成、2 为可用；未知状态不冒险覆盖已有母版。其他草稿不影响所选简历。
             if (chosen == null || chosen.optInt("resumeState", -1) != 2 || chosen.optBoolean("isAttachment", false)
                     || com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(chosen.optString("resumeGuid")) == null) {
                 return new ResumeSelection(true, false, null, null, null, totalAttachHint,
