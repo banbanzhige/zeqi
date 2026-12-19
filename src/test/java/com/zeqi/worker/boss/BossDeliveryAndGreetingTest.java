@@ -673,6 +673,46 @@ class BossDeliveryAndGreetingTest {
         when(largeTelemetryLog.headers()).thenReturn(Map.of("content-type", "application/json", "content-length", "20480"));
         when(largeTelemetryLog.postDataBuffer()).thenReturn(base64PngJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         assertFalse(Boss.isLikelyImageUploadRequest(largeTelemetryLog), "遥测/日志上报路径绝不能误判为图片上传");
+
+        // 18. 连写前缀 zpupload、multipart 表单体偏移魔数与脱敏样本格式验证
+        com.microsoft.playwright.Request zpUploadReq = mock(com.microsoft.playwright.Request.class);
+        when(zpUploadReq.method()).thenReturn("POST");
+        when(zpUploadReq.url()).thenReturn("https://www.zhipin.com/wapi/zpupload/tiny");
+        when(zpUploadReq.headers()).thenReturn(Map.of());
+        assertTrue(Boss.isLikelyImageUploadRequest(zpUploadReq), "Boss 连写前缀 /wapi/zpupload/... 必须被识别为上传路径");
+
+        byte[] multipartPrefix = ("------WebKitFormBoundaryDemo123\r\n"
+                + "Content-Disposition: form-data; name=\"file\"; filename=\"resume.png\"\r\n"
+                + "Content-Type: application/octet-stream\r\n\r\n").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        byte[] multipartWithPng = new byte[multipartPrefix.length + realPngHeader.length];
+        System.arraycopy(multipartPrefix, 0, multipartWithPng, 0, multipartPrefix.length);
+        System.arraycopy(realPngHeader, 0, multipartWithPng, multipartPrefix.length, realPngHeader.length);
+        com.microsoft.playwright.Request multipartMissingHeader = mock(com.microsoft.playwright.Request.class);
+        when(multipartMissingHeader.method()).thenReturn("POST");
+        when(multipartMissingHeader.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/custom-form");
+        when(multipartMissingHeader.headers()).thenReturn(Map.of());
+        when(multipartMissingHeader.postDataBuffer()).thenReturn(multipartWithPng);
+        assertTrue(Boss.isLikelyImageUploadRequest(multipartMissingHeader),
+                "即使 headers() 丢失 content-type，multipart/form-data 表单段内含 PNG 魔数仍必须被识别");
+
+        byte[] plainTextMultipart = ("------WebKitFormBoundaryDemo123\r\n"
+                + "Content-Disposition: form-data; name=\"note\"\r\n\r\n"
+                + "just plain text form field without any image").getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        com.microsoft.playwright.Request plainMultipartReq = mock(com.microsoft.playwright.Request.class);
+        when(plainMultipartReq.method()).thenReturn("POST");
+        when(plainMultipartReq.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/custom-form");
+        when(plainMultipartReq.headers()).thenReturn(Map.of());
+        when(plainMultipartReq.postDataBuffer()).thenReturn(plainTextMultipart);
+        assertFalse(Boss.isLikelyImageUploadRequest(plainMultipartReq),
+                "不含图片 Content-Type 与图片魔数的纯文本 multipart 表单绝不能误判为图片上传");
+
+        com.microsoft.playwright.Request sensitiveUrlReq = mock(com.microsoft.playwright.Request.class);
+        when(sensitiveUrlReq.method()).thenReturn("POST");
+        when(sensitiveUrlReq.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/123456/secretTokenVeryLongSegmentValue999?uid=888&token=abc");
+        when(sensitiveUrlReq.headers()).thenReturn(Map.of("content-type", "application/json"));
+        String diagSample = Boss.formatSanitizedPostSample(sensitiveUrlReq, 200);
+        assertEquals("POST 200 json www.zhipin.com/wapi/zpchat/*/*", diagSample,
+                "详细诊断路径样本必须彻底抹除 query 参数、数字 ID 与长随机段");
     }
 
     @Test

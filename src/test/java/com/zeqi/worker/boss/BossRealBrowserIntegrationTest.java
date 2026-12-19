@@ -1030,6 +1030,46 @@ class BossRealBrowserIntegrationTest {
                         "隐藏的「发送失败」/ message-fail 节点绝不能导致 failed=true");
                 assertFalse(hiddenFailState.optBoolean("sending", true),
                         "隐藏的「上传中」/ uploading 节点绝不能导致 sending=true");
+
+                // .message-content 内部状态标签 + 协议相对地址 //img.bosszhipin.com/... 兼容验证
+                hiddenStatusPage.evaluate("""
+                    () => {
+                      const li = document.querySelector('li[data-mid="hist-hidden-1"]');
+                      li.innerHTML = '<div class="message-content"><i class="status-delivery">送达</i><img src="//img.bosszhipin.com/proto-rel.png" /></div>';
+                    }
+                    """);
+                org.json.JSONObject insideContentState = ReflectionTestUtils.invokeMethod(boss, "readOwnImageMessageState", hiddenStatusPage);
+                assertEquals("送达", insideContentState.optString("status", ""),
+                        "图片气泡 .message-content 内部的可见「送达」状态节点必须被正常识别");
+                assertTrue(insideContentState.optBoolean("lastImageRemoteUrl", false),
+                        "协议相对远端地址 //img.bosszhipin.com/... 必须识别为有效远端图片");
+
+                // CSS 伪元素 ::after { content: "送达" } 状态识别，且隐藏伪元素仍被过滤
+                hiddenStatusPage.evaluate("""
+                    () => {
+                      const st = document.createElement('style');
+                      st.textContent = '.pseudo-del::after { content: "送达"; display: inline-block; }';
+                      document.head.appendChild(st);
+                      const li = document.querySelector('li[data-mid="hist-hidden-1"]');
+                      li.innerHTML = '<div class="message-content"><img src="https://img.bosszhipin.com/old-resume.png" /></div>'
+                        + '<span class="pseudo-del" style="display:none"></span>'
+                        + '<span class="read-status">已读</span>';
+                    }
+                    """);
+                org.json.JSONObject hiddenPseudoState = ReflectionTestUtils.invokeMethod(boss, "readOwnImageMessageState", hiddenStatusPage);
+                assertEquals("已读", hiddenPseudoState.optString("status", ""),
+                        "隐藏的伪元素送达节点必须被过滤");
+
+                hiddenStatusPage.evaluate("""
+                    () => {
+                      const li = document.querySelector('li[data-mid="hist-hidden-1"]');
+                      li.innerHTML = '<div class="message-content"><img src="https://img.bosszhipin.com/old-resume.png" /></div>'
+                        + '<span class="pseudo-del"></span>';
+                    }
+                    """);
+                org.json.JSONObject visiblePseudoState = ReflectionTestUtils.invokeMethod(boss, "readOwnImageMessageState", hiddenStatusPage);
+                assertEquals("送达", visiblePseudoState.optString("status", ""),
+                        "可见的 CSS ::after 伪元素「送达」状态必须被正常识别");
             } finally {
                 hiddenStatusPage.close();
             }

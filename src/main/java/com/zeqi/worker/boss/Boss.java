@@ -3469,6 +3469,9 @@ public class Boss {
             }
             AtomicBoolean observedUploadSuccess = new AtomicBoolean(false);
             AtomicInteger uploadRespSeen = new AtomicInteger(0);
+            AtomicInteger allPostRespSeen = new AtomicInteger(0);
+            List<String> detailedPostSamples = Collections.synchronizedList(new ArrayList<>());
+            boolean captureDetailedPosts = diagnosticsService != null && diagnosticsService.isDetailedEnabled();
             Set<Request> inFlightUploads = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
             Consumer<Request> uploadRequestWatcher = req -> {
                 if (isLikelyImageUploadRequest(req)) {
@@ -3478,6 +3481,15 @@ public class Boss {
             Consumer<Response> uploadResponseWatcher = resp -> {
                 if (resp == null) return;
                 Request req = resp.request();
+                if (req != null && ("POST".equalsIgnoreCase(req.method()) || "PUT".equalsIgnoreCase(req.method()))) {
+                    allPostRespSeen.incrementAndGet();
+                    if (captureDetailedPosts && detailedPostSamples.size() < 5) {
+                        String sample = formatSanitizedPostSample(req, resp.status());
+                        if (!sample.isBlank()) {
+                            detailedPostSamples.add(sample);
+                        }
+                    }
+                }
                 if (isLikelyImageUploadRequest(req)) {
                     inFlightUploads.remove(req);
                     uploadRespSeen.incrementAndGet();
@@ -3528,16 +3540,19 @@ public class Boss {
                                     imagePath.getFileName(), afterErr.optString("status", ""));
                             recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, beforeState, afterErr,
                                     afterErr.optBoolean("sending", false), observedUploadSuccess.get(),
-                                    false, uploadRespSeen.get(), inFlightUploads.size(), 0);
+                                    false, uploadRespSeen.get(), inFlightUploads.size(), 0,
+                                    allPostRespSeen.get(), detailedPostSamples);
                             return ImageResumeOutcome.FAILED;
                         }
                         if (hasCandidateAfterErr || hasLocalPreviewAfterErr || !inFlightUploads.isEmpty()) {
                             return waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
-                                    observedUploadSuccess, uploadRespSeen, inFlightUploads, imagePath.getFileName().toString());
+                                    observedUploadSuccess, uploadRespSeen, inFlightUploads,
+                                    allPostRespSeen, detailedPostSamples, imagePath.getFileName().toString());
                         }
                     }
                     recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, beforeState, null,
-                            false, observedUploadSuccess.get(), false, uploadRespSeen.get(), inFlightUploads.size(), 0);
+                            false, observedUploadSuccess.get(), false, uploadRespSeen.get(), inFlightUploads.size(), 0,
+                            allPostRespSeen.get(), detailedPostSamples);
                     return ImageResumeOutcome.UNCONFIRMED;
                 }
                 log.info("已选择图片简历，等待 Boss 确认发送：{}", imagePath.getFileName());
@@ -3545,7 +3560,8 @@ public class Boss {
                 // 必须等到聊天记录中出现新的本人尾部图片消息，并且上传/发送状态已经结束。
                 // 这一步完成前不能关闭详情页，否则大图片或网络较慢时上传会被中断。
                 ImageResumeOutcome receipt = waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
-                        observedUploadSuccess, uploadRespSeen, inFlightUploads, imagePath.getFileName().toString());
+                        observedUploadSuccess, uploadRespSeen, inFlightUploads,
+                        allPostRespSeen, detailedPostSamples, imagePath.getFileName().toString());
                 if (receipt == ImageResumeOutcome.UNCONFIRMED) {
                     log.warn("图片简历已提交但未在等待窗口内观察到发送回执，不再自动重复上传（避免发重）：{}", imagePath.getFileName());
                 }
@@ -3934,22 +3950,28 @@ public class Boss {
             "(?i)(?:/|^|[._-])(heartbeat|ping|beacon|log|logs|metric|metrics|report|track|stat|stats|collect|analytics|trace|telemetry|event|events|monitor|perf|sentry)(?:[/?#._-]|$)"
     );
     private static final Pattern IMAGE_UPLOAD_PATH = Pattern.compile(
-            "(?i)(?:^|[/_.-])(?:upload[a-z0-9]*|sendimg|sendimage|send-img|send_img|chatphoto|chat_photo|chat-photo|image|img|picture|media)(?:[/_.-]|$)"
-                    + "|(?:^|[/_.-])(?:chat)?(?:img|image|photo|pic|file)upload[a-z0-9]*(?:[/_.-]|$)"
+            "(?i)(?:^|[/_.-])(?:[a-z0-9]*upload[a-z0-9]*|sendimg|sendimage|send-img|send_img|sendpic|send-pic|send_pic|chatphoto|chat_photo|chat-photo|image|img|picture|media)(?:[/_.-]|$)"
                     + "|/(?:chat|im)/send(?:[/?#._-]|$)"
     );
     private static final Pattern IMAGE_UPLOAD_HOST = Pattern.compile(
-            "(?i)^(?:(?:img|up|upload|file|media)[a-z0-9.-]*\\.(?:bosszhipin|zhipin)\\.com"
+            "(?i)^(?:(?:img|up|upload|file|media|c-res|res)[a-z0-9.-]*\\.(?:bosszhipin|zhipin)\\.com"
                     + "|[a-z0-9.-]*upload[a-z0-9.-]*\\.(?:bosszhipin|zhipin)\\.com"
+                    + "|[a-z0-9.-]+\\.bosscdn\\.com"
                     + "|[a-z0-9.-]+\\.aliyuncs\\.com"
                     + "|[a-z0-9.-]+\\.qiniup\\.com"
+                    + "|[a-z0-9.-]+\\.qbox\\.me"
                     + "|[a-z0-9.-]+\\.myqcloud\\.com"
+                    + "|[a-z0-9.-]+\\.myhuaweicloud\\.com"
+                    + "|[a-z0-9.-]+\\.ksyun\\.com"
                     + "|[a-z0-9.-]+\\.bcebos\\.com"
                     + "|[a-z0-9.-]+\\.volces\\.com)$"
     );
     private static final Pattern BASE64_IMAGE_PAYLOAD = Pattern.compile(
             "(?i)data:image/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=]{16,}"
                     + "|(?:\"|%22|=)(?:iVBORw0KGgo|/9j/4AAQ|R0lGODlh|R0lGODdh|UklGR)[A-Za-z0-9+/=%_-]{16,}"
+    );
+    private static final Pattern MULTIPART_IMAGE_PART_HEADER = Pattern.compile(
+            "(?i)content-type\\s*:\\s*image/(?:png|jpe?g|webp|gif|bmp|avif)"
     );
 
     static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req) {
@@ -3984,7 +4006,7 @@ public class Boss {
     }
 
     /**
-     * 仅在请求体本身具备真实图片二进制魔数（PNG/JPEG/GIF/WebP）或明确图片 Base64 头时才视为图片上传，
+     * 仅在请求体本身具备真实图片二进制魔数（含裸二进制与 multipart/form-data 表单段内偏移魔数）或明确图片 Base64 头时才视为图片上传，
      * 绝不单凭请求字节数大小猜测，彻底防止大体积普通 JSON/业务 POST 误判为图片上传。
      */
     private static boolean hasImageMagicOrBase64Payload(com.microsoft.playwright.Request req) {
@@ -3997,7 +4019,10 @@ public class Boss {
         if (buf == null || buf.length < 4) {
             return false;
         }
-        if (hasBinaryImageHeader(buf)) {
+        if (hasBinaryImageHeader(buf, 0)) {
+            return true;
+        }
+        if (hasMultipartImagePayload(buf)) {
             return true;
         }
         if (buf.length < 128) {
@@ -4008,29 +4033,105 @@ public class Boss {
         return BASE64_IMAGE_PAYLOAD.matcher(head).find();
     }
 
-    private static boolean hasBinaryImageHeader(byte[] buf) {
+    private static boolean hasMultipartImagePayload(byte[] buf) {
+        if (buf.length < 48 || buf[0] != '-' || buf[1] != '-') {
+            return false;
+        }
+        int headerScanLen = Math.min(buf.length, 4096);
+        String headerHead = new String(buf, 0, headerScanLen, StandardCharsets.ISO_8859_1);
+        if (!headerHead.toLowerCase(Locale.ROOT).contains("content-disposition")) {
+            return false;
+        }
+        if (MULTIPART_IMAGE_PART_HEADER.matcher(headerHead).find()) {
+            return true;
+        }
+        // 在每个 multipart 头部结束标记 \r\n\r\n 之后校验真实图片魔数（PNG/JPEG/GIF/WebP）
+        int searchLimit = Math.min(buf.length - 4, 4096);
+        for (int i = 0; i < searchLimit; i++) {
+            if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+                int bodyStart = i + 4;
+                if (hasBinaryImageHeader(buf, bodyStart)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasBinaryImageHeader(byte[] buf, int offset) {
+        int remaining = buf.length - offset;
+        if (offset < 0 || remaining < 4) {
+            return false;
+        }
         // PNG: 89 50 4E 47 0D 0A 1A 0A
-        if (buf.length >= 8
-                && (buf[0] & 0xFF) == 0x89 && buf[1] == 0x50 && buf[2] == 0x4E && buf[3] == 0x47
-                && buf[4] == 0x0D && buf[5] == 0x0A && buf[6] == 0x1A && buf[7] == 0x0A) {
+        if (remaining >= 8
+                && (buf[offset] & 0xFF) == 0x89 && buf[offset + 1] == 0x50 && buf[offset + 2] == 0x4E && buf[offset + 3] == 0x47
+                && buf[offset + 4] == 0x0D && buf[offset + 5] == 0x0A && buf[offset + 6] == 0x1A && buf[offset + 7] == 0x0A) {
             return true;
         }
         // JPEG: FF D8 FF + valid marker (>= C0)
-        if (buf.length >= 4
-                && (buf[0] & 0xFF) == 0xFF && (buf[1] & 0xFF) == 0xD8 && (buf[2] & 0xFF) == 0xFF
-                && (buf[3] & 0xFF) >= 0xC0) {
+        if ((buf[offset] & 0xFF) == 0xFF && (buf[offset + 1] & 0xFF) == 0xD8 && (buf[offset + 2] & 0xFF) == 0xFF
+                && (buf[offset + 3] & 0xFF) >= 0xC0) {
             return true;
         }
         // GIF87a / GIF89a
-        if (buf.length >= 6
-                && buf[0] == 'G' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == '8'
-                && (buf[4] == '7' || buf[4] == '9') && buf[5] == 'a') {
+        if (remaining >= 6
+                && buf[offset] == 'G' && buf[offset + 1] == 'I' && buf[offset + 2] == 'F' && buf[offset + 3] == '8'
+                && (buf[offset + 4] == '7' || buf[offset + 4] == '9') && buf[offset + 5] == 'a') {
             return true;
         }
         // WebP: RIFF....WEBP
-        return buf.length >= 12
-                && buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F'
-                && buf[8] == 'W' && buf[9] == 'E' && buf[10] == 'B' && buf[11] == 'P';
+        return remaining >= 12
+                && buf[offset] == 'R' && buf[offset + 1] == 'I' && buf[offset + 2] == 'F' && buf[offset + 3] == 'F'
+                && buf[offset + 8] == 'W' && buf[offset + 9] == 'E' && buf[offset + 10] == 'B' && buf[offset + 11] == 'P';
+    }
+
+    static String formatSanitizedPostSample(com.microsoft.playwright.Request req, int status) {
+        if (req == null) return "";
+        try {
+            String urlNoQuery = Objects.toString(req.url(), "").split("[?#]", 2)[0];
+            String host = extractUrlHost(urlNoQuery);
+            String path = extractUrlPath(urlNoQuery);
+            String safePath = sanitizePathStructureForDiag(path);
+            String ctBucket = "other";
+            Map<String, String> headers = readRequestHeadersSafely(req);
+            if (headers != null) {
+                for (Map.Entry<String, String> entry : headers.entrySet()) {
+                    if ("content-type".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                        String ct = entry.getValue().toLowerCase(Locale.ROOT);
+                        if (ct.contains("multipart/form-data")) ctBucket = "multipart";
+                        else if (ct.contains("image/")) ctBucket = "image";
+                        else if (ct.contains("octet-stream")) ctBucket = "bin";
+                        else if (ct.contains("json")) ctBucket = "json";
+                        else if (ct.contains("form-urlencoded")) ctBucket = "form";
+                        else if (ct.startsWith("text/")) ctBucket = "text";
+                        break;
+                    }
+                }
+            }
+            return req.method().toUpperCase(Locale.ROOT) + " " + status + " " + ctBucket + " " + host + safePath;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String sanitizePathStructureForDiag(String path) {
+        if (path == null || path.isBlank()) return "/";
+        String[] parts = path.split("/");
+        StringBuilder sb = new StringBuilder();
+        int kept = 0;
+        for (String p : parts) {
+            if (p == null || p.isBlank()) continue;
+            if (++kept > 6) break;
+            sb.append('/');
+            // 抹除任何包含数字或超长随机标识的路径段，仅保留纯字母/下划线/点后缀的接口结构名
+            if (p.length() > 24 || p.matches(".*\\d.*")) {
+                sb.append('*');
+            } else {
+                sb.append(p.replaceAll("[^A-Za-z._-]", "*"));
+            }
+        }
+        return sb.isEmpty() ? "/" : sb.toString();
     }
 
     private static Map<String, String> readRequestHeadersSafely(com.microsoft.playwright.Request req) {
@@ -4095,7 +4196,9 @@ public class Boss {
             boolean observedPreviewToRemote,
             int uploadRespSeen,
             int inFlightAtEnd,
-            int elapsedSeconds
+            int elapsedSeconds,
+            int allPostRespSeen,
+            List<String> detailedPostSamples
     ) {
         if (diagnosticsService == null || !diagnosticsService.isEnabled()) {
             return;
@@ -4137,6 +4240,8 @@ public class Boss {
             meta.put("afterOwnCount", lastState != null ? lastState.optInt("totalOwnCount", 0) : 0);
             meta.put("lastOwnIsImage", lastState != null && lastState.optBoolean("lastOwnIsImage", false));
             meta.put("localPreview", localPreview);
+            meta.put("lastImageRemoteUrl", lastState != null && lastState.optBoolean("lastImageRemoteUrl", false));
+            meta.put("lastSrcScheme", lastState != null ? lastState.optString("lastSrcScheme", "none") : "none");
             meta.put("statusDelivered", statusDelivered);
             meta.put("sending", lastState != null && lastState.optBoolean("sending", false));
             meta.put("failed", lastState != null && lastState.optBoolean("failed", false));
@@ -4144,6 +4249,12 @@ public class Boss {
             meta.put("observedUploadOk", observedUploadOk);
             meta.put("observedPreviewToRemote", observedPreviewToRemote);
             meta.put("uploadRespSeen", uploadRespSeen);
+            meta.put("allPostRespSeen", Math.max(0, allPostRespSeen));
+            if (detailedPostSamples != null && !detailedPostSamples.isEmpty()) {
+                synchronized (detailedPostSamples) {
+                    meta.put("postSamples", String.join(" | ", detailedPostSamples));
+                }
+            }
             meta.put("inFlightAtEnd", inFlightAtEnd);
             meta.put("elapsedSeconds", elapsedSeconds);
             String level = outcome == ImageResumeOutcome.SENT ? "INFO" : "WARN";
@@ -4190,6 +4301,8 @@ public class Boss {
             AtomicBoolean observedUploadSuccess,
             AtomicInteger uploadRespSeen,
             Set<Request> inFlightUploads,
+            AtomicInteger allPostRespSeen,
+            List<String> detailedPostSamples,
             String filename
     ) {
         JSONObject baseline = initialBaseline != null ? initialBaseline : new JSONObject();
@@ -4214,7 +4327,8 @@ public class Boss {
                         observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
                         observedPreviewToRemote,
                         uploadRespSeen != null ? uploadRespSeen.get() : 0,
-                        inFlightUploads != null ? inFlightUploads.size() : 0, second);
+                        inFlightUploads != null ? inFlightUploads.size() : 0, second,
+                        allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
                 return ImageResumeOutcome.UNCONFIRMED;
             }
 
@@ -4330,7 +4444,8 @@ public class Boss {
                     recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, baseline, lastState,
                             observedSendingTransition, uploadOk, observedPreviewToRemote,
                             uploadRespSeen != null ? uploadRespSeen.get() : 0,
-                            inFlightUploads != null ? inFlightUploads.size() : 0, second);
+                            inFlightUploads != null ? inFlightUploads.size() : 0, second,
+                            allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
                     return ImageResumeOutcome.FAILED;
                 }
                 boolean hasInFlightUpload = inFlightUploads != null && !inFlightUploads.isEmpty();
@@ -4357,7 +4472,8 @@ public class Boss {
                         recordBossImageReceiptDiag(ImageResumeOutcome.SENT, baseline, lastState,
                                 observedSendingTransition, uploadOk, observedPreviewToRemote,
                                 uploadRespSeen != null ? uploadRespSeen.get() : 0,
-                                inFlightUploads != null ? inFlightUploads.size() : 0, second);
+                                inFlightUploads != null ? inFlightUploads.size() : 0, second,
+                                allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
                         return ImageResumeOutcome.SENT;
                     }
                 } else {
@@ -4388,7 +4504,8 @@ public class Boss {
                 observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
                 observedPreviewToRemote,
                 uploadRespSeen != null ? uploadRespSeen.get() : 0,
-                inFlightUploads != null ? inFlightUploads.size() : 0, IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS);
+                inFlightUploads != null ? inFlightUploads.size() : 0, IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS,
+                allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
         return ImageResumeOutcome.UNCONFIRMED;
     }
 
@@ -4461,7 +4578,8 @@ public class Boss {
                   };
                   const readImageSrc = (item) => {
                     const img = findContentImage(findContent(item));
-                    return img ? (img.getAttribute('src') || img.currentSrc || '').trim() : '';
+                    if (!img) return '';
+                    return (img.currentSrc || img.getAttribute('src') || img.src || '').trim();
                   };
                   const msgIdOfItem = (item) => {
                     const id = item.getAttribute('data-mid')
@@ -4533,7 +4651,14 @@ public class Boss {
 
                   const lastSrc = readImageSrc(last);
                   const lastImageLocalPreview = Boolean(lastSrc && /^(blob:|data:image\\/)/i.test(lastSrc));
-                  const lastImageRemoteUrl = Boolean(lastSrc && /^https?:\\/\\//i.test(lastSrc));
+                  const lastImageRemoteUrl = Boolean(lastSrc && /^(https?:)?\\/\\//i.test(lastSrc));
+                  const lastSrcScheme = !lastSrc ? 'none'
+                    : /^https:\\/\\//i.test(lastSrc) ? 'https'
+                    : /^http:\\/\\//i.test(lastSrc) ? 'http'
+                    : /^\\/\\//.test(lastSrc) ? 'proto-rel'
+                    : /^blob:/i.test(lastSrc) ? 'blob'
+                    : /^data:image\\//i.test(lastSrc) ? 'data'
+                    : 'other';
                   const lastImageMsgId = msgIdOfItem(last);
                   const lastImageDomId = domNodeIdOf(last);
                   let hasOwnTextBeforeLastImage = false;
@@ -4577,21 +4702,33 @@ public class Boss {
                     }
                     return out.trim();
                   };
+                  const STATUS_TEXT_RE = /^(送达|已送达|已读|上传中|发送中|发送失败|上传失败|重新发送|点击重试)$/;
+                  const readPseudoStatus = (el) => {
+                    if (!isVisibleNode(el) || !window.getComputedStyle) return '';
+                    for (const pseudo of ['::before', '::after']) {
+                      try {
+                        const raw = window.getComputedStyle(el, pseudo).content || '';
+                        const cleaned = raw.replace(/^['"]|['"]$/g, '').trim();
+                        if (cleaned && STATUS_TEXT_RE.test(cleaned)) return cleaned;
+                      } catch (_) {}
+                    }
+                    return '';
+                  };
                   const readStatusText = (item) => {
                     const contentEl = findContent(item);
                     const directNodes = Array.from(item.querySelectorAll('.message-status, .msg-status, .read-status, .status-delivery, .status-read, [class*="status"]'));
                     for (const direct of directNodes) {
-                      if (contentEl && (direct === contentEl || contentEl.contains(direct) || direct.contains(contentEl))) continue;
-                      const t = visibleTextOf(direct);
+                      if (contentEl && (direct === contentEl || direct.contains(contentEl))) continue;
+                      const t = visibleTextOf(direct) || readPseudoStatus(direct);
                       if (t && t.length <= 12) return t;
                     }
                     const leafNodes = Array.from(item.querySelectorAll('span, div, em, i, p'));
                     for (const el of leafNodes) {
-                      if (contentEl && (el === contentEl || contentEl.contains(el) || el.contains(contentEl))) continue;
+                      if (contentEl && (el === contentEl || el.contains(contentEl))) continue;
                       if (el.children && el.children.length > 0) continue;
                       if (!isVisibleNode(el)) continue;
-                      const t = (el.textContent || '').trim();
-                      if (/^(送达|已送达|已读|上传中|发送中|发送失败|上传失败|重新发送|点击重试)$/.test(t)) {
+                      const t = (el.textContent || '').trim() || readPseudoStatus(el);
+                      if (STATUS_TEXT_RE.test(t)) {
                         return t;
                       }
                     }
@@ -4624,6 +4761,7 @@ public class Boss {
                     lastImageHistorical: isHistoricalItem(last),
                     lastImageLocalPreview,
                     lastImageRemoteUrl,
+                    lastSrcScheme,
                     hasOwnTextBeforeLastImage,
                     imageKeys
                   });
