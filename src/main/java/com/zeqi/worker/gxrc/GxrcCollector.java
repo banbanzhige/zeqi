@@ -36,6 +36,7 @@ import org.springframework.stereotype.Component;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -62,8 +63,11 @@ public class GxrcCollector {
     public static final String IDENTITY_API_URL = "https://s.gxrc.com/api/User/Identity";
     public static final String RECOMMEND_BY_CAREE_API_URL = "https://my.gxrc.com/home/api/Position/RecommendByCaree";
     public static final int RECOMMEND_PAGE_SIZE = 12;
+    public static final int RECOMMEND_MAX_PAGES = 5;
     public static final int LOGGED_IN_PAGE_SIZE = 30;
     private static final int INCREMENTAL_OVERLAP_STOP_COUNT = 12;
+    private static final int MAX_FAST_PAGES_PER_QUERY = 10;
+    private static final int MAX_FULL_PAGES_PER_QUERY = 20;
 
     private static final Pattern HTML_TAG_PATTERN = Pattern.compile("<[^>]+>");
     private static final Pattern WHITESPACE_PATTERN = Pattern.compile("[ \\t\\x0B\\f\\r]+");
@@ -97,8 +101,11 @@ public class GxrcCollector {
             "(?is)<div[^>]*class=[\"'][^\"']*\\bcontact-info-con\\b[^\"']*[\"'][^>]*>(.*?)</div>"
     );
     private static final Pattern CONTACT_P_PATTERN = Pattern.compile("(?is)<p([^>]*)>(.*?)</p>");
-    private static final Pattern ENT_NAME_LINK_PATTERN = Pattern.compile(
-            "(?is)class=[\"'][^\"']*\\bent-name\\b[^\"']*[\"'][^>]*>.*?<a[^>]*href=[\"']([^\"']*)[\"'][^>]*>(.*?)</a>"
+    private static final Pattern COMPANY_ANCHOR_PATTERN = Pattern.compile(
+            "(?is)<a[^>]*href=[\"']([^\"']*/Company/([0-9a-fA-F-]{32,36})[^\"']*)[\"'][^>]*>(.*?)</a>"
+    );
+    private static final Pattern COMPANY_HREF_GUID_PATTERN = Pattern.compile(
+            "(?i)/Company/([0-9a-fA-F-]{32,36})"
     );
     private static final Pattern ENT_DETAILS_PATTERN = Pattern.compile(
             "(?is)<div[^>]*id=[\"']entDetails[\"'][^>]*>(.*?)</div>"
@@ -118,6 +125,32 @@ public class GxrcCollector {
     private static final Pattern EXP_PATTERN = Pattern.compile(
             "经验不限|不限经验|无经验|应届毕业生|应届生|\\d+\\s*[-~至]\\s*\\d+\\s*年|\\d+\\s*年以上|1年以下|一年以下"
     );
+
+    private static final long DEEP_CURSOR_TTL_MILLIS = 30L * 60_000L;
+
+    private record DeepPageCursor(int nextPage, long expiresAtMillis) {}
+
+    private final ConcurrentHashMap<String, DeepPageCursor> deepPageCursors = new ConcurrentHashMap<>();
+
+    private int resolveDeepStartPage(String cursorKey) {
+        if (!isNonBlank(cursorKey)) return 1;
+        DeepPageCursor cursor = deepPageCursors.get(cursorKey);
+        if (cursor == null) return 1;
+        if (System.currentTimeMillis() > cursor.expiresAtMillis() || cursor.nextPage() <= 1) {
+            deepPageCursors.remove(cursorKey, cursor);
+            return 1;
+        }
+        return cursor.nextPage();
+    }
+
+    private void recordDeepNextPage(String cursorKey, int nextPage) {
+        if (!isNonBlank(cursorKey) || nextPage <= 1) return;
+        if (deepPageCursors.size() > 256) {
+            long now = System.currentTimeMillis();
+            deepPageCursors.entrySet().removeIf(e -> now > e.getValue().expiresAtMillis());
+        }
+        deepPageCursors.put(cursorKey, new DeepPageCursor(nextPage, System.currentTimeMillis() + DEEP_CURSOR_TTL_MILLIS));
+    }
 
     @Autowired(required = false)
     private PlaywrightManager playwrightManager;
@@ -176,8 +209,22 @@ public class GxrcCollector {
         private List<Integer> enterpriseEmployeeNumber = List.of();
         @Builder.Default
         private List<Integer> welfare = List.of();
+        @Builder.Default
+        private List<Integer> positionCaree = List.of();
         private boolean online;
         private boolean emergency;
+    }
+
+    public record SearchQuerySpec(
+            String keyword,
+            List<Integer> positionCaree,
+            String queryLabel,
+            String sourceExpectId,
+            String sourceExpectLabel
+    ) {
+        public boolean isCategorySearch() {
+            return positionCaree != null && !positionCaree.isEmpty();
+        }
     }
 
     @Data
@@ -194,6 +241,8 @@ public class GxrcCollector {
         private String companyName;
         private String salary;
         private String location;
+        private String cityCode;
+        private String districtCode;
         private String experience;
         private String degree;
         private String industry;
@@ -245,6 +294,8 @@ public class GxrcCollector {
         private String enterpriseGuid;
         private String salary;
         private String location;
+        private String cityCode;
+        private String districtCode;
         private String experience;
         private String degree;
         private String industry;
@@ -356,7 +407,7 @@ public class GxrcCollector {
         root.put("payment", toJsonStringArray(GxrcDictionaries.sanitizeSalaryCodes(p.getPayment())));
         root.put("workPlace", toJsonIntArray(workPlaces));
 
-        root.put("positionCaree", new JSONArray());
+        root.put("positionCaree", toJsonIntArray(p.getPositionCaree()));
         root.put("positionIndustry", new JSONArray());
         root.put("firstPublishDate", GxrcDictionaries.normalizeFirstPublishDate(p.getFirstPublishDate()));
         root.put("orderBy", String.valueOf(Math.max(0, Math.min(4, p.getOrderType()))));
@@ -417,9 +468,11 @@ public class GxrcCollector {
                 if (jobName.isEmpty() || companyName.isEmpty()) continue;
 
                 String salary = formatRecommendSalary(item);
-                String location = stripHtml(firstNonBlank(optText(item, "workPlace"), optText(item, "workDistrict")));
-                String degree = stripHtml(firstNonBlank(optText(item, "degreeName"), optText(item, "degree")));
-                String exp = stripHtml(firstNonBlank(optText(item, "workAge"), optText(item, "requirementOfWorkAge")));
+                String rawLocation = stripHtml(firstNonBlank(optText(item, "workPlace"), optText(item, "workDistrict")));
+                GxrcDictionaries.NormalizedLocation normLoc = GxrcDictionaries.normalizeLocation(rawLocation, null);
+                String location = normLoc.displayLocation() != null ? normLoc.displayLocation() : rawLocation;
+                String degree = GxrcService.normalizeDegreeText(stripHtml(firstNonBlank(optText(item, "degreeName"), optText(item, "degree"))));
+                String exp = GxrcService.normalizeExperienceText(stripHtml(firstNonBlank(optText(item, "workAge"), optText(item, "requirementOfWorkAge"))));
                 String industry = stripHtml(optText(item, "enterpriseIndustryName"));
                 String scale = stripHtml(optText(item, "enterpriseEmployeeNumberName"));
                 String nature = stripHtml(optText(item, "enterprisePropertyName"));
@@ -463,6 +516,8 @@ public class GxrcCollector {
                         .companyName(companyName)
                         .salary(nonBlankOrNull(salary))
                         .location(nonBlankOrNull(location))
+                        .cityCode(normLoc.cityCode())
+                        .districtCode(normLoc.districtCode())
                         .experience(nonBlankOrNull(exp))
                         .degree(nonBlankOrNull(degree))
                         .industry(nonBlankOrNull(industry))
@@ -554,11 +609,12 @@ public class GxrcCollector {
                 }
 
                 String rawWorkPlace = stripHtml(optText(item, "workPlace"));
-                String location = enrichLocationWithParentCity(rawWorkPlace, parentCityHint);
+                GxrcDictionaries.NormalizedLocation normLoc = GxrcDictionaries.normalizeLocation(rawWorkPlace, parentCityHint);
+                String location = normLoc.displayLocation() != null ? normLoc.displayLocation() : rawWorkPlace;
 
                 String salary = stripHtml(optText(item, "payPackage"));
-                String degree = stripHtml(optText(item, "degreeName"));
-                String exp = firstNonBlank(stripHtml(optText(item, "workAge")), stripHtml(optText(item, "requirementOfWorkAge")));
+                String degree = GxrcService.normalizeDegreeText(stripHtml(optText(item, "degreeName")));
+                String exp = GxrcService.normalizeExperienceText(firstNonBlank(stripHtml(optText(item, "workAge")), stripHtml(optText(item, "requirementOfWorkAge"))));
                 String industry = stripHtml(optText(item, "enterpriseIndustryName"));
                 String scale = stripHtml(optText(item, "enterpriseEmployeeNumberName"));
                 String nature = stripHtml(optText(item, "enterprisePropertyName"));
@@ -611,6 +667,8 @@ public class GxrcCollector {
                         .companyName(companyName)
                         .salary(nonBlankOrNull(salary))
                         .location(nonBlankOrNull(location))
+                        .cityCode(normLoc.cityCode())
+                        .districtCode(normLoc.districtCode())
                         .experience(nonBlankOrNull(exp))
                         .degree(nonBlankOrNull(degree))
                         .industry(nonBlankOrNull(industry))
@@ -709,11 +767,14 @@ public class GxrcCollector {
                 String tok = tokens[i].trim();
                 if (tok.isEmpty()) continue;
                 if (i == 0 && draft.getLocation() == null && !tok.contains("人") && !DEGREE_PATTERN.matcher(tok).find()) {
-                    draft.setLocation(enrichLocationWithParentCity(tok, cityHint));
+                    GxrcDictionaries.NormalizedLocation normLoc = GxrcDictionaries.normalizeLocation(tok, cityHint);
+                    draft.setLocation(nonBlankOrNull(normLoc.displayLocation()));
+                    draft.setCityCode(normLoc.cityCode());
+                    draft.setDistrictCode(normLoc.districtCode());
                 } else if (draft.getDegree() == null && DEGREE_PATTERN.matcher(tok).find()) {
-                    draft.setDegree(tok.replaceFirst("^学历[：:]?", ""));
+                    draft.setDegree(GxrcService.normalizeDegreeText(tok));
                 } else if (draft.getExperience() == null && (tok.startsWith("经验") || EXP_PATTERN.matcher(tok).find())) {
-                    draft.setExperience(tok.replaceFirst("^经验[：:]?", ""));
+                    draft.setExperience(GxrcService.normalizeExperienceText(tok));
                 }
             }
         }
@@ -748,10 +809,15 @@ public class GxrcCollector {
         // 附加要求与更新时间：.contact-info-con.con p.requirements
         Matcher reqMatcher = REQUIREMENTS_P_PATTERN.matcher(html);
         while (reqMatcher.find()) {
-            String line = stripHtml(reqMatcher.group(1).replaceAll("(?i)</span\\s*>", "|")).replace('\u00a0', ' ');
+            String line = stripHtml(reqMatcher.group(1)
+                    .replaceAll("(?i)</(?:span|label)\\s*>", "|"))
+                    .replace('\u00a0', ' ');
             if (line.isEmpty()) continue;
             extractLabeledField(line, "专业要求", v -> {
-                if (draft.getMajorRequirements() == null) draft.setMajorRequirements(v);
+                String cleanMajor = GxrcService.sanitizeMajorRequirements(v);
+                if (draft.getMajorRequirements() == null && cleanMajor != null) {
+                    draft.setMajorRequirements(cleanMajor);
+                }
             });
             extractLabeledField(line, "工作性质", v -> {
                 if (draft.getRecruitmentType() == null) draft.setRecruitmentType(resolveRecruitmentType(0, v));
@@ -763,7 +829,12 @@ public class GxrcCollector {
                 if (draft.getPublishedAt() == null) draft.setPublishedAt(v);
             });
             extractLabeledField(line, "工作地点", v -> {
-                if (draft.getLocation() == null) draft.setLocation(enrichLocationWithParentCity(v, cityHint));
+                if (draft.getLocation() == null) {
+                    GxrcDictionaries.NormalizedLocation normLoc = GxrcDictionaries.normalizeLocation(v, cityHint);
+                    draft.setLocation(nonBlankOrNull(normLoc.displayLocation()));
+                    draft.setCityCode(normLoc.cityCode());
+                    draft.setDistrictCode(normLoc.districtCode());
+                }
             });
         }
 
@@ -772,17 +843,32 @@ public class GxrcCollector {
         Matcher sections = CONTACT_CON_PATTERN.matcher(html);
         while (sections.find()) parseContactBlock(sections.group(1), draft);
 
-        // 企业侧栏
-        Matcher entLink = ENT_NAME_LINK_PATTERN.matcher(html);
-        if (entLink.find()) {
-            String href = entLink.group(1);
-            String entName = stripHtml(entLink.group(2));
-            if (!entName.isEmpty()) draft.setCompanyName(entName);
-            if (href != null) {
-                int idx = href.lastIndexOf('/');
-                if (idx >= 0 && idx + 1 < href.length()) {
-                    String maybeGuid = href.substring(idx + 1).replaceFirst("\\?.*$", "");
-                    draft.setEnterpriseGuid(GxrcJobKey.extractGuidHex(maybeGuid));
+        // 企业侧栏：严格限定在 .ent-wrap 容器内提取 .ent-name 与 /Company/<guid>，
+        // 严禁全页扫描 class="ent-name"（推荐区 .pos-recommend-con 存在 20 个同名 a.ent-name，跨标签会误抓推荐岗位标题）。
+        String entWrap = extractBalancedElementByClass(html, "div", "ent-wrap");
+        if (isNonBlank(entWrap)) {
+            String entNameBlock = firstNonBlank(
+                    extractBalancedElementByClass(entWrap, "div", "ent-name"),
+                    extractBalancedElementByClass(entWrap, "p", "ent-name"),
+                    extractBalancedElementByClass(entWrap, "h2", "ent-name"),
+                    extractBalancedElementByClass(entWrap, "h3", "ent-name")
+            );
+            if (isNonBlank(entNameBlock)) {
+                Matcher companyAnchor = COMPANY_ANCHOR_PATTERN.matcher(entNameBlock);
+                if (companyAnchor.find()) {
+                    String guid = GxrcJobKey.extractGuidHex(companyAnchor.group(2));
+                    String entName = stripHtml(companyAnchor.group(3));
+                    if (!entName.isEmpty()) draft.setCompanyName(entName);
+                    if (guid != null) draft.setEnterpriseGuid(guid);
+                } else if (!entNameBlock.toLowerCase(Locale.ROOT).contains("/jobdetail/")) {
+                    String plainName = stripHtml(entNameBlock);
+                    if (!plainName.isEmpty()) draft.setCompanyName(plainName);
+                }
+            }
+            if (draft.getEnterpriseGuid() == null) {
+                Matcher headGuid = COMPANY_HREF_GUID_PATTERN.matcher(entWrap);
+                if (headGuid.find()) {
+                    draft.setEnterpriseGuid(GxrcJobKey.extractGuidHex(headGuid.group(1)));
                 }
             }
         }
@@ -790,10 +876,21 @@ public class GxrcCollector {
         if (!entDetails.isEmpty()) {
             Matcher em = CONTACT_P_PATTERN.matcher(entDetails);
             while (em.find()) {
-                String line = stripHtml(em.group(2));
+                String rawP = em.group(2);
+                String line = stripHtml(rawP);
                 extractLabeledField(line, "行业", v -> { if (draft.getIndustry() == null) draft.setIndustry(v); });
                 extractLabeledField(line, "规模", v -> { if (draft.getCompanyScale() == null) draft.setCompanyScale(v); });
                 extractLabeledField(line, "性质", v -> { if (draft.getCompanyNature() == null) draft.setCompanyNature(v); });
+                // 现网 #entDetails 使用图标类（icon-building7/icon-people7/icon-detailed3）而非文字前缀
+                if (rawP != null && !line.isEmpty() && !line.contains("：") && !line.contains(":")) {
+                    if (draft.getCompanyNature() == null && rawP.contains("icon-building")) {
+                        draft.setCompanyNature(line);
+                    } else if (draft.getCompanyScale() == null && rawP.contains("icon-people")) {
+                        draft.setCompanyScale(line);
+                    } else if (draft.getIndustry() == null && rawP.contains("icon-detailed")) {
+                        draft.setIndustry(line);
+                    }
+                }
             }
         }
 
@@ -869,7 +966,7 @@ public class GxrcCollector {
                     .build();
         }
 
-        int totalScanLimit = fullMode ? cfg.getFullMaxScan() : cfg.getMonitorMaxScan();
+        int modePerTrackLimit = Math.max(1, fullMode ? cfg.getFullMaxScan() : cfg.getMonitorMaxScan());
         int rawDetailBudget = cfg.getDetailBudgetPerRun();
         boolean inCooldown = platformRiskCooldown != null
                 && platformRiskCooldown.isActive(ScoringModels.PLATFORM_GXRC, Instant.now());
@@ -879,22 +976,24 @@ public class GxrcCollector {
             return CollectionResult.builder().failed(true).summaryMessage("该方向未启用广西人才网，已跳过").build();
         }
 
-        // 1. 解析多方向执行队列（按最久未执行优先）与公平配额；若推荐流与关键词搜索同时开启，共享总预算（推荐流最多占 40%，绝不饿死关键词搜索且总量严控 <= totalScanLimit）
-        List<PlatformExpectationBindingEntity> expectBindings = runExpectFeed && platformExpectationService != null
+        // 1. 拉取当前活跃的广西人才网求职意向绑定（用于 SearchWithPush 官方 positionCaree 分类搜索 + 推荐流）
+        List<PlatformExpectationBindingEntity> allActiveBindings = platformExpectationService != null
                 ? platformExpectationService.listActiveBindingsForExecution(ScoringModels.PLATFORM_GXRC, explicitTrackId)
                 : List.of();
+        List<PlatformExpectationBindingEntity> expectBindings = runExpectFeed ? allActiveBindings : List.of();
         boolean willRunExpectFeed = runExpectFeed && (!expectBindings.isEmpty()
                 || (platformExpectationService != null && (explicitTrackId == null || explicitTrackId <= 0)));
-        int recommendScanBudget = !willRunExpectFeed ? 0
-                : (runKeywordSearch ? Math.max(1, (int) Math.floor(totalScanLimit * 0.4)) : totalScanLimit);
+
+        // 2. 多轨与双通道预算对齐（R4：严格守住每轨硬上限，绝不因非等权放大突破每轨上限）：
+        //    - 主搜索按「最高权重轨道 = modePerTrackLimit、其余轨道按 weight/maxWeight 等比缩放」分配，等权各拿满额，非等权（如 4:1:1）为 60/15/15；
+        //    - 推荐流使用独立有界预算（每意向组最多 2 页=24 岗，不挤占主搜索额度）；
+        //    - 详情请求额度（totalDetailBudget & dailyDetailBudget）严格保持全轮/每日全局总阀，防高频风控。
         int recommendDetailBudget = !willRunExpectFeed ? 0
-                : (runKeywordSearch ? Math.max(0, (int) Math.floor(totalDetailBudget * 0.4)) : totalDetailBudget);
-        int keywordScanBudget = Math.max(0, totalScanLimit - recommendScanBudget);
+                : (runKeywordSearch ? Math.max(0, (int) Math.floor(totalDetailBudget * 0.3)) : totalDetailBudget);
         int keywordDetailBudget = Math.max(0, totalDetailBudget - recommendDetailBudget);
 
         List<TrackExecutionPlan> plans = runKeywordSearch
-                ? buildExecutionPlans(cfg, explicitTrackId, keywordScanBudget > 0 ? keywordScanBudget : totalScanLimit,
-                        keywordDetailBudget > 0 ? keywordDetailBudget : totalDetailBudget)
+                ? buildExecutionPlansWithPerTrackCap(cfg, explicitTrackId, modePerTrackLimit, keywordDetailBudget, allActiveBindings)
                 : List.of();
         if (plans.isEmpty() && !runExpectFeed) {
             return CollectionResult.builder()
@@ -911,16 +1010,21 @@ public class GxrcCollector {
                     .summaryMessage("已关闭广西人才网关键词搜索，本轮跳过关键词采集")
                     .build();
         }
-        // 若关键词搜索因无有效广西城市计划为空，但推荐流开启，则允许推荐流使用全部预算
+        int recommendGroupCount = willRunExpectFeed ? Math.max(1, countRecommendGroups(expectBindings)) : 0;
+        int perRecGroupCap = Math.min(modePerTrackLimit, RECOMMEND_PAGE_SIZE * 2);
+        int recommendScanBudget = !willRunExpectFeed ? 0
+                : (int) Math.min(CollectionLimitPolicy.UNRESTRICTED_MAX_VALUE,
+                (long) (plans.isEmpty() ? modePerTrackLimit : perRecGroupCap) * recommendGroupCount);
         if (plans.isEmpty() && willRunExpectFeed) {
-            recommendScanBudget = totalScanLimit;
             recommendDetailBudget = totalDetailBudget;
         }
         final int effectiveRecScanBudget = recommendScanBudget;
         final int effectiveRecDetailBudget = recommendDetailBudget;
+        int plannedSearchTotal = plans.stream().mapToInt(TrackExecutionPlan::scanBudget).sum();
+        int estimatedTotalScan = Math.max(1, plannedSearchTotal + effectiveRecScanBudget);
 
         return playwrightManager.callWithReadOnlyTab(ScoringModels.PLATFORM_GXRC, page ->
-                new ScanRun(cfg, shouldStop, emit, totalScanLimit, totalDetailBudget)
+                new ScanRun(cfg, shouldStop, emit, estimatedTotalScan, totalDetailBudget)
                         .execute(page, plans, fullMode, expectBindings, effectiveRecScanBudget, effectiveRecDetailBudget));
     }
 
@@ -962,6 +1066,7 @@ public class GxrcCollector {
         private int used;
         private int skippedDetails;
         private int incompleteLists;
+        private int truncatedQueries;
         private int scoringFailures;
 
         ScanRun(GxrcConfigDto cfg, BooleanSupplier stop, Consumer<JobProgressMessage> emit, int scanLimit, int detailLimit) {
@@ -1035,7 +1140,6 @@ public class GxrcCollector {
                 if (recLimit > 0) recommendations(bindings, recLimit, recDetail);
                 for (TrackExecutionPlan plan : plans) {
                     checkpoint();
-                    if (scanned >= scanLimit) break;
                     keywords(page, plan, fullMode);
                 }
                 checkpoint();
@@ -1075,9 +1179,10 @@ public class GxrcCollector {
             StopReason reason = failure == null ? null : failure.reason;
             // 登录失效会同步废弃本轮会话。先结算已入库岗位，且不可注销刚切换的新会话。
             if (reason == StopReason.LOGIN && session.current()) playwrightManager.invalidateGxrcLogin();
-            boolean partial = incompleteLists > 0 || scoringFailures > 0 || skippedDetails > 0;
+            boolean partial = incompleteLists > 0 || scoringFailures > 0 || skippedDetails > 0 || truncatedQueries > 0;
             String message = failure != null ? failure.getMessage() : partial ? "广西人才网部分完成" : "广西人才网采集完成";
             if (incompleteLists > 0) message += "，" + incompleteLists + " 组列表未读完";
+            if (truncatedQueries > 0) message += "，" + truncatedQueries + " 组深度查询已达单轮安全翻页上限（官网仍有后续历史页，再次深度建库将自动续扫）";
             if (skippedDetails > 0) message += "，" + skippedDetails + " 条详情待补";
             if (scoringFailures > 0) message += "，" + scoringFailures + " 岗待补评分";
             return CollectionResult.builder().scannedCount(scanned).newJobCount(added).detailFetchedCount(fetched)
@@ -1116,27 +1221,62 @@ public class GxrcCollector {
             return true;
         }
 
+        private record AcceptOutcome(
+                boolean newlyInserted,
+                boolean countedInRun,
+                boolean newlyAttachedToTrack,
+                boolean detailFetchedNow,
+                boolean closedOnDetail
+        ) {}
+
         private void keywords(Page page, TrackExecutionPlan plan, boolean fullMode) {
             if (plan.scanBudget() <= 0) return;
             Long track = plan.track() == null ? null : plan.track().getId();
             String name = track == null ? "平台配置" : plan.track().getName();
             if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(ScoringModels.PLATFORM_GXRC, track, name);
             int beforeFailures = incompleteLists;
-            int end = Math.min(scanLimit, scanned + plan.scanBudget());
+            int trackLimit = plan.scanBudget();
+            int trackProgress = 0;
             int detailEnd = Math.min(detailLimit, used + plan.detailBudget());
             List<Long> tracks = track == null ? List.of() : List.of(track);
-            for (String keyword : plan.keywords()) {
-                int keywordEnd = Math.min(end, scanned + Math.max(1, cfg.getMaxJobsPerKeyword()));
+            List<SearchQuerySpec> querySpecs = plan.queries() != null && !plan.queries().isEmpty()
+                    ? plan.queries()
+                    : plan.keywords().stream().map(k -> new SearchQuerySpec(k, List.of(), k, null, null)).toList();
+
+            for (int qIdx = 0; qIdx < querySpecs.size(); qIdx++) {
+                SearchQuerySpec spec = querySpecs.get(qIdx);
+                if (trackProgress >= trackLimit) break;
+                int remainingTrack = trackLimit - trackProgress;
+                int remainingQueries = querySpecs.size() - qIdx;
+                // R3：单轨内多查询按公平子配额切分（未用满额度自动顺延给后续查询），避免首个分类查询吃光整轨额度导致自定义词长期饿死
+                int fairShare = Math.max(1, (remainingTrack + remainingQueries - 1) / remainingQueries);
+                // 增量快扫遵循单查询上限（maxJobsPerKeyword）；深度建库直接按每轨额度翻页深挖，不被 maxJobsPerKeyword 夹死
+                int queryCap = fullMode
+                        ? fairShare
+                        : Math.min(fairShare, Math.max(1, cfg.getMaxJobsPerKeyword()));
+                int queryProgress = 0;
+                int maxPagesForQuery = fullMode
+                        ? Math.min(MAX_FULL_PAGES_PER_QUERY, Math.max(6, (queryCap + LOGGED_IN_PAGE_SIZE - 1) / LOGGED_IN_PAGE_SIZE + 4))
+                        : Math.min(MAX_FAST_PAGES_PER_QUERY, Math.max(2, (queryCap + LOGGED_IN_PAGE_SIZE - 1) / LOGGED_IN_PAGE_SIZE + 1));
+
                 for (var slice : plan.location().toQuerySlices()) {
                     checkpoint();
-                    if (scanned >= keywordEnd) break;
-                    boolean initial = baseline("search|" + track + "|" + buildQuerySignature(keyword, slice));
+                    if (queryProgress >= queryCap || trackProgress >= trackLimit) break;
+                    String querySig = buildQuerySignature(spec, slice);
+                    boolean initial = baseline("search|" + track + "|" + querySig);
+                    String deepCursorKey = account + "|" + track + "|" + querySig;
+                    int startPage = fullMode ? resolveDeepStartPage(deepCursorKey) : 1;
+                    int endPage = startPage + maxPagesForQuery - 1;
+                    boolean queryTruncated = false;
                     Set<String> signatures = new HashSet<>();
                     int overlap = 0;
-                    // 监控始终查首页。页码会随新增、置顶和下架漂移，不能当作下一轮的起点。
-                    for (int n = 1; scanned < keywordEnd; n++) {
+                    // 监控始终查首页；深度建库按页向后持续翻页并记录 30 分钟内续扫游标，撞安全页数上限时诚实标记 partial=true。
+                    for (int n = startPage; n <= endPage && queryProgress < queryCap && trackProgress < trackLimit; n++) {
                         checkpoint();
-                        var query = SearchQueryParams.builder().keyword(keyword).page(n).pageSize(LOGGED_IN_PAGE_SIZE)
+                        var query = SearchQueryParams.builder()
+                                .keyword(spec.keyword() != null ? spec.keyword() : "")
+                                .positionCaree(spec.positionCaree() != null ? spec.positionCaree() : List.of())
+                                .page(n).pageSize(LOGGED_IN_PAGE_SIZE)
                                 .workPlace(slice.workPlaceCodes()).businessDistinct(slice.businessDistinctCodes())
                                 .payment(cfg.getSalaryCodes()).degreeCode(cfg.getDegreeCode()).orderType(cfg.getOrderType())
                                 .workProperty(cfg.getWorkProperty()).workAge(cfg.getWorkAge()).firstPublishDate(cfg.getFirstDay())
@@ -1149,30 +1289,57 @@ public class GxrcCollector {
                         if (!parsed.isValidResponse()) failed("搜索结果格式异常，本轮未完成");
                         if (parsed.getPageIndex() != n) {
                             incompleteLists++;
+                            if (fullMode) deepPageCursors.remove(deepCursorKey);
                             break;
                         }
                         if (parsed.getItems().isEmpty()) {
                             if (parsed.isHasNextPages() || (n == 1 && parsed.getTotalCount() > 0)) incompleteLists++;
+                            if (fullMode) deepPageCursors.remove(deepCursorKey);
                             break;
                         }
                         if (!signatures.add(buildPageSignature(parsed.getItems()))) {
                             incompleteLists++;
+                            if (fullMode) deepPageCursors.remove(deepCursorKey);
                             break;
                         }
                         for (var card : parsed.getItems()) {
                             checkpoint();
-                            if (scanned >= keywordEnd) break;
-                            boolean fresh = accept(card, tracks, keyword, null, initial, detailEnd);
-                            overlap = fresh ? 0 : overlap + 1;
+                            if (queryProgress >= queryCap || trackProgress >= trackLimit) break;
+                            AcceptOutcome outcome = accept(card, tracks, spec.queryLabel(), null, initial, detailEnd);
+                            overlap = outcome.newlyInserted() ? 0 : overlap + 1;
+                            boolean consumeBudget = !fullMode
+                                    || outcome.newlyInserted()
+                                    || outcome.newlyAttachedToTrack()
+                                    || outcome.detailFetchedNow();
+                            if (consumeBudget) {
+                                queryProgress++;
+                                trackProgress++;
+                            }
                         }
+                        String pageHint = parsed.getTotalPages() > 0 ? (" 第 " + n + "/" + parsed.getTotalPages() + " 页") : (" 第 " + n + " 页");
                         emit.accept(JobProgressMessage.progress(ScoringModels.PLATFORM_GXRC,
-                                "[" + name + "] 已扫描 " + scanned + " 岗，新增 " + added + " 岗", scanned, scanLimit));
+                                "[" + name + "]" + pageHint + " · 已扫描 " + scanned + " 岗，新增 " + added + " 岗",
+                                scanned, Math.max(scanned, scanLimit)));
+                        boolean hasMoreOnServer = parsed.isHasNextPages()
+                                && (parsed.getTotalPages() <= 0 || n < parsed.getTotalPages());
                         if (!fullMode && cfg.getOrderType() == 2 && n > 1 && overlap >= INCREMENTAL_OVERLAP_STOP_COUNT) break;
-                        if (!parsed.isHasNextPages() || n >= parsed.getTotalPages() || scanned >= keywordEnd) break;
+                        if (!hasMoreOnServer) {
+                            if (fullMode) deepPageCursors.remove(deepCursorKey);
+                            break;
+                        }
+                        if (queryProgress >= queryCap || trackProgress >= trackLimit || n >= endPage) {
+                            if (fullMode) {
+                                recordDeepNextPage(deepCursorKey, n + 1);
+                                queryTruncated = true;
+                            }
+                            break;
+                        }
                         sleepJitter(900, 1800, stop);
                     }
+                    if (queryTruncated) {
+                        truncatedQueries++;
+                    }
                 }
-                if (scanned >= end) break;
             }
             checkpoint();
             if (track != null && beforeFailures == incompleteLists) finishedTracks.add(track);
@@ -1198,10 +1365,11 @@ public class GxrcCollector {
             if (recommendPage == null) failed("推荐页不可用，已暂停本轮采集");
             var nav = GxrcReadPage.navigateSameOrigin(recommendPage, GxrcPlatformFeedProvider.MY_HOME_URL, GxrcReadPage.HOST_MY, 500);
             checkResponse(nav);
+            int recScanned = 0;
             int remainingGroups = groups.size();
             for (var group : groups.entrySet()) {
-                int end = Math.min(limit, scanned + Math.max(1, (limit - scanned) / remainingGroups--));
-                if (scanned >= end) break;
+                int groupEnd = Math.min(limit, recScanned + Math.max(1, (limit - recScanned) / remainingGroups--));
+                if (recScanned >= groupEnd) break;
                 Set<String> signatures = new HashSet<>();
                 var owners = group.getValue();
                 Map<Long, GxrcDictionaries.LocationResolution> locations = new HashMap<>();
@@ -1214,7 +1382,7 @@ public class GxrcCollector {
                             + binding.getExpectId()));
                 }
                 boolean accountInitial = owners.isEmpty() && baseline("account|" + configured.toQuerySlices());
-                for (int n = 1; n <= 5 && scanned < end; n++) {
+                for (int n = 1; n <= RECOMMEND_MAX_PAGES && recScanned < groupEnd; n++) {
                     checkpoint();
                     var response = GxrcReadPage.postJsonSameOrigin(recommendPage, RECOMMEND_BY_CAREE_API_URL,
                             GxrcReadPage.HOST_MY, buildRecommendPayload(group.getKey(), n, RECOMMEND_PAGE_SIZE, cfg.getSalaryCodes()));
@@ -1229,13 +1397,14 @@ public class GxrcCollector {
                     }
                     for (var card : parsed.items()) {
                         checkpoint();
-                        if (scanned >= end) break;
+                        if (recScanned >= groupEnd) break;
                         List<PlatformExpectationBindingEntity> matched = owners.stream()
                                 .filter(b -> matchesLocation(card.getLocation(), locations.get(b.getTrackId()))).toList();
                         if (!owners.isEmpty() && matched.isEmpty()) continue;
                         List<Long> tracks = matched.stream().map(PlatformExpectationBindingEntity::getTrackId).distinct().toList();
                         boolean initial = tracks.isEmpty() ? accountInitial : tracks.stream().allMatch(initialByTrack::get);
-                        accept(card, tracks, null, matched.isEmpty() ? null : matched.getFirst(), initial, detailEnd);
+                        AcceptOutcome recOut = accept(card, tracks, null, matched.isEmpty() ? null : matched.getFirst(), initial, detailEnd);
+                        if (recOut.countedInRun() || recOut.closedOnDetail()) recScanned++;
                         if (!initial && !tracks.isEmpty()) {
                             var hit = seen.get(card.getJobKey());
                             if (hit != null && hit.insertedNew()) {
@@ -1246,7 +1415,7 @@ public class GxrcCollector {
                             }
                         }
                     }
-                    if (scanned < end && n < 5) sleepJitter(800, 1500, stop);
+                    if (recScanned < groupEnd && n < RECOMMEND_MAX_PAGES) sleepJitter(800, 1500, stop);
                 }
             }
         }
@@ -1268,20 +1437,25 @@ public class GxrcCollector {
             return false;
         }
 
-        private boolean accept(GxrcCardDraft card, List<Long> tracks, String keyword,
-                               PlatformExpectationBindingEntity binding, boolean initial, int detailEnd) {
+        private AcceptOutcome accept(GxrcCardDraft card, List<Long> tracks, String keyword,
+                                     PlatformExpectationBindingEntity binding, boolean initial, int detailEnd) {
             String key = card.getJobKey();
-            if (closed.contains(key)) return false;
+            if (closed.contains(key)) return new AcceptOutcome(false, false, false, false, true);
             var hit = seen.get(key);
             boolean detailed = false;
+            boolean countedThisRun = false;
+            boolean newlyAttached = false;
             if (hit == null) {
                 GxrcJobEntity existing = gxrcService.findByJobKey(key);
+                Set<Long> existingTracks = existing == null ? Set.of()
+                        : new HashSet<>(JobTrackService.parseTrackIds(existing.getTrackIdsJson()));
+                newlyAttached = tracks != null && tracks.stream().anyMatch(tid -> !existingTracks.contains(tid));
                 GxrcDetailDraft detail = null;
                 if (used < detailEnd && needsDetail(existing, card)) {
                     detail = detail(card, existing);
                     if (closed.contains(key)) {
                         scanned++;
-                        return false;
+                        return new AcceptOutcome(false, false, false, false, true);
                     }
                     detailed = detail != null && isNonBlank(detail.getJobDescription());
                     if (detailed) fetched++;
@@ -1297,15 +1471,23 @@ public class GxrcCollector {
                 if (hit == null || hit.entity() == null || hit.entity().getId() == null) failed("保存岗位失败，已停止采集");
                 seen.put(key, hit);
                 scanned++;
+                countedThisRun = true;
                 if (hit.insertedNew()) added++;
             } else {
+                Set<Long> beforeTracks = new LinkedHashSet<>(JobTrackService.parseTrackIds(hit.entity().getTrackIdsJson()));
+                newlyAttached = tracks != null && tracks.stream().anyMatch(tid -> !beforeTracks.contains(tid));
                 gxrcService.attachScanTracks(hit.entity().getId(), tracks, keyword);
+                if (newlyAttached) {
+                    beforeTracks.addAll(tracks);
+                    hit.entity().setTrackIdsJson(new JSONArray(beforeTracks).toString());
+                }
                 if (card.isDelivered()) gxrcService.backfillHistoricalDelivery(hit.entity().getId(), null, GxrcService.PRECISION_UNKNOWN);
                 if (card.isFavorite()) gxrcService.markJobFavorite(hit.entity().getId(), true);
             }
             Long row = hit.entity().getId();
             if (card.isDelivered() || "已投递".equals(hit.entity().getDeliveryStatus())) applied.add(row);
-            if (hit.insertedNew() || detailed || !tracks.isEmpty()) rescore.add(row);
+            // R6：仅新增、补详情、字段变化或首次挂入新轨道时安排重评，杜绝无变化老岗无效重复评分与写库
+            if (hit.insertedNew() || detailed || hit.metadataChanged() || newlyAttached) rescore.add(row);
             if (hit.insertedNew() && !initial && !applied.contains(row)) {
                 if (Integer.valueOf(1).equals(hit.entity().getIsBaseline())) {
                     gxrcService.promoteNewScanHit(row);
@@ -1317,7 +1499,7 @@ public class GxrcCollector {
                     if (!ids.contains(row)) ids.add(row);
                 }
             }
-            return hit.insertedNew();
+            return new AcceptOutcome(hit.insertedNew(), countedThisRun, newlyAttached, detailed, false);
         }
 
         private GxrcDetailDraft detail(GxrcCardDraft card, GxrcJobEntity existing) {
@@ -1360,6 +1542,7 @@ public class GxrcCollector {
     public record TrackExecutionPlan(
             JobTrackEntity track,
             List<String> keywords,
+            List<SearchQuerySpec> queries,
             GxrcDictionaries.LocationResolution location,
             int scanBudget,
             int detailBudget
@@ -1373,6 +1556,62 @@ public class GxrcCollector {
             Long explicitTrackId,
             int totalScanLimit,
             int totalDetailBudget
+    ) {
+        List<PlatformExpectationBindingEntity> activeBindings = platformExpectationService != null
+                ? platformExpectationService.listActiveBindingsForExecution(ScoringModels.PLATFORM_GXRC, explicitTrackId)
+                : List.of();
+        return buildExecutionPlans(cfg, explicitTrackId, totalScanLimit, totalDetailBudget, activeBindings);
+    }
+
+    public List<TrackExecutionPlan> buildExecutionPlans(
+            GxrcConfigDto cfg,
+            Long explicitTrackId,
+            int totalScanLimit,
+            int totalDetailBudget,
+            List<PlatformExpectationBindingEntity> activeBindings
+    ) {
+        return buildExecutionPlansInternal(cfg, explicitTrackId, totalScanLimit, null, totalDetailBudget, activeBindings);
+    }
+
+    public List<TrackExecutionPlan> buildExecutionPlansWithPerTrackCap(
+            GxrcConfigDto cfg,
+            Long explicitTrackId,
+            int perTrackCap,
+            int totalDetailBudget,
+            List<PlatformExpectationBindingEntity> activeBindings
+    ) {
+        return buildExecutionPlansInternal(cfg, explicitTrackId, perTrackCap, perTrackCap, totalDetailBudget, activeBindings);
+    }
+
+    /**
+     * R4：按「最高权重轨 = perTrackCap、其余轨按 weight/maxWeight 等比缩放」计算每轨配额，
+     * 既保证等权各轨拿满额，也严格守住高权轨绝不突破用户配置的每轨硬上限。
+     */
+    static Map<Long, Integer> allocatePerTrackCappedBudgets(List<JobTrackEntity> tracks, int perTrackCap) {
+        Map<Long, Integer> result = new LinkedHashMap<>();
+        if (tracks == null || tracks.isEmpty() || perTrackCap <= 0) return result;
+        int maxWeight = 1;
+        for (JobTrackEntity t : tracks) {
+            if (t == null || t.getId() == null) continue;
+            int w = t.getQuotaWeight() != null && t.getQuotaWeight() > 0 ? t.getQuotaWeight() : 1;
+            if (w > maxWeight) maxWeight = w;
+        }
+        for (JobTrackEntity t : tracks) {
+            if (t == null || t.getId() == null) continue;
+            int w = t.getQuotaWeight() != null && t.getQuotaWeight() > 0 ? t.getQuotaWeight() : 1;
+            int scaled = (int) Math.round(perTrackCap * (double) w / maxWeight);
+            result.put(t.getId(), Math.max(1, Math.min(perTrackCap, scaled)));
+        }
+        return result;
+    }
+
+    private List<TrackExecutionPlan> buildExecutionPlansInternal(
+            GxrcConfigDto cfg,
+            Long explicitTrackId,
+            int totalScanLimit,
+            Integer perTrackCap,
+            int totalDetailBudget,
+            List<PlatformExpectationBindingEntity> activeBindings
     ) {
         if (cfg == null || totalScanLimit <= 0 || !cfg.isEnableKeywordSearch()) return List.of();
         GxrcDictionaries.LocationResolution platformLoc = GxrcDictionaries.resolvePickerLocations(
@@ -1393,12 +1632,27 @@ public class GxrcCollector {
             if (!platformLoc.hasValidTarget()) return List.of();
             List<String> kws = cfg.getKeywords() != null && !cfg.getKeywords().isEmpty()
                     ? cfg.getKeywords() : List.of("");
-            return List.of(new TrackExecutionPlan(null, kws, platformLoc, totalScanLimit, Math.max(0, totalDetailBudget)));
+            List<SearchQuerySpec> queries = kws.stream()
+                    .map(k -> new SearchQuerySpec(k, List.of(), k, null, null))
+                    .toList();
+            return List.of(new TrackExecutionPlan(null, kws, queries, platformLoc, totalScanLimit, Math.max(0, totalDetailBudget)));
+        }
+
+        Map<Long, List<PlatformExpectationBindingEntity>> bindingsByTrack = new LinkedHashMap<>();
+        if (activeBindings != null) {
+            for (PlatformExpectationBindingEntity b : activeBindings) {
+                if (b == null || b.getTrackId() == null) continue;
+                int code = parseNonNegativeIntSafe(b.getPositionCode());
+                if (code > 0) {
+                    bindingsByTrack.computeIfAbsent(b.getTrackId(), k -> new ArrayList<>()).add(b);
+                }
+            }
         }
 
         // 过滤无广西有效目标城市的方向（区外城市绝不静默回退全广西）
-        record EligibleTrack(JobTrackEntity track, List<String> keywords, GxrcDictionaries.LocationResolution loc) {}
+        record EligibleTrack(JobTrackEntity track, List<String> keywords, List<SearchQuerySpec> queries, GxrcDictionaries.LocationResolution loc) {}
         List<EligibleTrack> eligible = new ArrayList<>();
+        int trackIdx = 0;
         for (JobTrackEntity track : rawTracks) {
             ScoringModels.PreferenceProfileDto trackProfile = jobTrackService != null
                     ? jobTrackService.getProfileForTrack(track.getId()) : null;
@@ -1408,15 +1662,23 @@ public class GxrcCollector {
                 continue;
             }
             List<String> kws = JobTrackService.resolveTrackKeywords(track, trackProfile);
+            List<PlatformExpectationBindingEntity> trackBindings = bindingsByTrack.getOrDefault(track.getId(), List.of());
+            // R3：平台自定义关键词纳入首轨（或无绑定无自有词的兜底轨），既保证平台词不被吞，也避免多轨重复搜索同一平台词
+            List<String> extraPlatformKeywords = (trackIdx == 0 || (trackBindings.isEmpty() && kws.isEmpty()))
+                    ? cfg.getKeywords() : List.of();
+            List<SearchQuerySpec> queries = buildTrackSearchQueries(trackBindings, kws, extraPlatformKeywords);
             if (kws.isEmpty()) {
                 kws = cfg.getKeywords() != null && !cfg.getKeywords().isEmpty() ? cfg.getKeywords() : List.of("");
             }
-            eligible.add(new EligibleTrack(track, kws, loc));
+            eligible.add(new EligibleTrack(track, kws, queries, loc));
+            trackIdx++;
         }
         if (eligible.isEmpty()) return List.of();
 
         List<JobTrackEntity> eligibleEntities = eligible.stream().map(EligibleTrack::track).toList();
-        Map<Long, Integer> scanBudgets = JobTrackService.allocateFairBudgets(eligibleEntities, totalScanLimit);
+        Map<Long, Integer> scanBudgets = (perTrackCap != null && perTrackCap > 0)
+                ? allocatePerTrackCappedBudgets(eligibleEntities, perTrackCap)
+                : JobTrackService.allocateFairBudgets(eligibleEntities, totalScanLimit);
 
         List<EligibleTrack> nonZeroScan = eligible.stream()
                 .filter(e -> scanBudgets.getOrDefault(e.track().getId(), 0) > 0)
@@ -1434,12 +1696,84 @@ public class GxrcCollector {
             plans.add(new TrackExecutionPlan(
                     e.track(),
                     e.keywords(),
+                    e.queries(),
                     e.loc(),
                     scanBudgets.getOrDefault(tid, 0),
                     detailBudgets.getOrDefault(tid, 0)
             ));
         }
         return plans;
+    }
+
+    /**
+     * 组合官方职位分类搜索（positionCaree 精准覆盖）与用户自定义关键词搜索（扩展覆盖）：
+     * - 方向已绑定官方 positionCode 时，优先按 positionCaree:[code]（空 keyword）精准查询；
+     * - 跳过与已绑定分类名完全相同的字面词（防止把含斜杠的分类名如「电商运营经理/主管」当文本硬搜引入跨行业噪音）；
+     * - 方向自定义词与平台自定义词去重后均保留为互补查询（由执行器按公平子配额调度，不被首个分类吃光）。
+     */
+    static List<SearchQuerySpec> buildTrackSearchQueries(
+            List<PlatformExpectationBindingEntity> trackBindings,
+            List<String> trackKeywords,
+            List<String> platformKeywords
+    ) {
+        List<SearchQuerySpec> queries = new ArrayList<>();
+        Set<Integer> seenCareeCodes = new LinkedHashSet<>();
+        Set<String> coveredCategoryNames = new HashSet<>();
+        if (trackBindings != null) {
+            for (PlatformExpectationBindingEntity b : trackBindings) {
+                if (b == null) continue;
+                int code = parseNonNegativeIntSafe(b.getPositionCode());
+                if (code <= 0 || !seenCareeCodes.add(code)) continue;
+                String posName = firstNonBlank(b.getPositionName(), b.getExpectLabel());
+                if (isNonBlank(posName)) {
+                    coveredCategoryNames.add(posName.trim().toLowerCase(Locale.ROOT));
+                }
+                queries.add(new SearchQuerySpec("", List.of(code), posName, b.getExpectId(), b.getExpectLabel()));
+            }
+        }
+        Set<String> seenKeywords = new LinkedHashSet<>();
+        if (trackKeywords != null) {
+            for (String kw : trackKeywords) {
+                if (!isNonBlank(kw)) continue;
+                String clean = kw.trim();
+                String norm = clean.toLowerCase(Locale.ROOT);
+                if (!queries.isEmpty() && coveredCategoryNames.contains(norm)) {
+                    continue;
+                }
+                if (seenKeywords.add(norm)) {
+                    queries.add(new SearchQuerySpec(clean, List.of(), clean, null, null));
+                }
+            }
+        }
+        if (platformKeywords != null) {
+            for (String kw : platformKeywords) {
+                if (!isNonBlank(kw)) continue;
+                String clean = kw.trim();
+                String norm = clean.toLowerCase(Locale.ROOT);
+                if (!queries.isEmpty() && coveredCategoryNames.contains(norm)) {
+                    continue;
+                }
+                if (seenKeywords.add(norm)) {
+                    queries.add(new SearchQuerySpec(clean, List.of(), clean, null, null));
+                }
+            }
+        }
+        if (queries.isEmpty()) {
+            queries.add(new SearchQuerySpec("", List.of(), "", null, null));
+        }
+        return queries;
+    }
+
+    private int countRecommendGroups(List<PlatformExpectationBindingEntity> bindings) {
+        if (bindings == null || bindings.isEmpty()) return 1;
+        Set<Integer> careers = new LinkedHashSet<>();
+        for (var b : bindings) {
+            if (b == null || b.getTrackId() == null || jobTrackService == null) continue;
+            if (jobTrackService.resolveExecutionTracks(ScoringModels.PLATFORM_GXRC, b.getTrackId()).isEmpty()) continue;
+            int career = parseNonNegativeIntSafe(b.getPositionCode());
+            if (career > 0) careers.add(career);
+        }
+        return Math.max(1, careers.size());
     }
 
     private GxrcDictionaries.LocationResolution resolveTrackLocation(
@@ -1462,13 +1796,32 @@ public class GxrcCollector {
         e.setExternalJobId(card.getExternalJobId());
         e.setNumericPositionId(card.getNumericPositionId());
         e.setNumericEnterpriseId(card.getNumericEnterpriseId());
-        e.setEnterpriseGuid(firstNonBlank(detail != null ? detail.getEnterpriseGuid() : null, card.getEnterpriseGuid()));
+        // 企业身份严格优先采信列表结构化 JSON（card），详情侧栏仅作缺省兜底，杜绝推荐区 DOM 污染公司名/GUID
+        e.setEnterpriseGuid(firstNonBlank(card.getEnterpriseGuid(), detail != null ? detail.getEnterpriseGuid() : null));
         e.setJobName(firstNonBlank(detail != null ? detail.getJobName() : null, card.getJobName()));
-        e.setCompanyName(firstNonBlank(detail != null ? detail.getCompanyName() : null, card.getCompanyName()));
+        e.setCompanyName(firstNonBlank(card.getCompanyName(), detail != null ? detail.getCompanyName() : null));
         e.setSalary(firstNonBlank(detail != null ? detail.getSalary() : null, card.getSalary()));
-        e.setLocation(firstNonBlank(detail != null ? detail.getLocation() : null, card.getLocation()));
-        e.setExperience(firstNonBlank(detail != null ? detail.getExperience() : null, card.getExperience()));
-        e.setDegree(firstNonBlank(detail != null ? detail.getDegree() : null, card.getDegree()));
+
+        GxrcDictionaries.NormalizedLocation detailLoc = detail != null
+                ? GxrcDictionaries.normalizeLocation(detail.getLocation(), card.getLocation())
+                : null;
+        GxrcDictionaries.NormalizedLocation cardLoc = GxrcDictionaries.normalizeLocation(card.getLocation(), null);
+        GxrcDictionaries.NormalizedLocation chosenLoc;
+        if (detailLoc != null && detailLoc.hasDistrict()) {
+            chosenLoc = detailLoc;
+        } else if (cardLoc.hasDistrict()) {
+            chosenLoc = cardLoc;
+        } else if (detailLoc != null && isNonBlank(detailLoc.displayLocation())) {
+            chosenLoc = detailLoc;
+        } else {
+            chosenLoc = cardLoc;
+        }
+        e.setLocation(nonBlankOrNull(chosenLoc.displayLocation()));
+        e.setCityCode(firstNonBlank(chosenLoc.cityCode(), card.getCityCode(), detail != null ? detail.getCityCode() : null));
+        e.setDistrictCode(firstNonBlank(chosenLoc.districtCode(), card.getDistrictCode(), detail != null ? detail.getDistrictCode() : null));
+
+        e.setExperience(GxrcService.normalizeExperienceText(firstNonBlank(detail != null ? detail.getExperience() : null, card.getExperience())));
+        e.setDegree(GxrcService.normalizeDegreeText(firstNonBlank(detail != null ? detail.getDegree() : null, card.getDegree())));
         e.setIndustry(firstNonBlank(detail != null ? detail.getIndustry() : null, card.getIndustry()));
         e.setCompanyScale(firstNonBlank(detail != null ? detail.getCompanyScale() : null, card.getCompanyScale()));
         e.setCompanyNature(firstNonBlank(detail != null ? detail.getCompanyNature() : null, card.getCompanyNature()));
@@ -1476,7 +1829,7 @@ public class GxrcCollector {
         e.setContactAddress(detail != null ? detail.getContactAddress() : null);
         e.setIntroduce(detail != null ? detail.getIntroduce() : null);
         e.setJobDescription(firstNonBlank(detail != null ? detail.getJobDescription() : null, card.getSummaryDescription()));
-        e.setMajorRequirements(detail != null ? detail.getMajorRequirements() : null);
+        e.setMajorRequirements(detail != null ? GxrcService.sanitizeMajorRequirements(detail.getMajorRequirements()) : null);
         e.setRecruitmentType(firstNonBlank(detail != null ? detail.getRecruitmentType() : null, card.getRecruitmentType()));
         e.setSourceUrl(card.getSourceUrl());
         if (card.isDelivered()) {
@@ -1563,23 +1916,53 @@ public class GxrcCollector {
         return "GENERAL";
     }
 
-    private static String enrichLocationWithParentCity(String rawWorkPlace, String parentCityHint) {
-        String loc = rawWorkPlace != null ? rawWorkPlace.trim() : "";
-        if (loc.isEmpty()) return parentCityHint != null ? parentCityHint : "";
-        if (parentCityHint != null && !parentCityHint.isBlank()
-                && !GxrcDictionaries.ALL_GUANGXI_NAME.equals(parentCityHint)) {
-            String normParent = GxrcDictionaries.normalizeRegionToken(parentCityHint);
-            if (!loc.contains(normParent) && (loc.endsWith("区") || loc.endsWith("县") || loc.endsWith("镇"))) {
-                return parentCityHint + "·" + loc;
-            }
+    // 首轮基线只跟随账号、方向、职位分类/关键词和搜索地域；薪资、福利、排序等只是筛选条件。
+    static String buildQuerySignature(SearchQuerySpec spec, GxrcDictionaries.LocationQuerySlice loc) {
+        String kw = spec != null && spec.keyword() != null ? spec.keyword().trim() : "";
+        List<Integer> cats = spec != null && spec.positionCaree() != null ? spec.positionCaree() : List.of();
+        if (cats.isEmpty()) {
+            return buildQuerySignature(kw, loc);
         }
-        return loc;
+        return "cat=" + new TreeSet<>(cats) + "|kw=" + kw + "|wp=" + new TreeSet<>(loc.workPlaceCodes())
+                + "|bd=" + new TreeSet<>(loc.businessDistinctCodes());
     }
 
-    // 首轮基线只跟随账号、方向、关键词和搜索地域；薪资、福利、排序等只是筛选条件。
     static String buildQuerySignature(String keyword, GxrcDictionaries.LocationQuerySlice loc) {
         return (keyword == null ? "" : keyword.trim()) + "|wp=" + new TreeSet<>(loc.workPlaceCodes())
                 + "|bd=" + new TreeSet<>(loc.businessDistinctCodes());
+    }
+
+    /**
+     * 按嵌套标签深度精准截取指定 tag + class 元素的内部 HTML，杜绝跨容器误抓后续推荐区节点。
+     */
+    static String extractBalancedElementByClass(String html, String tagName, String classToken) {
+        if (html == null || html.isEmpty() || tagName == null || classToken == null) return null;
+        Pattern openWithClass = Pattern.compile(
+                "(?is)<" + Pattern.quote(tagName) + "\\b[^>]*\\bclass\\s*=\\s*[\"'][^\"']*\\b"
+                        + Pattern.quote(classToken) + "\\b[^\"']*[\"'][^>]*>"
+        );
+        Matcher startMatcher = openWithClass.matcher(html);
+        if (!startMatcher.find()) return null;
+        int contentStart = startMatcher.end();
+        Pattern tagBoundary = Pattern.compile("(?is)<(/?)" + Pattern.quote(tagName) + "\\b[^>]*>");
+        Matcher tm = tagBoundary.matcher(html);
+        tm.region(contentStart, html.length());
+        int depth = 1;
+        while (tm.find()) {
+            boolean closing = "/".equals(tm.group(1));
+            if (closing) {
+                depth--;
+                if (depth == 0) {
+                    return html.substring(contentStart, tm.start());
+                }
+            } else {
+                String fullTag = tm.group(0);
+                if (!fullTag.endsWith("/>")) {
+                    depth++;
+                }
+            }
+        }
+        return null;
     }
 
     private static String buildPageSignature(List<GxrcCardDraft> items) {

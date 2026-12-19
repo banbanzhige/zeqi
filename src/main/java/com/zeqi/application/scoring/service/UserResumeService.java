@@ -420,6 +420,7 @@ public class UserResumeService {
             StoredParsePayload payload = StoredParsePayload.builder()
                     .draft(draft)
                     .sanitizeSummary(sanitizeReport.summary())
+                    .parserVersion(ResumeParserService.CURRENT_PARSER_VERSION)
                     .warnings(allWarnings)
                     .build();
             String payloadJson = toJson(payload);
@@ -938,7 +939,10 @@ public class UserResumeService {
             if (!pendingReview.compareAndSet(confirmed, null)) throw new IllegalStateException("本次更新已处理，请刷新");
             fetched = confirmed.sanitized();
         } else {
-            if (gxrc) pendingReview.set(null);
+            PendingReview prev = pendingReview.get();
+            if (prev != null && platform.equals(prev.sanitized().platform())) {
+                pendingReview.compareAndSet(prev, null);
+            }
             fetched = provider.fetchOnlineResume(platform);
         }
         if (fetched != null && !platform.equals(fetched.platform())) {
@@ -976,13 +980,24 @@ public class UserResumeService {
             throw new IllegalStateException("本地母版已变化，请重新核对");
         }
         String identity = fetched.sourceIdentity();
-        if (gxrc && existingSynced != null && confirmed == null && !sha256.equals(existingSynced.getFileSha256())
-                && needsResumeReview(existingSynced, identity, sanitizedMd)) {
+        boolean forceOverwrite = confirmed != null;
+        boolean hasManualEdit = hasManualTextOrProfileEdit(existingSynced);
+        boolean manualEditAtRisk = existingSynced != null && hasManualEdit
+                && (!sha256.equals(existingSynced.getFileSha256()) || hasIdentityConflict(existingSynced, identity));
+        boolean gxrcMajorChange = gxrc && existingSynced != null && !sha256.equals(existingSynced.getFileSha256())
+                && needsResumeReview(existingSynced, identity, sanitizedMd);
+        if (existingSynced != null && !forceOverwrite && (manualEditAtRisk || gxrcMajorChange)) {
             String token = java.util.UUID.randomUUID().toString();
+            String previousText = manualEditAtRisk
+                    ? firstNonBlank(existingSynced.getStructuredMarkdown(), existingSynced.getSanitizedText())
+                    : existingSynced.getSanitizedText();
+            String reviewMessage = manualEditAtRisk
+                    ? "本地在线简历包含手工编辑内容，原有母版已保留；请核对官网正文差异后再决定是否覆盖"
+                    : "默认简历或正文有较大变化，请核对后再更新。原有母版已保留";
             var preview = new PlatformResumeSyncResult(false, platform, "REVIEW_REQUIRED",
-                    "默认简历或正文有较大变化，请核对后再更新。原有母版已保留",
+                    reviewMessage,
                     null, null, sanitizedMd, null, sanitizeReport.summary(), List.of(), false, attachments, 0,
-                    token, existingSynced.getSanitizedText());
+                    token, previousText);
             // 只暂存最后一次脱敏快照。确认复用所见内容，不再访问招聘网站。
             var clean = new com.zeqi.application.scoring.dto.PlatformResumeModels.PlatformResumeFetchResult(
                     platform, fetched.status(), fetched.message(), cleanTitle, sanitizedMd,
@@ -991,11 +1006,14 @@ public class UserResumeService {
                     clean, preview, clock.millis() + 5 * 60_000L));
             return preview;
         }
-        if (canReusePlatformResume(existingSynced, sha256, wantsAi)) {
+        if (canReusePlatformResume(existingSynced, sha256, wantsAi, identity, forceOverwrite)) {
             ResumeDetailResult detail = buildDetailResult(existingSynced, getCurrentProfileActiveResumeId());
+            String reuseMsg = hasManualEdit
+                    ? "在线简历无变化，已保留本机手工编辑内容"
+                    : "在线简历无变化，已复用现有简历";
             return new PlatformResumeSyncResult(
                     true, platform, com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_SUCCESS,
-                    "在线简历无变化，已复用现有简历",
+                    reuseMsg,
                     detail.resume(), detail.draft(), detail.sanitizedText(), detail.summaryText(),
                     detail.sanitizeSummary(), detail.warnings(), true,
                     attachments, 0
@@ -1009,7 +1027,8 @@ public class UserResumeService {
 
         if (wantsAi) {
             boolean existedBefore = existingSynced != null;
-            boolean needLocalBaseline = existingSynced == null || !sha256.equals(existingSynced.getFileSha256());
+            boolean needLocalBaseline = existingSynced == null
+                    || !canReusePlatformResume(existingSynced, sha256, false, identity, forceOverwrite);
             UserResumeEntity baselineEntity = existingSynced;
             int staleAiMarked = 0;
 
@@ -1017,7 +1036,7 @@ public class UserResumeService {
                 ResumeParserService.ParseResult localParse = parserService.parse(sanitizedMd, false);
                 PlatformResumeWrite localWrite = persistPlatformOnlineResume(
                         platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
-                        sanitizeReport, localParse, storageDir, false, initialBaseline, session, identity
+                        sanitizeReport, localParse, storageDir, false, initialBaseline, session, identity, forceOverwrite
                 );
                 if (localWrite.baselineChanged()) {
                     return describeChangedPlatformResume(platform, localWrite.resume(), attachments, staleAiMarked, "在线简历同步");
@@ -1055,7 +1074,7 @@ public class UserResumeService {
             if (aiParse != null && ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(aiParse.parseMode())) {
                 PlatformResumeWrite aiWrite = persistPlatformOnlineResume(
                         platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
-                        sanitizeReport, aiParse, storageDir, true, baseline, session, identity
+                        sanitizeReport, aiParse, storageDir, true, baseline, session, identity, forceOverwrite
                 );
                 if (aiWrite.baselineChanged()) {
                     return describeChangedPlatformResume(platform, aiWrite.resume(), attachments, staleAiMarked);
@@ -1111,7 +1130,7 @@ public class UserResumeService {
         boolean parsedWithAi = ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(parseResult.parseMode());
         PlatformResumeWrite write = persistPlatformOnlineResume(
                 platform, syncFileName, cleanTitle, sanitizedMd, mdBytes, sha256,
-                sanitizeReport, parseResult, storageDir, parsedWithAi, initialBaseline, session, identity
+                sanitizeReport, parseResult, storageDir, parsedWithAi, initialBaseline, session, identity, forceOverwrite
         );
         if (write.baselineChanged()) {
             return describeChangedPlatformResume(platform, write.resume(), attachments, 0, "在线简历同步");
@@ -1200,7 +1219,8 @@ public class UserResumeService {
             boolean parsedWithAi,
             PlatformResumeBaseline baseline,
             PlatformSyncSession session,
-            String identity
+            String identity,
+            boolean forceOverwrite
     ) {
         ParsedResumeDraftDto draft = parseResult.draft();
         if (draft.getStructuredMarkdown() == null || draft.getStructuredMarkdown().isBlank()) {
@@ -1210,13 +1230,6 @@ public class UserResumeService {
         String summaryText = truncateLen(draft.getSummaryText() != null ? draft.getSummaryText() : "", 500);
         List<String> roleTags = normalizeRoleTags(draft.getSuggestedTargetRoles());
         List<String> warnings = new ArrayList<>(parseResult.warnings());
-
-        StoredParsePayload payload = StoredParsePayload.builder()
-                .draft(draft)
-                .sanitizeSummary(sanitizeReport.summary())
-                .warnings(warnings)
-                .build();
-        String payloadJson = toJson(payload);
 
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
@@ -1235,12 +1248,35 @@ public class UserResumeService {
                     if (baseline != null && !baseline.matches(current)) {
                         return new PlatformResumeWrite(current, current != null, false, true);
                     }
-                    if (canReusePlatformResume(current, sha256, parsedWithAi)) {
+                    if (canReusePlatformResume(current, sha256, parsedWithAi, identity, forceOverwrite)) {
                         return new PlatformResumeWrite(current, true, true, false);
                     }
+                    StoredParsePayload prevStored = current != null ? parseStoredPayload(current.getParsedProfileJson()) : null;
+                    boolean sameHashReParse = current != null && !forceOverwrite && sha256.equals(current.getFileSha256());
+                    boolean keepTitle = current != null && !forceOverwrite
+                            && ((prevStored != null && prevStored.isManuallyEditedTitle())
+                            || (sameHashReParse && current.getTitle() != null && !current.getTitle().isBlank()
+                            && !current.getTitle().equals(cleanTitle)));
+                    boolean keepRoleTags = current != null && !forceOverwrite
+                            && ((prevStored != null && prevStored.isManuallyEditedRoleTags())
+                            || (sameHashReParse && current.getRoleTagsJson() != null
+                            && !current.getRoleTagsJson().isBlank() && !"[]".equals(current.getRoleTagsJson().trim())));
+
+                    String effectiveTitle = keepTitle ? current.getTitle() : cleanTitle;
+                    String effectiveRoleTagsJson = keepRoleTags ? current.getRoleTagsJson() : toJson(roleTags);
+                    StoredParsePayload payload = StoredParsePayload.builder()
+                            .draft(draft)
+                            .sanitizeSummary(sanitizeReport.summary())
+                            .parserVersion(ResumeParserService.CURRENT_PARSER_VERSION)
+                            .manuallyEditedTitle(keepTitle && ((prevStored != null && prevStored.isManuallyEditedTitle()) || sameHashReParse))
+                            .manuallyEditedRoleTags(keepRoleTags && ((prevStored != null && prevStored.isManuallyEditedRoleTags()) || sameHashReParse))
+                            .warnings(warnings)
+                            .build();
+                    String payloadJson = toJson(payload);
+
                     LocalDateTime now = current != null ? nextUpdatedAt(current.getUpdatedAt()) : currentTime();
                     UserResumeEntity entity = new UserResumeEntity();
-                    entity.setTitle(cleanTitle);
+                    entity.setTitle(effectiveTitle);
                     entity.setPlatformResumeIdentity(identity);
                     entity.setFileSize((long) mdBytes.length);
                     entity.setFileSha256(sha256);
@@ -1253,7 +1289,7 @@ public class UserResumeService {
                     entity.setSummaryText(summaryText);
                     entity.setParsedProfileJson(payloadJson);
                     entity.setMaskedCount(sanitizeReport.summary().getTotalMasked());
-                    entity.setRoleTagsJson(toJson(roleTags));
+                    entity.setRoleTagsJson(effectiveRoleTagsJson);
                     entity.setUpdatedAt(now);
                     if (current != null) {
                         entity.setId(current.getId());
@@ -1891,9 +1927,34 @@ public class UserResumeService {
                 .last("LIMIT 1"));
     }
 
-    private static boolean canReusePlatformResume(UserResumeEntity current, String hash, boolean wantsAi) {
-        return current != null && hash.equals(current.getFileSha256())
-                && (!wantsAi || ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(current.getParseMode()));
+    private static boolean hasManualTextOrProfileEdit(UserResumeEntity current) {
+        if (current == null) return false;
+        StoredParsePayload stored = parseStoredPayload(current.getParsedProfileJson());
+        return stored != null && (stored.isManuallyEditedText() || stored.isManuallyEditedProfile());
+    }
+
+    private static boolean hasIdentityConflict(UserResumeEntity current, String incomingIdentity) {
+        if (current == null || incomingIdentity == null || incomingIdentity.isBlank()) return false;
+        String existingIdentity = current.getPlatformResumeIdentity();
+        return existingIdentity != null && !existingIdentity.isBlank() && !incomingIdentity.equals(existingIdentity);
+    }
+
+    private static boolean canReusePlatformResume(
+            UserResumeEntity current, String hash, boolean wantsAi, String incomingIdentity, boolean forceOverwrite
+    ) {
+        if (forceOverwrite || current == null || !hash.equals(current.getFileSha256())) return false;
+        StoredParsePayload stored = parseStoredPayload(current.getParsedProfileJson());
+        boolean manualEdit = stored != null && (stored.isManuallyEditedText() || stored.isManuallyEditedProfile());
+        if (manualEdit) {
+            // 官网正文哈希未变且无来源身份冲突时，绝对保护用户本机手工编辑内容，禁止因解析器版本升级静默覆写
+            return !hasIdentityConflict(current, incomingIdentity);
+        }
+        if (wantsAi && !ResumeModels.PARSE_AI_STRUCTURED.equalsIgnoreCase(current.getParseMode())) return false;
+        if (incomingIdentity != null && !incomingIdentity.isBlank()
+                && !incomingIdentity.equals(current.getPlatformResumeIdentity())) {
+            return false;
+        }
+        return stored != null && stored.getParserVersion() >= ResumeParserService.CURRENT_PARSER_VERSION;
     }
 
     public static String detectPlatformSyncSource(UserResumeEntity entity) {
@@ -2075,9 +2136,16 @@ public class UserResumeService {
         StoredParsePayload nextPayload = StoredParsePayload.builder()
                 .draft(nextDraft)
                 .sanitizeSummary(nextSanitizeSummary)
+                .parserVersion(stored != null ? stored.getParserVersion() : ResumeParserService.CURRENT_PARSER_VERSION)
                 .warnings(existingWarnings)
                 .manuallyEditedText((stored != null && stored.isManuallyEditedText())
                         || (req.getStructuredMarkdown() != null && !req.isRebuildMarkdownFromDraft()))
+                .manuallyEditedProfile((stored != null && stored.isManuallyEditedProfile())
+                        || req.getDraft() != null || req.getSummaryText() != null || req.isRebuildMarkdownFromDraft())
+                .manuallyEditedTitle((stored != null && stored.isManuallyEditedTitle())
+                        || (req.getTitle() != null && !Objects.equals(nextTitle, existing.getTitle())))
+                .manuallyEditedRoleTags((stored != null && stored.isManuallyEditedRoleTags())
+                        || (req.getRoleTags() != null && !Objects.equals(nextTagsJson, existing.getRoleTagsJson())))
                 .build();
         String nextPayloadJson = toJson(nextPayload);
 
@@ -2552,6 +2620,7 @@ public class UserResumeService {
         StoredParsePayload payload = StoredParsePayload.builder()
                 .draft(draft)
                 .sanitizeSummary(sanitizeReport.summary())
+                .parserVersion(ResumeParserService.CURRENT_PARSER_VERSION)
                 .warnings(warnings)
                 .build();
         String payloadJson = toJson(payload);
@@ -2719,16 +2788,25 @@ public class UserResumeService {
                 this::primeResumeWriteLock,
                 () -> {
                     UserResumeEntity entity = requireResume(id);
+                    boolean titleChanged = cleanedTitle != null && !Objects.equals(cleanedTitle, entity.getTitle());
+                    boolean summaryChanged = cleanedSummary != null && !Objects.equals(cleanedSummary, entity.getSummaryText());
+                    boolean tagsChanged = cleanedTagsJson != null && !Objects.equals(cleanedTagsJson, entity.getRoleTagsJson());
                     if (cleanedTitle != null) entity.setTitle(cleanedTitle);
-                    if (cleanedSummary != null) {
-                        entity.setSummaryText(cleanedSummary);
-                        StoredParsePayload payload = parseStoredPayload(entity.getParsedProfileJson());
-                        if (payload != null && payload.getDraft() != null) {
-                            payload.getDraft().setSummaryText(cleanedSummary);
-                            entity.setParsedProfileJson(toJson(payload));
-                        }
-                    }
+                    if (cleanedSummary != null) entity.setSummaryText(cleanedSummary);
                     if (cleanedTagsJson != null) entity.setRoleTagsJson(cleanedTagsJson);
+                    if (titleChanged || summaryChanged || tagsChanged) {
+                        StoredParsePayload payload = parseStoredPayload(entity.getParsedProfileJson());
+                        if (payload == null) {
+                            payload = StoredParsePayload.builder().build();
+                        }
+                        if (cleanedSummary != null && payload.getDraft() != null) {
+                            payload.getDraft().setSummaryText(cleanedSummary);
+                        }
+                        if (titleChanged) payload.setManuallyEditedTitle(true);
+                        if (summaryChanged) payload.setManuallyEditedProfile(true);
+                        if (tagsChanged) payload.setManuallyEditedRoleTags(true);
+                        entity.setParsedProfileJson(toJson(payload));
+                    }
                     entity.setUpdatedAt(nextUpdatedAt(entity.getUpdatedAt()));
                     userResumeMapper.updateById(entity);
                     return entity;

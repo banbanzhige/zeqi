@@ -495,18 +495,20 @@ export default function ResumesCenterPage() {
       }
     }
     void loadList({ urlResumeId, urlTab, urlTrackId, hasUrlJobIntent })
-    if (new URLSearchParams(window.location.search).get('review') === 'gxrc') {
+    const reviewPlatformRaw = new URLSearchParams(window.location.search).get('review')?.trim().toLowerCase() ?? ''
+    const validReviewPlatforms = new Set(['boss', 'zhilian', 'liepin', 'job51', 'wpin', 'gxrc'])
+    if (validReviewPlatforms.has(reviewPlatformRaw)) {
       const controller = new AbortController()
-      void fetch(API_BASE + '/api/resumes/sync-platform/gxrc/review', { cache: 'no-store', signal: controller.signal })
+      void fetch(`${API_BASE}/api/resumes/sync-platform/${reviewPlatformRaw}/review`, { cache: 'no-store', signal: controller.signal })
         .then((res) => res.json())
         .then((data) => {
           if (controller.signal.aborted) return
-          if (data.status !== 'REVIEW_REQUIRED' || data.platform !== 'gxrc' || !data.reviewToken || !data.sanitizedText) {
-            setNotice({ type: 'warning', text: data.message || '核对内容已过期，请重新同步广西人才网简历' })
+          if (data.status !== 'REVIEW_REQUIRED' || data.platform !== reviewPlatformRaw || !data.reviewToken || !data.sanitizedText) {
+            setNotice({ type: 'warning', text: data.message || `核对内容已过期，请重新同步${formatPlatformShort(reviewPlatformRaw)}简历` })
             return
           }
           setUseAi(data.useAi === true)
-          setSyncReview({ platform: 'gxrc', token: data.reviewToken, previous: data.previousText ?? '', incoming: data.sanitizedText })
+          setSyncReview({ platform: reviewPlatformRaw, token: data.reviewToken, previous: data.previousText ?? '', incoming: data.sanitizedText })
         })
         .catch(() => {
           if (!controller.signal.aborted) setNotice({ type: 'warning', text: '暂时无法读取待核对的简历，请重新同步' })
@@ -670,7 +672,7 @@ export default function ResumesCenterPage() {
         setNotice({ type: 'warning', text: '返回的简历来源与所选平台不符，已保留当前页面，请刷新后重试。' })
         return
       }
-      if (res.ok && data.status === 'REVIEW_REQUIRED' && platform === 'gxrc' && data.reviewToken && data.sanitizedText) {
+      if (res.ok && data.status === 'REVIEW_REQUIRED' && data.reviewToken && data.sanitizedText) {
         setSyncReview({ platform, token: data.reviewToken, previous: data.previousText ?? '', incoming: data.sanitizedText })
         return
       }

@@ -524,7 +524,9 @@ class GxrcAcceptanceTest {
         var result = scan.run();
         assertTrue(result.getNewJobIdsByTrack().get(41L).contains(1L));
         assertTrue(result.getNewJobIdsByTrack().get(42L).contains(1L));
-        verify(scan.db).attachScanTracks(eq(1L), eq(List.of(42L)),anyString());
+        verify(scan.db, times(2)).upsertJob(any(), anyBoolean(), anyBoolean(), eq(List.of(41L)), eq("demo"));
+        verify(scan.db, never()).upsertJob(any(), anyBoolean(), anyBoolean(), eq(List.of(42L)), anyString());
+        verify(scan.db, times(2)).attachScanTracks(eq(1L), eq(List.of(42L)), anyString());
         verify(tracks).markTrackRunCompleted(41L);
         verify(tracks).markTrackRunCompleted(42L);
     }

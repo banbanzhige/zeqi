@@ -262,6 +262,163 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
+    void legacyResumeWithSameHashReParsesAfterParserUpgradeAndBackfillsIdentity() throws Exception {
+        Env env = createEnv("gxrc-parser-upgrade.db");
+        var provider = mock(PlatformResumeProvider.class);
+        when(provider.supportsResumeSync("gxrc")).thenReturn(true);
+        String content = """
+                # 电商主管
+                ## 基本概况
+                - 最高学历：本科 | 工作年限：6年 | 所在地区：南宁市
+                ## 工作经历
+                ### 某电商公司 · 电商运营主管（2021.05 - 至今）
+                负责淘宝天猫店铺日常运营、直通车投放与数据分析，年度 GMV 提升 120%。
+                ## 教育经历
+                - 广西某高校 · 统计学 · 本科（2015.09 - 2019.06）
+                """;
+        when(provider.fetchOnlineResume("gxrc")).thenReturn(
+                new PlatformResumeFetchResult("gxrc", "SUCCESS", "ok", "电商主管", content, "ONLINE_RESUME", List.of(), "id-hash-1"),
+                new PlatformResumeFetchResult("gxrc", "SUCCESS", "ok", "电商主管", content, "ONLINE_RESUME", List.of(), "id-hash-1"),
+                new PlatformResumeFetchResult("gxrc", "SUCCESS", "ok", "电商主管", content, "ONLINE_RESUME", List.of(), "id-hash-1")
+        );
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(provider));
+        var first = env.resumeService.syncPlatformOnlineResume("gxrc", false);
+        assertTrue(first.success());
+        assertFalse(first.reusedExisting());
+        Long id = first.resume().getId();
+
+        // 模拟旧版数据库遗留记录：同正文 hash，但 parserVersion=0（旧解析空画像）且缺少 platform_resume_identity
+        var legacyPatch = new com.zeqi.application.scoring.entity.UserResumeEntity();
+        legacyPatch.setId(id);
+        legacyPatch.setParsedProfileJson("{\"draft\":{\"coreSkills\":[\"电商运营\"]},\"warnings\":[]}");
+        env.resumeMapper.update(legacyPatch, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<com.zeqi.application.scoring.entity.UserResumeEntity>()
+                .eq("id", id)
+                .set("platform_resume_identity", null));
+
+        var upgraded = env.resumeService.syncPlatformOnlineResume("gxrc", false);
+        assertTrue(upgraded.success());
+        assertFalse(upgraded.reusedExisting(), "旧 parserVersion=0 或缺失 identity 时，同哈希重同步必须重新提取，绝不能静默复用旧空画像");
+        assertNotNull(upgraded.draft());
+        assertEquals("本科", upgraded.draft().getUserDegree());
+        assertNotNull(upgraded.draft().getProjects());
+        assertFalse(upgraded.draft().getProjects().isEmpty(), "重新提取后必须生成结构化项目块");
+        assertEquals("id-hash-1", env.resumeMapper.selectById(id).getPlatformResumeIdentity());
+
+        // 升级完成后再次同步同正文同身份 -> 正常幂等复用
+        var third = env.resumeService.syncPlatformOnlineResume("gxrc", false);
+        assertTrue(third.success());
+        assertTrue(third.reusedExisting(), "已是最新 parserVersion 且身份一致时应正常复用");
+    }
+
+    @Test
+    void parserUpgradeProtectsManualEditsAcrossPlatformsAndPreservesCustomTitleAndTags() throws Exception {
+        String originalContent = """
+                # 电商运营主管
+                ## 基本概况
+                - 最高学历：本科 | 工作年限：6年 | 所在地区：南宁市
+                ## 工作经历
+                ### 某电商公司 · 电商运营主管（2021.05 - 至今）
+                负责淘宝天猫店铺日常运营与数据分析。
+                """;
+        String updatedContent = originalContent + "\n## 新增业绩\n双十一单月成交额突破 500 万元，ROI 提升 35%。\n";
+
+        // 1. 跨平台（广西人才网 + BOSS）覆盖验证：手工编辑正文/画像/标题/标签后，旧版 parserVersion=0 同哈希重同步绝不静默覆盖；
+        //    官网正文实际变更时则必须返回 REVIEW_REQUIRED 展示差异，仅用户显式确认后才允许覆盖。
+        for (String platform : List.of("gxrc", "boss")) {
+            Env env = createEnv("manual-edit-protect-" + platform + ".db");
+            var provider = mock(PlatformResumeProvider.class);
+            when(provider.supportsResumeSync(platform)).thenReturn(true);
+            when(provider.fetchOnlineResume(platform)).thenReturn(
+                    new PlatformResumeFetchResult(platform, "SUCCESS", "ok", "官网默认标题", originalContent, "ONLINE_RESUME", List.of(), "src-id-1"),
+                    new PlatformResumeFetchResult(platform, "SUCCESS", "ok", "官网默认标题", originalContent, "ONLINE_RESUME", List.of(), "src-id-1"),
+                    new PlatformResumeFetchResult(platform, "SUCCESS", "ok", "官网默认标题", updatedContent, "ONLINE_RESUME", List.of(), "src-id-1")
+            );
+            env.resumeService.setPlatformResumeProvidersForTesting(List.of(provider));
+
+            var synced = env.resumeService.syncPlatformOnlineResume(platform, false);
+            assertTrue(synced.success(), platform + " 首次同步应成功");
+            Long resumeId = synced.resume().getId();
+
+            // 用户手工修改正文、画像项目、标题与方向标签
+            var manualDraft = ResumeModels.ParsedResumeDraftDto.builder()
+                    .userDegree("硕士")
+                    .yearsOfExperience(7)
+                    .coreSkills(List.of("全域电商", "手工核心技能"))
+                    .projects(List.of(ResumeModels.ParsedResumeProjectDto.builder()
+                            .name("手工精修核心项目").role("负责人").period("2022-2026")
+                            .highlights(List.of("手工补充量化成果")).build()))
+                    .build();
+            var editReq = ResumeModels.UpdateResumeContentRequest.builder()
+                    .title("我的手工精修母版-" + platform)
+                    .structuredMarkdown("# 我的手工精修正文\n这是用户亲自改写的版本，绝对不能静默覆盖。")
+                    .roleTags(List.of("自定义主攻方向"))
+                    .draft(manualDraft)
+                    .build();
+            var edited = env.resumeService.updateResumeContent(resumeId, editReq);
+            assertTrue(edited.resume().isManuallyEditedText(), platform + " 应打上 manuallyEditedText 标记");
+
+            // 模拟旧版数据库缺少 parserVersion（=0）和 platform_resume_identity
+            var beforeRow = env.resumeMapper.selectById(resumeId);
+            String downgradedJson = beforeRow.getParsedProfileJson()
+                    .replaceAll("\"parserVersion\"\\s*:\\s*\\d+,?", "")
+                    .replace(",}", "}");
+            env.resumeMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<com.zeqi.application.scoring.entity.UserResumeEntity>()
+                    .eq("id", resumeId)
+                    .set("parsed_profile_json", downgradedJson)
+                    .set("platform_resume_identity", null));
+
+            // 同官网正文重同步：绝对保留用户手工正文、画像、标题与标签
+            var sameHashSync = env.resumeService.syncPlatformOnlineResume(platform, false);
+            assertTrue(sameHashSync.success(), platform + " 同哈希重同步应保护并成功返回");
+            assertTrue(sameHashSync.reusedExisting(), platform + " 手工编辑简历在官网正文未变时必须复用保护，不得因 parserVersion 升级覆写");
+            var afterSameHash = env.resumeMapper.selectById(resumeId);
+            assertTrue(afterSameHash.getStructuredMarkdown().contains("我的手工精修正文"), platform + " 手工正文必须完整保留");
+            assertEquals("我的手工精修母版-" + platform, afterSameHash.getTitle(), platform + " 自定义标题必须保留");
+            assertTrue(afterSameHash.getRoleTagsJson().contains("自定义主攻方向"), platform + " 自定义标签必须保留");
+            assertEquals("硕士", sameHashSync.draft().getUserDegree(), platform + " 手工画像必须保留");
+
+            // 官网正文真的变了：不得静默覆写，必须先返回 REVIEW_REQUIRED 展示差异
+            var changedSync = env.resumeService.syncPlatformOnlineResume(platform, false);
+            assertFalse(changedSync.success(), platform + " 存在手工编辑且官网变更时必须暂停等待用户确认");
+            assertEquals("REVIEW_REQUIRED", changedSync.status(), platform + " 应返回 REVIEW_REQUIRED");
+            assertNotNull(changedSync.reviewToken(), platform + " 应提供确认令牌");
+            assertTrue(changedSync.previousText().contains("我的手工精修正文"), platform + " 差异对比旧稿应展示用户手工正文");
+            assertTrue(changedSync.sanitizedText().contains("双十一单月成交额"), platform + " 差异对比新稿应展示官网新正文");
+            assertTrue(env.resumeMapper.selectById(resumeId).getStructuredMarkdown().contains("我的手工精修正文"),
+                    platform + " 确认前数据库手工正文不得被改动");
+
+            // 用户显式确认后才允许覆盖更新
+            var confirmed = env.resumeService.syncPlatformOnlineResume(platform, false, null, changedSync.reviewToken());
+            assertTrue(confirmed.success(), platform + " 用户确认后应成功更新");
+            assertFalse(confirmed.reusedExisting());
+            assertTrue(env.resumeMapper.selectById(resumeId).getStructuredMarkdown().contains("双十一单月成交额"));
+        }
+
+        // 2. 未手工修改正文/画像的旧版在线简历，若仅重命名标题或调整标签，解析器升级应重提画像且保留自定义标题和标签
+        Env envMeta = createEnv("meta-only-upgrade.db");
+        var providerMeta = mock(PlatformResumeProvider.class);
+        when(providerMeta.supportsResumeSync("gxrc")).thenReturn(true);
+        when(providerMeta.fetchOnlineResume("gxrc")).thenReturn(
+                new PlatformResumeFetchResult("gxrc", "SUCCESS", "ok", "电商运营主管", originalContent, "ONLINE_RESUME", List.of(), "src-id-meta"),
+                new PlatformResumeFetchResult("gxrc", "SUCCESS", "ok", "电商运营主管", originalContent, "ONLINE_RESUME", List.of(), "src-id-meta")
+        );
+        envMeta.resumeService.setPlatformResumeProvidersForTesting(List.of(providerMeta));
+        var initMeta = envMeta.resumeService.syncPlatformOnlineResume("gxrc", false);
+        Long metaId = initMeta.resume().getId();
+        envMeta.resumeService.updateResumeMetadata(metaId, "我的广西运营母版", null, List.of("南宁电商"));
+        envMeta.resumeMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<com.zeqi.application.scoring.entity.UserResumeEntity>()
+                .eq("id", metaId)
+                .set("parsed_profile_json", "{\"draft\":{\"coreSkills\":[\"电商\"]},\"manuallyEditedTitle\":true,\"manuallyEditedRoleTags\":true,\"warnings\":[]}"));
+        var upgradedMeta = envMeta.resumeService.syncPlatformOnlineResume("gxrc", false);
+        assertTrue(upgradedMeta.success());
+        assertFalse(upgradedMeta.reusedExisting(), "仅改标题/标签的旧解析版本仍应完成画像重提");
+        assertEquals("本科", upgradedMeta.draft().getUserDegree());
+        var metaRow = envMeta.resumeMapper.selectById(metaId);
+        assertEquals("我的广西运营母版", metaRow.getTitle(), "重提画像时必须保留用户自定义标题");
+        assertTrue(metaRow.getRoleTagsJson().contains("南宁电商"), "重提画像时必须保留用户自定义标签");
+    }
+
+    @Test
     void syncPlatformOnlineResumeSanitizesAutoActivatesAndUpdatesIdempotently() throws Exception {
         Env env = createEnv("platform_online_resume.db");
         final String[] currentText = {

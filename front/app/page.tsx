@@ -1432,8 +1432,8 @@ export default function HomeOverviewPage() {
                 </span>
               </span>
               <div className="flex items-center gap-2.5 shrink-0">
-                {latestResumeSync.stage === 'REVIEW_REQUIRED' && latestResumeSync.platform === 'gxrc' ? (
-                  <Link href="/resumes?review=gxrc" className="font-semibold hover:underline">核对简历变化 →</Link>
+                {latestResumeSync.stage === 'REVIEW_REQUIRED' ? (
+                  <Link href={`/resumes?review=${encodeURIComponent(normalizePlatformId(latestResumeSync.platform))}`} className="font-semibold hover:underline">核对简历变化 →</Link>
                 ) : (
                   <button
                     type="button"

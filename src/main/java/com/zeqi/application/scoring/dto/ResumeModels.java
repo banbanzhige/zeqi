@@ -305,6 +305,18 @@ public final class ResumeModels {
         /** 自由编辑后的正文优先于历史提取内容。 */
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
         private boolean manuallyEditedText;
+        /** 自由编辑后的结构化画像/项目块/简介优先于版本升级自动重提。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private boolean manuallyEditedProfile;
+        /** 用户手动重命名过简历标题。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private boolean manuallyEditedTitle;
+        /** 用户手动调整过简历方向标签。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private boolean manuallyEditedRoleTags;
+        /** 结构化解析器版本号：升级本地/AI 提取逻辑后允许未手工编辑的同哈希简历自动重提画像。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private int parserVersion;
         @Builder.Default
         private List<String> warnings = new ArrayList<>();
     }

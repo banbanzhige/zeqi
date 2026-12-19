@@ -1394,7 +1394,7 @@ class GxrcPlatformTest {
                 .enableExpectFeed(true)
                 .targetCities(List.of("2"))
                 .keywords(List.of("开发"))
-                .monitorMaxScan(5) // 40% = 2 给推荐流，60% = 3 给关键词搜索，总计严格 <= 5
+                .monitorMaxScan(5) // 推荐流独立有界配额（<= min(5, 24) = 5），主搜索独立拿满 5（本例仅返回 4 条），互不挤占
                 .maxJobsPerKeyword(10)
                 .detailBudgetPerRun(0)
                 .dailyDetailBudget(0)
@@ -1443,11 +1443,11 @@ class GxrcPlatformTest {
         sharedCollector.setPlatformExpectationServiceForTesting(expSvc);
         GxrcCollector.CollectionResult sharedRes = sharedCollector.executeCollection(null, false, () -> false, null);
 
-        assertEquals(5, sharedRes.getScannedCount(), "推荐流+关键词总扫描数必须严格受 totalScanLimit=5 约束");
+        assertEquals(9, sharedRes.getScannedCount(), "推荐流(5)与主搜索(4)使用独立有界配额，不再互相 4:6 挤占");
         long recCount = upsertedSourceTypes.stream().filter(CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED::equals).count();
         long kwCount = upsertedSourceTypes.stream().filter(t -> !CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(t)).count();
-        assertEquals(2, recCount, "推荐流应至多占 40%（2/5），不得饿死关键词搜索");
-        assertEquals(3, kwCount, "关键词搜索应获得剩余 60%（3/5）配额");
+        assertEquals(5, recCount, "推荐流应受自身有界上限 min(monitorMaxScan, 24) 约束");
+        assertEquals(4, kwCount, "关键词搜索应拿到完整配额而不被推荐流饿死");
 
         // 3. #30-3: GXRC_CHAT 发送方未知时，绝不能伪造 FOLLOWUP_AWAITING_HR 或 FOLLOWUP_FOLLOWUP_DUE
         var gxrcChatItem = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
@@ -1837,6 +1837,558 @@ class GxrcPlatformTest {
         assertTrue(gxrcStatus.getMessage().contains("南宁市"), gxrcStatus.getMessage());
         assertTrue(gxrcStatus.getMessage().contains("新增 1 条"), gxrcStatus.getMessage());
         assertTrue(gxrcStatus.getMessage().contains("1 条已在本地库"), gxrcStatus.getMessage());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void p0p1p2FixesEntWrapIsolationSelfHealPositionCareeMultiPageDeepScanAndLocationNormalization(@TempDir Path tempDir) throws Exception {
+        // 1. P0：真实详情页 HTML 中 .pos-recommend-con 存在 20 个前置 a.ent-name，必须严格锚定 .ent-wrap 内真实企业链接
+        String liveLikeDetailHtml = """
+                <html><body>
+                <div class="base-info">
+                  <div class="pos-wrap"><h1>门店运营主管/专员</h1><div class="salary">5-8K</div></div>
+                  <p class="detail">广西壮族自治区/南宁市/青秀区<span class="vl">|</span>学历本科<span class="vl">|</span>经验3年<span class="vl">|</span>招聘1人</p>
+                </div>
+                <div class="pos-details-con"><pre id="examineSensitiveWordsContent">负责门店日常运营管理与增长指标落地。</pre></div>
+                <div class="contact-info-con con">
+                  <p class="requirements">
+                    <span class="w1">工作性质：<label>全职</label></span>
+                    <span class="w2">专业要求：<label></label></span>
+                    <span class="w3">语言/程度：<label> &nbsp; </label></span>
+                  </p>
+                </div>
+                <div class="pos-recommend-con">
+                  <ul>
+                    <li>
+                      <p><a href="/Company/20c0078f-cc3c-4ee1-a74c-7fd9dc66254f" class="a ent-name">广西大德物流有限公司</a></p>
+                    </li>
+                    <li>
+                      <a href="/jobDetail/bc6b77e45d5c4f6cbf6fe4506f5ae71a">运营专员(横州）【五险一金+周末双休】</a>
+                    </li>
+                  </ul>
+                </div>
+                <div class="main-right fr">
+                  <div class="ent-wrap clearfix">
+                    <div class="ent-logo">
+                      <a id="entHead" href="/Company/91094fff-0131-43d1-8fb1-f054d11a951d" class="ent-head"><img src="x.jpg"/></a>
+                    </div>
+                    <div class="ent-name">
+                      <a href="/Company/91094fff-0131-43d1-8fb1-f054d11a951d" class="a">南宁柏乐口腔医院有限公司</a>
+                    </div>
+                  </div>
+                  <div id="entDetails" class="ent-details">
+                    <p><span><i class="iconfont icon-building7"></i></span><span>民营企业</span></p>
+                    <p><span><i class="iconfont icon-people7"></i></span><span>1001人以上</span></p>
+                    <p><span><i class="iconfont icon-detailed3"></i></span><span>医疗机构</span></p>
+                  </div>
+                </div>
+                </body></html>
+                """;
+        GxrcCollector.GxrcDetailDraft parsedDetail = GxrcCollector.parseDetailPageHtml(
+                liveLikeDetailHtml, "https://www.gxrc.com/jobDetail/" + SAMPLE_GUID_HEX, null, null, "南宁市·青秀区");
+        assertEquals("南宁柏乐口腔医院有限公司", parsedDetail.getCompanyName(), "绝不能被前置推荐区 a.ent-name 或 /jobDetail/ 污染");
+        assertEquals("91094fff013143d18fb1f054d11a951d", parsedDetail.getEnterpriseGuid());
+        assertEquals("南宁市·青秀区", parsedDetail.getLocation(), "必须剥离重复拼接与省区斜杠路径");
+        assertEquals("2", parsedDetail.getCityCode());
+        assertEquals("230", parsedDetail.getDistrictCode());
+        assertEquals("本科", parsedDetail.getDegree());
+        assertEquals("3年", parsedDetail.getExperience());
+        assertNull(parsedDetail.getMajorRequirements(), "空专业要求绝不能吞入语言/程度标签");
+        assertEquals("民营企业", parsedDetail.getCompanyNature());
+        assertEquals("1001人以上", parsedDetail.getCompanyScale());
+        assertEquals("医疗机构", parsedDetail.getIndustry());
+
+        // 2. P0：toEntity 严格优先采信结构化 JSON card 的 companyName / enterpriseGuid，且 upsertJob 复扫可自愈坏数据而不改 updated_at
+        GxrcCollector.GxrcCardDraft listCard = GxrcCollector.GxrcCardDraft.builder()
+                .jobKey(SAMPLE_JOB_KEY)
+                .externalJobId(SAMPLE_GUID_HEX)
+                .jobName("流量主管+周末双休")
+                .companyName("广西正果律师事务所")
+                .enterpriseGuid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .location("南宁市·青秀区")
+                .cityCode("2")
+                .districtCode("230")
+                .degree("大专")
+                .experience("1年")
+                .sourceUrl("https://www.gxrc.com/jobDetail/" + SAMPLE_GUID_HEX)
+                .build();
+        GxrcCollector.GxrcDetailDraft conflictingDetail = GxrcCollector.GxrcDetailDraft.builder()
+                .companyName("其他名称")
+                .enterpriseGuid("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .jobDescription("完整 JD 正文用于验证自愈")
+                .build();
+        GxrcJobEntity mergedEntity = ReflectionTestUtils.invokeMethod(GxrcCollector.class, "toEntity", listCard, conflictingDetail);
+        assertNotNull(mergedEntity);
+        assertEquals("广西正果律师事务所", mergedEntity.getCompanyName());
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", mergedEntity.getEnterpriseGuid());
+
+        GxrcJobMapper healMapper = mock(GxrcJobMapper.class);
+        GxrcJobEntity polluted = new GxrcJobEntity();
+        polluted.setId(55L);
+        polluted.setJobKey(SAMPLE_JOB_KEY);
+        polluted.setExternalJobId(SAMPLE_GUID_HEX);
+        polluted.setJobName("流量主管+周末双休");
+        polluted.setCompanyName("商用密码评估工程师/经理");
+        polluted.setEnterpriseGuid("e5563e6433eb4e39ba8563103c19cf87");
+        polluted.setLocation("南宁市·青秀区·广西壮族自治区/南宁市/青秀区");
+        polluted.setDegree("学历大专");
+        polluted.setExperience("1年工龄");
+        polluted.setMajorRequirements("语言/程度：");
+        polluted.setJdComplete(1);
+        polluted.setJobDescription("完整历史正文");
+        LocalDateTime frozenUpdatedAt = LocalDateTime.of(2026, 12, 19, 19, 15);
+        polluted.setUpdatedAt(frozenUpdatedAt);
+        when(healMapper.selectOne(any())).thenReturn(polluted);
+        when(healMapper.update(isNull(), any())).thenReturn(1);
+
+        GxrcService healSvc = new GxrcService(healMapper, null, null);
+        GxrcService.UpsertOutcome healOutcome = healSvc.upsertJob(mergedEntity, true, List.of(37L), "电商运营经理/主管");
+        assertTrue(healOutcome.metadataChanged());
+        assertEquals("广西正果律师事务所", healOutcome.entity().getCompanyName());
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", healOutcome.entity().getEnterpriseGuid());
+        assertEquals("南宁市·青秀区", healOutcome.entity().getLocation());
+        assertEquals("2", healOutcome.entity().getCityCode());
+        assertEquals("230", healOutcome.entity().getDistrictCode());
+        assertEquals("大专", healOutcome.entity().getDegree());
+        assertEquals("1年", healOutcome.entity().getExperience());
+        assertNull(healOutcome.entity().getMajorRequirements(), "详情复扫应清空历史脏串「语言/程度：」");
+        assertEquals(frozenUpdatedAt, healOutcome.entity().getUpdatedAt());
+        ArgumentCaptor<UpdateWrapper<GxrcJobEntity>> healCap = ArgumentCaptor.forClass(UpdateWrapper.class);
+        verify(healMapper).update(isNull(), healCap.capture());
+        assertFalse(healCap.getValue().getSqlSet().contains("updated_at"));
+
+        // 3. P1：地区归一化（含裸区县反查父城、重复拼接清洗）+ MarketInsightService.extractDistrict 省区斜杠防护
+        var bareDistrict = GxrcDictionaries.normalizeLocation("青秀区", null);
+        assertEquals("南宁市·青秀区", bareDistrict.displayLocation());
+        assertEquals("2", bareDistrict.cityCode());
+        assertEquals("230", bareDistrict.districtCode());
+        var slashPath = GxrcDictionaries.normalizeLocation("广西壮族自治区/南宁市/良庆区", null);
+        assertEquals("南宁市·良庆区", slashPath.displayLocation());
+        assertEquals("2", slashPath.cityCode());
+        assertEquals("234", slashPath.districtCode());
+        var duplicated = GxrcDictionaries.normalizeLocation("南宁市·青秀区·广西壮族自治区/南宁市/青秀区", "南宁市·青秀区");
+        assertEquals("南宁市·青秀区", duplicated.displayLocation());
+
+        var legacySlashJob = new com.zeqi.application.entity.BossJobDataEntity();
+        legacySlashJob.setLocation("广西壮族自治区/南宁市/青秀区");
+        assertEquals("青秀区", com.zeqi.application.scoring.service.MarketInsightService.extractDistrict(legacySlashJob),
+                "省区斜杠路径绝不能把南宁市误判成区县");
+
+        // 4. P1：官方 positionCaree 分类搜索接入（抑制带斜杠分类名噪音，同时保留用户自定义扩展关键词）
+        var b1 = new com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity();
+        b1.setTrackId(37L);
+        b1.setPositionCode("15931");
+        b1.setPositionName("电商运营经理/主管");
+        b1.setExpectId("gxrc:acct:1:15931:南宁市");
+        b1.setExpectLabel("电商运营经理/主管 · 南宁市");
+
+        var onlyCategoryQueries = ReflectionTestUtils.invokeMethod(
+                GxrcCollector.class, "buildTrackSearchQueries",
+                List.of(b1), List.of("电商运营经理/主管"), List.of());
+        assertNotNull(onlyCategoryQueries);
+        var typedCatOnly = (List<GxrcCollector.SearchQuerySpec>) onlyCategoryQueries;
+        assertEquals(1, typedCatOnly.size(), "已绑定官方分类码时，不应再拿同名含斜杠分类词硬搜制造跨行业噪音");
+        assertEquals(List.of(15931), typedCatOnly.get(0).positionCaree());
+        assertEquals("", typedCatOnly.get(0).keyword());
+
+        String catPayload = GxrcCollector.buildSearchPayload(GxrcCollector.SearchQueryParams.builder()
+                .keyword("")
+                .positionCaree(List.of(15931))
+                .workPlace(List.of(2))
+                .page(1)
+                .build());
+        assertEquals(List.of(15931), toIntList(new JSONObject(catPayload).getJSONArray("positionCaree")));
+
+        var catPlusCustom = (List<GxrcCollector.SearchQuerySpec>) ReflectionTestUtils.invokeMethod(
+                GxrcCollector.class, "buildTrackSearchQueries",
+                List.of(b1), List.of("电商运营经理/主管", "天猫运营"), List.of());
+        assertNotNull(catPlusCustom);
+        assertEquals(2, catPlusCustom.size(), "用户自定义扩展词应作为互补查询保留");
+        assertEquals(List.of(15931), catPlusCustom.get(0).positionCaree());
+        assertEquals("天猫运营", catPlusCustom.get(1).keyword());
+
+        // 5. P1：多轨深度建库翻页验证（fullMaxScan=4 且 maxJobsPerKeyword=2 时，深度模式不被 maxJobsPerKeyword 夹死且自动越过第 1 页已存老岗翻到第 2 页）
+        var browser = mock(com.zeqi.worker.manager.PlaywrightManager.class);
+        var page = mock(com.microsoft.playwright.Page.class);
+        var dbSvc = mock(GxrcService.class);
+        var trackSvc = mock(JobTrackService.class);
+        var expSvc = mock(com.zeqi.application.scoring.service.PlatformExpectationService.class);
+        JobTrackEntity trk = makeTrack(37L, "电商运营经理/主管", 1);
+        trk.setSearchKeywordsJson("[\"电商运营经理/主管\"]");
+        when(trackSvc.listEnabledTracksForPlatform(ScoringModels.PLATFORM_GXRC)).thenReturn(List.of(trk));
+        when(trackSvc.resolveExecutionTracks(ScoringModels.PLATFORM_GXRC, 37L)).thenReturn(List.of(trk));
+        when(trackSvc.getProfileForTrack(37L)).thenReturn(ScoringModels.PreferenceProfileDto.builder().homeCity("南宁市").build());
+        when(expSvc.listActiveBindingsForExecution(eq(ScoringModels.PLATFORM_GXRC), isNull())).thenReturn(List.of(b1));
+        when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_GXRC)).thenReturn(true);
+        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_GXRC), any())).thenAnswer(inv -> {
+            java.util.function.Function<com.microsoft.playwright.Page, GxrcCollector.CollectionResult> fn = inv.getArgument(1);
+            return fn.apply(page);
+        });
+        when(page.url()).thenReturn("https://s.gxrc.com/");
+        when(dbSvc.getConfig()).thenReturn(GxrcConfigDto.builder()
+                .enableKeywordSearch(true)
+                .enableExpectFeed(false)
+                .targetCities(List.of("2"))
+                .monitorMaxScan(2)
+                .fullMaxScan(4)
+                .maxJobsPerKeyword(2) // 深度模式不得被 2 夹死
+                .detailBudgetPerRun(0)
+                .dailyDetailBudget(0)
+                .build());
+        when(dbSvc.verifyOrRecordAccountFingerprint("10001")).thenReturn(
+                new GxrcService.AccountGuardResult(GxrcService.AccountGuardStatus.MATCHED, "fp1", "ok"));
+        String oldGuid1 = "11111111111111111111111111111101";
+        String oldGuid2 = "11111111111111111111111111111102";
+        GxrcJobEntity oldRow1 = new GxrcJobEntity();
+        oldRow1.setId(101L);
+        oldRow1.setJobKey("gxrc:" + oldGuid1);
+        oldRow1.setTrackIdsJson("[37]");
+        oldRow1.setJdComplete(1);
+        oldRow1.setJobDescription("已完整老岗1");
+        GxrcJobEntity oldRow2 = new GxrcJobEntity();
+        oldRow2.setId(102L);
+        oldRow2.setJobKey("gxrc:" + oldGuid2);
+        oldRow2.setTrackIdsJson("[37]");
+        oldRow2.setJdComplete(1);
+        oldRow2.setJobDescription("已完整老岗2");
+        when(dbSvc.findByJobKey("gxrc:" + oldGuid1)).thenReturn(oldRow1);
+        when(dbSvc.findByJobKey("gxrc:" + oldGuid2)).thenReturn(oldRow2);
+
+        List<String> sentPayloads = new ArrayList<>();
+        when(page.evaluate(anyString(), any())).thenAnswer(inv -> {
+            Object arg = inv.getArgument(1);
+            if (arg instanceof String u && u.contains("/api/User/Identity")) {
+                return Map.of("ok", true, "statusCode", 200, "finalUrl", u, "body", "{\"code\":1,\"data\":{\"jobSeekerID\":10001}}");
+            }
+            String reqJson = String.valueOf(((List<?>) arg).get(1));
+            sentPayloads.add(reqJson);
+            if (reqJson.contains("\"page\":2")) {
+                return Map.of("ok", true, "statusCode", 200, "finalUrl", GxrcCollector.SEARCH_API_URL, "body", """
+                        {"code":1,"data":{"pageIndex":2,"totalPages":2,"hasNextPages":false,"items":[
+                          {"recordType":0,"positionGuid":"22222222222222222222222222222201","positionName":"第二页新岗1","enterpriseName":"公司丙","workPlace":"青秀区"},
+                          {"recordType":0,"positionGuid":"22222222222222222222222222222202","positionName":"第二页新岗2","enterpriseName":"公司丁","workPlace":"良庆区"},
+                          {"recordType":0,"positionGuid":"22222222222222222222222222222203","positionName":"第二页新岗3","enterpriseName":"公司戊","workPlace":"江南区"}
+                        ]}}
+                        """);
+            }
+            return Map.of("ok", true, "statusCode", 200, "finalUrl", GxrcCollector.SEARCH_API_URL, "body", """
+                    {"code":1,"data":{"pageIndex":1,"totalPages":2,"hasNextPages":true,"items":[
+                      {"recordType":0,"positionGuid":"11111111111111111111111111111101","positionName":"第一页老岗1","enterpriseName":"公司甲","workPlace":"青秀区"},
+                      {"recordType":0,"positionGuid":"11111111111111111111111111111102","positionName":"第一页老岗2","enterpriseName":"公司乙","workPlace":"青秀区"}
+                    ]}}
+                    """);
+        });
+        var idSeq = new java.util.concurrent.atomic.AtomicLong(200);
+        when(dbSvc.upsertJob(any(), anyBoolean(), anyBoolean(), anyList(), any())).thenAnswer(inv -> {
+            GxrcJobEntity ent = inv.getArgument(0);
+            boolean isOld = ent.getExternalJobId().startsWith("111111");
+            ent.setId(isOld ? 101L : idSeq.incrementAndGet());
+            return new GxrcService.UpsertOutcome(ent, !isOld, false);
+        });
+
+        GxrcCollector deepCollector = new GxrcCollector();
+        deepCollector.setDependenciesForTesting(browser, dbSvc, null, null, null, null, trackSvc, null);
+        deepCollector.setPlatformExpectationServiceForTesting(expSvc);
+        GxrcCollector.CollectionResult deepRes = deepCollector.executeCollection(null, true, () -> false, null);
+
+        assertEquals(2, sentPayloads.size(), "深度模式应自动越过第 1 页老岗翻到第 2 页");
+        assertTrue(sentPayloads.get(0).contains("\"positionCaree\":[15931]"), "首请求应携带官方 positionCaree:[15931]");
+        assertTrue(sentPayloads.get(1).contains("\"page\":2"), "应发出第 2 页请求");
+        assertEquals(5, deepRes.getScannedCount(), "第 1 页 2 条老岗 + 第 2 页 3 条新岗均应完成扫描");
+        assertEquals(3, deepRes.getNewJobCount(), "第 2 页 3 条新岗应全部入库（不被 maxJobsPerKeyword=2 夹死）");
+    }
+
+    @Test
+    void reworkR2AtomicLocationR5CompanyGuardAndR6NoOpMetadataChanged() {
+        // 使用内存映射模拟 GxrcJobMapper + MyBatis UpdateWrapper 写回，复现真实连续复扫状态演进
+        GxrcJobMapper mapper = mock(GxrcJobMapper.class);
+        Map<String, GxrcJobEntity> store = new LinkedHashMap<>();
+        var seq = new java.util.concurrent.atomic.AtomicLong(500);
+        when(mapper.selectOne(any())).thenAnswer(inv -> store.values().stream().findFirst().orElse(null));
+        when(mapper.insert(any(GxrcJobEntity.class))).thenAnswer(inv -> {
+            GxrcJobEntity e = inv.getArgument(0);
+            e.setId(seq.incrementAndGet());
+            store.put(e.getJobKey(), e);
+            return 1;
+        });
+        when(mapper.update(isNull(), any(UpdateWrapper.class))).thenReturn(1);
+
+        GxrcService svc = new GxrcService(mapper, null, null);
+        String guid = "abcdef0123456789abcdef0123456789";
+        String entGuid = "1234567890abcdef1234567890abcdef";
+
+        // 1. 首次入库：南宁市·青秀区（city=2, district=230）+ 真实企业
+        GxrcJobEntity first = new GxrcJobEntity();
+        first.setExternalJobId(guid);
+        first.setJobName("电商运营主管");
+        first.setCompanyName("广西真实科技有限公司");
+        first.setEnterpriseGuid(entGuid);
+        first.setNumericEnterpriseId("8899");
+        first.setLocation("南宁市·青秀区");
+        first.setDegree("本科");
+        first.setExperience("3年");
+        var out1 = svc.upsertJob(first, false, List.of(11L), "国内电商运营");
+        assertTrue(out1.insertedNew());
+        assertEquals("南宁市·青秀区", out1.entity().getLocation());
+        assertEquals("2", out1.entity().getCityCode());
+        assertEquals("230", out1.entity().getDistrictCode());
+        LocalDateTime originalUpdatedAt = out1.entity().getUpdatedAt();
+
+        // 2. R6：完全相同字段与相同轨道再次入库 -> metadataChanged 必须为 false，updated_at 绝对不变
+        GxrcJobEntity identical = new GxrcJobEntity();
+        identical.setExternalJobId(guid);
+        identical.setJobName("电商运营主管");
+        identical.setCompanyName("广西真实科技有限公司");
+        identical.setEnterpriseGuid(entGuid);
+        identical.setNumericEnterpriseId("8899");
+        identical.setLocation("南宁市·青秀区");
+        identical.setDegree("本科");
+        identical.setExperience("3年");
+        var outSame = svc.upsertJob(identical, false, List.of(11L), "国内电商运营");
+        assertFalse(outSame.insertedNew());
+        assertFalse(outSame.metadataChanged(), "完全没变化的岗位复扫不得返回 metadataChanged=true");
+        assertEquals(originalUpdatedAt, outSame.entity().getUpdatedAt());
+
+        // 3. R2：非详情复扫传南宁市·江南区（2, 232）与桂林市·秀峰区（3, 238）-> 地区与编码三元组整体保持一致，不拆半写入
+        GxrcJobEntity jiangnan = new GxrcJobEntity();
+        jiangnan.setExternalJobId(guid);
+        jiangnan.setCompanyName("广西真实科技有限公司");
+        jiangnan.setEnterpriseGuid(entGuid);
+        jiangnan.setLocation("南宁市·江南区");
+        jiangnan.setCityCode("2");
+        jiangnan.setDistrictCode("232");
+        var outJn = svc.upsertJob(jiangnan, false, List.of(11L), "国内电商运营");
+        assertEquals("南宁市·青秀区", outJn.entity().getLocation());
+        assertEquals("2", outJn.entity().getCityCode());
+        assertEquals("230", outJn.entity().getDistrictCode(), "非详情换区不得单独把区县码改成江南区 232");
+        assertFalse(outJn.metadataChanged());
+
+        GxrcJobEntity guilinDistrict = new GxrcJobEntity();
+        guilinDistrict.setExternalJobId(guid);
+        guilinDistrict.setCompanyName("广西真实科技有限公司");
+        guilinDistrict.setEnterpriseGuid(entGuid);
+        guilinDistrict.setLocation("桂林市·秀峰区");
+        guilinDistrict.setCityCode("3");
+        guilinDistrict.setDistrictCode("238");
+        var outGlNonDetail = svc.upsertJob(guilinDistrict, false, List.of(11L), "国内电商运营");
+        assertEquals("南宁市·青秀区", outGlNonDetail.entity().getLocation());
+        assertEquals("2", outGlNonDetail.entity().getCityCode(), "非详情跨城不得单独把城市码改成桂林 3");
+        assertEquals("230", outGlNonDetail.entity().getDistrictCode(), "非详情跨城不得单独把区县码改成秀峰区 238");
+
+        // 详情核实换城到桂林市·秀峰区 -> 原子三元组一起更新
+        guilinDistrict.setJobDescription("完整详情 JD 内容");
+        var outGlDetail = svc.upsertJob(guilinDistrict, true, List.of(11L), "国内电商运营");
+        assertEquals("桂林市·秀峰区", outGlDetail.entity().getLocation());
+        assertEquals("3", outGlDetail.entity().getCityCode());
+        assertEquals("238", outGlDetail.entity().getDistrictCode());
+        assertTrue(outGlDetail.metadataChanged());
+
+        // 详情核实降级为市级「桂林市」（无区县）-> 同步清空旧 district_code，严禁残留 238
+        GxrcJobEntity guilinCityOnly = new GxrcJobEntity();
+        guilinCityOnly.setExternalJobId(guid);
+        guilinCityOnly.setCompanyName("广西真实科技有限公司");
+        guilinCityOnly.setEnterpriseGuid(entGuid);
+        guilinCityOnly.setLocation("桂林市");
+        guilinCityOnly.setJobDescription("完整详情 JD 内容");
+        var outGlCity = svc.upsertJob(guilinCityOnly, true, List.of(11L), "国内电商运营");
+        assertEquals("桂林市", outGlCity.entity().getLocation());
+        assertEquals("3", outGlCity.entity().getCityCode());
+        assertNull(outGlCity.entity().getDistrictCode(), "切换为市级无区县地址时必须同步清空旧区县码 238");
+        assertTrue(outGlCity.metadataChanged());
+
+        // 4. R5：占位公司名与无企业标识的低可信名称绝不能覆盖真实企业名
+        for (String lowTrustName : List.of("未知公司", "保密", "某***科技公司", "某科技公司")) {
+            GxrcJobEntity badComp = new GxrcJobEntity();
+            badComp.setExternalJobId(guid);
+            badComp.setCompanyName(lowTrustName);
+            badComp.setLocation("桂林市");
+            var outBad = svc.upsertJob(badComp, false, List.of(11L), "国内电商运营");
+            assertEquals("广西真实科技有限公司", outBad.entity().getCompanyName(),
+                    "占位/脱敏名「" + lowTrustName + "」绝不能覆盖可信企业名");
+            assertFalse(outBad.metadataChanged());
+        }
+        GxrcJobEntity idlessComp = new GxrcJobEntity();
+        idlessComp.setExternalJobId(guid);
+        idlessComp.setCompanyName("疑似错抓他司名");
+        idlessComp.setLocation("桂林市");
+        var outIdless = svc.upsertJob(idlessComp, false, List.of(11L), "国内电商运营");
+        assertEquals("广西真实科技有限公司", outIdless.entity().getCompanyName(),
+                "缺少企业 GUID 和数字 ID 的非详情文本不得覆盖已有标识核验的企业名");
+        assertEquals(originalUpdatedAt, outIdless.entity().getUpdatedAt());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void reworkR3FairMultiQueryR4UnequalWeightsHardCapDeepTruncationAndR6NoRedundantRescore() {
+        // 1. R4a：非等权（4:1:1）每轨上限 60 -> 实际分配 60 / 15 / 15，高权轨绝不突破每轨硬上限；等权 1:1:1 仍为 60 / 60 / 60
+        JobTrackService wTrackSvc = mock(JobTrackService.class);
+        JobTrackEntity wt1 = makeTrack(11L, "主攻轨", 4);
+        JobTrackEntity wt2 = makeTrack(37L, "副轨A", 1);
+        JobTrackEntity wt3 = makeTrack(38L, "副轨B", 1);
+        when(wTrackSvc.listEnabledTracksForPlatform(ScoringModels.PLATFORM_GXRC)).thenReturn(List.of(wt1, wt2, wt3));
+        when(wTrackSvc.getProfileForTrack(anyLong())).thenReturn(ScoringModels.PreferenceProfileDto.builder().homeCity("南宁市").build());
+        GxrcCollector wCollector = new GxrcCollector();
+        wCollector.setDependenciesForTesting(null, null, null, null, null, null, wTrackSvc, null);
+        var unequalPlans = wCollector.buildExecutionPlansWithPerTrackCap(
+                GxrcConfigDto.builder().enableKeywordSearch(true).targetCities(List.of("2")).build(),
+                null, 60, 30, List.of());
+        assertEquals(3, unequalPlans.size());
+        assertEquals(60, unequalPlans.get(0).scanBudget(), "权重 4 的轨道必须封顶在每轨上限 60，绝不能放大成 120");
+        assertEquals(15, unequalPlans.get(1).scanBudget());
+        assertEquals(15, unequalPlans.get(2).scanBudget());
+
+        wt1.setQuotaWeight(1);
+        var equalPlans = wCollector.buildExecutionPlansWithPerTrackCap(
+                GxrcConfigDto.builder().enableKeywordSearch(true).targetCities(List.of("2")).build(),
+                null, 60, 30, List.of());
+        assertEquals(List.of(60, 60, 60), equalPlans.stream().map(GxrcCollector.TrackExecutionPlan::scanBudget).toList());
+
+        // 2. R3 + R6：单轨含官方分类 15931 + 方向词「天猫运营」+ 平台自定义词「独立站运营」连续两轮快扫，
+        //    三类查询每轮全部执行且都不饿死；第二轮全老岗无变化时不触发任何无效 rescoreJob
+        var browser = mock(com.zeqi.worker.manager.PlaywrightManager.class);
+        var page = mock(com.microsoft.playwright.Page.class);
+        var dbSvc = mock(GxrcService.class);
+        var trackSvc = mock(JobTrackService.class);
+        var expSvc = mock(com.zeqi.application.scoring.service.PlatformExpectationService.class);
+        var scorer = mock(com.zeqi.application.scoring.service.PreScreenScoringService.class);
+        var prefSvc = mock(com.zeqi.application.scoring.service.PreferenceProfileService.class);
+        when(prefSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder().homeCity("南宁市").build());
+
+        JobTrackEntity trk = makeTrack(37L, "电商运营经理/主管", 1);
+        trk.setSearchKeywordsJson("[\"电商运营经理/主管\",\"天猫运营\"]");
+        when(trackSvc.listEnabledTracksForPlatform(ScoringModels.PLATFORM_GXRC)).thenReturn(List.of(trk));
+        when(trackSvc.resolveExecutionTracks(ScoringModels.PLATFORM_GXRC, 37L)).thenReturn(List.of(trk));
+        when(trackSvc.getProfileForTrack(37L)).thenReturn(ScoringModels.PreferenceProfileDto.builder().homeCity("南宁市").build());
+
+        var b1 = new com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity();
+        b1.setTrackId(37L);
+        b1.setPositionCode("15931");
+        b1.setPositionName("电商运营经理/主管");
+        b1.setExpectId("gxrc:acct:1:15931:南宁市");
+        b1.setExpectLabel("电商运营经理/主管 · 南宁市");
+        when(expSvc.listActiveBindingsForExecution(eq(ScoringModels.PLATFORM_GXRC), isNull())).thenReturn(List.of(b1));
+        when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_GXRC)).thenReturn(true);
+        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_GXRC), any())).thenAnswer(inv -> {
+            java.util.function.Function<com.microsoft.playwright.Page, GxrcCollector.CollectionResult> fn = inv.getArgument(1);
+            return fn.apply(page);
+        });
+        when(page.url()).thenReturn("https://s.gxrc.com/");
+        when(dbSvc.getConfig()).thenReturn(GxrcConfigDto.builder()
+                .enableKeywordSearch(true).enableExpectFeed(false)
+                .targetCities(List.of("2")).keywords(List.of("独立站运营"))
+                .monitorMaxScan(6).fullMaxScan(6).maxJobsPerKeyword(6)
+                .detailBudgetPerRun(0).dailyDetailBudget(0).build());
+        when(dbSvc.verifyOrRecordAccountFingerprint("10001")).thenReturn(
+                new GxrcService.AccountGuardResult(GxrcService.AccountGuardStatus.MATCHED, "fp1", "ok"));
+
+        Map<String, GxrcJobEntity> dbStore = new LinkedHashMap<>();
+        var idGen = new java.util.concurrent.atomic.AtomicLong(1);
+        when(dbSvc.findByJobKey(anyString())).thenAnswer(inv -> dbStore.get(inv.getArgument(0)));
+        when(dbSvc.upsertJob(any(), anyBoolean(), anyBoolean(), anyList(), any())).thenAnswer(inv -> {
+            GxrcJobEntity incoming = inv.getArgument(0);
+            GxrcJobEntity prev = dbStore.get(incoming.getJobKey());
+            if (prev == null) {
+                incoming.setId(idGen.getAndIncrement());
+                incoming.setTrackIdsJson("[37]");
+                dbStore.put(incoming.getJobKey(), incoming);
+                return new GxrcService.UpsertOutcome(incoming, true, true);
+            }
+            return new GxrcService.UpsertOutcome(prev, false, false);
+        });
+
+        List<String> runPayloads = new ArrayList<>();
+        when(page.evaluate(anyString(), any())).thenAnswer(inv -> {
+            Object arg = inv.getArgument(1);
+            if (arg instanceof String u && u.contains("/api/User/Identity")) {
+                return Map.of("ok", true, "statusCode", 200, "finalUrl", u, "body", "{\"code\":1,\"data\":{\"jobSeekerID\":10001}}");
+            }
+            String reqJson = String.valueOf(((List<?>) arg).get(1));
+            runPayloads.add(reqJson);
+            JSONObject q = new JSONObject(reqJson);
+            String kw = q.optString("keyword", "");
+            JSONArray caree = q.optJSONArray("positionCaree");
+            String prefix = (caree != null && caree.length() > 0) ? "aa" : ("天猫运营".equals(kw) ? "bb" : "cc");
+            JSONArray items = new JSONArray();
+            for (int i = 1; i <= 5; i++) {
+                items.put(new JSONObject()
+                        .put("recordType", 0)
+                        .put("positionGuid", prefix.repeat(15) + String.format("%02d", i))
+                        .put("positionName", (kw.isEmpty() ? "分类岗" : kw) + i)
+                        .put("enterpriseName", "真实企业" + prefix + i)
+                        .put("workPlace", "南宁市·青秀区"));
+            }
+            return Map.of("ok", true, "statusCode", 200, "finalUrl", GxrcCollector.SEARCH_API_URL,
+                    "body", new JSONObject().put("code", 1).put("data", new JSONObject()
+                            .put("pageIndex", 1).put("totalPages", 1).put("hasNextPages", false).put("items", items)).toString());
+        });
+
+        GxrcCollector multiCollector = new GxrcCollector();
+        multiCollector.setDependenciesForTesting(browser, dbSvc, null, null, scorer, prefSvc, trackSvc, null);
+        multiCollector.setPlatformExpectationServiceForTesting(expSvc);
+
+        // 第 1 轮快扫：3 类查询（15931、天猫运营、独立站运营）应全部执行，各自拿 2 岗共 6 岗
+        var r1 = multiCollector.executeCollection(null, false, () -> false, null);
+        assertEquals(6, r1.getNewJobCount());
+        assertEquals(3, runPayloads.size(), "第 1 轮应依次执行分类、方向词、平台词 3 组查询");
+        assertTrue(runPayloads.get(0).contains("\"positionCaree\":[15931]"));
+        assertTrue(runPayloads.get(1).contains("\"keyword\":\"天猫运营\""));
+        assertTrue(runPayloads.get(2).contains("\"keyword\":\"独立站运营\""));
+        verify(scorer, times(6)).rescoreJob(eq(ScoringModels.PLATFORM_GXRC), anyLong(), any());
+
+        // 第 2 轮快扫：3 类查询再次全部执行；因全是无变化老岗，rescoreJob 新增调用必须为 0！
+        runPayloads.clear();
+        clearInvocations(scorer);
+        var r2 = multiCollector.executeCollection(null, false, () -> false, null);
+        assertEquals(0, r2.getNewJobCount());
+        assertEquals(3, runPayloads.size(), "第 2 轮三类查询仍应全部执行，不被分类查询饿死");
+        verify(scorer, never()).rescoreJob(eq(ScoringModels.PLATFORM_GXRC), anyLong(), any());
+
+        // 3. R4b：深度建库撞 6 页安全上限且官网仍有第 7-8 页 -> 第 1 轮诚实返回 partial=true，第 2 轮自动从第 7 页续扫并完结（partial=false）
+        when(dbSvc.getConfig()).thenReturn(GxrcConfigDto.builder()
+                .enableKeywordSearch(true).enableExpectFeed(false)
+                .targetCities(List.of("2")).keywords(List.of())
+                .monitorMaxScan(2).fullMaxScan(4).maxJobsPerKeyword(2)
+                .detailBudgetPerRun(0).dailyDetailBudget(0).build());
+        trk.setSearchKeywordsJson("[\"电商运营经理/主管\"]");
+        dbStore.clear();
+        for (int p = 1; p <= 6; p++) {
+            GxrcJobEntity old = new GxrcJobEntity();
+            old.setId((long) (1000 + p));
+            String g = String.format("000000000000000000000000000000%02d", p);
+            old.setJobKey("gxrc:" + g);
+            old.setTrackIdsJson("[37]");
+            old.setJdComplete(1);
+            old.setJobDescription("历史老岗");
+            dbStore.put("gxrc:" + g, old);
+        }
+        List<Integer> deepPagesRequested = new ArrayList<>();
+        doAnswer(inv -> {
+            Object arg = inv.getArgument(1);
+            if (arg instanceof String u && u.contains("/api/User/Identity")) {
+                return Map.of("ok", true, "statusCode", 200, "finalUrl", u, "body", "{\"code\":1,\"data\":{\"jobSeekerID\":10001}}");
+            }
+            int p = new JSONObject(String.valueOf(((List<?>) arg).get(1))).getInt("page");
+            deepPagesRequested.add(p);
+            String g = String.format("000000000000000000000000000000%02d", p);
+            JSONArray items = new JSONArray().put(new JSONObject()
+                    .put("recordType", 0).put("positionGuid", g)
+                    .put("positionName", "深度第" + p + "页岗位").put("enterpriseName", "真实公司" + p).put("workPlace", "南宁市·青秀区"));
+            return Map.of("ok", true, "statusCode", 200, "finalUrl", GxrcCollector.SEARCH_API_URL,
+                    "body", new JSONObject().put("code", 1).put("data", new JSONObject()
+                            .put("pageIndex", p).put("totalPages", 8).put("hasNextPages", p < 8).put("items", items)).toString());
+        }).when(page).evaluate(anyString(), any());
+
+        var deepRound1 = multiCollector.executeCollection(null, true, () -> false, null);
+        assertEquals(List.of(1, 2, 3, 4, 5, 6), deepPagesRequested, "深度第 1 轮应翻满单轮安全页数上限 6 页");
+        assertTrue(deepRound1.isPartial(), "官网仍有第 7-8 页未扫完时，深度建库必须返回 partial=true，绝不谎报采集完成");
+        assertTrue(deepRound1.getSummaryMessage().contains("安全翻页上限"));
+        assertEquals(0, deepRound1.getNewJobCount());
+
+        deepPagesRequested.clear();
+        var deepRound2 = multiCollector.executeCollection(null, true, () -> false, null);
+        assertEquals(List.of(7, 8), deepPagesRequested, "再次触发深度建库应自动从第 7 页续扫而非重刷前 6 页");
+        assertFalse(deepRound2.isPartial(), "翻完最后一页后应恢复 partial=false");
+        assertEquals(2, deepRound2.getNewJobCount(), "第 7、8 页历史新岗应成功入库");
     }
 
     private static JobTrackEntity makeTrack(Long id, String name, int quotaWeight) {

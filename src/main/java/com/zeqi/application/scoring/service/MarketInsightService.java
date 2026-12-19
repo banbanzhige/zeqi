@@ -2509,9 +2509,13 @@ public class MarketInsightService {
         String cityPrefix = "";
         if (!loc.isEmpty()) {
             String[] parts = LOCATION_SPLIT_PATTERN.split(loc);
-            if (parts.length > 0) cityPrefix = parts[0].trim();
-            if (parts.length >= 2 && !parts[1].isBlank()) {
-                return parts[1].trim();
+            int startIdx = 0;
+            while (startIdx < parts.length && isProvincePrefixToken(parts[startIdx])) {
+                startIdx++;
+            }
+            if (startIdx < parts.length) cityPrefix = parts[startIdx].trim();
+            if (startIdx + 1 < parts.length && !parts[startIdx + 1].isBlank()) {
+                return parts[startIdx + 1].trim();
             }
         }
         String addr = safe(job.getCompanyAddress());
@@ -2537,6 +2541,13 @@ public class MarketInsightService {
             }
         }
         return !cityPrefix.isEmpty() ? cityPrefix : "未标注区域";
+    }
+
+    private static boolean isProvincePrefixToken(String raw) {
+        if (raw == null) return false;
+        String t = raw.trim();
+        if (t.isEmpty()) return true;
+        return t.endsWith("自治区") || t.endsWith("特别行政区") || t.endsWith("省") || "广西".equals(t);
     }
 
     private static boolean isPreferredDistrict(String district, List<String> preferredDistricts) {

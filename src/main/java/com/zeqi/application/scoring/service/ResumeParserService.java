@@ -49,6 +49,8 @@ public class ResumeParserService {
     private static final int MAX_AI_INPUT_CHARS = 12000;
     private static final int AI_PARSE_TIMEOUT_SECONDS = 90;
     private static final int AI_REPAIR_TIMEOUT_SECONDS = 45;
+    /** 简历结构化提取版本：含 0-Key 学历/年限/项目块增强提取，版本落后时平台重同步将触发重新提取。 */
+    public static final int CURRENT_PARSER_VERSION = 2;
 
     public static final Set<String> ALLOWED_DEGREES = Set.of("大专", "本科", "硕士", "博士");
     public static final Set<String> ALLOWED_TARGET_LEVELS = Set.of("JUNIOR", "MID", "SENIOR", "STAFF_EXPERT", "MANAGER");

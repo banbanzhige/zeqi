@@ -1228,7 +1228,7 @@ export default function GxrcPage() {
                 variant="nested"
                 icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
                 title="高级采集限额"
-                summary={`快扫 ${config.monitorMaxScan}/词 · 深度 ${config.fullMaxScan}/词 · 详情 ${config.detailBudgetPerRun}/轮 · 今日已用 ${config.dailyDetailUsed}/${config.dailyDetailBudget}`}
+                summary={`快扫 ${config.monitorMaxScan}/轨 · 深度 ${config.fullMaxScan}/轨 · 详情 ${config.detailBudgetPerRun}/轮 · 今日已用 ${config.dailyDetailUsed}/${config.dailyDetailBudget}`}
                 expandLabel="展开限额"
                 collapseLabel="收起"
                 open={showAdvancedLimits}
@@ -1238,14 +1238,14 @@ export default function GxrcPage() {
 
                 <div className="space-y-3">
                   <div className="space-y-2">
-                    <div className="text-[11px] font-medium text-muted-foreground">列表扫描限额（按每个关键词）</div>
+                    <div className="text-[11px] font-medium text-muted-foreground">列表扫描限额（按每个启用方向，每页 30 岗）</div>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <div className="space-y-1.5">
                         <div className="flex min-h-5 items-center gap-1.5">
                           <Label htmlFor="gxrc-monitor-max" className="text-xs whitespace-nowrap">
-                            快扫每词上限
+                            快扫每轨上限
                           </Label>
-                          <InfoTip content="增量快扫或定时巡检时，每个关键词最多扫描的岗位数量。" />
+                          <InfoTip content="增量快扫或定时巡检时，每个启用方向在站内搜索的扫描上限（按权重公平分配；推荐流使用独立有界额度，不挤占搜索页数）。" />
                         </div>
                         <Input
                           id="gxrc-monitor-max"
@@ -1272,9 +1272,9 @@ export default function GxrcPage() {
                       <div className="space-y-1.5">
                         <div className="flex min-h-5 items-center gap-1.5">
                           <Label htmlFor="gxrc-full-max" className="text-xs whitespace-nowrap">
-                            深度建库每词上限
+                            深度建库每轨上限
                           </Label>
-                          <InfoTip content="执行深度建库采集时，每个关键词最多翻页扫描的岗位数量。" />
+                          <InfoTip content="执行深度建库时，每个启用方向向后翻页深挖的新岗/归轨上限（自动越过首页已收老岗，单查询仍受页数与全局详情总阀保护）。" />
                         </div>
                         <Input
                           id="gxrc-full-max"
@@ -1301,9 +1301,9 @@ export default function GxrcPage() {
                       <div className="space-y-1.5">
                         <div className="flex min-h-5 items-center gap-1.5">
                           <Label htmlFor="gxrc-max-kw" className="text-xs whitespace-nowrap">
-                            单次搜索上限
+                            快扫单查询上限
                           </Label>
-                          <InfoTip content="按关键词检索岗位列表时的默认单次读取上限。" />
+                          <InfoTip content="增量快扫时单个职位分类或关键词查询的扫描上限；深度建库直接按上方「深度建库每轨上限」执行。" />
                         </div>
                         <Input
                           id="gxrc-max-kw"
@@ -1330,7 +1330,7 @@ export default function GxrcPage() {
                   </div>
 
                   <div className="space-y-2 border-t border-border/60 pt-3">
-                    <div className="text-[11px] font-medium text-muted-foreground">岗位详情读取额度（防高频风控）</div>
+                    <div className="text-[11px] font-medium text-muted-foreground">岗位详情读取额度（全方向共享总阀，防高频风控）</div>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
                         <div className="flex min-h-5 items-center gap-1.5">

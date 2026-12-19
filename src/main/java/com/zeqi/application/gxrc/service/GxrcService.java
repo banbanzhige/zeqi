@@ -74,7 +74,11 @@ public class GxrcService {
         }
     }
 
-    public record UpsertOutcome(GxrcJobEntity entity, boolean insertedNew) {}
+    public record UpsertOutcome(GxrcJobEntity entity, boolean insertedNew, boolean metadataChanged) {
+        public UpsertOutcome(GxrcJobEntity entity, boolean insertedNew) {
+            this(entity, insertedNew, false);
+        }
+    }
 
     private final GxrcJobMapper jobMapper;
     private final GxrcConfigMapper configMapper;
@@ -714,6 +718,17 @@ public class GxrcService {
         String jobKey = GxrcJobKey.PREFIX + guidHex;
         String canonicalUrl = GxrcJobKey.canonicalDetailUrl(guidHex);
         String safeHrStatus = sanitizeHrActiveStatus(incoming.getHrActiveStatus());
+        String cleanCompanyName = isNonBlank(incoming.getCompanyName()) ? incoming.getCompanyName().trim() : null;
+        String cleanDegree = normalizeDegreeText(incoming.getDegree());
+        String cleanExperience = normalizeExperienceText(incoming.getExperience());
+        String cleanMajor = sanitizeMajorRequirements(incoming.getMajorRequirements());
+        GxrcDictionaries.NormalizedLocation normLoc = GxrcDictionaries.normalizeLocation(incoming.getLocation(), null);
+        String cleanLocation = isNonBlank(normLoc.displayLocation()) ? normLoc.displayLocation()
+                : (isNonBlank(incoming.getLocation()) ? incoming.getLocation().trim() : null);
+        String cleanCityCode = isNonBlank(normLoc.cityCode()) ? normLoc.cityCode() : incoming.getCityCode();
+        String cleanDistrictCode = isNonBlank(normLoc.displayLocation())
+                ? (normLoc.hasDistrict() ? firstNonBlank(normLoc.districtCode(), incoming.getDistrictCode()) : null)
+                : incoming.getDistrictCode();
         boolean hasValidCoords = GeoLocationService.isValidChinaCoord(incoming.getLongitude(), incoming.getLatitude())
                 && isTrustedGeoSource(incoming.getGeoSource());
         boolean incomingHasJd = isNonBlank(incoming.getJobDescription());
@@ -728,6 +743,13 @@ public class GxrcService {
                 incoming.setNumericPositionId(normalizeNonZeroNumeric(incoming.getNumericPositionId()));
                 incoming.setNumericEnterpriseId(normalizeNonZeroNumeric(incoming.getNumericEnterpriseId()));
                 incoming.setEnterpriseGuid(GxrcJobKey.extractGuidHex(incoming.getEnterpriseGuid()));
+                if (cleanCompanyName != null) incoming.setCompanyName(cleanCompanyName);
+                incoming.setDegree(cleanDegree);
+                incoming.setExperience(cleanExperience);
+                incoming.setMajorRequirements(cleanMajor);
+                incoming.setLocation(cleanLocation);
+                incoming.setCityCode(cleanCityCode);
+                incoming.setDistrictCode(cleanDistrictCode);
                 incoming.setSourceUrl(canonicalUrl);
                 incoming.setHrActiveStatus(safeHrStatus);
                 if (isNonBlank(safeHrStatus) && incoming.getHrStatusObservedAt() == null) {
@@ -777,7 +799,7 @@ public class GxrcService {
                 incoming.setUpdatedAt(now);
                 jobMapper.insert(incoming);
                 ScoringWriteLock.markDataMutated();
-                return new UpsertOutcome(incoming, true);
+                return new UpsertOutcome(incoming, true, true);
             }
 
             // 复扫老岗：严禁修改 updated_at / delivery_status / delivered_at / 人工忽略 / 手动归档！
@@ -821,6 +843,78 @@ public class GxrcService {
             String numPosId = normalizeNonZeroNumeric(incoming.getNumericPositionId());
             String numEntId = normalizeNonZeroNumeric(incoming.getNumericEnterpriseId());
             String entGuid = GxrcJobKey.extractGuidHex(incoming.getEnterpriseGuid());
+            String existingEntGuid = GxrcJobKey.extractGuidHex(existing.getEnterpriseGuid());
+            String existingNumEntId = normalizeNonZeroNumeric(existing.getNumericEnterpriseId());
+
+            // R5：禁止占位/脱敏企业名覆写可信企业名，并校验企业 GUID / 数字 ID 证据一致性
+            boolean existingTrustedCompany = isNonBlank(existing.getCompanyName())
+                    && !isPlaceholderCompanyName(existing.getCompanyName());
+            boolean incomingTrustedCompany = isNonBlank(cleanCompanyName)
+                    && !isPlaceholderCompanyName(cleanCompanyName);
+            boolean hasIncomingEntId = isNonBlank(entGuid) || isNonBlank(numEntId);
+            boolean existingHasEntId = isNonBlank(existingEntGuid) || isNonBlank(existingNumEntId);
+            boolean entIdMatchesExisting = (isNonBlank(existingEntGuid) && existingEntGuid.equals(entGuid))
+                    || (isNonBlank(existingNumEntId) && existingNumEntId.equals(numEntId));
+            boolean allowCompanyIdentityReplace = incomingTrustedCompany
+                    && (!existingTrustedCompany
+                    || entIdMatchesExisting
+                    || hasIncomingEntId
+                    || (!existingHasEntId && detailFetched));
+            boolean updateCompanyName = allowCompanyIdentityReplace
+                    && !cleanCompanyName.equals(existing.getCompanyName());
+            boolean updateEntGuid = isNonBlank(entGuid)
+                    && !entGuid.equals(existingEntGuid)
+                    && (!existingTrustedCompany || incomingTrustedCompany || !isNonBlank(existingEntGuid));
+            boolean updateNumEntId = isNonBlank(numEntId)
+                    && (!isNonBlank(existingNumEntId) || (updateEntGuid && !numEntId.equals(existingNumEntId)));
+
+            // R2：地区名称、城市码、区县码作为原子三元组统一决策，杜绝换区复扫时图文与编码割裂或残留旧区县码
+            GxrcDictionaries.NormalizedLocation existingNormLoc = GxrcDictionaries.normalizeLocation(existing.getLocation(), null);
+            String existingCleanLoc = existingNormLoc.displayLocation();
+            boolean sameNormalizedLocation = isNonBlank(cleanLocation) && cleanLocation.equals(existingCleanLoc);
+            boolean canUpgradeCityToDistrict = !existingNormLoc.hasDistrict() && normLoc.hasDistrict()
+                    && (existingNormLoc.cityCode() == null || Objects.equals(existingNormLoc.cityCode(), normLoc.cityCode()));
+            boolean replaceLocationGroup = isNonBlank(cleanLocation)
+                    && !cleanLocation.equals(existing.getLocation())
+                    && (detailFetched
+                    || !isNonBlank(existing.getLocation())
+                    || GxrcDictionaries.isDirtyLocationFormat(existing.getLocation())
+                    || canUpgradeCityToDistrict);
+            boolean updateLocation = replaceLocationGroup;
+            boolean updateCityCode = false;
+            boolean clearCityCode = false;
+            boolean updateDistrictCode = false;
+            boolean clearDistrictCode = false;
+            String targetCityCode = cleanCityCode;
+            String targetDistrictCode = cleanDistrictCode;
+            if (replaceLocationGroup) {
+                updateCityCode = isNonBlank(targetCityCode) && !Objects.equals(targetCityCode, existing.getCityCode());
+                clearCityCode = !isNonBlank(targetCityCode) && isNonBlank(existing.getCityCode());
+                updateDistrictCode = isNonBlank(targetDistrictCode) && !Objects.equals(targetDistrictCode, existing.getDistrictCode());
+                clearDistrictCode = !isNonBlank(targetDistrictCode) && isNonBlank(existing.getDistrictCode());
+            } else if (sameNormalizedLocation) {
+                targetCityCode = firstNonBlank(normLoc.cityCode(), cleanCityCode);
+                targetDistrictCode = normLoc.hasDistrict() ? firstNonBlank(normLoc.districtCode(), cleanDistrictCode) : null;
+                updateCityCode = isNonBlank(targetCityCode) && !Objects.equals(targetCityCode, existing.getCityCode());
+                updateDistrictCode = isNonBlank(targetDistrictCode) && !Objects.equals(targetDistrictCode, existing.getDistrictCode());
+                clearDistrictCode = !normLoc.hasDistrict() && isNonBlank(existing.getDistrictCode());
+            }
+            boolean tracksChanged = mergedTrackIds != null && !Objects.equals(mergedTrackIds, existing.getTrackIdsJson());
+
+            boolean updateExp = isNonBlank(cleanExperience)
+                    && !cleanExperience.equals(existing.getExperience())
+                    && (detailFetched || !isNonBlank(existing.getExperience())
+                    || !cleanExperience.equals(normalizeExperienceText(existing.getExperience()))
+                    || !Objects.equals(existing.getExperience(), normalizeExperienceText(existing.getExperience())));
+            boolean updateDeg = isNonBlank(cleanDegree)
+                    && !cleanDegree.equals(existing.getDegree())
+                    && (detailFetched || !isNonBlank(existing.getDegree())
+                    || !cleanDegree.equals(normalizeDegreeText(existing.getDegree()))
+                    || !Objects.equals(existing.getDegree(), normalizeDegreeText(existing.getDegree())));
+            boolean clearDirtyMajor = detailFetched && !isNonBlank(cleanMajor)
+                    && isDirtyMajorRequirements(existing.getMajorRequirements());
+            boolean updateMajor = isNonBlank(cleanMajor)
+                    && !cleanMajor.equals(existing.getMajorRequirements());
 
             UpdateWrapper<GxrcJobEntity> uw = new UpdateWrapper<GxrcJobEntity>()
                     .eq("id", existing.getId())
@@ -836,28 +930,30 @@ public class GxrcService {
                     .set(staleFolded && !existingObjectiveClosed, "user_archived", BossService.ARCHIVE_NONE)
                     .set(reopenFromClosed, "recruitment_status", "在招")
                     .set(reopenFromClosed, "closed_at", null)
+                    .set(updateCompanyName, "company_name", cleanCompanyName)
                     .set(isNonBlank(numPosId) && !isNonBlank(existing.getNumericPositionId()), "numeric_position_id", numPosId)
-                    .set(isNonBlank(numEntId) && !isNonBlank(existing.getNumericEnterpriseId()), "numeric_enterprise_id", numEntId)
-                    .set(isNonBlank(entGuid) && !isNonBlank(existing.getEnterpriseGuid()), "enterprise_guid", entGuid)
+                    .set(updateNumEntId, "numeric_enterprise_id", numEntId)
+                    .set(updateEntGuid, "enterprise_guid", entGuid)
                     .set("source_url", canonicalUrl)
                     .set("jd_complete", nextJdComplete)
                     .set(shouldWriteJd, "job_description", incoming.getJobDescription())
                     .set(detailFetched && isNonBlank(incoming.getSalary()), "salary", incoming.getSalary())
                     .set(!detailFetched && !isNonBlank(existing.getSalary()) && isNonBlank(incoming.getSalary()), "salary", incoming.getSalary())
-                    .set(detailFetched && isNonBlank(incoming.getExperience()), "experience", incoming.getExperience())
-                    .set(!detailFetched && !isNonBlank(existing.getExperience()) && isNonBlank(incoming.getExperience()), "experience", incoming.getExperience())
-                    .set(detailFetched && isNonBlank(incoming.getDegree()), "degree", incoming.getDegree())
-                    .set(!detailFetched && !isNonBlank(existing.getDegree()) && isNonBlank(incoming.getDegree()), "degree", incoming.getDegree())
-                    .set(isNonBlank(incoming.getLocation()) && (detailFetched || !isNonBlank(existing.getLocation())), "location", incoming.getLocation())
-                    .set(isNonBlank(incoming.getCityCode()) && !isNonBlank(existing.getCityCode()), "city_code", incoming.getCityCode())
-                    .set(isNonBlank(incoming.getDistrictCode()) && !isNonBlank(existing.getDistrictCode()), "district_code", incoming.getDistrictCode())
+                    .set(updateExp, "experience", cleanExperience)
+                    .set(updateDeg, "degree", cleanDegree)
+                    .set(updateLocation, "location", cleanLocation)
+                    .set(updateCityCode, "city_code", targetCityCode)
+                    .set(clearCityCode, "city_code", null)
+                    .set(updateDistrictCode, "district_code", targetDistrictCode)
+                    .set(clearDistrictCode, "district_code", null)
                     .set(isNonBlank(incoming.getIndustry()), "industry", incoming.getIndustry())
                     .set(isNonBlank(incoming.getCompanyScale()), "company_scale", incoming.getCompanyScale())
                     .set(isNonBlank(incoming.getCompanyNature()), "company_nature", incoming.getCompanyNature())
                     .set(isNonBlank(incoming.getCompanyAddress()), "company_address", incoming.getCompanyAddress())
                     .set(isNonBlank(incoming.getContactAddress()), "contact_address", incoming.getContactAddress())
                     .set(isNonBlank(incoming.getIntroduce()), "introduce", incoming.getIntroduce())
-                    .set(isNonBlank(incoming.getMajorRequirements()), "major_requirements", incoming.getMajorRequirements())
+                    .set(updateMajor, "major_requirements", cleanMajor)
+                    .set(clearDirtyMajor, "major_requirements", null)
                     .set(isNonBlank(incoming.getRecruitmentType()) && !isNonBlank(existing.getRecruitmentType()), "recruitment_type", incoming.getRecruitmentType())
                     .set(isNonBlank(incoming.getPublishedAt()), "published_at", incoming.getPublishedAt())
                     .set(isNonBlank(mergedLabels), "job_labels", mergedLabels)
@@ -875,7 +971,7 @@ public class GxrcService {
                     .set(isNonBlank(incoming.getPlatformFavoritedAt()) && !isNonBlank(existing.getPlatformFavoritedAt()), "platform_favorited_at", incoming.getPlatformFavoritedAt())
                     .set(detailFetched, "last_detail_fetched_at", now)
                     .set(detailFetched && !incomingClosed && incomingHasJd, "last_verified_active_at", now)
-                    .set(mergedTrackIds != null, "track_ids_json", mergedTrackIds)
+                    .set(tracksChanged, "track_ids_json", mergedTrackIds)
                     .set(mergedKeywords != null, "search_keywords", mergedKeywords);
             jobMapper.update(null, uw);
 
@@ -899,10 +995,20 @@ public class GxrcService {
                 existing.setRecruitmentStatus("在招");
                 existing.setClosedAt(null);
             }
+            if (updateCompanyName) existing.setCompanyName(cleanCompanyName);
+            if (updateNumEntId) existing.setNumericEnterpriseId(numEntId);
+            if (updateEntGuid) existing.setEnterpriseGuid(entGuid);
             if (shouldWriteJd) existing.setJobDescription(incoming.getJobDescription());
             if (detailFetched && isNonBlank(incoming.getSalary())) existing.setSalary(incoming.getSalary());
-            if (detailFetched && isNonBlank(incoming.getExperience())) existing.setExperience(incoming.getExperience());
-            if (detailFetched && isNonBlank(incoming.getDegree())) existing.setDegree(incoming.getDegree());
+            if (updateExp) existing.setExperience(cleanExperience);
+            if (updateDeg) existing.setDegree(cleanDegree);
+            if (updateLocation) existing.setLocation(cleanLocation);
+            if (updateCityCode) existing.setCityCode(targetCityCode);
+            if (clearCityCode) existing.setCityCode(null);
+            if (updateDistrictCode) existing.setDistrictCode(targetDistrictCode);
+            if (clearDistrictCode) existing.setDistrictCode(null);
+            if (updateMajor) existing.setMajorRequirements(cleanMajor);
+            if (clearDirtyMajor) existing.setMajorRequirements(null);
             if (isNonBlank(safeHrStatus)) {
                 existing.setHrActiveStatus(safeHrStatus);
                 existing.setHrStatusObservedAt(now);
@@ -914,7 +1020,7 @@ public class GxrcService {
             }
             if (detailFetched) existing.setLastDetailFetchedAt(now);
             if (detailFetched && !incomingClosed && incomingHasJd) existing.setLastVerifiedActiveAt(now);
-            if (mergedTrackIds != null) existing.setTrackIdsJson(mergedTrackIds);
+            if (tracksChanged) existing.setTrackIdsJson(mergedTrackIds);
             if (mergedKeywords != null) existing.setSearchKeywords(mergedKeywords);
 
             if (detailFetched && jobChangeLogService != null && beforeView != null) {
@@ -927,8 +1033,11 @@ public class GxrcService {
                     log.debug("记录广西人才网岗位详情异动失败 (id={}): {}", existing.getId(), e.getMessage());
                 }
             }
+            boolean metadataChanged = updateCompanyName || updateEntGuid || updateLocation
+                    || updateCityCode || clearCityCode || updateDistrictCode || clearDistrictCode
+                    || updateExp || updateDeg || updateMajor || clearDirtyMajor || tracksChanged;
             ScoringWriteLock.markDataMutated();
-            return new UpsertOutcome(existing, false);
+            return new UpsertOutcome(existing, false, metadataChanged);
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }
@@ -945,6 +1054,69 @@ public class GxrcService {
             return null;
         }
         return t;
+    }
+
+    /** 统一广西人才网学历字段（去「学历」杂前缀，收敛为大专/本科/学历不限等标准文案）。 */
+    public static String normalizeDegreeText(String raw) {
+        if (!isNonBlank(raw)) return null;
+        String t = raw.trim().replaceFirst("^学历[：:\\s]*", "").trim();
+        if (t.isEmpty()) return null;
+        if ("不限".equals(t) || "不限学历".equals(t) || "学历不限".equals(t)) {
+            return "学历不限";
+        }
+        return t;
+    }
+
+    /** 统一广西人才网经验字段（去「经验」「工龄」杂前缀后缀，收敛为经验不限/1年/3年/3-5年等标准文案）。 */
+    public static String normalizeExperienceText(String raw) {
+        if (!isNonBlank(raw)) return null;
+        String t = raw.trim()
+                .replaceFirst("^经验[：:\\s]*", "")
+                .replaceFirst("工龄$", "")
+                .trim();
+        if (t.isEmpty()) return null;
+        if ("不限".equals(t) || "经验不限".equals(t) || "不限经验".equals(t) || "工龄不限".equals(t)
+                || "无经验".equals(t) || "无需经验".equals(t)) {
+            return "经验不限";
+        }
+        return t;
+    }
+
+    private static final java.util.regex.Pattern MAJOR_TAIL_LABEL_PATTERN = java.util.regex.Pattern.compile(
+            "(?:^|\\s*)(?:语言/程度|职称要求|工作性质|更新时间|发布时间|年龄要求|性别要求|工作地点)\\s*[：:].*$"
+    );
+
+    /** 清理详情页附加要求串入的相邻空标签（如历史残留「语言/程度：」）。 */
+    public static String sanitizeMajorRequirements(String raw) {
+        if (!isNonBlank(raw)) return null;
+        String cleaned = MAJOR_TAIL_LABEL_PATTERN.matcher(raw.trim()).replaceAll("").trim();
+        cleaned = cleaned.replaceAll("^[，,、;；|｜\\s]+|[，,、;；|｜\\s]+$", "").trim();
+        if (cleaned.isEmpty() || "无".equals(cleaned) || "暂无".equals(cleaned) || "不限".equals(cleaned)) {
+            return null;
+        }
+        return cleaned;
+    }
+
+    private static final Set<String> PLACEHOLDER_COMPANY_NAMES = Set.of(
+            "未知公司", "未知企业", "某公司", "某企业", "保密", "企业保密", "公司保密",
+            "匿名公司", "匿名企业", "暂无", "无", "-", "--", "n/a", "招聘企业", "用人单位", "个人招聘", "未知"
+    );
+
+    /** 拦截占位名或脱敏企业名，防止低可信数据覆盖真实企业身份。 */
+    public static boolean isPlaceholderCompanyName(String raw) {
+        if (!isNonBlank(raw)) return true;
+        String t = raw.trim();
+        if (t.length() < 2) return true;
+        if (t.contains("*") || t.contains("＊")) return true;
+        String lower = t.toLowerCase(Locale.ROOT);
+        if (PLACEHOLDER_COMPANY_NAMES.contains(lower)) return true;
+        return t.startsWith("某") && t.length() <= 6 && (t.endsWith("公司") || t.endsWith("企业"));
+    }
+
+    public static boolean isDirtyMajorRequirements(String raw) {
+        if (!isNonBlank(raw)) return false;
+        String cleaned = sanitizeMajorRequirements(raw);
+        return cleaned == null || !cleaned.equals(raw.trim());
     }
 
     public static int normalizeWaterlineLimit(Integer raw) {

@@ -444,6 +444,165 @@ public final class GxrcDictionaries {
         return d != null ? d.name() : null;
     }
 
+    public record NormalizedLocation(
+            String displayLocation,
+            String cityCode,
+            String cityName,
+            String districtCode,
+            String districtName
+    ) {
+        public boolean hasDistrict() {
+            return districtCode != null && !districtCode.isBlank();
+        }
+
+        public boolean hasCity() {
+            return cityCode != null && !cityCode.isBlank();
+        }
+    }
+
+    /**
+     * 规范化广西人才网各种来源的地区字符串（搜索列表 workPlace、推荐流、详情 p.detail）：
+     * - 剥离「广西壮族自治区/」「广西/」前缀与重复拼接段；
+     * - 裸区县（如「青秀区」「江南区」「武鸣区」）自动反查父级城市并统一输出「南宁市·青秀区」；
+     * - 同步解析出标准 cityCode / districtCode（绝不伪造商圈字段）。
+     */
+    public static NormalizedLocation normalizeLocation(String rawLocation, String parentCityHint) {
+        List<String> hintCities = new ArrayList<>();
+        CityOption hintCity = null;
+        DistrictOption hintDistrict = null;
+        if (parentCityHint != null && !parentCityHint.isBlank() && !ALL_GUANGXI_NAME.equals(parentCityHint.trim())) {
+            for (String tok : splitLocationTokens(parentCityHint)) {
+                if (isProvinceOrAllGxToken(tok)) continue;
+                CityOption c = resolveCity(tok);
+                if (c != null) {
+                    if (hintCity == null) hintCity = c;
+                    hintCities.add(c.code());
+                    continue;
+                }
+                DistrictOption d = resolveDistrict(tok, hintCities.isEmpty() ? null : hintCities);
+                if (d != null) {
+                    if (hintDistrict == null) hintDistrict = d;
+                    if (hintCity == null) hintCity = CITY_BY_CODE.get(d.parentCityCode());
+                    hintCities.add(d.parentCityCode());
+                }
+            }
+        }
+
+        CityOption matchedCity = null;
+        DistrictOption matchedDistrict = null;
+        List<String> residualTokens = new ArrayList<>();
+        if (rawLocation != null && !rawLocation.isBlank()) {
+            List<String> rawTokens = splitLocationTokens(rawLocation);
+            // 先找城市上下文，再匹配区县，确保跨市同名区县（若有）能精确消歧
+            List<String> localCityCtx = new ArrayList<>();
+            for (String tok : rawTokens) {
+                if (isProvinceOrAllGxToken(tok)) continue;
+                CityOption c = resolveCity(tok);
+                if (c != null) {
+                    if (matchedCity == null) matchedCity = c;
+                    localCityCtx.add(c.code());
+                }
+            }
+            List<String> combinedCtx = !localCityCtx.isEmpty() ? localCityCtx : hintCities;
+            for (String tok : rawTokens) {
+                if (isProvinceOrAllGxToken(tok)) continue;
+                CityOption c = resolveCity(tok);
+                if (c != null) continue;
+                DistrictOption d = resolveDistrict(tok, combinedCtx.isEmpty() ? null : combinedCtx);
+                if (d != null) {
+                    if (matchedDistrict == null) matchedDistrict = d;
+                    if (matchedCity == null) matchedCity = CITY_BY_CODE.get(d.parentCityCode());
+                    continue;
+                }
+                if (!residualTokens.contains(tok)) {
+                    residualTokens.add(tok);
+                }
+            }
+        }
+
+        if (matchedDistrict != null) {
+            String display = matchedDistrict.parentCityName() + "·" + matchedDistrict.name();
+            return new NormalizedLocation(
+                    display,
+                    matchedDistrict.parentCityCode(),
+                    matchedDistrict.parentCityName(),
+                    matchedDistrict.code(),
+                    matchedDistrict.name()
+            );
+        }
+        if (matchedCity != null) {
+            if (!residualTokens.isEmpty()) {
+                String sub = residualTokens.getFirst();
+                if (looksLikeSubAreaToken(sub)) {
+                    return new NormalizedLocation(
+                            matchedCity.name() + "·" + sub,
+                            matchedCity.code(),
+                            matchedCity.name(),
+                            null,
+                            sub
+                    );
+                }
+            }
+            return new NormalizedLocation(matchedCity.name(), matchedCity.code(), matchedCity.name(), null, null);
+        }
+        if (!residualTokens.isEmpty()) {
+            String sub = residualTokens.getFirst();
+            if (hintCity != null && looksLikeSubAreaToken(sub) && !sub.contains(normalizeRegionToken(hintCity.name()))) {
+                return new NormalizedLocation(
+                        hintCity.name() + "·" + sub,
+                        hintCity.code(),
+                        hintCity.name(),
+                        null,
+                        sub
+                );
+            }
+            String joined = String.join("·", residualTokens);
+            return new NormalizedLocation(joined, null, null, null, null);
+        }
+        if (hintDistrict != null) {
+            return new NormalizedLocation(
+                    hintDistrict.parentCityName() + "·" + hintDistrict.name(),
+                    hintDistrict.parentCityCode(),
+                    hintDistrict.parentCityName(),
+                    hintDistrict.code(),
+                    hintDistrict.name()
+            );
+        }
+        if (hintCity != null) {
+            return new NormalizedLocation(hintCity.name(), hintCity.code(), hintCity.name(), null, null);
+        }
+        String fallback = rawLocation != null ? rawLocation.trim() : "";
+        return new NormalizedLocation(fallback.isEmpty() ? null : fallback, null, null, null, null);
+    }
+
+    public static boolean isDirtyLocationFormat(String raw) {
+        if (raw == null || raw.isBlank()) return true;
+        String trimmed = raw.trim();
+        if (trimmed.contains("/") || trimmed.contains("广西壮族自治区")) return true;
+        NormalizedLocation norm = normalizeLocation(trimmed, null);
+        return norm.displayLocation() != null && !norm.displayLocation().equals(trimmed);
+    }
+
+    private static List<String> splitLocationTokens(String text) {
+        List<String> out = new ArrayList<>();
+        for (String part : text.trim().split("[·•・/|\\s,，-]+")) {
+            String t = part.trim();
+            if (!t.isEmpty()) out.add(t);
+        }
+        return out;
+    }
+
+    private static boolean isProvinceOrAllGxToken(String tok) {
+        return "广西".equals(tok) || "广西壮族自治区".equals(tok) || "广西省".equals(tok)
+                || ALL_GUANGXI_NAME.equals(tok);
+    }
+
+    private static boolean looksLikeSubAreaToken(String tok) {
+        return tok.endsWith("区") || tok.endsWith("县") || tok.endsWith("镇")
+                || tok.endsWith("高新区") || tok.endsWith("经开区") || tok.endsWith("开发区")
+                || tok.endsWith("新区") || tok.endsWith("园区");
+    }
+
     public static String normalizeFirstPublishDate(String raw) {
         if (raw == null || raw.isBlank()) return "";
         String t = raw.trim();
