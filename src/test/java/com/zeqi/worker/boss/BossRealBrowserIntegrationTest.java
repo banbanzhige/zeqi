@@ -446,6 +446,36 @@ class BossRealBrowserIntegrationTest {
                             .setStatus(200)
                             .setContentType("application/json; charset=utf-8")
                             .setBody("{\"code\":0,\"zpData\":{\"url\":\"https://img.bosszhipin.com/demo-resume.png\"}}"));
+                } else if (url.contains("/web/geek/chat-direct-delivered-span")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-message"><ul class="im-list">
+                                        <li class="message-item item-myself" data-mid="text-1">
+                                          <div class="message-content"><p class="text">想问下岗位现在还在招吗？</p></div>
+                                          <span class="read-tag">送达</span>
+                                        </li>
+                                      </ul></div>
+                                      <div class="btn-sendimg" aria-label="发送图片">
+                                        <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                                      </div>
+                                      <script>
+                                        // 模拟真实 Boss：无 blob 预览、无匹配 HTTP 上传路径、状态节点不叫 .message-status，直接渲染远端图与「送达」
+                                        document.getElementById('imgInput').addEventListener('change', (e) => {
+                                          if (e.target.files && e.target.files.length > 0) {
+                                            setTimeout(() => {
+                                              const li = document.createElement('li');
+                                              li.className = 'message-item item-myself';
+                                              li.setAttribute('data-mid', 'srv-img-2');
+                                              li.innerHTML = '<div class="message-content"><img src="https://img.bosszhipin.com/chat-direct-delivered.png" /></div><span class="read-tag">送达</span>';
+                                              document.querySelector('.chat-message .im-list').appendChild(li);
+                                            }, 300);
+                                          }
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
                 } else if (url.contains("/web/geek/chat-blob-to-remote")) {
                     route.fulfill(new Route.FulfillOptions()
                             .setContentType("text/html; charset=utf-8")
@@ -819,6 +849,20 @@ class BossRealBrowserIntegrationTest {
                         "详细诊断模式下应记录脱敏的 BOSS_IMAGE_RECEIPT 事件");
             } finally {
                 blobToRemotePage.close();
+            }
+
+            // 9. 真 Chromium 端到端回归：无 blob 预览、无匹配 HTTP 上传、状态标签非 .message-status（普通 <span>送达</span>）-> 3 秒稳定确认 SENT
+            Page directDeliveredPage = context.newPage();
+            try {
+                directDeliveredPage.navigate("https://www.zhipin.com/web/geek/chat-direct-delivered-span");
+                directDeliveredPage.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome directOutcome = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", directDeliveredPage, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.SENT, directOutcome,
+                        "真实 Boss 无 blob 预览且使用自定义类名显示「送达」时，必须稳定识别为 SENT");
+            } finally {
+                directDeliveredPage.close();
             }
         } finally {
             context.close();

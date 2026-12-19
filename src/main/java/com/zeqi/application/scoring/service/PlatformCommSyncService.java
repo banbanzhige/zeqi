@@ -566,7 +566,9 @@ public class PlatformCommSyncService {
         }
 
         if (diagnosticsService != null && diagnosticsService.isEnabled()
-                && (ScoringModels.PLATFORM_ZHILIAN.equals(platform) || ScoringModels.PLATFORM_JOB51.equals(platform))) {
+                && (ScoringModels.PLATFORM_BOSS.equals(platform)
+                || ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                || ScoringModels.PLATFORM_JOB51.equals(platform))) {
             try {
                 Map<String, Object> meta = new LinkedHashMap<>();
                 meta.put("fetched", items.size());
@@ -575,7 +577,7 @@ public class PlatformCommSyncService {
                 meta.put("deliveryBackfilled", deliveryBackfilledCount);
                 meta.put("autoAdvanced", autoAdvanced);
                 meta.put("newPending", newPending);
-                String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(platform) ? "51job" : "zhilian";
+                String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(platform) ? "51job" : platform;
                 diagnosticsService.record(diagPlatform,
                         com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
                         "INFO", "COMM_INGEST_SUMMARY",
@@ -1177,12 +1179,15 @@ public class PlatformCommSyncService {
         }
         if (autoTriggered) {
             if (platformRiskCooldown != null && platformRiskCooldown.isActive(platform, Instant.now())) {
+                recordFavoriteJdAutoSkip(platform, "RISK_COOLDOWN");
                 return LocalJobJdFetchResult.skippedAuto("RISK_COOLDOWN", "平台正处于风控冷却保护期，已自动跳过补拉");
             }
             if (!commFetcher.isPlatformHot(platform)) {
+                recordFavoriteJdAutoSkip(platform, "NOT_ONLINE");
                 return LocalJobJdFetchResult.skippedAuto("NOT_ONLINE", "平台当前未在线，已自动跳过补拉");
             }
             if (syncRunning.get()) {
+                recordFavoriteJdAutoSkip(platform, "SYNC_RUNNING");
                 return LocalJobJdFetchResult.skippedAuto("SYNC_RUNNING", "同步或拉取任务进行中，已自动跳过补拉");
             }
         }
@@ -1192,6 +1197,7 @@ public class PlatformCommSyncService {
         }
         if (!detailFetchRunning.compareAndSet(false, true)) {
             if (autoTriggered) {
+                recordFavoriteJdAutoSkip(platform, "SYNC_RUNNING");
                 return LocalJobJdFetchResult.skippedAuto("SYNC_RUNNING", "同步或拉取任务进行中，已自动跳过补拉");
             }
             throw new SyncInProgressException();
@@ -1200,17 +1206,31 @@ public class PlatformCommSyncService {
         try {
             if (autoTriggered && monitorCoordinator != null) {
                 if (!monitorCoordinator.tryAcquireBrowserSlot(platform)) {
+                    recordFavoriteJdAutoSkip(platform, "BROWSER_BUSY");
                     return LocalJobJdFetchResult.skippedAuto("BROWSER_BUSY", "浏览器当前正在执行其他任务或维护操作，已自动跳过补拉");
                 }
                 acquiredBrowserSlot = true;
             }
-            if (autoTriggered && platformExpectationService != null
-                    && !platformExpectationService.reserveDetailAttemptForAutoFavoriteJd(platform)) {
-                return LocalJobJdFetchResult.skippedAuto("QUOTA_EXHAUSTED", "今日详情与收藏保底配额已用完，已自动跳过补拉");
-            }
-            FetchedJobDetail detail = commFetcher.fetchSingleJobDetail(platform, job.getJobUrl(), externalKey);
+            FetchedJobDetail detail = autoTriggered
+                    ? commFetcher.fetchSingleJobDetailHot(
+                            platform,
+                            job.getJobUrl(),
+                            externalKey,
+                            () -> platformExpectationService == null
+                                    || platformExpectationService.reserveDetailAttemptForAutoFavoriteJd(platform))
+                    : commFetcher.fetchSingleJobDetail(platform, job.getJobUrl(), externalKey);
             if (detail == null) {
                 throw new IllegalStateException("未能读取到原岗详情");
+            }
+            if (autoTriggered && PlatformCommFetcher.STATUS_QUOTA_EXHAUSTED.equals(detail.status())) {
+                recordFavoriteJdAutoSkip(platform, "QUOTA_EXHAUSTED");
+                return LocalJobJdFetchResult.skippedAuto("QUOTA_EXHAUSTED",
+                        firstNonBlank(detail.message(), "今日详情与收藏保底配额已用完，已自动跳过补拉"));
+            }
+            if (autoTriggered && PlatformCommFetcher.STATUS_BROWSER_BUSY.equals(detail.status())) {
+                recordFavoriteJdAutoSkip(platform, "BROWSER_BUSY");
+                return LocalJobJdFetchResult.skippedAuto("BROWSER_BUSY",
+                        firstNonBlank(detail.message(), "后台只读页暂不可用，已自动跳过补拉"));
             }
             if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
                 if (!markExistingLocalJobClosed(platform, rowId)) {
@@ -1273,6 +1293,32 @@ public class PlatformCommSyncService {
                 monitorCoordinator.releaseBrowserSlot(platform);
             }
             detailFetchRunning.set(false);
+        }
+    }
+
+    private void recordFavoriteJdAutoSkip(String platform, String reason) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
+        try {
+            String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(platform) ? "51job" : platform;
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("skipped", 1);
+            meta.put("reasonCode", switch (reason) {
+                case "RISK_COOLDOWN" -> 1;
+                case "NOT_ONLINE" -> 2;
+                case "BROWSER_BUSY" -> 3;
+                case "SYNC_RUNNING" -> 4;
+                case "QUOTA_EXHAUSTED" -> 5;
+                default -> 0;
+            });
+            diagnosticsService.record(
+                    diagPlatform,
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
+                    "INFO",
+                    "FAVORITE_JD_AUTO_SKIP",
+                    diagPlatform + " 收藏/星标自动补拉已跳过（" + reason + "）",
+                    meta
+            );
+        } catch (Exception ignored) {
         }
     }
 

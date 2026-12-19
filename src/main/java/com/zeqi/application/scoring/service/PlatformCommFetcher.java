@@ -16,6 +16,8 @@ public interface PlatformCommFetcher {
     String STATUS_CLOSED = "CLOSED";
     String STATUS_NOT_LOGGED_IN = "SKIPPED_NOT_LOGGED_IN";
     String STATUS_RISK_PAUSED = "RISK_PAUSED";
+    String STATUS_BROWSER_BUSY = "BROWSER_BUSY";
+    String STATUS_QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED";
     String STATUS_ERROR = "ERROR";
 
     /**
@@ -55,6 +57,16 @@ public interface PlatformCommFetcher {
 
         public static FetchedJobDetail riskPaused(String message) {
             return new FetchedJobDetail(STATUS_RISK_PAUSED, message, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, null);
+        }
+
+        public static FetchedJobDetail browserBusy(String message) {
+            return new FetchedJobDetail(STATUS_BROWSER_BUSY, message, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, null);
+        }
+
+        public static FetchedJobDetail quotaExhausted(String message) {
+            return new FetchedJobDetail(STATUS_QUOTA_EXHAUSTED, message, null, null, null, null, null, null, null, null,
                     null, null, null, null, null, null, null, null, null, null);
         }
 
@@ -151,5 +163,21 @@ public interface PlatformCommFetcher {
 
     default FetchedJobDetail fetchSingleJobDetail(String platform, String jobUrl, String externalJobKey) {
         return FetchedJobDetail.error("当前环境暂不支持按需拉取原岗详情");
+    }
+
+    /**
+     * 严格后台不抢焦点的单岗只读补拉：仅在已热态在线且成功创建后台标签页后执行 {@code beforeNavigateBudgetGate}
+     * 并导航，避免后台页不可用时抢焦点或空扣详情配额。
+     */
+    default FetchedJobDetail fetchSingleJobDetailHot(
+            String platform,
+            String jobUrl,
+            String externalJobKey,
+            java.util.function.BooleanSupplier beforeNavigateBudgetGate
+    ) {
+        if (beforeNavigateBudgetGate != null && !beforeNavigateBudgetGate.getAsBoolean()) {
+            return FetchedJobDetail.quotaExhausted("今日详情与收藏保底配额已用完，已自动跳过补拉");
+        }
+        return fetchSingleJobDetail(platform, jobUrl, externalJobKey);
     }
 }

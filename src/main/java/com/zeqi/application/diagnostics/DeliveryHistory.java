@@ -18,7 +18,9 @@ final class DeliveryHistory {
     private static final Set<String> PLATFORMS = Set.of("boss", "zhilian", "liepin", "51job", "wpin");
     private static final Set<String> COUNTERS = Set.of("index", "elapsedMs", "total", "processed", "success",
             "skipped", "failed", "consecutiveFailures", "matchedLocal", "unmatchedLocal", "deliveryBackfilled",
-            "fetched", "feedbackItems", "talkDelivered", "talkChatOnly", "mergedCount", "parsedItems");
+            "fetched", "feedbackItems", "talkDelivered", "talkChatOnly", "mergedCount", "parsedItems",
+            "reasonCode", "beforeImgCount", "afterImgCount", "rootFound", "statusDelivered", "uploadRespSeen",
+            "localPreview");
     private static final Set<String> DETAILED_CODES = Set.of(
             "BATCH_ITEM_START", "BATCH_ITEM_SUCCESS", "BATCH_ITEM_SKIPPED", "BATCH_STOP_REQUESTED",
             "JOB51_DETAIL_OPEN", "JOB51_APPLY_START", "JOB51_RECEIPT_WAIT", "JOB51_PAGE_CHANGED",
@@ -39,7 +41,8 @@ final class DeliveryHistory {
                     "JOB51_APPLY_UNCONFIRMED", "JOB51_APPLY_BLOCKED", "JOB51_APPLY_EXCEPTION",
                     "JOB51_APPLY_NO_BUTTON", "JOB51_APPLY_WRONG_JOB_PAGE", "JOB51_APPLY_EXPLICIT_FAILURE",
                     "ZHILIAN_APPLY_NO_BUTTON", "ZHILIAN_APPLY_BLOCKED", "ZHILIAN_APPLY_UNCONFIRMED",
-                    "ZHILIAN_APPLY_EXCEPTION", "ZHILIAN_APPLY_DETAIL_MISMATCH", "ZHILIAN_APPLY_EXPLICIT_FAILURE" -> true;
+                    "ZHILIAN_APPLY_EXCEPTION", "ZHILIAN_APPLY_DETAIL_MISMATCH", "ZHILIAN_APPLY_EXPLICIT_FAILURE",
+                    "BOSS_IMAGE_UNCONFIRMED", "FAVORITE_SYNC_SUMMARY", "FAVORITE_JD_AUTO_SKIP" -> true;
             default -> false;
         };
     }

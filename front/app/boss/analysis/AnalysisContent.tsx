@@ -427,6 +427,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [syncingDeliveryStatus, setSyncingDeliveryStatus] = useState(false)
   const [fetchingOriginalJdId, setFetchingOriginalJdId] = useState<number | null>(null)
   const [originalJdError, setOriginalJdError] = useState<{ jobId: number; platform: string; text: string } | null>(null)
+  const [autoFetchSkipHint, setAutoFetchSkipHint] = useState<{ jobId: number; platform: string; text: string } | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
@@ -1059,6 +1060,9 @@ const AnalysisContent = memo(function AnalysisContent({
           success: true,
           text: targetStarred ? `已将「${job.jobName || "该岗位"}」加入「我关注的岗位」` : `已取消关注「${job.jobName || "该岗位"}」`,
         })
+        if (targetStarred && platform !== "soe") {
+          void triggerAutoFetchFavoriteJdIfEligible({ ...job, starred: true }, { fromStar: true })
+        }
       }
     } catch {
       setItems((prev) => prev.map((row) => (row.id === job.id ? { ...row, starred: !targetStarred } : row)))
@@ -1877,19 +1881,75 @@ const AnalysisContent = memo(function AnalysisContent({
   }
 
   // 按需只读拉取原岗完整 JD 并重算规则评分（auto=true 时由后端统一执行风控冷却/在线态/配额保护）
+  const formatAutoFetchSkipHint = (reason: string, fallbackMessage?: string) => {
+    switch (reason) {
+      case "NOT_ONLINE":
+        return "当前平台尚未在线，暂未自动补拉；确认登录后重开详情或点下方按钮即可拉取"
+      case "BROWSER_BUSY":
+      case "SYNC_RUNNING":
+        return "后台正在执行巡检或同步，本次自动补拉已避让；稍后重开详情或点下方按钮可立即拉取"
+      case "QUOTA_EXHAUSTED":
+        return "今日详情与收藏保底配额已用完，可点下方按钮按需拉取或明日再试"
+      case "RISK_COOLDOWN":
+        return "平台正处于风控保护冷却期，已自动跳过补拉"
+      default:
+        return fallbackMessage || "暂未自动补拉，可点击下方按钮手动拉取原岗 JD"
+    }
+  }
+
+  const isEligibleForAutoFavoriteJd = (job: BossJob | null | undefined, reqPlatform: PlatformId) => {
+    if (!job || reqPlatform === "soe") return false
+    if (autoFetchFavoriteJdPausedRef.current[reqPlatform]) return false
+    const hasJd = Boolean(job.jobDescription && job.jobDescription.trim().length > 0)
+    if (hasJd) return false
+    const isFavOrStarred = Boolean(job.platformFavorite || job.starred || job.sourceType === "PLATFORM_FAVORITE")
+    if (!isFavOrStarred) return false
+    const isClosed =
+      Boolean(job.platformClosed) ||
+      job.observationStatus === "CLOSED_CONFIRMED" ||
+      Boolean(job.userArchived)
+    return !isClosed
+  }
+
+  const triggerAutoFetchFavoriteJdIfEligible = (
+    job: BossJob | null | undefined,
+    opts?: { fromStar?: boolean }
+  ) => {
+    const reqPlatform = latestViewRef.current.platform
+    if (!isEligibleForAutoFavoriteJd(job, reqPlatform) || !job) return
+    const key = `${reqPlatform}:${job.id}`
+    if (autoFetchedFavoriteJdRef.current.has(key)) return
+    if (inFlightJdFetchRef.current) {
+      // 当前已有另一岗在拉取：仅暂存用户最后停留/刚星标的岗位，待结束后再评估一次，杜绝快切漏抓与自循环
+      pendingAutoFetchJobRef.current = { platform: reqPlatform, job, fromStar: Boolean(opts?.fromStar) }
+      return
+    }
+    autoFetchedFavoriteJdRef.current.add(key)
+    void handleFetchOriginalJd(job, { auto: true })
+  }
+
   const handleFetchOriginalJd = async (job: BossJob, options?: { auto?: boolean }) => {
-    if (fetchingOriginalJdId != null || platform === "soe") return
+    if (platform === "soe") return
     const isAuto = Boolean(options?.auto)
     const reqPlatform = platform
     const reqJobId = job.id
+    const reqKey = `${reqPlatform}:${reqJobId}`
+    if (inFlightJdFetchRef.current) {
+      if (isAuto) {
+        pendingAutoFetchJobRef.current = { platform: reqPlatform, job, fromStar: false }
+      }
+      return
+    }
     const reqTrackId = latestViewRef.current.selectedTrackId ?? null
     const isSameDrawerOpen = () => {
       const cur = latestViewRef.current
       return cur.platform === reqPlatform && (cur.drawerJobId === reqJobId || cur.externalDrawerJobId === reqJobId)
     }
+    inFlightJdFetchRef.current = true
     try {
       setFetchingOriginalJdId(reqJobId)
       setOriginalJdError(null)
+      setAutoFetchSkipHint((cur) => (cur && cur.jobId === reqJobId && cur.platform === reqPlatform ? null : cur))
       if (!isAuto) setActionNotice(null)
       const qs = new URLSearchParams()
       if (reqTrackId != null && reqTrackId > 0) qs.set("trackId", String(reqTrackId))
@@ -1899,15 +1959,27 @@ const AnalysisContent = memo(function AnalysisContent({
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success && data.autoSkipped) {
         const reason = String(data.skipReason || "")
-        if (reason === "RISK_COOLDOWN" || reason === "NOT_ONLINE" || reason === "QUOTA_EXHAUSTED") {
+        if (reason === "RISK_COOLDOWN" || reason === "QUOTA_EXHAUSTED") {
           autoFetchFavoriteJdPausedRef.current[reqPlatform] = true
+        } else if (reason === "NOT_ONLINE" || reason === "BROWSER_BUSY" || reason === "SYNC_RUNNING") {
+          // 暂态避让绝不永久锁死，也不自循环重试；移除已试标记，供用户稍后重开或切换回来时再自动尝试
+          autoFetchedFavoriteJdRef.current.delete(reqKey)
+        }
+        if (isSameDrawerOpen()) {
+          setAutoFetchSkipHint({
+            jobId: reqJobId,
+            platform: reqPlatform,
+            text: formatAutoFetchSkipHint(reason, typeof data.message === "string" ? data.message : undefined),
+          })
         }
         return
       }
       if (!res.ok || !data.success) {
         const errText = String(data.message || "拉取原岗 JD 失败，请确认平台登录状态后重试")
-        if (/未登录|登录.*失效|重新登录|安全验证|滑块|风控/.test(errText)) {
+        if (/安全验证|滑块|风控/.test(errText)) {
           autoFetchFavoriteJdPausedRef.current[reqPlatform] = true
+        } else if (isAuto && /未登录|登录.*失效|重新登录/.test(errText)) {
+          autoFetchedFavoriteJdRef.current.delete(reqKey)
         }
         if (!isAuto && isSameDrawerOpen()) {
           setOriginalJdError({
@@ -1915,10 +1987,18 @@ const AnalysisContent = memo(function AnalysisContent({
             platform: reqPlatform,
             text: errText,
           })
+        } else if (isAuto && isSameDrawerOpen() && /未登录|登录.*失效|重新登录/.test(errText)) {
+          setAutoFetchSkipHint({
+            jobId: reqJobId,
+            platform: reqPlatform,
+            text: formatAutoFetchSkipHint("NOT_ONLINE"),
+          })
         }
         return
       }
-      autoFetchFavoriteJdPausedRef.current[reqPlatform] = false
+      if (isAuto) {
+        autoFetchFavoriteJdPausedRef.current[reqPlatform] = false
+      }
       const curView = latestViewRef.current
       const samePlatform = curView.platform === reqPlatform
       const sameTrack = (curView.selectedTrackId ?? null) === reqTrackId
@@ -1934,10 +2014,12 @@ const AnalysisContent = memo(function AnalysisContent({
         )
       }
       if (samePlatform) {
-        setActionNotice({
-          success: true,
-          text: data.message || (data.closed ? "原平台显示该岗位已停招，已同步标为已下线" : "已补拉原岗完整 JD 并更新评分"),
-        })
+        if (!isAuto || isSameDrawerOpen()) {
+          setActionNotice({
+            success: true,
+            text: data.message || (data.closed ? "原平台显示该岗位已停招，已同步标为已下线" : "已补拉原岗完整 JD 并更新评分"),
+          })
+        }
         if (showJobs) {
           await loadList(curView.page, curView.size, curView.filters)
         }
@@ -1953,7 +2035,7 @@ const AnalysisContent = memo(function AnalysisContent({
       }
       onDataMutated?.()
     } catch {
-      if (isSameDrawerOpen()) {
+      if (!isAuto && isSameDrawerOpen()) {
         setOriginalJdError({
           jobId: reqJobId,
           platform: reqPlatform,
@@ -1961,7 +2043,17 @@ const AnalysisContent = memo(function AnalysisContent({
         })
       }
     } finally {
+      inFlightJdFetchRef.current = false
       setFetchingOriginalJdId((cur) => (cur === reqJobId ? null : cur))
+      const pending = pendingAutoFetchJobRef.current
+      pendingAutoFetchJobRef.current = null
+      if (pending && pending.platform === latestViewRef.current.platform && pending.job.id !== reqJobId) {
+        const cur = latestViewRef.current
+        const stillOpenTarget = cur.drawerJobId === pending.job.id || cur.externalDrawerJobId === pending.job.id
+        if (stillOpenTarget || pending.fromStar) {
+          void triggerAutoFetchFavoriteJdIfEligible(pending.job, { fromStar: pending.fromStar })
+        }
+      }
     }
   }
 
@@ -2250,27 +2342,15 @@ const AnalysisContent = memo(function AnalysisContent({
   const drawerJob = drawerIndex >= 0 ? items[drawerIndex] : externalDrawerJob
   const autoFetchedFavoriteJdRef = useRef<Set<string>>(new Set())
   const autoFetchFavoriteJdPausedRef = useRef<Record<string, boolean>>({})
+  const inFlightJdFetchRef = useRef(false)
+  const pendingAutoFetchJobRef = useRef<{ platform: PlatformId; job: BossJob; fromStar: boolean } | null>(null)
 
-  // 点开缺 JD 的在招平台收藏岗时自动静默只读补拉一次（同岗同会话仅自动触发一次；遇未登录/风控自动暂停防连撞）
+  // 点开缺 JD 的在招平台收藏/站内星标岗时自动静默后台补拉一次（不依赖 fetchingOriginalJdId 避免自循环，快切由 pendingAutoFetchJobRef 接力）
   useEffect(() => {
     if (!drawerJob || platform === "soe") return
-    if (fetchingOriginalJdId != null) return
-    if (autoFetchFavoriteJdPausedRef.current[platform]) return
-    const hasJd = Boolean(drawerJob.jobDescription && drawerJob.jobDescription.trim().length > 0)
-    if (hasJd) return
-    const isFav = Boolean(drawerJob.platformFavorite ?? drawerJob.sourceType === "PLATFORM_FAVORITE")
-    if (!isFav) return
-    const isClosed =
-      Boolean(drawerJob.platformClosed) ||
-      drawerJob.observationStatus === "CLOSED_CONFIRMED" ||
-      Boolean(drawerJob.userArchived)
-    if (isClosed) return
-    const key = `${platform}:${drawerJob.id}`
-    if (autoFetchedFavoriteJdRef.current.has(key)) return
-    autoFetchedFavoriteJdRef.current.add(key)
-    void handleFetchOriginalJd(drawerJob, { auto: true })
+    void triggerAutoFetchFavoriteJdIfEligible(drawerJob)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drawerJob?.id, drawerJob?.jobDescription, drawerJob?.platformFavorite, drawerJob?.sourceType, platform, fetchingOriginalJdId])
+  }, [drawerJob?.id, drawerJob?.jobDescription, drawerJob?.platformFavorite, drawerJob?.starred, drawerJob?.sourceType, platform])
 
   const openDrawer = (job: BossJob, tab: DrawerTab = "jd") => {
     setExternalDrawerJob(null)
@@ -5716,6 +5796,7 @@ const AnalysisContent = memo(function AnalysisContent({
           setDrawerJobId(null)
           setExternalDrawerJob(null)
           setOriginalJdError(null)
+          setAutoFetchSkipHint(null)
         }}
         prefHint={prefHint}
         deliveringId={deliveringId}
@@ -5728,6 +5809,11 @@ const AnalysisContent = memo(function AnalysisContent({
         originalJdError={
           originalJdError && drawerJob && originalJdError.jobId === drawerJob.id && originalJdError.platform === platform
             ? originalJdError.text
+            : null
+        }
+        autoFetchSkipHint={
+          autoFetchSkipHint && drawerJob && autoFetchSkipHint.jobId === drawerJob.id && autoFetchSkipHint.platform === platform
+            ? autoFetchSkipHint.text
             : null
         }
         onFetchOriginalJd={drawerJob && platform !== "soe" ? () => void handleFetchOriginalJd(drawerJob) : undefined}

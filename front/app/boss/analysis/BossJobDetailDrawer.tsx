@@ -374,6 +374,7 @@ export default function BossJobDetailDrawer({
   onFetchOriginalJd,
   fetchingOriginalJd = false,
   originalJdError,
+  autoFetchSkipHint,
   onToggleIgnore,
   onMarkClosed,
   onBlacklistCompany,
@@ -409,6 +410,7 @@ export default function BossJobDetailDrawer({
   onFetchOriginalJd?: () => void
   fetchingOriginalJd?: boolean
   originalJdError?: string | null
+  autoFetchSkipHint?: string | null
   onOpenOfferFollow?: () => void
   onToggleIgnore: (job: BossJob) => void
   onMarkClosed?: (job: BossJob) => void
@@ -1211,10 +1213,15 @@ export default function BossJobDetailDrawer({
                     <p>
                       {fetchingOriginalJd
                         ? "正在拉取原岗完整 JD 正文并重算规则评分..."
-                        : (job.platformFavorite ?? job.sourceType === "PLATFORM_FAVORITE")
-                        ? "平台收藏列表本身不含 JD 正文，该岗尚未轮到批量补抓"
+                        : (job.platformFavorite || job.starred || job.sourceType === "PLATFORM_FAVORITE")
+                        ? "该收藏/关注岗位暂未拉取到完整 JD 正文"
                         : "该岗位暂无抓取到完整 JD 正文"}
                     </p>
+                    {!fetchingOriginalJd && autoFetchSkipHint && !originalJdError && (
+                      <p role="status" className="text-[11px] text-amber-700/90 dark:text-amber-300/90 max-w-sm">
+                        {autoFetchSkipHint}
+                      </p>
+                    )}
                     {onFetchOriginalJd && (
                       <Button type="button" size="sm" onClick={onFetchOriginalJd} disabled={fetchingOriginalJd}>
                         {fetchingOriginalJd && <Loader2 aria-hidden="true" className="mr-1 h-3.5 w-3.5 animate-spin" />}

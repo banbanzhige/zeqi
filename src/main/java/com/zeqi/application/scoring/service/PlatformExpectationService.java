@@ -121,6 +121,9 @@ public class PlatformExpectationService {
     @Autowired(required = false)
     private DataSource dataSource;
 
+    @Autowired(required = false)
+    private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
+
     @Autowired
     private ApplicationEventPublisher eventPublisher;
 
@@ -145,6 +148,10 @@ public class PlatformExpectationService {
 
     public void setBossServiceForTesting(BossService bossService) {
         this.bossService = bossService;
+    }
+
+    public void setDiagnosticsServiceForTesting(com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService) {
+        this.diagnosticsService = diagnosticsService;
     }
 
     public void setZhilianServiceForTesting(ZhilianService zhilianService) {
@@ -901,6 +908,9 @@ public class PlatformExpectationService {
             int dailyLimit = CollectionLimitPolicy.clampDailyDetailLimit(
                     bossCfg != null ? bossCfg.getMonitorDailyDetailLimit() : null, false);
             LocalDate today = LocalDate.now();
+            // 公平轮转：优先补抓从未尝试过的收藏岗，失败岗位按最旧尝试时间排后，避免坏岗长期占满前排配额
+            missingJdQueue.sort(Comparator.comparing(BossBackfillCandidate::detailAttemptedAt,
+                    Comparator.nullsFirst(Comparator.naturalOrder())));
             int backfillLimit = CollectionLimitPolicy.isUnrestrictedPlatformLimitsEnabled()
                     ? missingJdQueue.size()
                     : FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC;
@@ -914,10 +924,17 @@ public class PlatformExpectationService {
                 }
                 PlatformCommFetcher.FetchedJobDetail detail = commFetcher.fetchSingleJobDetail(
                         ScoringModels.PLATFORM_BOSS, cand.item().jobUrl(), cand.item().externalJobKey());
-                if (detail == null) continue;
+                if (detail == null) {
+                    bossService.touchBossDetailAttempted(cand.rowId());
+                    continue;
+                }
                 if (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())
                         || PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
                     stoppedByAuthOrRisk = true;
+                    break;
+                }
+                if (PlatformCommFetcher.STATUS_BROWSER_BUSY.equals(detail.status())
+                        || PlatformCommFetcher.STATUS_QUOTA_EXHAUSTED.equals(detail.status())) {
                     break;
                 }
                 String eid = cand.item().externalJobKey().trim();
@@ -927,17 +944,24 @@ public class PlatformExpectationService {
                 if ((detailJobId != null && !eid.equals(detailJobId))
                         || (cand.recruiterId() != null && detailRecruiterId != null
                             && !cand.recruiterId().equals(detailRecruiterId))
-                        || (ambiguousId && (cand.recruiterId() == null || detailRecruiterId == null))) continue;
+                        || (ambiguousId && (cand.recruiterId() == null || detailRecruiterId == null))) {
+                    bossService.touchBossDetailAttempted(cand.rowId());
+                    continue;
+                }
                 if (PlatformCommFetcher.STATUS_CLOSED.equals(detail.status())) {
                     bossService.markBossJobClosedWithoutTouchingUpdatedAt(cand.rowId());
+                    bossService.touchBossDetailAttempted(cand.rowId());
                     detailsClosedInStage2++;
                     closedSkipped++;
                     continue;
                 }
-                if (PlatformCommFetcher.STATUS_SUCCESS.equals(detail.status())) {
+                if (PlatformCommFetcher.STATUS_SUCCESS.equals(detail.status())
+                        && trimNullable(detail.jobDescription()) != null) {
                     bossService.fillMissingFavoriteJobDetail(cand.rowId(), detail);
                     detailsBackfilled++;
                     touchedRowIds.add(cand.rowId());
+                } else {
+                    bossService.touchBossDetailAttempted(cand.rowId());
                 }
             }
         }
@@ -982,6 +1006,10 @@ public class PlatformExpectationService {
             msg.append("；其余 ").append(remainingMissing).append(" 条暂未读到完整 JD，可打开原岗位链接查看");
         }
 
+        recordFavoriteSyncSummaryDiag(
+                ScoringModels.PLATFORM_BOSS, items.size(), missingJdQueue.size(),
+                detailsBackfilled, closedSkipped, remainingMissing);
+
         return new FavoriteSyncResponse(
                 true,
                 ScoringModels.PLATFORM_BOSS,
@@ -996,7 +1024,8 @@ public class PlatformExpectationService {
         );
     }
 
-    private record BossBackfillCandidate(Long rowId, PlatformFavoriteItem item, String recruiterId) {}
+    private record BossBackfillCandidate(Long rowId, PlatformFavoriteItem item, String recruiterId,
+                                         LocalDateTime detailAttemptedAt) {}
 
     private record BossFavoriteListChanges(int newlyInserted, int existingMarked, int closedSkipped,
             List<BossBackfillCandidate> missingJdQueue, Set<Long> touchedRowIds, Set<String> ambiguousEncryptIds) {}
@@ -1059,7 +1088,8 @@ public class PlatformExpectationService {
                     closedSkipped++;
                 } else if (existing.getJobDescription() == null || existing.getJobDescription().isBlank()) {
                     missingJdQueue.add(new BossBackfillCandidate(existing.getId(), item,
-                            uid != null ? uid : trimNullable(existing.getEncryptUserId())));
+                            uid != null ? uid : trimNullable(existing.getEncryptUserId()),
+                            existing.getLastDetailFetchedAt()));
                 }
             } else {
                 BossJobDataEntity entity = new BossJobDataEntity();
@@ -1100,7 +1130,7 @@ public class PlatformExpectationService {
                     if (item.platformClosed()) {
                         closedSkipped++;
                     } else {
-                        missingJdQueue.add(new BossBackfillCandidate(entity.getId(), item, uid));
+                        missingJdQueue.add(new BossBackfillCandidate(entity.getId(), item, uid, null));
                     }
                 }
             }
@@ -1277,10 +1307,40 @@ public class PlatformExpectationService {
             msg.append("；其余 ").append(remainingMissing).append(" 条暂未读到完整 JD，可打开原岗位链接查看");
         }
 
+        recordFavoriteSyncSummaryDiag(
+                platform, items.size(), missingJdQueue.size(),
+                detailsBackfilled, closedSkipped, remainingMissing);
+
         return new FavoriteSyncResponse(
                 true, platform, STATUS_SUCCESS, msg.toString(),
                 items.size(), newlyInserted, existingMarked, detailsBackfilled, remainingMissing, scoredCount
         );
+    }
+
+    private void recordFavoriteSyncSummaryDiag(
+            String platform, int totalFetched, int missingCount,
+            int backfilled, int closedSkipped, int remainingMissing
+    ) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
+        try {
+            String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(platform) ? "51job" : platform;
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("total", totalFetched);
+            meta.put("processed", missingCount);
+            meta.put("success", backfilled);
+            meta.put("skipped", closedSkipped);
+            meta.put("failed", remainingMissing);
+            diagnosticsService.record(
+                    diagPlatform,
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
+                    "INFO",
+                    "FAVORITE_SYNC_SUMMARY",
+                    diagPlatform + " 收藏同步汇总（收藏=" + totalFetched + "，待补=" + missingCount
+                            + "，补齐=" + backfilled + "，剩余=" + remainingMissing + "）",
+                    meta
+            );
+        } catch (Exception ignored) {
+        }
     }
 
     /**

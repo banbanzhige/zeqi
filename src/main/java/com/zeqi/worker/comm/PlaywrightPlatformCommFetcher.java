@@ -274,25 +274,62 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String expectedKey = isMatchingPlatformDetailKey(platform, externalJobKey, targetKey)
                 ? externalJobKey.trim() : targetKey;
         try {
-            return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform), page -> {
-                try {
-                    return switch (platform) {
-                        case ScoringModels.PLATFORM_BOSS -> fetchBossSingleDetail(page, targetUrl, targetKey);
-                        case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianSingleDetail(page, targetUrl, targetKey);
-                        case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, expectedKey);
-                        case ScoringModels.PLATFORM_JOB51 -> fetchJob51SingleDetail(page, targetUrl, targetKey);
-                        case ScoringModels.PLATFORM_WPIN -> fetchWpinSingleDetail(page, targetUrl, targetKey);
-                        default -> FetchedJobDetail.error("不支持的平台：" + platform);
-                    };
-                } catch (PlaywrightException e) {
-                    FetchedJobDetail blocked = checkDetailPage(platform, page);
-                    if (blocked != null) return blocked;
-                    throw e;
-                }
-            });
+            return playwrightManager.callWithReadOnlyTab(toManagerPlatformKey(platform),
+                    page -> fetchDetailOnPage(platform, page, targetUrl, targetKey, expectedKey));
         } catch (Exception e) {
             log.warn("按需只读拉取 {} 单岗详情失败", platform, e);
             return FetchedJobDetail.error(UserFriendlyErrorTranslator.translate(e, "拉取原岗 JD 失败"));
+        }
+    }
+
+    @Override
+    public FetchedJobDetail fetchSingleJobDetailHot(
+            String rawPlatform,
+            String rawJobUrl,
+            String externalJobKey,
+            java.util.function.BooleanSupplier beforeNavigateBudgetGate
+    ) {
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        if (playwrightManager == null) {
+            return FetchedJobDetail.browserBusy("浏览器管理器未就绪");
+        }
+        String targetUrl = resolveSingleJobDetailUrl(platform, rawJobUrl, externalJobKey);
+        String targetKey = detailJobKey(platform, targetUrl);
+        if (targetKey == null) {
+            return FetchedJobDetail.error("该条动态缺少可用的原岗详情链接");
+        }
+        String expectedKey = isMatchingPlatformDetailKey(platform, externalJobKey, targetKey)
+                ? externalJobKey.trim() : targetKey;
+        try {
+            return playwrightManager.callWithHotReadOnlyTab(toManagerPlatformKey(platform), page -> {
+                // 仅在确认后台标签页已创建完成后扣减配额，杜绝后台页不可用时无故消耗额度
+                if (beforeNavigateBudgetGate != null && !beforeNavigateBudgetGate.getAsBoolean()) {
+                    return FetchedJobDetail.quotaExhausted("今日详情与收藏保底配额已用完，已自动跳过补拉");
+                }
+                return fetchDetailOnPage(platform, page, targetUrl, targetKey, expectedKey);
+            }).orElseGet(() -> FetchedJobDetail.browserBusy("后台只读页暂不可用，已自动跳过补拉"));
+        } catch (Exception e) {
+            log.warn("后台静默补拉 {} 单岗详情失败: {}", platform, e.getMessage());
+            return FetchedJobDetail.error(UserFriendlyErrorTranslator.translate(e, "拉取原岗 JD 失败"));
+        }
+    }
+
+    private FetchedJobDetail fetchDetailOnPage(
+            String platform, Page page, String targetUrl, String targetKey, String expectedKey
+    ) {
+        try {
+            return switch (platform) {
+                case ScoringModels.PLATFORM_BOSS -> fetchBossSingleDetail(page, targetUrl, targetKey);
+                case ScoringModels.PLATFORM_ZHILIAN -> fetchZhilianSingleDetail(page, targetUrl, targetKey);
+                case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, expectedKey);
+                case ScoringModels.PLATFORM_JOB51 -> fetchJob51SingleDetail(page, targetUrl, targetKey);
+                case ScoringModels.PLATFORM_WPIN -> fetchWpinSingleDetail(page, targetUrl, targetKey);
+                default -> FetchedJobDetail.error("不支持的平台：" + platform);
+            };
+        } catch (PlaywrightException e) {
+            FetchedJobDetail blocked = checkDetailPage(platform, page);
+            if (blocked != null) return blocked;
+            throw e;
         }
     }
 

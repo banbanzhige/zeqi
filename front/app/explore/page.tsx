@@ -190,6 +190,7 @@ function ExplorePageContent() {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('jd')
   const [fetchingOriginalJd, setFetchingOriginalJd] = useState(false)
   const [originalJdError, setOriginalJdError] = useState<string | null>(null)
+  const [autoFetchSkipHint, setAutoFetchSkipHint] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
@@ -199,6 +200,10 @@ function ExplorePageContent() {
   const searchSeqRef = useRef(0)
   const drawerSeqRef = useRef(0)
   const activeDrawerRef = useRef<{ platform: PlatformId; id: number } | null>(null)
+  const autoFetchedJdRef = useRef<Set<string>>(new Set())
+  const autoFetchPausedRef = useRef<Record<string, boolean>>({})
+  const inFlightJdFetchRef = useRef(false)
+  const pendingAutoFetchRef = useRef<{ platform: PlatformId; jobId: number; trackId: number | null; fromStar: boolean } | null>(null)
 
   const loadBootstrap = useCallback(async () => {
     try {
@@ -382,6 +387,7 @@ function ExplorePageContent() {
           setDrawerTab(initialTab)
           setFetchingOriginalJd(false)
           setOriginalJdError(null)
+          setAutoFetchSkipHint(null)
         } else {
           setNotice({ success: false, text: data.message || '加载岗位详情失败' })
         }
@@ -436,6 +442,9 @@ function ExplorePageContent() {
             notifyStarsChanged()
           }
           setNotice({ success: true, text: data.message || (nextStar ? '已加入「我关注的岗位」' : '已取消关注') })
+          if (nextStar && item.platform !== 'soe' && !item.hasFullJd) {
+            void triggerExploreAutoFetchJd(item.platform, item.localRowId, selectedTrackId, { fromStar: true })
+          }
         } else {
           setNotice({ success: false, text: data.message || '更新星标状态失败' })
         }
@@ -491,11 +500,16 @@ function ExplorePageContent() {
             setDrawerTab('jd')
             setFetchingOriginalJd(false)
             setOriginalJdError(null)
+            setAutoFetchSkipHint(null)
           } else {
             await openJobDetailById(item.platform, newRowId, selectedTrackId)
           }
         } else {
           setNotice({ success: true, text: data.message || '已收录并加入「我关注的岗位」' })
+          const recHasJd = Boolean(rec?.jobDescription && rec.jobDescription.trim().length > 0)
+          if (nowStarred && item.platform !== 'soe' && !recHasJd && !item.hasFullJd) {
+            void triggerExploreAutoFetchJd(item.platform, newRowId, selectedTrackId, { fromStar: true })
+          }
         }
       } else {
         setNotice({ success: false, text: data.message || '收录岗位失败' })
@@ -507,26 +521,102 @@ function ExplorePageContent() {
     }
   }
 
-  const handleDrawerFetchJd = async () => {
-    if (!drawerJob || fetchingOriginalJd) return
-    const targetPlatform = drawerPlatform
-    const targetJobId = drawerJob.id
+  const formatExploreAutoSkipHint = (reason: string, fallback?: string) => {
+    switch (reason) {
+      case 'NOT_ONLINE':
+        return '当前平台尚未在线，暂未自动补拉；确认登录后重开详情或点下方按钮即可拉取'
+      case 'BROWSER_BUSY':
+      case 'SYNC_RUNNING':
+        return '后台正在执行巡检或同步，本次自动补拉已避让；稍后重开详情或点下方按钮可立即拉取'
+      case 'QUOTA_EXHAUSTED':
+        return '今日详情与收藏保底配额已用完，可点下方按钮按需拉取或明日再试'
+      case 'RISK_COOLDOWN':
+        return '平台正处于风控保护冷却期，已自动跳过补拉'
+      default:
+        return fallback || '暂未自动补拉，可点击下方按钮手动拉取原岗 JD'
+    }
+  }
+
+  const triggerExploreAutoFetchJd = (
+    targetPlatform: PlatformId,
+    targetJobId: number,
+    targetTrackId: number | null,
+    opts?: { fromStar?: boolean }
+  ) => {
+    if (targetPlatform === 'soe' || autoFetchPausedRef.current[targetPlatform]) return
+    const key = `${targetPlatform}:${targetJobId}`
+    if (autoFetchedJdRef.current.has(key)) return
+    if (inFlightJdFetchRef.current) {
+      pendingAutoFetchRef.current = {
+        platform: targetPlatform,
+        jobId: targetJobId,
+        trackId: targetTrackId,
+        fromStar: Boolean(opts?.fromStar),
+      }
+      return
+    }
+    autoFetchedJdRef.current.add(key)
+    void runExploreFetchJd(targetPlatform, targetJobId, targetTrackId, { auto: true })
+  }
+
+  const runExploreFetchJd = async (
+    targetPlatform: PlatformId,
+    targetJobId: number,
+    targetTrackId: number | null,
+    options?: { auto?: boolean }
+  ) => {
+    if (targetPlatform === 'soe') return
+    const isAuto = Boolean(options?.auto)
+    const reqKey = `${targetPlatform}:${targetJobId}`
+    if (inFlightJdFetchRef.current) {
+      if (isAuto) {
+        pendingAutoFetchRef.current = {
+          platform: targetPlatform,
+          jobId: targetJobId,
+          trackId: targetTrackId,
+          fromStar: false,
+        }
+      }
+      return
+    }
     const targetSeq = drawerSeqRef.current
     const isSameOpenDrawer = () =>
       targetSeq === drawerSeqRef.current &&
       activeDrawerRef.current?.platform === targetPlatform &&
       activeDrawerRef.current?.id === targetJobId
 
-    setFetchingOriginalJd(true)
-    setOriginalJdError(null)
+    inFlightJdFetchRef.current = true
+    if (isSameOpenDrawer()) {
+      setFetchingOriginalJd(true)
+      setOriginalJdError(null)
+      setAutoFetchSkipHint(null)
+    }
     try {
-      const sp = drawerTrackId ? `?trackId=${drawerTrackId}` : ''
+      const qs = new URLSearchParams()
+      if (targetTrackId != null && targetTrackId > 0) qs.set('trackId', String(targetTrackId))
+      if (isAuto) qs.set('auto', 'true')
+      const sp = qs.toString() ? `?${qs.toString()}` : ''
       const res = await fetch(
         `${API_BASE}/api/scoring/${targetPlatform}/jobs/${targetJobId}/fetch-jd${sp}`,
         { method: 'POST' }
       )
       const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success && data.autoSkipped) {
+        const reason = String(data.skipReason || '')
+        if (reason === 'RISK_COOLDOWN' || reason === 'QUOTA_EXHAUSTED') {
+          autoFetchPausedRef.current[targetPlatform] = true
+        } else if (reason === 'NOT_ONLINE' || reason === 'BROWSER_BUSY' || reason === 'SYNC_RUNNING') {
+          autoFetchedJdRef.current.delete(reqKey)
+        }
+        if (isSameOpenDrawer()) {
+          setAutoFetchSkipHint(formatExploreAutoSkipHint(reason, typeof data.message === 'string' ? data.message : undefined))
+        }
+        return
+      }
       if (res.ok && data.success) {
+        if (isAuto) {
+          autoFetchPausedRef.current[targetPlatform] = false
+        }
         if (data.item) {
           const fetched = data.item as BossJob
           if (isSameOpenDrawer()) {
@@ -558,19 +648,60 @@ function ExplorePageContent() {
           setNotice({ success: true, text: data.message || '已拉取完整 JD 并重算评分' })
         }
         setStarsRefreshTick((t) => t + 1)
-      } else if (isSameOpenDrawer()) {
-        setOriginalJdError(data.message || '拉取原岗 JD 失败')
+      } else {
+        const errText = String(data.message || '拉取原岗 JD 失败')
+        if (/安全验证|滑块|风控/.test(errText)) {
+          autoFetchPausedRef.current[targetPlatform] = true
+        } else if (isAuto && /未登录|登录.*失效|重新登录/.test(errText)) {
+          autoFetchedJdRef.current.delete(reqKey)
+        }
+        if (!isAuto && isSameOpenDrawer()) {
+          setOriginalJdError(errText)
+        } else if (isAuto && isSameOpenDrawer() && /未登录|登录.*失效|重新登录/.test(errText)) {
+          setAutoFetchSkipHint(formatExploreAutoSkipHint('NOT_ONLINE'))
+        }
       }
     } catch {
-      if (isSameOpenDrawer()) {
+      if (!isAuto && isSameOpenDrawer()) {
         setOriginalJdError('拉取原岗 JD 失败，请检查后端服务状态')
       }
     } finally {
+      inFlightJdFetchRef.current = false
       if (isSameOpenDrawer()) {
         setFetchingOriginalJd(false)
       }
+      const pending = pendingAutoFetchRef.current
+      pendingAutoFetchRef.current = null
+      if (pending && (pending.platform !== targetPlatform || pending.jobId !== targetJobId)) {
+        const cur = activeDrawerRef.current
+        const stillOpenTarget = cur != null && cur.platform === pending.platform && cur.id === pending.jobId
+        if (stillOpenTarget || pending.fromStar) {
+          void triggerExploreAutoFetchJd(pending.platform, pending.jobId, pending.trackId, { fromStar: pending.fromStar })
+        }
+      }
     }
   }
+
+  const handleDrawerFetchJd = async () => {
+    if (!drawerJob || inFlightJdFetchRef.current) return
+    await runExploreFetchJd(drawerPlatform, drawerJob.id, drawerTrackId, { auto: false })
+  }
+
+  // 在探索寻岗 / 「我关注的岗位」点开缺 JD 的关注或平台收藏岗时自动静默后台补拉一次
+  useEffect(() => {
+    if (!drawerJob || drawerPlatform === 'soe') return
+    const hasJd = Boolean(drawerJob.jobDescription && drawerJob.jobDescription.trim().length > 0)
+    if (hasJd) return
+    const isFavOrStarred = Boolean(drawerJob.starred || drawerJob.platformFavorite || drawerJob.sourceType === 'PLATFORM_FAVORITE')
+    if (!isFavOrStarred) return
+    const isClosed =
+      Boolean(drawerJob.platformClosed) ||
+      drawerJob.observationStatus === 'CLOSED_CONFIRMED' ||
+      Boolean(drawerJob.userArchived)
+    if (isClosed) return
+    void triggerExploreAutoFetchJd(drawerPlatform, drawerJob.id, drawerTrackId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawerPlatform, drawerJob?.id, drawerJob?.jobDescription, drawerJob?.starred, drawerJob?.platformFavorite, drawerJob?.sourceType])
 
   const handleDrawerMarkDelivered = async (job: BossJob) => {
     if (deliveringId != null) return
@@ -1758,6 +1889,7 @@ function ExplorePageContent() {
           setDrawerTrackId(null)
           setFetchingOriginalJd(false)
           setOriginalJdError(null)
+          setAutoFetchSkipHint(null)
         }}
         prefHint={prefHint}
         deliveringId={deliveringId}
@@ -1768,6 +1900,7 @@ function ExplorePageContent() {
         originalJobUrl={drawerJob?.jobUrl}
         fetchingOriginalJd={fetchingOriginalJd}
         originalJdError={originalJdError}
+        autoFetchSkipHint={autoFetchSkipHint}
         onFetchOriginalJd={drawerJob && drawerPlatform !== 'soe' ? () => void handleDrawerFetchJd() : undefined}
         onToggleStar={(target, next, trackId) => handleDrawerToggleStar(target, next, trackId)}
         onToggleIgnore={(target) => void handleDrawerToggleIgnore(target)}

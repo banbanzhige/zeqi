@@ -534,6 +534,63 @@ class BossDeliveryAndGreetingTest {
             assertEquals(Boss.ImageResumeOutcome.SENT, sameDomOutcome,
                     "无消息 ID 但同一 DOM 节点原地切换为有效远端地址并稳定时应正常确认为 SENT");
         }
+
+        // 12. 真实 Boss 场景：发送前容器已就绪且已有招呼语，选图后无上传 HTTP 命中、无 blob 预览，但尾部新追加远端图片并明确亮出「送达」 -> 3 秒稳定确认 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        pollTick.set(0);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:boss-live-1\",\"lastImageMsgId\":\"id:boss-live-1\",\"lastImageDomId\":\"dom:10\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:boss-live-1\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome deliveredReceiptOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.SENT, deliveredReceiptOutcome,
+                    "基线已就绪且尾部新追加远端图片明确显示「送达」时，必须确认为 SENT 而不白等 45 秒");
+        }
+
+        // 13. 防历史图误判：无上传/无预览跃迁，尾部出现带「已读」的图片（常见于历史旧图） -> 绝不能误判为 SENT
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return emptyBaseline;
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:hist-read-1\",\"lastImageMsgId\":\"id:hist-read-1\",\"lastImageDomId\":\"dom:11\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:hist-read-1\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome readOnlyHistOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, readOnlyHistOutcome,
+                    "无上传与预览跃迁证据时，仅凭历史常见的「已读」绝不能误判为 SENT");
+        }
+
+        // 14. 空容器基线（totalOwnCount=0）+ 延迟加载出带「送达」的图片 -> 仍必须保持 UNCONFIRMED，且基础诊断记录纯数字计数
+        clearInvocations(uploadInput);
+        submitted.set(false);
+        String zeroOwnBaseline = "{\"imageCount\":0,\"totalOwnCount\":0,\"totalMessageCount\":0,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":false,\"lastImageKey\":\"\",\"lastImageHistorical\":false,\"imageKeys\":[]}";
+        var stableProps = new java.util.Properties();
+        stableProps.setProperty("version", "1.2.4");
+        var basicDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                Optional.of(new org.springframework.boot.info.BuildProperties(stableProps)));
+        boss.setDiagnosticsService(basicDiag);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            if (!submitted.get()) return zeroOwnBaseline;
+            return "{\"imageCount\":1,\"totalOwnCount\":1,\"totalMessageCount\":1,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:zero-base-1\",\"lastImageMsgId\":\"id:zero-base-1\",\"lastImageDomId\":\"dom:12\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:zero-base-1\"]}";
+        });
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome zeroBaseOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, zeroBaseOutcome,
+                    "发送前本人消息数为 0（空容器基线）时，绝不能仅凭「送达」误判为 SENT");
+            var events = basicDiag.getRecentEvents(10);
+            assertTrue(events.stream().anyMatch(ev -> "BOSS_IMAGE_UNCONFIRMED".equals(ev.code())
+                    && Long.valueOf(1L).equals(ev.meta().get("statusDelivered"))
+                    && Long.valueOf(1L).equals(ev.meta().get("rootFound"))),
+                    "正式版基础诊断模式下，图简未确认必须记录脱敏数值事件 BOSS_IMAGE_UNCONFIRMED");
+        } finally {
+            boss.setDiagnosticsService(null);
+        }
     }
 
     @Test

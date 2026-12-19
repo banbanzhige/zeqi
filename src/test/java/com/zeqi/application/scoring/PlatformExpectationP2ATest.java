@@ -526,6 +526,110 @@ class PlatformExpectationP2ATest {
     }
 
     @Test
+    void bossFavoriteBackfillRotatesFailedJobsFairlyAndRecordsBasicSummaryDiag() throws Exception {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        BossService bossService = mock(BossService.class);
+        PlatformCommFetcher commFetcher = mock(PlatformCommFetcher.class);
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        service.setBossServiceForTesting(bossService);
+        service.setCommFetcherForTesting(commFetcher);
+
+        var stableProps = new java.util.Properties();
+        stableProps.setProperty("version", "1.2.4");
+        var basicDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                Optional.of(new org.springframework.boot.info.BuildProperties(stableProps)));
+        service.setDiagnosticsServiceForTesting(basicDiag);
+
+        // 老失败岗（已有昨日尝试时间）排在列表第 1 位；从未尝试岗（lastDetailFetchedAt == null）排在第 2 位
+        BossJobDataEntity prevFailed = new BossJobDataEntity();
+        prevFailed.setId(301L);
+        prevFailed.setEncryptId("old_fail_1");
+        prevFailed.setEncryptUserId("hr_1");
+        prevFailed.setJobName("旧失败收藏岗");
+        prevFailed.setLastDetailFetchedAt(LocalDateTime.of(2026, 12, 18, 10, 0));
+
+        BossJobDataEntity neverTried = new BossJobDataEntity();
+        neverTried.setId(302L);
+        neverTried.setEncryptId("fresh_fav_2");
+        neverTried.setEncryptUserId("hr_2");
+        neverTried.setJobName("未尝试收藏岗");
+        neverTried.setLastDetailFetchedAt(null);
+
+        when(bossService.listAllBossJobs()).thenReturn(List.of(prevFailed, neverTried));
+        BossConfigEntity cfg = new BossConfigEntity();
+        cfg.setMonitorDailyDetailLimit(150);
+        when(bossService.getFirstConfig()).thenReturn(cfg);
+        when(bossService.reserveDetailAttempt(any(LocalDate.class), eq(150))).thenReturn(true);
+
+        List<String> fetchOrder = new ArrayList<>();
+        when(commFetcher.fetchSingleJobDetail(eq("boss"), anyString(), anyString())).thenAnswer(inv -> {
+            String key = inv.getArgument(2);
+            fetchOrder.add(key);
+            if ("old_fail_1".equals(key)) {
+                return PlatformCommFetcher.FetchedJobDetail.error("读取超时");
+            }
+            return new PlatformCommFetcher.FetchedJobDetail(
+                    PlatformCommFetcher.STATUS_SUCCESS, "ok", key, "hr_2",
+                    "未尝试收藏岗", "测试公司", "20-30K", "北京", "3-5年", "本科",
+                    "互联网", "100-499人", "B轮", "朝阳区", "李女士", "HR", "刚刚活跃",
+                    "完整 JD 正文内容", "[\"双休\"]", inv.getArgument(1));
+        });
+
+        List<PlatformFavoriteItem> favs = List.of(
+                new PlatformFavoriteItem("old_fail_1", "hr_1", "旧失败收藏岗", "公司A",
+                        "20-30K", "北京", null, null, null, null, null, null, null, null,
+                        "https://www.zhipin.com/job_detail/old_fail_1.html", null),
+                new PlatformFavoriteItem("fresh_fav_2", "hr_2", "未尝试收藏岗", "公司B",
+                        "20-30K", "北京", null, null, null, null, null, null, null, null,
+                        "https://www.zhipin.com/job_detail/fresh_fav_2.html", null)
+        );
+        FavoriteSyncResponse resp = service.reconcileBossFavorites(favs);
+        assertTrue(resp.success());
+        assertEquals(List.of("fresh_fav_2", "old_fail_1"), fetchOrder,
+                "从未尝试补抓的收藏岗必须优先于已尝试失败的收藏岗");
+        verify(bossService, times(1)).fillMissingFavoriteJobDetail(eq(302L), any());
+        verify(bossService, times(1)).touchBossDetailAttempted(301L);
+        assertTrue(basicDiag.getRecentEvents(10).stream().anyMatch(ev -> "FAVORITE_SYNC_SUMMARY".equals(ev.code())
+                && Long.valueOf(2L).equals(ev.meta().get("total"))
+                && Long.valueOf(1L).equals(ev.meta().get("success"))),
+                "基础诊断模式下应记录 FAVORITE_SYNC_SUMMARY 数值汇总");
+
+        // 真实 SQLite 验证 touchBossDetailAttempted 仅更新 last_detail_fetched_at，绝不污染 updated_at / 在招核验 / 投递状态
+        java.nio.file.Path dbFile = java.nio.file.Files.createTempFile("boss-touch-attempt-", ".db");
+        try {
+            org.sqlite.SQLiteDataSource ds = new org.sqlite.SQLiteDataSource();
+            ds.setUrl("jdbc:sqlite:" + dbFile.toAbsolutePath().toString().replace('\\', '/'));
+            try (var conn = ds.getConnection(); var stmt = conn.createStatement()) {
+                stmt.execute("""
+                        CREATE TABLE boss_data (
+                            id INTEGER PRIMARY KEY,
+                            delivery_status TEXT,
+                            observation_status TEXT,
+                            updated_at TEXT,
+                            last_detail_fetched_at TEXT,
+                            last_verified_active_at TEXT
+                        )
+                        """);
+                stmt.execute("INSERT INTO boss_data VALUES (501, '未投递', 'UNSEEN_RECENTLY', '2026-12-01T09:00:00', NULL, NULL)");
+            }
+            BossService realBossService = new BossService(null, null, null, null, null, ds);
+            realBossService.touchBossDetailAttempted(501L);
+            try (var conn = ds.getConnection(); var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery("SELECT delivery_status, observation_status, updated_at, last_detail_fetched_at, last_verified_active_at FROM boss_data WHERE id = 501")) {
+                assertTrue(rs.next());
+                assertEquals("未投递", rs.getString(1));
+                assertEquals("UNSEEN_RECENTLY", rs.getString(2));
+                assertEquals("2026-12-01T09:00:00", rs.getString(3));
+                assertNotNull(rs.getString(4), "应更新 last_detail_fetched_at");
+                assertNull(rs.getString(5), "失败尝试绝不能刷新 last_verified_active_at");
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(dbFile);
+        }
+    }
+
+    @Test
     void sourceFilterDecouplesFavoriteFromDiscoveryAndProtectsMarketInsightsObjectivity() {
         // 1. 关键词发现且后来被手机收藏的岗位：同时命中 KEYWORD_SEARCH（保持行情客观）和 PLATFORM_FAVORITE（方便筛收藏）
         BossJobDataEntity kwFavJob = makeJob(1L, "k1", "AI产品经理", "20-30K", CanonicalJob.SOURCE_KEYWORD_SEARCH, 1);

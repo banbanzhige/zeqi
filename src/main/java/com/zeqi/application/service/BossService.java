@@ -1697,6 +1697,14 @@ public class BossService {
         );
     }
 
+    /** 仅记录详情补抓尝试时间（用于失败岗位轮转），绝不刷新 updated_at、在招核验时间或投递状态。 */
+    public void touchBossDetailAttempted(Long rowId) {
+        if (dataSource == null || rowId == null) return;
+        new JdbcTemplate(dataSource).update(
+                "UPDATE boss_data SET last_detail_fetched_at = ? WHERE id = ?",
+                LocalDateTime.now().toString(), rowId);
+    }
+
     private static String trimOrEmpty(String s) {
         return s == null ? "" : s.trim();
     }

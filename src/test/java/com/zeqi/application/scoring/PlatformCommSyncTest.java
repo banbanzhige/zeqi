@@ -1863,7 +1863,15 @@ class PlatformCommSyncTest {
 
         PlatformCommFetcher mockFetcher = mock(PlatformCommFetcher.class);
         when(mockFetcher.isPlatformHot("boss")).thenReturn(true);
+        when(mockFetcher.fetchSingleJobDetailHot(anyString(), any(), any(), any())).thenCallRealMethod();
         h.syncService.setCommFetcher(mockFetcher);
+
+        var stableProps = new java.util.Properties();
+        stableProps.setProperty("version", "1.2.4");
+        var basicDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                Optional.of(new org.springframework.boot.info.BuildProperties(stableProps)));
+        ReflectionTestUtils.setField(h.syncService, "diagnosticsService", basicDiag);
 
         PlatformRiskCooldown cooldown = new PlatformRiskCooldown(ds);
         ReflectionTestUtils.setField(h.syncService, "platformRiskCooldown", cooldown);
@@ -1873,12 +1881,15 @@ class PlatformCommSyncTest {
         com.zeqi.worker.scheduler.PlatformMonitorCoordinator coord = new com.zeqi.worker.scheduler.PlatformMonitorCoordinator();
         ReflectionTestUtils.setField(h.syncService, "monitorCoordinator", coord);
 
-        // 1. 平台处于风控冷却期 -> autoTriggered=true 必须直接静默跳过，绝不调用 commFetcher
+        // 1. 平台处于风控冷却期 -> autoTriggered=true 必须直接静默跳过，绝不调用 commFetcher，且基础诊断留痕
         cooldown.recordPause("boss", java.time.Instant.now());
         var riskSkipped = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, true);
         assertTrue(riskSkipped.autoSkipped());
         assertEquals("RISK_COOLDOWN", riskSkipped.skipReason());
         verifyNoInteractions(mockFetcher);
+        assertTrue(basicDiag.getRecentEvents(10).stream().anyMatch(ev -> "FAVORITE_JD_AUTO_SKIP".equals(ev.code())
+                && Long.valueOf(1L).equals(ev.meta().get("reasonCode"))),
+                "基础诊断模式下应记录 FAVORITE_JD_AUTO_SKIP 数值计数");
 
         // 2. 解除冷却后，若浏览器抓取槽位或浏览器维护锁被占用 -> 原子获取槽位失败跳过，且不扣配额
         cooldown.clear("boss");
@@ -1929,13 +1940,30 @@ class PlatformCommSyncTest {
         assertEquals("RISK_COOLDOWN", afterRiskSkipped.skipReason());
         verify(mockFetcher, times(1)).fetchSingleJobDetail(eq("boss"), any(), any());
 
-        // 6. 对照：手动点击（autoTriggered=false）仍允许用户按需拉取
+        // 6. 对照：手动点击（autoTriggered=false）仍允许用户按需拉取，且绝不自动解除风控冷却
         when(mockFetcher.fetchSingleJobDetail(eq("boss"), any(), any()))
                 .thenReturn(detail("fav_auto_1", "hr_1", "https://www.zhipin.com/job_detail/fav_auto_1.html"));
         var manualRes = h.syncService.fetchLocalJobOriginalJd("boss", job.getId(), null, false);
         assertFalse(manualRes.autoSkipped());
         assertTrue(manualRes.fetched());
+        assertTrue(cooldown.isActive("boss", java.time.Instant.now()), "手动点击补拉绝不能私自解除真实风控冷却期");
         verify(mockFetcher, times(2)).fetchSingleJobDetail(eq("boss"), any(), any());
+
+        // 7. 严格后台入口（PlaywrightPlatformCommFetcher.fetchSingleJobDetailHot）：后台页创建失败时不抢焦点、不空扣配额
+        PlaywrightManager pm = mock(PlaywrightManager.class);
+        when(pm.callWithHotReadOnlyTab(eq("boss"), any())).thenReturn(Optional.empty());
+        PlaywrightPlatformCommFetcher realFetcher = new PlaywrightPlatformCommFetcher(pm);
+        AtomicInteger budgetChecks = new AtomicInteger(0);
+        FetchedJobDetail hotBusy = realFetcher.fetchSingleJobDetailHot(
+                "boss", "https://www.zhipin.com/job_detail/fav_auto_1.html", "fav_auto_1",
+                () -> {
+                    budgetChecks.incrementAndGet();
+                    return true;
+                });
+        assertEquals(PlatformCommFetcher.STATUS_BROWSER_BUSY, hotBusy.status(),
+                "后台页无法创建时应返回 BROWSER_BUSY 而非回退前台页");
+        assertEquals(0, budgetChecks.get(), "后台页未创建成功时绝不能空扣详情配额");
+        verify(pm, never()).callWithReadOnlyTab(anyString(), any());
     }
 
     private static Response response(String url, String body) {

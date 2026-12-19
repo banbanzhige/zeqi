@@ -3893,6 +3893,12 @@ public class Boss {
         );
     }
 
+    static boolean isExplicitDeliveredReceiptStatus(String status) {
+        if (status == null) return false;
+        String s = status.trim();
+        return "送达".equals(s) || "已送达".equals(s);
+    }
+
     private static boolean isCandidateNewTailImage(
             JSONObject beforeState,
             Set<String> beforeKeys,
@@ -3910,12 +3916,22 @@ public class Boss {
         }
         // 本地 blob:/data: 乐观预览只能证明浏览器已选图，绝不能单独证明已发送成功：
         // 气泡仍为本地预览时必须观察到真实上传请求返回 2xx/3xx 成功响应；
-        // 已替换为远端图片地址时需具备上传成功响应、真实 sending -> 完成流转、或同一气泡由本地预览切换为远端图片地址的跃迁证据。
+        // 已替换为远端图片地址时需具备上传成功响应、真实 sending -> 完成流转、同一气泡由本地预览切换为远端图片地址、
+        // 或在发送前聊天容器已稳定就绪的前提下，尾部新追加远端图片并明确亮出 Boss 服务端「送达/已送达」回执（不接受历史旧图常见的「已读」）。
         boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
         if (hasLocalPreview) {
             return observedUploadSuccess;
         }
-        return observedSendingTransition || observedUploadSuccess || observedPreviewToRemote;
+        boolean hasExplicitDeliveredReceipt = beforeState != null
+                && beforeState.optBoolean("rootFound", false)
+                && beforeState.optInt("totalOwnCount", 0) > 0
+                && currentState.optInt("totalOwnCount", 0) > beforeState.optInt("totalOwnCount", 0)
+                && currentState.optBoolean("lastImageRemoteUrl", false)
+                && isExplicitDeliveredReceiptStatus(currentState.optString("status", ""));
+        return observedSendingTransition
+                || observedUploadSuccess
+                || observedPreviewToRemote
+                || hasExplicitDeliveredReceipt;
     }
 
     private static final Pattern NON_UPLOAD_TELEMETRY_URL = Pattern.compile(
@@ -4027,19 +4043,47 @@ public class Boss {
             int inFlightAtEnd,
             int elapsedSeconds
     ) {
-        if (diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled()) {
             return;
         }
         try {
+            int beforeImg = baseline != null ? baseline.optInt("imageCount", 0) : 0;
+            int afterImg = lastState != null ? lastState.optInt("imageCount", 0) : 0;
+            boolean rootFound = lastState != null && lastState.optBoolean("rootFound", false);
+            boolean localPreview = lastState != null && lastState.optBoolean("lastImageLocalPreview", false);
+            boolean statusDelivered = lastState != null && isExplicitDeliveredReceiptStatus(lastState.optString("status", ""));
+            if (!diagnosticsService.isDetailedEnabled()) {
+                if (outcome != ImageResumeOutcome.UNCONFIRMED) {
+                    return;
+                }
+                Map<String, Object> basicMeta = new LinkedHashMap<>();
+                basicMeta.put("elapsedMs", Math.max(0L, elapsedSeconds * 1000L));
+                basicMeta.put("beforeImgCount", beforeImg);
+                basicMeta.put("afterImgCount", afterImg);
+                basicMeta.put("rootFound", rootFound ? 1 : 0);
+                basicMeta.put("statusDelivered", statusDelivered ? 1 : 0);
+                basicMeta.put("uploadRespSeen", Math.max(0, uploadRespSeen));
+                basicMeta.put("localPreview", localPreview ? 1 : 0);
+                diagnosticsService.record(
+                        "boss",
+                        com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                        "WARN",
+                        "BOSS_IMAGE_UNCONFIRMED",
+                        "操作记录 · BOSS_IMAGE_UNCONFIRMED",
+                        basicMeta
+                );
+                return;
+            }
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("outcome", outcome != null ? outcome.name() : "UNKNOWN");
-            meta.put("rootFound", lastState != null && lastState.optBoolean("rootFound", false));
-            meta.put("beforeImgCount", baseline != null ? baseline.optInt("imageCount", 0) : 0);
-            meta.put("afterImgCount", lastState != null ? lastState.optInt("imageCount", 0) : 0);
+            meta.put("rootFound", rootFound);
+            meta.put("beforeImgCount", beforeImg);
+            meta.put("afterImgCount", afterImg);
             meta.put("beforeOwnCount", baseline != null ? baseline.optInt("totalOwnCount", 0) : 0);
             meta.put("afterOwnCount", lastState != null ? lastState.optInt("totalOwnCount", 0) : 0);
             meta.put("lastOwnIsImage", lastState != null && lastState.optBoolean("lastOwnIsImage", false));
-            meta.put("localPreview", lastState != null && lastState.optBoolean("lastImageLocalPreview", false));
+            meta.put("localPreview", localPreview);
+            meta.put("statusDelivered", statusDelivered);
             meta.put("sending", lastState != null && lastState.optBoolean("sending", false));
             meta.put("failed", lastState != null && lastState.optBoolean("failed", false));
             meta.put("observedSending", observedSending);
@@ -4050,10 +4094,10 @@ public class Boss {
             meta.put("elapsedSeconds", elapsedSeconds);
             String level = outcome == ImageResumeOutcome.SENT ? "INFO" : "WARN";
             String summary = String.format(
-                    "Boss 图片简历回执=%s（root=%s, img=%d->%d, uploadOk=%s, previewToRemote=%s, sending=%s, elapsed=%ds）",
-                    meta.get("outcome"), meta.get("rootFound"),
-                    meta.get("beforeImgCount"), meta.get("afterImgCount"),
-                    observedUploadOk, observedPreviewToRemote, observedSending, elapsedSeconds
+                    "Boss 图片简历回执=%s（root=%s, img=%d->%d, uploadOk=%s, previewToRemote=%s, delivered=%s, sending=%s, elapsed=%ds）",
+                    meta.get("outcome"), rootFound,
+                    beforeImg, afterImg,
+                    observedUploadOk, observedPreviewToRemote, statusDelivered, observedSending, elapsedSeconds
             );
             diagnosticsService.record(
                     "boss",
@@ -4104,6 +4148,7 @@ public class Boss {
         boolean observedPreviewToRemote = false;
         String verifiedRemoteMsgId = "";
         String verifiedRemoteDomId = "";
+        String stableImageIdentity = "";
         JSONObject lastState = null;
         int stableSeconds = 0;
         for (int second = 1; second <= IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
@@ -4215,8 +4260,16 @@ public class Boss {
                 }
                 boolean hasInFlightUpload = inFlightUploads != null && !inFlightUploads.isEmpty();
                 if (hasNewTailImage && !sending && !hasInFlightUpload) {
-                    stableSeconds++;
-                    // 新图片消息连续稳定三秒后再关闭页面，避免刚插入的临时消息仍在后台上传。
+                    String curStableId = !currentMsgId.isBlank()
+                            ? currentMsgId
+                            : (!currentDomId.isBlank() ? currentDomId : lastState.optString("lastImageKey", ""));
+                    if (!curStableId.isBlank() && curStableId.equals(stableImageIdentity)) {
+                        stableSeconds++;
+                    } else {
+                        stableImageIdentity = curStableId;
+                        stableSeconds = 1;
+                    }
+                    // 同一张新图片消息连续稳定三秒后再关闭页面，避免刚插入的临时消息仍在后台上传或被其他消息替换。
                     if (stableSeconds >= 3) {
                         log.info("图片简历已出现在本人聊天记录尾部，确认发送完成，文件：{}，状态：{}",
                                 filename, status);
@@ -4228,6 +4281,7 @@ public class Boss {
                     }
                 } else {
                     stableSeconds = 0;
+                    stableImageIdentity = "";
                 }
             } catch (SecurityVerifyPausedException e) {
                 throw e;
@@ -4401,8 +4455,25 @@ public class Boss {
                     }
                   }
 
-                  const statusEl = last.querySelector('.message-status');
-                  const status = statusEl ? (statusEl.textContent || '').trim() : '';
+                  const readStatusText = (item) => {
+                    const contentEl = findContent(item);
+                    const direct = item.querySelector('.message-status, .msg-status, .read-status, .status-delivery, .status-read, [class*="status"]');
+                    if (direct && (!contentEl || (!contentEl.contains(direct) && !direct.contains(contentEl)))) {
+                      const t = (direct.textContent || '').trim();
+                      if (t && t.length <= 12) return t;
+                    }
+                    const leafNodes = Array.from(item.querySelectorAll('span, div, em, i, p'));
+                    for (const el of leafNodes) {
+                      if (contentEl && (el === contentEl || contentEl.contains(el) || el.contains(contentEl))) continue;
+                      if (el.children && el.children.length > 0) continue;
+                      const t = (el.textContent || '').trim();
+                      if (/^(送达|已送达|已读|上传中|发送中|发送失败|上传失败|重新发送|点击重试)$/.test(t)) {
+                        return t;
+                      }
+                    }
+                    return '';
+                  };
+                  const status = readStatusText(last);
                   const classText = [last, ...last.querySelectorAll('*')]
                     .map(el => typeof el.className === 'string' ? el.className : '')
                     .join(' ')
