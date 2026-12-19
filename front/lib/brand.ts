@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.4',
+  version: process.env.APP_VERSION || '1.2.5',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,40 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.5',
+    date: '2026-12-20',
+    title: '广西人才网与事业单位接入、全平台单投后台不锁屏、Boss 图简识别与星标补抓升级',
+    summary:
+      '正式接入第 7 平台「广西人才网」并扩充事业单位公开招聘源；全 5 平台单岗打招呼与投递升级为确认后秒关弹窗、右下角跨页悬浮进度条跟踪；大幅升级 Boss 图片简历上传与送达回执识别、星标与收藏岗位 JD 后台静默补抓及侧栏排版，同步修复智联失效岗识别与批量提示重现问题。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '接入第 7 平台「广西人才网」与事业单位公开招聘源：新增广西人才网只读求职工作台，支持扫码登录态管理与换号隔离保护、多求职方向与分类检索采集、行政区划归一、增量监控、在线简历同步核对以及投后跟进对账，并同步扩充事业单位公开公告源',
+      },
+      {
+        category: 'feat',
+        text: '全 5 平台单岗打招呼与投递非阻塞后台发送：点击确认后弹窗立即关闭不锁屏，右下角悬浮进度条跨页面实时展示耗时与结果（纯成功自动收起，图简待核对 / 停招 / 失败常驻并附带一键打开原页核对），发送期间可先打开下一岗编辑开场白，完成后自动刷新列表与抽屉',
+      },
+      {
+        category: 'improve',
+        text: 'Boss 图片简历上传与送达回执识别升级：补齐真实图片魔数、表单载荷与上传路径识别，兼容气泡内及伪元素「送达」状态并结合真实 3 秒稳定窗口过滤隐藏状态与历史延迟图片，降低正常送达却停留在「图简待核对」并干等超时的概率，同时严守禁止重复上传底线',
+      },
+      {
+        category: 'improve',
+        text: '星标与收藏岗位 JD 自动静默补抓升级：将「探索寻岗」与全站星标关注岗位纳入严格后台静默补抓，修复点击星标后立即打开详情的竞态漏抓与跨求职方向评分隔离，优化 Boss 收藏失败轮转排序并避免后台页不可用时空扣每日额度',
+      },
+      {
+        category: 'ui',
+        text: '侧栏品牌头与底栏视觉瘦身：将 GitHub 开源仓库入口移至侧栏顶部标语右侧改为极简无边框微链，释放侧栏底部空间，版本标签、隐私模式与主题切换展示更舒展',
+      },
+      {
+        category: 'fix',
+        text: '智联失效岗位识别、批量提示与广西人才网细节修复：修复智联招聘失效岗位详情页误判、批量投递提示状态重现、跨端编号归并与 Offer 可用性闭环，加固广西人才网企业侧栏隔离、手工简历保护、分页同步与中断评分恢复',
+      },
+    ],
+  },
   {
     version: '1.2.4',
     date: '2026-12-19',
