@@ -1047,7 +1047,7 @@ export default function SkillCatalogPanel({
                 <span>从本地已采集岗位发现行业新词</span>
                 <InfoTip
                   maxWidth={360}
-                  content="0-Key 本机规则会聚合四平台原生岗位标签与 JD 要求高频词；若已配置大模型，也可按需使用 AI 提炼行业专属工具/证书与归并建议（发往模型前自动脱敏，且每条候选均须回源命中真实岗位，严禁编造）。"
+                  content="0-Key 本机规则会聚合各平台原生岗位标签与 JD 要求高频词；若已配置大模型，也可按需使用 AI 提炼行业专属工具/证书与归并建议（发往模型前自动脱敏，且每条候选均须回源命中真实岗位，严禁编造）。"
                 />
               </CardTitle>
               <button
@@ -1076,6 +1076,7 @@ export default function SkillCatalogPanel({
                   <option value="zhilian">智联招聘</option>
                   <option value="liepin">猎聘</option>
                   <option value="job51">前程无忧 51job</option>
+                  <option value="gxrc">广西人才网</option>
                 </Select>
               </div>
 

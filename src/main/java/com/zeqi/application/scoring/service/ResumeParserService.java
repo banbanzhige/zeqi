@@ -63,8 +63,16 @@ public class ResumeParserService {
     );
 
     private static final Pattern EXPLICIT_YEARS_PATTERN = Pattern.compile(
-            "(?i)(?:工作经验|工作年限|从业经验|从业年限)?\\h*[:：]?\\h*(?<!\\d)(\\d{1,2})\\h*(?:\\+|余|多)?\\h*年(?:以上)?[\\p{IsHan}A-Za-z/、&\\h]{0,18}?(?:工作|研发|开发|产品|运营|设计|财务|销售|行业|实战|从业|相关|管理|分析)?经验"
+            "(?i)(?:工作经验|工作年限|从业经验|从业年限|经验)?\\h*[:：]?\\h*(?<!\\d)(\\d{1,2})\\h*(?:\\+|余|多)?\\h*年(?:以上)?[\\p{IsHan}A-Za-z/、&\\h]{0,18}?(?:工作|研发|开发|产品|运营|设计|财务|销售|行业|实战|从业|相关|管理|分析)?经验"
     );
+    private static final Pattern LABELED_YEARS_PATTERN = Pattern.compile(
+            "(?i)(?:工作经验|工作年限|从业经验|从业年限|经验)\\h*[:：]\\h*(?<!\\d)(\\d{1,2})\\h*(?:\\+|余|多)?\\h*年(?:以上)?"
+    );
+    private static final Pattern PERIOD_IN_PARENS_PATTERN = Pattern.compile(
+            "[（(]\\s*((?:19|20)\\d{2}(?:[./年-]\\h*(?:0?[1-9]|1[0-2])\\h*月?)?\\h*(?:[-—–~～]+|至|到)\\h*(?:至今|现在|今|(?:19|20)\\d{2}(?:[./年-]\\h*(?:0?[1-9]|1[0-2])\\h*月?)?))\\s*[）)]"
+    );
+    private static final Pattern MARKDOWN_SECTION_HEADING = Pattern.compile("^#{1,2}\\s+(.+)$");
+    private static final Pattern MARKDOWN_ITEM_HEADING = Pattern.compile("^###\\s+(.+)$");
     private static final String DATE_MONTH = "(?:[./年-]\\h*(0?[1-9]|1[0-2])(?!\\d)\\h*月?|年)?";
     private static final Pattern WORK_DATE_RANGE = Pattern.compile(
             "(?<!\\d)((?:19|20)\\d{2})\\h*" + DATE_MONTH
@@ -241,7 +249,13 @@ public class ResumeParserService {
 
     private ParsedResumeDraftDto sanitizeAndValidateAiDraft(JSONObject root, String fallbackSanitizedText) {
         String userDegree = normalizeDegree(root.optString("userDegree", ""));
+        if (userDegree.isEmpty() && isNonBlank(fallbackSanitizedText)) {
+            userDegree = extractDegreeLocal(fallbackSanitizedText);
+        }
         Integer years = parseBoundedInt(root.opt("yearsOfExperience"), 0, 50);
+        if (years == null && isNonBlank(fallbackSanitizedText)) {
+            years = extractYearsLocal(fallbackSanitizedText);
+        }
 
         List<String> levels = normalizeTargetLevels(readStringList(root.optJSONArray("suggestedTargetLevels")));
         if (levels.isEmpty() && years != null) {
@@ -276,6 +290,9 @@ public class ResumeParserService {
         ).trim();
 
         List<ParsedResumeProjectDto> projects = parseProjects(root.optJSONArray("projects"));
+        if (projects.isEmpty() && isNonBlank(fallbackSanitizedText)) {
+            projects = extractStructuredProjectsLocal(fallbackSanitizedText);
+        }
 
         return ParsedResumeDraftDto.builder()
                 .userDegree(userDegree)
@@ -319,6 +336,7 @@ public class ResumeParserService {
         List<String> roles = extractTargetRolesLocal(sanitizedText);
         String homeCity = extractCityLocal(sanitizedText);
         int[] salaryPair = extractSalaryLocal(sanitizedText);
+        List<ParsedResumeProjectDto> projects = extractStructuredProjectsLocal(sanitizedText);
         String summaryText = buildLocalSummary(sanitizedText, degree, years, coreSkills);
 
         ParsedResumeDraftDto draft = ParsedResumeDraftDto.builder()
@@ -333,7 +351,7 @@ public class ResumeParserService {
                 .expectedSalaryMaxK(salaryPair != null ? salaryPair[1] : null)
                 .summaryText(summaryText)
                 .structuredMarkdown(cleanMarkdown)
-                .projects(new ArrayList<>())
+                .projects(projects)
                 .build();
 
         List<String> warnings = new ArrayList<>();
@@ -393,6 +411,16 @@ public class ResumeParserService {
         if (m.find()) {
             try {
                 int y = Integer.parseInt(m.group(1));
+                if (y >= 0 && y <= 45) {
+                    return y;
+                }
+            } catch (NumberFormatException ignore) {
+            }
+        }
+        Matcher labeled = LABELED_YEARS_PATTERN.matcher(text);
+        if (labeled.find()) {
+            try {
+                int y = Integer.parseInt(labeled.group(1));
                 if (y >= 0 && y <= 45) {
                     return y;
                 }
@@ -525,6 +553,122 @@ public class ResumeParserService {
             return cleaned;
         }
         return "";
+    }
+
+    private static List<ParsedResumeProjectDto> extractStructuredProjectsLocal(String sanitizedText) {
+        List<ParsedResumeProjectDto> out = new ArrayList<>();
+        if (!isNonBlank(sanitizedText)) {
+            return out;
+        }
+        String[] lines = sanitizedText.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        String currentSection = "";
+        boolean inExperienceSection = false;
+        String currentHeader = null;
+        List<String> currentBody = new ArrayList<>();
+
+        for (String rawLine : lines) {
+            String trimmed = rawLine != null ? rawLine.trim() : "";
+            Matcher itemMatcher = MARKDOWN_ITEM_HEADING.matcher(trimmed);
+            if (itemMatcher.matches()) {
+                if (inExperienceSection && currentHeader != null) {
+                    addLocalExperienceBlock(out, currentHeader, currentBody);
+                }
+                currentHeader = itemMatcher.group(1).trim();
+                currentBody = new ArrayList<>();
+                continue;
+            }
+            Matcher secMatcher = MARKDOWN_SECTION_HEADING.matcher(trimmed);
+            if (secMatcher.matches()) {
+                if (inExperienceSection && currentHeader != null) {
+                    addLocalExperienceBlock(out, currentHeader, currentBody);
+                }
+                currentHeader = null;
+                currentBody = new ArrayList<>();
+                currentSection = secMatcher.group(1).trim();
+                inExperienceSection = isLocalExperienceSectionHeading(currentSection);
+                continue;
+            }
+            if (inExperienceSection && currentHeader != null && !trimmed.isEmpty()) {
+                currentBody.add(trimmed);
+            }
+        }
+        if (inExperienceSection && currentHeader != null) {
+            addLocalExperienceBlock(out, currentHeader, currentBody);
+        }
+        return out;
+    }
+
+    private static boolean isLocalExperienceSectionHeading(String heading) {
+        if (!isNonBlank(heading)) return false;
+        return heading.contains("项目经历")
+                || heading.contains("项目经验")
+                || heading.contains("核心项目")
+                || heading.contains("工作经历")
+                || heading.contains("工作经验")
+                || heading.contains("实习经历")
+                || heading.contains("核心项目与工作经历");
+    }
+
+    private static void addLocalExperienceBlock(
+            List<ParsedResumeProjectDto> out,
+            String rawHeader,
+            List<String> bodyLines
+    ) {
+        if (out.size() >= 12 || !isNonBlank(rawHeader)) return;
+        String header = rawHeader.trim();
+        String period = "";
+        Matcher pm = PERIOD_IN_PARENS_PATTERN.matcher(header);
+        if (pm.find()) {
+            period = pm.group(1).trim();
+            header = (header.substring(0, pm.start()) + header.substring(pm.end())).trim();
+        }
+        // 拆分 “公司/项目名 · 角色 · 部门” 结构
+        String[] parts = header.split("\\s*[·•|｜]\\s*");
+        String name = "";
+        String role = "";
+        if (parts.length >= 2) {
+            name = parts[0].trim();
+            role = parts[1].trim();
+        } else {
+            name = header;
+        }
+        name = ResumeSanitizer.sanitizeField(name);
+        role = ResumeSanitizer.sanitizeField(role);
+        period = ResumeSanitizer.sanitizeField(period);
+        if (name.isBlank()) return;
+
+        List<String> explicitSkills = new ArrayList<>();
+        List<String> highlights = new ArrayList<>();
+        StringBuilder skillScanBuf = new StringBuilder(name).append(' ').append(role).append(' ');
+        for (String line : bodyLines) {
+            String clean = line.replaceFirst("^[-*•·]\\s*", "").trim();
+            if (clean.isEmpty()) continue;
+            if (clean.startsWith("技能标签：") || clean.startsWith("技能标签:")) {
+                String tagVal = clean.substring(clean.indexOf('：') >= 0 ? clean.indexOf('：') + 1 : clean.indexOf(':') + 1).trim();
+                for (String t : tagVal.split("[、,，/]+")) {
+                    if (isNonBlank(t)) explicitSkills.add(t.trim());
+                }
+                continue;
+            }
+            if (clean.startsWith("行业与岗位属性：") || clean.startsWith("行业与岗位属性:")) {
+                continue;
+            }
+            skillScanBuf.append(clean).append(' ');
+            if (highlights.size() < 6) {
+                highlights.add(truncate(ResumeSanitizer.sanitizeField(clean), 260));
+            }
+        }
+        List<String> extractedSkills = new ArrayList<>(explicitSkills);
+        extractedSkills.addAll(CrossIndustrySkillCatalog.extractResumeTermsFromText(skillScanBuf.toString(), 8));
+        List<String> techStack = cleanTagList(extractedSkills, 8, 32);
+
+        out.add(ParsedResumeProjectDto.builder()
+                .name(truncate(name, 80))
+                .period(truncate(period, 40))
+                .role(truncate(role, 40))
+                .techStack(techStack)
+                .highlights(highlights)
+                .build());
     }
 
     private static List<ParsedResumeProjectDto> parseProjects(JSONArray arr) {

@@ -83,6 +83,8 @@ export interface PlatformWorkbenchShellProps {
   onChangeEnableKeywordSearch?: (enabled: boolean) => void
   /** 首次同步期望自动启用推荐流后的刷新回调 */
   onExpectationsAutoEnabled?: () => void
+  /** 平台自选期望同步成功后的刷新回调（供同步回填平台城市/配置后即时刷新界面） */
+  onExpectationsSynced?: () => void
   /** 点击定时监控状态或「去配置」时回调（供平台页切回监控子页签） */
   onOpenMonitorConfig?: () => void
   /** 嵌入「参与采集」吸顶条右侧的保存配置操作按钮（替代冗余的独立配置顶栏） */
@@ -131,6 +133,7 @@ export default function PlatformWorkbenchShell({
   onChangeEnableExpectFeed,
   onChangeEnableKeywordSearch,
   onExpectationsAutoEnabled,
+  onExpectationsSynced,
   onOpenMonitorConfig,
   renderConfigSaveAction,
   targetCities,
@@ -149,6 +152,8 @@ export default function PlatformWorkbenchShell({
   const [syncingPlatforms, setSyncingPlatforms] = useState<PlatformId[]>([])
   const onExpectationsAutoEnabledRef = useRef(onExpectationsAutoEnabled)
   onExpectationsAutoEnabledRef.current = onExpectationsAutoEnabled
+  const onExpectationsSyncedRef = useRef(onExpectationsSynced)
+  onExpectationsSyncedRef.current = onExpectationsSynced
   const [openingLogin, setOpeningLogin] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
   const [stoppingTask, setStoppingTask] = useState(false)
@@ -410,6 +415,8 @@ export default function PlatformWorkbenchShell({
               if (pid === platform) {
                 if (sync.autoEnabledNow) {
                   onExpectationsAutoEnabledRef.current?.()
+                } else if (sync.status === 'SUCCESS') {
+                  onExpectationsSyncedRef.current?.()
                 }
                 triggerMonitorRefresh()
               }
@@ -594,14 +601,17 @@ export default function PlatformWorkbenchShell({
       ? Number(monitorRecord.dailyDeliverLimit)
       : dailyDeliverLimit
 
+  const allowStandalonePlatformConfig = Boolean(desc.overseas) || platform === 'gxrc'
   const canStartScan = (trackId?: number | null) => {
     if (!desc.requiresLogin) return true
     const hasEnabledTrack = boundTracks.some((track) => track.enabled && (trackId == null || track.id === trackId))
-    if (!desc.overseas) return hasEnabledTrack
+    if (!allowStandalonePlatformConfig) return hasEnabledTrack
     return enableExpectFeed || (enableKeywordSearch && (hasEnabledTrack || (trackId == null && hasPlatformKeywords)))
   }
   const scanSetupNotice = desc.overseas
     ? '请先在平台配置开启采集来源，并配置关键词或同步平台自选期望。'
+    : platform === 'gxrc'
+    ? '请先在「平台配置」选择广西目标城市/区县并配置关键词，或启用至少一个求职方向。'
     : `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`
 
   const handleScanNow = async (explicitTrackId?: number | null) => {
@@ -888,7 +898,7 @@ export default function PlatformWorkbenchShell({
 
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] text-muted-foreground">
                 <Tooltip content={headerLocation.tooltip}>
-                  {!desc.requiresLogin || desc.overseas ? (
+                  {!desc.requiresLogin || desc.overseas || (platform === 'gxrc' && boundTracks.length === 0) ? (
                     <button
                       type="button"
                       onClick={() => {
@@ -1091,7 +1101,7 @@ export default function PlatformWorkbenchShell({
             const primaryLabel = scanningNow
               ? '启动中…'
               : needsTrackSetup
-              ? desc.overseas ? '设置采集来源' : '设置采集方向'
+              ? desc.overseas || platform === 'gxrc' ? '设置采集条件' : '设置采集方向'
               : !desc.requiresLogin
               ? effectiveRunMode === 'full'
                 ? '全量巡检'
@@ -1553,6 +1563,7 @@ export default function PlatformWorkbenchShell({
                 triggerMonitorRefresh()
               }}
               onTracksMutated={() => {
+                onExpectationsSyncedRef.current?.()
                 triggerMonitorRefresh()
                 triggerDataRefresh()
               }}
@@ -1571,7 +1582,7 @@ export default function PlatformWorkbenchShell({
               allTracks={platformTracks}
               boundTracks={boundTracks}
               inheritedDefault={inheritedDefaultTracks}
-              allowEmptySelection={!desc.requiresLogin || Boolean(desc.overseas)}
+              allowEmptySelection={!desc.requiresLogin || allowStandalonePlatformConfig}
               isRunning={isDelivering}
               sticky={Boolean(renderConfigSaveAction)}
               rightSlot={renderConfigSaveAction?.({ triggerMonitorRefresh })}

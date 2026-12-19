@@ -66,6 +66,7 @@ public class MarketInsightService {
             ScoringModels.PLATFORM_LIEPIN, 4,
             ScoringModels.PLATFORM_ZHILIAN, 3,
             ScoringModels.PLATFORM_JOB51, 2,
+            ScoringModels.PLATFORM_GXRC, 2,
             ScoringModels.PLATFORM_SOE, 1,
             ScoringModels.PLATFORM_WPIN, 1
     );

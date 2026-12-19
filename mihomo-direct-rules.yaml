@@ -21,6 +21,11 @@ prepend-rules:
   - DOMAIN-SUFFIX,zhaopin.com,DIRECT
   - DOMAIN-SUFFIX,zhaopin.cn,DIRECT
   - DOMAIN-SUFFIX,zhaopincdn.com,DIRECT
+  # 广西人才网
+  - DOMAIN-SUFFIX,gxrc.com,DIRECT
+  - DOMAIN-SUFFIX,gxrcpx.com,DIRECT
+  - DOMAIN-SUFFIX,gxrchr.com,DIRECT
+  - DOMAIN-SUFFIX,gxrc.org,DIRECT
   # 拉勾 / 脉脉 / 企查查 / 爱企查 / 天眼查（背调避坑站点）
   - DOMAIN-SUFFIX,lagou.com,DIRECT
   - DOMAIN-SUFFIX,lgstatic.com,DIRECT
@@ -41,3 +46,7 @@ prepend-rules:
 #     - "+.51job.com"
 #     - "+.zhaopin.com"
 #     - "+.zhaopin.cn"
+#     - "+.gxrc.com"
+#     - "+.gxrcpx.com"
+#     - "+.gxrchr.com"
+#     - "+.gxrc.org"

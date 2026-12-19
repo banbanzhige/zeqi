@@ -54,6 +54,12 @@ const PLATFORM_BADGE_META: Record<PlatformId, PlatformBadgeSpec> = {
     from: "#FF5B34",
     to: "#E64A27",
   },
+  gxrc: {
+    char: "桂",
+    label: "广西人才网",
+    from: "#059669",
+    to: "#047857",
+  },
 }
 
 /**

@@ -32,6 +32,10 @@ const PLATFORM_LABELS: Record<string, string> = {
   liepin: '猎聘',
   zhilian: '智联',
   '51job': '51job',
+  job51: '51job',
+  soe: '央国企招聘',
+  wpin: '外聘网',
+  gxrc: '广西人才网',
   custom: '外部 JD',
 }
 
@@ -44,6 +48,7 @@ export default function TailorAdviceModal({
   aiConfigured,
   initialPlatform,
   initialJobId,
+  initialTrackId,
   pendingSuggestion,
   onPendingSuggestionChange,
   onClose,
@@ -58,6 +63,7 @@ export default function TailorAdviceModal({
   aiConfigured: boolean
   initialPlatform?: string | null
   initialJobId?: number | null
+  initialTrackId?: number | null
   pendingSuggestion: ResumeTailorWorkbenchResult | null
   onPendingSuggestionChange: (result: ResumeTailorWorkbenchResult | null) => void
   onClose?: () => void
@@ -160,12 +166,21 @@ export default function TailorAdviceModal({
 
     setGenerating(true)
     try {
+      const canonicalPlat = (p?: string | null) => {
+        const lower = (p || '').trim().toLowerCase()
+        return lower === '51job' ? 'job51' : lower
+      }
+      const matchesInitialJob =
+        Boolean(initialJobId) &&
+        selectedJob != null &&
+        selectedJob.jobId === initialJobId &&
+        canonicalPlat(selectedJob.platform) === canonicalPlat(initialPlatform || 'boss')
       const payload =
         sourceMode === 'collected' && selectedJob
           ? {
               platform: selectedJob.platform,
               jobId: selectedJob.jobId,
-              trackId: selectedJob.trackId,
+              trackId: (matchesInitialJob && initialTrackId ? initialTrackId : null) ?? selectedJob.trackId,
               userFocusNote: userFocusNote.trim(),
             }
           : {
@@ -304,6 +319,9 @@ export default function TailorAdviceModal({
                 <option value="liepin">猎聘</option>
                 <option value="zhilian">智联招聘</option>
                 <option value="51job">51job</option>
+                <option value="soe">央国企招聘</option>
+                <option value="wpin">外聘网</option>
+                <option value="gxrc">广西人才网</option>
               </select>
               <div className="relative flex-1 min-w-[180px]">
                 <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
@@ -430,7 +448,7 @@ export default function TailorAdviceModal({
             value={userFocusNote}
             onChange={(e) => setUserFocusNote(e.target.value)}
             placeholder="可选补充侧重（如：重点突出 AI 产品落地或电商 ROI，弱化早期经历）"
-            className="h-9 flex-1 min-w-[220px] text-xs"
+            className="h-9 flex-1 min-w-[220px] text-xs privacy-mask"
           />
           <Button
             type="button"

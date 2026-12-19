@@ -284,6 +284,19 @@ class PlatformExpectationP2ATest {
         assertTrue(service.shouldAutoSyncOnLogin("boss"), "会话过期后重新登录应立即允许同步");
         failed.setLastSyncedAt(LocalDateTime.now().minusHours(2));
         assertFalse(service.shouldAutoSyncOnLogin("boss"), "重新登录仍遵守成功同步的 6 小时冷却");
+
+        // EMPTY（0 条期望）状态仅冷却 15 分钟，不按成功同步锁死 6 小时
+        PlatformExpectationSyncStateEntity emptyState = new PlatformExpectationSyncStateEntity();
+        emptyState.setPlatform("boss");
+        emptyState.setLastStatus(PlatformExpectationModels.STATUS_EMPTY);
+        emptyState.setLastSyncedAt(LocalDateTime.now().minusMinutes(5));
+        emptyState.setUpdatedAt(LocalDateTime.now().minusMinutes(5));
+        store.syncStates.put("boss", emptyState);
+        assertFalse(service.shouldAutoSyncOnLogin("boss"), "EMPTY 状态 15 分钟内应避免登录抖动反复重拉");
+
+        emptyState.setLastSyncedAt(LocalDateTime.now().minusMinutes(20));
+        emptyState.setUpdatedAt(LocalDateTime.now().minusMinutes(20));
+        assertTrue(service.shouldAutoSyncOnLogin("boss"), "EMPTY 状态超过 15 分钟后再次登录应自动重探测");
     }
 
     @Test
@@ -1527,5 +1540,36 @@ class PlatformExpectationP2ATest {
             assertEquals("[1]", rs.getString(1),
                     "带城市后缀的默认方向改城时，原上海历史岗位必须保留在原默认上海方向，不得迁移到杭州方向");
         }
+    }
+
+    @Test
+    void gxrcExpectationReconcileEnablesExpectFeedAndBackfillsEmptyGuangxiRegions() {
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService service = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        com.zeqi.application.gxrc.service.GxrcService gxrcService = mock(com.zeqi.application.gxrc.service.GxrcService.class);
+        service.setGxrcServiceForTesting(gxrcService);
+
+        var detected = List.of(new DetectedExpectation(
+                "gxrc:acct01:8899:1001:南宁市",
+                "后端开发工程师 · 南宁市",
+                "后端开发工程师",
+                "1001",
+                "南宁市",
+                "2",
+                "6000-8000元/月",
+                6,
+                8,
+                "recommend:1001"
+        ));
+        var outcome = service.reconcileDetectedExpectations(
+                ScoringModels.PLATFORM_GXRC,
+                ExpectationDetectionResult.success(ScoringModels.PLATFORM_GXRC, "ok", detected, true)
+        );
+
+        assertTrue(outcome.autoEnabledNow());
+        assertEquals(1, outcome.detectedCount());
+        verify(gxrcService, times(1)).enableExpectFeedOnly();
+        verify(gxrcService, times(1)).backfillEmptyTargetRegionsFromExpectations(argThat(
+                list -> list != null && list.contains("2") && list.contains("南宁市")));
     }
 }

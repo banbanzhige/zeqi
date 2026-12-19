@@ -802,7 +802,7 @@ export default function AiDeepReportPanel({
                 {report.resumeTailor && (
                   <Tooltip content="点击前往「简历中心」查看与精修该岗位的 AI 简历优化方案">
                     <Link
-                      href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
+                      href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}${trackId != null && trackId > 0 ? `&trackId=${trackId}` : ""}`}
                       className="rounded-md bg-teal-500/15 hover:bg-teal-500/25 text-teal-700 dark:text-teal-300 px-2 py-0.5 font-semibold transition-colors"
                     >
                       ✓ 已生成一岗一策 AI 简历优化方案
@@ -859,6 +859,8 @@ export default function AiDeepReportPanel({
                       content={
                         isChatPlatform
                           ? "可直接编辑后发送；发送时将直接使用上方文本，跳过运行时二次 AI 生成（列表默认「一键打招呼」逻辑保持不变）。"
+                          : pDesc.deliveryMode === "EXTERNAL_LINK_ONLY" || !pDesc.supportsSingleDeliver
+                          ? `${pDesc.displayName}当前仅支持前往原页查看或投递，上方话术供复制用于联系招聘方或自我介绍。`
                           : `${pDesc.displayName}为直接投递简历模式，上方话术供复制用于投后沟通或自我介绍，点击下方按钮将弹出投递确认框且不会自动发送该文本。`
                       }
                     />
@@ -890,7 +892,7 @@ export default function AiDeepReportPanel({
                   onChange={(e) => setDraftGreeting(e.target.value)}
                   rows={4}
                   placeholder={isChatPlatform ? "编辑要发给 HR 的个性化开场白..." : "AI 生成的沟通/自我介绍话术，可按需编辑后复制使用..."}
-                  className="w-full rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-3 py-2 text-xs leading-6 text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40 resize-y"
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-3 py-2 text-xs leading-6 text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40 resize-y privacy-mask-strong"
                 />
                 {onDeliverWithGreeting && (
                   <div className="flex justify-end">

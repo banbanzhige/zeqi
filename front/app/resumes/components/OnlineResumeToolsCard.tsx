@@ -251,10 +251,10 @@ export default function OnlineResumeToolsCard({
               />
               <div className="space-y-0.5 min-w-0">
                 <div className="font-semibold text-foreground">
-                  零文件上手已就绪 · 四平台通用母版
+                  零文件上手已就绪 · 跨平台通用母版
                 </div>
                 <p className="text-[11.5px] text-muted-foreground leading-5">
-                  这份同步自 {formatPlatformShort(effectiveOnline.platformSyncSource || 'boss')} 的在线简历已本地脱敏归档，可直接用于 Boss直聘 / 智联 / 猎聘 / 51job 评分与 AI 研判；也可直接润色导出 PDF 或图片简历。
+                  这份同步自 {formatPlatformShort(effectiveOnline.platformSyncSource || 'boss')} 的在线简历已本地脱敏归档，可直接用于 Boss直聘 / 智联 / 猎聘 / 51job / 广西人才网等平台评分与 AI 研判；也可直接润色导出 PDF 或图片简历。
                 </p>
               </div>
             </div>
@@ -677,7 +677,7 @@ export default function OnlineResumeToolsCard({
 
             {!advantageResult && !advantageError && (
               <p className="text-[11.5px] text-muted-foreground leading-5 px-0.5">
-                HR 刷简历列表时前 3 秒只看「个人优势」前 150 字。点击按钮将基于当前简历真实经历零编造做 4 项体检，并生成可直接粘贴回 Boss直聘 / 智联 / 猎聘的精炼版本。
+                HR 刷简历列表时前 3 秒只看「个人优势」前 150 字。点击按钮将基于当前简历真实经历零编造做 4 项体检，并生成可直接粘贴回各招聘平台「个人优势 / 自我评价」的精炼版本。
               </p>
             )}
 

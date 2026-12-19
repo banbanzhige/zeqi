@@ -102,6 +102,8 @@ public class NotificationRhythmService {
     private ObjectProvider<LiepinMonitorScheduler> liepinSchedulerProvider;
     @Autowired(required = false)
     private ObjectProvider<Job51MonitorScheduler> job51SchedulerProvider;
+    @Autowired(required = false)
+    private ObjectProvider<com.zeqi.worker.gxrc.GxrcMonitorScheduler> gxrcSchedulerProvider;
 
     public void setCommSnapshotMapperForTesting(PlatformCommSnapshotMapper commSnapshotMapper) {
         this.commSnapshotMapper = commSnapshotMapper;
@@ -1123,6 +1125,7 @@ public class NotificationRhythmService {
         checkSchedulerStatus(alerts, "智联招聘", zhilianSchedulerProvider != null ? zhilianSchedulerProvider.getIfAvailable() : null);
         checkSchedulerStatus(alerts, "猎聘", liepinSchedulerProvider != null ? liepinSchedulerProvider.getIfAvailable() : null);
         checkSchedulerStatus(alerts, "51job", job51SchedulerProvider != null ? job51SchedulerProvider.getIfAvailable() : null);
+        checkSchedulerStatus(alerts, "广西人才网", gxrcSchedulerProvider != null ? gxrcSchedulerProvider.getIfAvailable() : null);
         return alerts;
     }
 
@@ -1134,6 +1137,7 @@ public class NotificationRhythmService {
             else if (scheduler instanceof ZhilianMonitorScheduler s) snap = s.getStatusSnapshot();
             else if (scheduler instanceof LiepinMonitorScheduler s) snap = s.getStatusSnapshot();
             else if (scheduler instanceof Job51MonitorScheduler s) snap = s.getStatusSnapshot();
+            else if (scheduler instanceof com.zeqi.worker.gxrc.GxrcMonitorScheduler s) snap = s.getStatusSnapshot();
             else return;
 
             boolean pausedByRisk = Boolean.TRUE.equals(snap.get("pausedByRisk"));

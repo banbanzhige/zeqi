@@ -101,6 +101,12 @@ public class OverviewService {
     private com.zeqi.application.wpin.service.WpinService wpinService;
 
     @Autowired(required = false)
+    private com.zeqi.worker.gxrc.GxrcMonitorScheduler gxrcMonitorScheduler;
+
+    @Autowired(required = false)
+    private com.zeqi.application.gxrc.service.GxrcService gxrcService;
+
+    @Autowired(required = false)
     private OptionalPlatformVisibilityService optionalPlatformVisibilityService;
 
     @Autowired(required = false)
@@ -188,7 +194,9 @@ public class OverviewService {
             new PlatformSpec(ScoringModels.PLATFORM_SOE, "soe", "央国企招聘", "央国企", "/soe",
                     "/soe?tab=config", "soe_data", "央国企招聘部分数据源异常，请检查订阅源状态"),
             new PlatformSpec(ScoringModels.PLATFORM_WPIN, "wpin", "外聘网", "外聘", "/wpin",
-                    "/wpin?tab=config", "wpin_data", "外聘网等待完成安全验证")
+                    "/wpin?tab=config", "wpin_data", "外聘网等待完成安全验证"),
+            new PlatformSpec(ScoringModels.PLATFORM_GXRC, "gxrc", "广西人才网", "广西人才", "/gxrc",
+                    "/gxrc?tab=config", "gxrc_data", "广西人才网触发安全验证，定时监控已暂停")
     );
 
     private List<PlatformSpec> visiblePlatformSpecs() {
@@ -475,8 +483,9 @@ public class OverviewService {
 
             boolean isSoe = ScoringModels.PLATFORM_SOE.equals(spec.scoringPlatform());
             boolean isWpin = ScoringModels.PLATFORM_WPIN.equals(spec.scoringPlatform());
+            boolean isGxrc = ScoringModels.PLATFORM_GXRC.equals(spec.scoringPlatform());
             boolean requiresLogin = !isSoe;
-            boolean supportsDeliverLimit = !isSoe && !isWpin;
+            boolean supportsDeliverLimit = !isSoe && !isWpin && !isGxrc;
             int fallbackTodayDelivered = loadFallbackTodayDelivered(spec.scoringPlatform());
             int platformTodayDelivered = toInt(monitor.get("todayDeliveredCount"), fallbackTodayDelivered);
             int platformDailyLimit = supportsDeliverLimit ? toInt(
@@ -806,6 +815,7 @@ public class OverviewService {
                 case ScoringModels.PLATFORM_JOB51 -> job51Service != null ? (int) job51Service.countTodayDeliveredJobs() : 0;
                 case ScoringModels.PLATFORM_SOE -> soeService != null ? (int) soeService.countTodayDeliveredJobs() : 0;
                 case ScoringModels.PLATFORM_WPIN -> wpinService != null ? (int) wpinService.countTodayDeliveredJobs() : 0;
+                case ScoringModels.PLATFORM_GXRC -> gxrcService != null ? (int) gxrcService.countTodayDeliveredJobs() : 0;
                 default -> 0;
             };
         } catch (Exception e) {
@@ -828,6 +838,8 @@ public class OverviewService {
                         ? (detailed ? soeMonitorScheduler.getStatusSnapshot() : soeMonitorScheduler.getStatusSnapshot(false)) : null;
                 case ScoringModels.PLATFORM_WPIN -> wpinMonitorScheduler != null
                         ? (detailed ? wpinMonitorScheduler.getStatusSnapshot() : wpinMonitorScheduler.getStatusSnapshot(false)) : null;
+                case ScoringModels.PLATFORM_GXRC -> gxrcMonitorScheduler != null
+                        ? (detailed ? gxrcMonitorScheduler.getStatusSnapshot() : gxrcMonitorScheduler.getStatusSnapshot(false)) : null;
                 default -> null;
             };
             return snap != null ? snap : Collections.emptyMap();

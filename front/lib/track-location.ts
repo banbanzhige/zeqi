@@ -216,7 +216,10 @@ export function resolveWorkbenchLocation(params: {
   return {
     label: '未设地点',
     cities: [],
-    tooltip: '尚未设置求职定位城市，点击前往「求职意向」配置',
+    tooltip:
+      platform === 'gxrc' && visibleTracks.length === 0
+        ? '尚未设置广西目标城市，点击前往「平台配置」选择或同步平台求职意向'
+        : '尚未设置求职定位城市，点击前往「求职意向」配置',
     hasExplicitCity: false,
   }
 }

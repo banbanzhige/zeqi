@@ -1864,7 +1864,7 @@ function OffersWorkbenchInner() {
                   <div className="text-xs text-muted-foreground">
                     {resumeFilter !== 'ALL'
                       ? '可切回「全部」查看该阶段下的所有跟进岗位。'
-                      : '你可以切到「平台动态」只读同步已登录平台的 HR 回复与邀面试并一键纳入，或直接从 4 平台岗位库挑选机会。'}
+                      : '你可以切到「平台动态」只读同步已登录平台的 HR 回复与邀面试并一键纳入，或直接从跨平台岗位库挑选机会。'}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 max-w-full">
@@ -1934,9 +1934,17 @@ function OffersWorkbenchInner() {
                                   {item.grade} · {item.totalScore != null ? item.totalScore.toFixed(1) : '-'}
                                 </span>
                               )}
-                              {item.jobId == null && (
+                              {item.jobId == null ? (
+                                <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.2 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                  平台自动同步
+                                </span>
+                              ) : item.latestComm ? (
+                                <span className="rounded border border-sky-500/25 bg-sky-500/[0.08] px-1.5 py-0.2 text-[10px] text-sky-700 dark:text-sky-300">
+                                  含平台同步
+                                </span>
+                              ) : (
                                 <span className="rounded border border-slate-200 dark:border-white/15 px-1.5 py-0.2 text-[10px] text-muted-foreground">
-                                  平台同步
+                                  人工跟进
                                 </span>
                               )}
                             </div>
@@ -2087,6 +2095,19 @@ function OffersWorkbenchInner() {
                             {selectedItem.grade && (
                               <span className="rounded-md bg-primary/12 px-2 py-0.5 text-xs font-bold text-primary tabular-nums">
                                 {selectedItem.grade} · {selectedItem.totalScore != null ? selectedItem.totalScore.toFixed(1) : '-'}
+                              </span>
+                            )}
+                            {selectedItem.jobId == null ? (
+                              <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.2 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
+                                平台自动同步
+                              </span>
+                            ) : selectedItem.latestComm ? (
+                              <span className="rounded-full border border-sky-500/25 bg-sky-500/[0.08] px-2 py-0.2 text-[10.5px] text-sky-700 dark:text-sky-300">
+                                含平台自动同步
+                              </span>
+                            ) : (
+                              <span className="rounded-full border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/[0.04] px-2 py-0.2 text-[10.5px] text-muted-foreground">
+                                人工跟进
                               </span>
                             )}
                           </div>
@@ -2431,7 +2452,7 @@ function OffersWorkbenchInner() {
                         </div>
                       ) : detailSubTab === 'intel' ? (
                         <JobIntelPanel
-                          key={`offers-intel:${selectedItem.platform}:${selectedItem.jobId}`}
+                          key={`offers-intel:${selectedItem.platform}:${selectedItem.jobId}:${selectedItem.trackId ?? 'default'}`}
                           platform={selectedItem.platform}
                           jobId={selectedItem.jobId}
                           trackId={selectedItem.trackId}
@@ -2446,7 +2467,7 @@ function OffersWorkbenchInner() {
                         />
                       ) : (
                         <NegotiationCard
-                          key={`offers-neg:${selectedItem.platform}:${selectedItem.jobId}`}
+                          key={`offers-neg:${selectedItem.platform}:${selectedItem.jobId}:${selectedItem.trackId ?? 'default'}`}
                           platform={selectedItem.platform}
                           jobId={selectedItem.jobId}
                           trackId={selectedItem.trackId}
@@ -2471,7 +2492,7 @@ function OffersWorkbenchInner() {
       {mainTab === 'comm' && (
         <div className="space-y-4">
           {/* 1. 平台同步状态与筛选卡片网格（视觉通道正交：外框/顶部指示线/虚线退隐专属于筛选态，卡内角标与文案专属于业务状态） */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3">
             {effectiveCommStates.map((st) => {
               const ready = st.loggedIn || st.savedSession
               const cooling = st.cooldownRemainingSeconds > 0
@@ -3191,7 +3212,7 @@ function OffersWorkbenchInner() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold text-foreground">对比篮子（已选 {compareRefs.length} 岗）：</span>
                 {compareRefs.map((ref, idx) => {
-                  const key = compositeKey(ref.platform, ref.jobId)
+                  const key = `${offerKey(ref)}:${ref.trackId ?? 'default'}`
                   const info =
                     workspace?.items.find((i) => offerKey(i) === offerKey(ref)) ||
                     comparison?.items.find((i) => offerKey(i) === offerKey(ref))
@@ -3324,7 +3345,7 @@ function OffersWorkbenchInner() {
             <Card className="py-14 text-center space-y-3">
               <div className="text-sm font-semibold text-foreground">请勾选 2 个及以上意向或 Offer 岗位开始横向对比</div>
               <div className="text-xs text-muted-foreground">
-                支持跨 Boss / 猎聘 / 51job / 智联同屏对比现金总包、折算有效时薪、10 维雷达图与风险盲区
+                支持跨平台同屏对比现金总包、折算有效时薪、10 维雷达图与风险盲区
               </div>
               <Button
                 type="button"
@@ -3447,7 +3468,11 @@ function OffersWorkbenchInner() {
                               {it.companyName} · {it.jobName}
                             </span>
                             <span className="text-[11px] text-muted-foreground shrink-0">
-                              {it.compensationSource === 'FIRST_HAND' ? '一手核实' : '挂牌估算'}
+                              {it.compensationSource === 'FIRST_HAND'
+                                ? '一手核实'
+                                : it.annualCashMidWan != null
+                                ? '挂牌估算'
+                                : '薪资未知'}
                             </span>
                           </div>
                           <div className={`grid grid-cols-2 gap-3 ${privacyMode ? 'privacy-mask-strong' : ''}`}>
@@ -3639,7 +3664,7 @@ function OffersWorkbenchInner() {
             >
               <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 px-5 py-3.5 shrink-0">
                 <div className="celadon-serif text-sm font-semibold text-foreground">
-                  {pickerPurpose === 'compare' ? '选择岗位加入多 Offer 横向对比' : '从 4 平台岗位库添加跟进'}
+                  {pickerPurpose === 'compare' ? '选择岗位加入多 Offer 横向对比' : '从跨平台岗位库添加跟进'}
                 </div>
                 <button
                   type="button"

@@ -28,6 +28,10 @@ import com.zeqi.application.soe.collector.SoeCollector;
 import com.zeqi.worker.job51.Job51;
 import com.zeqi.worker.liepin.Liepin;
 import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.application.gxrc.GxrcJobKey;
+import com.zeqi.worker.gxrc.GxrcCollector;
+import com.zeqi.worker.gxrc.GxrcDictionaries;
+import com.zeqi.worker.gxrc.GxrcReadPage;
 import com.zeqi.worker.wpin.WpinCollector;
 import com.zeqi.worker.zhilian.ZhiLian;
 import lombok.extern.slf4j.Slf4j;
@@ -186,6 +190,7 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
                         case ScoringModels.PLATFORM_LIEPIN -> searchLiepinFirstPage(page, q, city, limit, start);
                         case ScoringModels.PLATFORM_JOB51 -> searchJob51FirstPage(page, q, city, limit, start);
                         case ScoringModels.PLATFORM_WPIN -> searchWpinFirstPage(page, q, city, limit, start);
+                        case ScoringModels.PLATFORM_GXRC -> searchGxrcFirstPage(page, q, city, limit, start);
                         default -> new LivePlatformSearchResult(platform, ExploreSearchModels.STATUS_SKIPPED,
                                 "该平台暂不支持实时搜索", elapsed(start), List.of());
                     };
@@ -586,6 +591,79 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
                 items.isEmpty() ? "未查到匹配岗位" : "已只读获取第 1 页 " + items.size() + " 条", elapsed(start), items);
     }
 
+    /**
+     * 广西人才网（gxrc）首屏只读探索寻岗（M3.5）：
+     * - 严格复用 GxrcDictionaries 广西地区守卫：指定区外城市时直接跳过不发查询；
+     * - 未指定城市或「全国/不限」时允许显式按全广西（workPlace=[1]）做单页探索查询；
+     * - 复用 SearchWithPush 同源 POST 与 GxrcJobKey 归一化，遇 401/403/429 立即停手。
+     */
+    LivePlatformSearchResult searchGxrcFirstPage(Page page, String query, String city, int limit, long start) {
+        String trimmedCity = safeTrim(city);
+        GxrcDictionaries.LocationResolution loc;
+        if (trimmedCity.isEmpty() || "全国".equals(trimmedCity) || "不限".equals(trimmedCity) || "全广西".equals(trimmedCity) || "广西".equals(trimmedCity)) {
+            loc = GxrcDictionaries.resolveSearchLocations(List.of(GxrcDictionaries.ALL_GUANGXI_CODE), List.of());
+        } else {
+            loc = GxrcDictionaries.resolveSearchLocations(List.of(trimmedCity), List.of());
+            if (!loc.hasValidTarget()) {
+                return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_SKIPPED,
+                        "所选城市「" + trimmedCity + "」不在广西范围内，广西人才网已自动跳过在线查询", elapsed(start), List.of());
+            }
+        }
+        List<GxrcDictionaries.LocationQuerySlice> slices = loc.toQuerySlices();
+        if (slices.isEmpty()) {
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_SKIPPED,
+                    "广西人才网缺少有效的广西地区编码，已跳过在线查询", elapsed(start), List.of());
+        }
+        GxrcDictionaries.LocationQuerySlice slice = slices.get(0);
+        GxrcCollector.SearchQueryParams params = GxrcCollector.SearchQueryParams.builder()
+                .keyword(query)
+                .page(1)
+                .pageSize(Math.min(GxrcCollector.LOGGED_IN_PAGE_SIZE, Math.max(10, limit)))
+                .workPlace(slice.workPlaceCodes())
+                .businessDistinct(slice.businessDistinctCodes())
+                .orderType(GxrcDictionaries.DEFAULT_ORDER_TYPE)
+                .build();
+        GxrcReadPage resp = GxrcReadPage.postJsonSameOrigin(
+                page, GxrcCollector.SEARCH_API_URL, GxrcReadPage.HOST_SEARCH, GxrcCollector.buildSearchPayload(params));
+        if (resp.statusCode() == 401 || GxrcReadPage.isLoginUrl(resp.finalUrl())) {
+            if (playwrightManager != null) playwrightManager.invalidateGxrcLogin();
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_NOT_LOGGED_IN,
+                    "广西人才网登录态已失效，请重新登录后再试", elapsed(start), List.of());
+        }
+        if (resp.statusCode() == 403 || resp.statusCode() == 429
+                || GxrcReadPage.isRiskOrChallengePage(resp.finalUrl(), resp.title(), resp.body())) {
+            recordRiskCooldown(ScoringModels.PLATFORM_GXRC);
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_VERIFY_REQUIRED,
+                    "触发广西人才网安全验证，已立即停止", elapsed(start), List.of());
+        }
+        if (!resp.ok() || resp.statusCode() != 200) {
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_ERROR,
+                    "广西人才网探索查询失败，请稍后重试", elapsed(start), List.of());
+        }
+        GxrcCollector.SearchPageResult parsed = GxrcCollector.parseSearchResponse(resp.body(), slice.parentCityHint());
+        if (parsed.isLoginRequired()) {
+            if (playwrightManager != null) playwrightManager.invalidateGxrcLogin();
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_NOT_LOGGED_IN,
+                    "广西人才网登录态已失效，请重新登录后再试", elapsed(start), List.of());
+        }
+        if (!parsed.isValidResponse()) {
+            return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_ERROR,
+                    "广西人才网返回格式异常", elapsed(start), List.of());
+        }
+        List<ExploreJobItemDto> items = new ArrayList<>();
+        for (GxrcCollector.GxrcCardDraft card : parsed.getItems()) {
+            if (items.size() >= limit) break;
+            ExploreJobItemDto dto = fromGxrcCard(card);
+            if (dto != null) items.add(dto);
+        }
+        String scopeLabel = isNonBlank(slice.parentCityHint()) ? slice.parentCityHint() : GxrcDictionaries.ALL_GUANGXI_NAME;
+        return new LivePlatformSearchResult(ScoringModels.PLATFORM_GXRC, ExploreSearchModels.STATUS_SUCCESS,
+                items.isEmpty()
+                        ? "未查到匹配岗位（" + scopeLabel + "）"
+                        : "已只读获取" + scopeLabel + "第 1 页 " + items.size() + " 条",
+                elapsed(start), items);
+    }
+
     // ==================== 静态解析转换器（便于离线单元测试覆盖） ====================
 
     public static List<ExploreJobItemDto> parseBossSearchJson(String body, int limit) {
@@ -791,6 +869,50 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
                 .degree(card.getDegree())
                 .jobLabels(labels)
                 .jobUrl(card.getSourceUrl())
+                .sourceOrigin(ExploreSearchModels.ORIGIN_LIVE)
+                .hasFullJd(false)
+                .build();
+    }
+
+    public static ExploreJobItemDto fromGxrcCard(GxrcCollector.GxrcCardDraft card) {
+        if (card == null || !isNonBlank(card.getJobName())) return null;
+        String normKey = GxrcJobKey.normalize(card.getJobKey());
+        String guidHex = GxrcJobKey.extractGuidHex(normKey != null ? normKey : card.getExternalJobId());
+        if (guidHex == null) return null;
+        BossService.SalaryInfo sInfo = BossService.parseSalary(card.getSalary());
+        LinkedHashSet<String> labels = new LinkedHashSet<>();
+        if (card.getWelfareTags() != null) labels.addAll(card.getWelfareTags());
+        if (card.getJobLabels() != null) labels.addAll(card.getJobLabels());
+        String location = card.getLocation();
+        String district = null;
+        if (isNonBlank(location)) {
+            String[] locParts = location.trim().split("[·•・\\-/\\s]+");
+            if (locParts.length >= 2 && isNonBlank(locParts[1])) {
+                district = locParts[1].trim();
+            }
+        }
+        return ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_GXRC)
+                .platformLabel(ScoringModels.platformLabel(ScoringModels.PLATFORM_GXRC))
+                .jobKey(GxrcJobKey.PREFIX + guidHex)
+                .externalJobId(guidHex)
+                .companyName(card.getCompanyName())
+                .jobName(card.getJobName())
+                .salary(card.getSalary())
+                .parsedSalaryMedianK(sInfo != null ? sInfo.medianK : null)
+                .location(location)
+                .district(district)
+                .experience(card.getExperience())
+                .degree(card.getDegree())
+                .industry(card.getIndustry())
+                .companyScale(card.getCompanyScale())
+                .financingStage(card.getCompanyNature())
+                .hrActiveStatus(card.getHrActiveStatus())
+                .jobDescription(card.getSummaryDescription())
+                .jobLabels(new ArrayList<>(labels))
+                .jobUrl(GxrcJobKey.canonicalDetailUrl(guidHex))
+                .longitude(card.getLongitude())
+                .latitude(card.getLatitude())
                 .sourceOrigin(ExploreSearchModels.ORIGIN_LIVE)
                 .hasFullJd(false)
                 .build();

@@ -28,6 +28,10 @@ const PLATFORM_LABELS: Record<string, string> = {
   liepin: '猎聘',
   zhilian: '智联',
   '51job': '51job',
+  job51: '51job',
+  soe: '央国企招聘',
+  wpin: '外聘网',
+  gxrc: '广西人才网',
   custom: '外部 JD',
 }
 
@@ -296,6 +300,9 @@ export default function TailoredResumeSidebar({
             <option value="liepin">猎聘</option>
             <option value="zhilian">智联招聘</option>
             <option value="51job">51job</option>
+            <option value="soe">央国企招聘</option>
+            <option value="wpin">外聘网</option>
+            <option value="gxrc">广西人才网</option>
             <option value="custom">外部 JD</option>
           </select>
           <select
@@ -441,7 +448,9 @@ export default function TailoredResumeSidebar({
                                 <div className="truncate text-[11px] text-violet-800 dark:text-violet-300">
                                   {r.targetCompanyName ? `${r.targetCompanyName} · ` : ''}
                                   {r.targetJobTitle}
-                                  {r.targetJobSalary ? ` (${r.targetJobSalary})` : ''}
+                                  {r.targetJobSalary && (
+                                    <span className="privacy-mask-strong"> ({r.targetJobSalary})</span>
+                                  )}
                                 </div>
                               )}
 

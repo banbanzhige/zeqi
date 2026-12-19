@@ -313,7 +313,11 @@ function ExplorePageContent() {
         if (res.ok && data.success && data.result) {
           const result = data.result as TargetedSearchResponse
           setSearchResult(result)
-          setPlatformResultFilter('all')
+          const focusSingleLivePlatform =
+            opts.liveSearch &&
+            livePlatforms.length === 1 &&
+            result.items.some((x) => x.platform === livePlatforms[0])
+          setPlatformResultFilter(focusSingleLivePlatform ? livePlatforms[0] : 'all')
           setInsightPanelMode('none')
           if (Array.isArray(result.history)) setHistory(result.history)
         } else {
@@ -971,7 +975,7 @@ function ExplorePageContent() {
     })
   }
 
-  // 支持实时查找的 6 个平台复选框（商业平台走受控只读页签，央国企走免登录公开 HTTP 第 1 页）
+  // 支持实时查找的 7 个平台复选框（商业与区域平台走受控只读页签，央国企走免登录公开 HTTP 第 1 页）
   const liveCapablePlatforms = useMemo(
     () => readiness.filter((p) => p.supportsLiveSearch),
     [readiness]
@@ -990,16 +994,23 @@ function ExplorePageContent() {
     }))
   }, [searchResult])
 
-  // 仅提取发生实时异常（未登录/风控冷却/验证/失败）的平台提醒
+  // 提取实时查询中跳过或异常（未登录/风控冷却/验证/失败/跳过）的平台提醒
   const liveErrorStatuses = useMemo(
     () =>
       (searchResult?.platformStatuses || []).filter(
         (st) =>
+          st.status === 'SKIPPED' ||
           st.status === 'ERROR' ||
           st.status === 'VERIFY_REQUIRED' ||
           st.status === 'NOT_LOGGED_IN' ||
           st.status === 'RISK_COOLDOWN'
       ),
+    [searchResult]
+  )
+
+  // 实时搜已正常返回（成功）的平台，用于展示清晰的实时拉取完成反馈
+  const liveDoneStatuses = useMemo(
+    () => (searchResult?.platformStatuses || []).filter((st) => st.status === 'SUCCESS'),
     [searchResult]
   )
 
@@ -1220,7 +1231,7 @@ function ExplorePageContent() {
                   />
                 </div>
 
-                <div className="relative w-32 sm:w-36 shrink-0">
+                <div className="relative w-36 sm:w-44 shrink-0">
                   <MapPin className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                   <Input
                     value={city}
@@ -1230,7 +1241,7 @@ function ExplorePageContent() {
                         void executeSearch({ company, role, city, trackId: selectedTrackId, liveSearch: false })
                       }
                     }}
-                    placeholder={prefHint.homeCity ? `城市 (${prefHint.homeCity})` : '城市(全国)'}
+                    placeholder={prefHint.homeCity ? `留空不限(如${prefHint.homeCity})` : '城市(留空不限)'}
                     className="h-9 pl-8 text-xs sm:text-sm"
                   />
                 </div>
@@ -1243,7 +1254,7 @@ function ExplorePageContent() {
                     onClick={() =>
                       void executeSearch({ company, role, city, trackId: selectedTrackId, liveSearch: false })
                     }
-                    title="毫秒查本机 6 平台已采与历史岗位（回车默认触发）"
+                    title="毫秒查本机 7 平台已采与历史岗位（回车默认触发）"
                     className="inline-flex items-center justify-center gap-1.5 bg-primary px-3.5 text-xs font-medium text-white hover:bg-primary/90 disabled:opacity-60 transition-colors cursor-pointer"
                   >
                     {searchingLocal ? (
@@ -1410,13 +1421,32 @@ function ExplorePageContent() {
             </CardContent>
           </Card>
 
-          {/* 仅当实时查询有平台未登录/风控/异常时，给 1 行轻量提醒 */}
+          {/* 实时搜完成反馈：逐平台展示本次实时拉取结果（实底防立绘透字） */}
+          {searchResult?.liveSearch && liveDoneStatuses.length > 0 && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-emerald-500/35 bg-white dark:bg-[#171d29] px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-300 shadow-2xs"
+            >
+              <Globe className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              {liveDoneStatuses.map((st) => (
+                <span key={st.platform} className="tabular-nums">
+                  <strong className="font-semibold">{st.shortLabel}</strong>：
+                  {st.message || (st.liveHitCount > 0 ? `实时新增 ${st.liveHitCount} 岗` : '已完成第 1 页查询')}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* 实时查询中跳过、未登录、风控或异常的平台提醒（含 SKIPPED） */}
           {liveErrorStatuses.length > 0 && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/30 bg-white/95 dark:bg-[#171d29]/95 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300">
+            <div
+              role="status"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-amber-500/35 bg-white dark:bg-[#171d29] px-3.5 py-2 text-xs text-amber-800 dark:text-amber-300 shadow-2xs"
+            >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               {liveErrorStatuses.map((st) => (
                 <span key={st.platform}>
-                  {st.shortLabel}：{st.message}
+                  <strong className="font-semibold">{st.shortLabel}</strong>：{st.message}
                 </span>
               ))}
             </div>
@@ -1863,7 +1893,7 @@ function ExplorePageContent() {
                 </div>
                 <div className="text-sm font-semibold text-foreground">输入公司或岗位词开始跨平台寻岗</div>
                 <p className="text-xs text-muted-foreground max-w-md mx-auto">
-                  回车秒查本机 6 平台；勾选就绪平台（含免登录央国企）可实时拉取第 1 页对照薪资。不知道搜什么可点上方「AI 找方向」。
+                  回车秒查本机 7 平台；勾选就绪平台（含免登录央国企）可实时拉取第 1 页对照薪资。不知道搜什么可点上方「AI 找方向」。
                 </p>
               </CardContent>
             </Card>

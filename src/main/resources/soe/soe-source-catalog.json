@@ -68,6 +68,23 @@
       "description": "广西省属重点国企（地矿、现代物流、国宏、交投等）最新社招与校招公告"
     },
     {
+      "id": "sydw_gxrc_recruit",
+      "name": "广西人才网 · 事业单位招聘报名",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "广西人才网事业单位频道",
+      "companyNature": "机关事业单位",
+      "companyTier": "PUBLIC_INSTITUTION",
+      "industry": "全行业",
+      "province": "广西",
+      "officialDomain": "sydw.gxrc.com",
+      "homeUrl": "https://sydw.gxrc.com/",
+      "listUrl": "https://sydw.gxrc.com/Sydw/0",
+      "defaultEnabled": false,
+      "supportsKeywordQuery": false,
+      "description": "广西人才网事业单位公开招聘报名公告频道（免登录，逐条识别报名中/已过期状态与发布日期，编制情况以公告原文为准）"
+    },
+    {
       "id": "gzw_sd_recruit",
       "name": "山东国资委 · 国企招聘专栏",
       "engine": "HTML_NOTICE",

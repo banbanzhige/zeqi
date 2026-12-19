@@ -146,8 +146,21 @@ public final class PlatformExpectationModels {
             String jobUrl,
             String jobLabels,
             boolean platformClosed,
-            boolean platformActiveConfirmed
+            boolean platformActiveConfirmed,
+            String favoritedAt
     ) {
+        public PlatformFavoriteItem(
+                String externalJobKey, String encryptUserId, String jobName, String companyName,
+                String salary, String location, String experience, String degree, String industry,
+                String companyScale, String financingStage, String hrName, String hrPosition,
+                String hrActiveStatus, String jobUrl, String jobLabels, boolean platformClosed,
+                boolean platformActiveConfirmed
+        ) {
+            this(externalJobKey, encryptUserId, jobName, companyName, salary, location, experience, degree,
+                    industry, companyScale, financingStage, hrName, hrPosition, hrActiveStatus,
+                    jobUrl, jobLabels, platformClosed, platformActiveConfirmed, null);
+        }
+
         public PlatformFavoriteItem(
                 String externalJobKey, String encryptUserId, String jobName, String companyName,
                 String salary, String location, String experience, String degree, String industry,
@@ -156,7 +169,7 @@ public final class PlatformExpectationModels {
         ) {
             this(externalJobKey, encryptUserId, jobName, companyName, salary, location, experience, degree,
                     industry, companyScale, financingStage, hrName, hrPosition, hrActiveStatus,
-                    jobUrl, jobLabels, platformClosed, false);
+                    jobUrl, jobLabels, platformClosed, false, null);
         }
 
         public PlatformFavoriteItem(
@@ -179,7 +192,7 @@ public final class PlatformExpectationModels {
         ) {
             this(externalJobKey, encryptUserId, jobName, companyName, salary, location,
                     experience, degree, industry, companyScale, financingStage,
-                    hrName, hrPosition, hrActiveStatus, jobUrl, jobLabels, false);
+                    hrName, hrPosition, hrActiveStatus, jobUrl, jobLabels, false, false, null);
         }
     }
 

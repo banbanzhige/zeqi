@@ -251,6 +251,7 @@ export default function NegotiationCard({
   }
 
   const isFirstHand = card.compensationSource === "FIRST_HAND"
+  const hasSalaryEstimate = card.monthlySalaryK != null && card.monthlySalaryK > 0
   const bm = card.marketBenchmark
 
   return (
@@ -262,11 +263,21 @@ export default function NegotiationCard({
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
               isFirstHand
                 ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                : "bg-slate-100 dark:bg-white/10 text-muted-foreground"
+                : hasSalaryEstimate
+                ? "bg-slate-100 dark:bg-white/10 text-muted-foreground"
+                : "bg-amber-500/12 text-amber-800 dark:text-amber-300"
             }`}
           >
-            <span className={`h-1.5 w-1.5 rounded-full ${isFirstHand ? "bg-emerald-500" : "bg-slate-400"}`} />
-            {isFirstHand ? "基于实聊条件测算" : "基于挂牌薪资估算（0-Key）"}
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                isFirstHand ? "bg-emerald-500" : hasSalaryEstimate ? "bg-slate-400" : "bg-amber-500"
+              }`}
+            />
+            {isFirstHand
+              ? "基于实聊条件测算"
+              : hasSalaryEstimate
+              ? "基于挂牌薪资估算（0-Key）"
+              : "薪资未知（待核实后测算）"}
           </span>
           <span className="text-[11px] text-muted-foreground">{card.workScheduleLabel}</span>
         </div>

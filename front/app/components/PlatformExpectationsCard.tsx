@@ -73,8 +73,8 @@ export interface ExpectationOverviewResponse {
   message?: string | null
 }
 
-/** 后端仅这四个平台的采集链路会按采集比重切分每轮预算（央国企与新接入的 wpin 不读该字段）。 */
-const QUOTA_WEIGHT_PLATFORMS = new Set(['boss', 'liepin', 'job51', 'zhilian'])
+/** 后端这五个平台的采集链路会按采集比重切分每轮预算（央国企与 wpin 暂不读该字段）。 */
+const QUOTA_WEIGHT_PLATFORMS = new Set(['boss', 'liepin', 'job51', 'zhilian', 'gxrc'])
 const QUOTA_WEIGHT_LEVELS = [1, 2, 3, 4, 5]
 const QUOTA_SCAN_BUDGET = COLLECTION_LIMIT_BOUNDS.monitorMaxScan.default
 
@@ -157,7 +157,7 @@ export default function PlatformExpectationsCard({
   autoSyncing = false,
 }: PlatformExpectationsCardProps) {
   const platformCode = normalizePlatformCode(platform)
-  const nativeRecommendations = platform === 'boss'
+  const nativeRecommendations = platform === 'boss' || platform === 'gxrc'
   const directionChannelLabel = nativeRecommendations ? '平台自选期望推荐流' : '按平台自选方向自动定向检索'
   const [overview, setOverview] = useState<ExpectationOverviewResponse | null>(null)
   const [loading, setLoading] = useState(true)

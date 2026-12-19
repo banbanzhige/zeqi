@@ -152,7 +152,7 @@ public class ResumeTailorService {
             if (ResumeModels.KIND_TAILORED.equalsIgnoreCase(r.getResumeKind())
                     && r.getTargetJobId() != null && r.getTargetJobId() > 0) {
                 String p = r.getTargetPlatform() != null && !r.getTargetPlatform().isBlank()
-                        ? r.getTargetPlatform().trim().toLowerCase(Locale.ROOT)
+                        ? ScoringModels.normalizePlatform(r.getTargetPlatform())
                         : ScoringModels.PLATFORM_BOSS;
                 tailoredByJob.putIfAbsent(new SuggestionKey(p, r.getTargetJobId(), r.getTargetTrackId()), r);
             }

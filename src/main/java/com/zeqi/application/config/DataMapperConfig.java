@@ -13,7 +13,8 @@ import org.springframework.context.annotation.Configuration;
         "com.zeqi.application.scoring.mapper",
         "com.zeqi.application.notification.mapper",
         "com.zeqi.application.soe.mapper",
-        "com.zeqi.application.wpin.mapper"
+        "com.zeqi.application.wpin.mapper",
+        "com.zeqi.application.gxrc.mapper"
 })
 public class DataMapperConfig {
 }

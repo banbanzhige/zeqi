@@ -103,6 +103,9 @@ public class PlaywrightManager {
     // 外聘网页面（出海/海外招聘，登录后采集）
     private Page wpinPage;
 
+    // 广西人才网页面（登录后按需采集）
+    private Page gxrcPage;
+
     // 登录状态追踪（平台 -> 是否已登录）
     private final Map<String, Boolean> loginStatus = new ConcurrentHashMap<>();
     private final Object loginStatusLock = new Object();
@@ -157,6 +160,9 @@ public class PlaywrightManager {
     // 控制是否暂停对wpinPage的后台监控
     private volatile boolean wpinMonitoringPaused = false;
 
+    // 控制是否暂停对gxrcPage的后台监控
+    private volatile boolean gxrcMonitoringPaused = false;
+
     // 智联登录探测诊断日志去重键（仅在页面/探测态变化时记一条无敏感信息的汇总日志）
     private volatile String lastZhilianDiagKey = "";
 
@@ -198,6 +204,8 @@ public class PlaywrightManager {
     private static final String ZHILIAN_LOGIN_URL = "https://passport.zhaopin.com/login";
     private static final String WPIN_URL = "https://www.wpinjobs.com/home/jobs/jobs_list.htm";
     private static final String WPIN_LOGIN_URL = "https://www.wpinjobs.com/members/login.htm";
+    private static final String GXRC_URL = "https://s.gxrc.com/";
+    private static final String GXRC_LOGIN_URL = "https://my.gxrc.com/login?returnUrl=/";
     // 严格限定智联 Passport 登录面板/扫码登录组件，绝不匹配页面常驻的 APP/小程序下载二维码（div[class*='qrcode'] / img[src*='qrcode']）
     private static final String ZHILIAN_LOGIN_PANEL_SELECTOR =
             "div.zppp-panel-normal-bar__img, "
@@ -217,6 +225,7 @@ public class PlaywrightManager {
     private static final String JOB51_DOMAIN = "51job.com";
     private static final String ZHILIAN_DOMAIN = "zhaopin.com";
     private static final String WPIN_DOMAIN = "wpinjobs.com";
+    private static final String GXRC_DOMAIN = "gxrc.com";
     // 降噪：51job Cookie保存日志节流状态
 
     // 全平台关键鉴权 Cookie 轮换同步状态（仅存 SHA-256 摘要，绝不记录明文 Cookie）
@@ -653,7 +662,7 @@ public class PlaywrightManager {
         if (isPlatformReady(key)) {
             return false;
         }
-        boolean directToLogin = ("liepin".equals(key) || "51job".equals(key) || "wpin".equals(key)) && !hasSavedSession(key);
+        boolean directToLogin = ("liepin".equals(key) || "51job".equals(key) || "wpin".equals(key) || "gxrc".equals(key)) && !hasSavedSession(key);
         runOnPlaywright(() -> ensurePlatformReadyInternal(key, directToLogin));
         return directToLogin;
     }
@@ -969,6 +978,7 @@ public class PlaywrightManager {
                 case "51job" -> setup51jobPlatform(directToLogin);
                 case "zhilian" -> setupZhilianPlatform();
                 case "wpin" -> setupWpinPlatform(directToLogin);
+                case "gxrc" -> setupGxrcPlatform(directToLogin);
                 default -> throw new IllegalArgumentException("Unsupported platform: " + key);
             }
             initializedPlatforms.add(key);
@@ -1019,6 +1029,7 @@ public class PlaywrightManager {
         job51Page = null;
         zhilianPage = null;
         wpinPage = null;
+        gxrcPage = null;
         startupBlankPages.clear();
         loginWindowUntilMs.clear();
         initializedPlatforms.clear();
@@ -1042,6 +1053,7 @@ public class PlaywrightManager {
             case "51job", "job51" -> "51job";
             case "zhilian" -> "zhilian";
             case "wpin", "wpinjobs" -> "wpin";
+            case "gxrc", "广西人才", "广西人才网" -> "gxrc";
             default -> throw new IllegalArgumentException("Unsupported platform: " + platform);
         };
     }
@@ -1053,6 +1065,7 @@ public class PlaywrightManager {
             case "51job" -> job51Page;
             case "zhilian" -> zhilianPage;
             case "wpin" -> wpinPage;
+            case "gxrc" -> gxrcPage;
             default -> null;
         };
     }
@@ -1064,6 +1077,7 @@ public class PlaywrightManager {
             case "51job" -> job51Page = page;
             case "zhilian" -> zhilianPage = page;
             case "wpin" -> wpinPage = page;
+            case "gxrc" -> gxrcPage = page;
             default -> throw new IllegalArgumentException("Unsupported platform: " + key);
         }
     }
@@ -2862,7 +2876,7 @@ public class PlaywrightManager {
         }
         String platform = resolvePlatformByHost(lowerHost);
         if (platform == null) {
-            throw new IllegalArgumentException("仅支持在受控浏览器中打开 Boss直聘、智联招聘、猎聘、51job 或外聘网职位页面");
+            throw new IllegalArgumentException("仅支持在受控浏览器中打开 Boss直聘、智联招聘、猎聘、51job、外聘网或广西人才网职位页面");
         }
         return new ValidatedPlatformUrl(uri.toASCIIString(), platform);
     }
@@ -2873,6 +2887,7 @@ public class PlaywrightManager {
         if (matchesDomain(lowerHost, LIEPIN_DOMAIN)) return "liepin";
         if (matchesDomain(lowerHost, JOB51_DOMAIN)) return "51job";
         if (matchesDomain(lowerHost, "wpinjobs.com")) return "wpin";
+        if (matchesDomain(lowerHost, GXRC_DOMAIN)) return "gxrc";
         return null;
     }
 
@@ -3280,6 +3295,7 @@ public class PlaywrightManager {
             case "51job" -> JOB51_DOMAIN;
             case "zhilian" -> ZHILIAN_DOMAIN;
             case "wpin" -> WPIN_DOMAIN;
+            case "gxrc" -> GXRC_DOMAIN;
             default -> "";
         };
     }
@@ -3319,7 +3335,7 @@ public class PlaywrightManager {
             }
             try {
                 List<Cookie> cookies = readPlatformCookies(key);
-                if (!"wpin".equals(key) || !cookies.isEmpty()) {
+                if ((!"wpin".equals(key) && !"gxrc".equals(key)) || !cookies.isEmpty()) {
                     saveCookieSnapshot(key, cookies, computeActiveAuthCookieHash(key, cookies), remark);
                 }
             } catch (Exception e) {
@@ -3589,6 +3605,252 @@ public class PlaywrightManager {
         wpinMonitoringPaused = false;
     }
 
+    // ==================== 广西人才网（gxrc）登录态管理 ====================
+
+    enum GxrcLoginState {
+        SIGNED_IN,
+        SIGNED_OUT,
+        UNKNOWN
+    }
+
+    void setGxrcPageForTest(Page page) {
+        this.gxrcPage = page;
+    }
+
+    private void setupGxrcPlatform(boolean directToLogin) {
+        log.info("开始初始化广西人才网平台{}...", directToLogin ? "（直达登录页）" : "");
+        injectSavedCookiesIfMissingAuth("gxrc");
+        String entryUrl = directToLogin ? GXRC_LOGIN_URL : GXRC_URL;
+        try {
+            gxrcPage.navigate(entryUrl, new Page.NavigateOptions()
+                    .setTimeout(45_000)
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        } catch (Exception e) {
+            log.warn("广西人才网导航到 {} 异常: {}", entryUrl, e.getMessage());
+        }
+        try {
+            gxrcPage.waitForTimeout(1000);
+        } catch (Exception ignored) {}
+        GxrcLoginState initialState = observeGxrcLogin(gxrcPage);
+        if (initialState == GxrcLoginState.SIGNED_IN) {
+            setLoginStatus("gxrc", true);
+            syncAuthCookiesIfRotated("gxrc", "广西人才网初始化已登录自动保存", false);
+        } else {
+            setLoginStatus("gxrc", false);
+        }
+        setupGxrcLoginMonitoring(gxrcPage);
+    }
+
+    private void setupGxrcLoginMonitoring(Page page) {
+        page.onFrameNavigated(frame -> {
+            if (frame == page.mainFrame()) {
+                if (!gxrcMonitoringPaused && !isPlaywrightBusy()) {
+                    checkGxrcLoginStatus(page);
+                }
+            }
+        });
+        log.info("广西人才网平台登录状态监控已启用");
+    }
+
+    public boolean checkIfGxrcLoggedIn() {
+        if (!isPlatformReady("gxrc") || gxrcPage == null || gxrcPage.isClosed()) {
+            return false;
+        }
+        return callOnPlaywright(() -> checkIfGxrcLoggedIn(gxrcPage));
+    }
+
+    /**
+     * 主动探测并同步更新广西人才网登录状态、SSE 推送与轮换 Cookie（供 POST /api/gxrc/login/check 调用）。
+     */
+    public boolean refreshGxrcLoginStatus() {
+        if (!isPlatformReady("gxrc") || gxrcPage == null || gxrcPage.isClosed()) {
+            return isLoggedIn("gxrc");
+        }
+        return callOnPlaywright(() -> {
+            checkGxrcLoginStatus(gxrcPage);
+            return isLoggedIn("gxrc");
+        });
+    }
+
+    /**
+     * 三域同源只读三态探测广西人才网登录态（调研 3.2 / M2.1）：
+     * - s.gxrc.com -> GET /api/User/Identity（校 code=1 且 jobSeekerID 有效）；
+     * - my.gxrc.com -> GET /api/my/info（以响应结构识别，缺默认简历不等于掉线）；
+     * - www.gxrc.com -> POST /UserService/LoginInfo（校 IsLogin 布尔值）；
+     * 其余未探测子域返回 UNKNOWN，绝不以 Cookie 直接绕过业务探针或触发 IM。
+     */
+    GxrcLoginState observeGxrcLogin(Page page) {
+        if (page == null) {
+            return GxrcLoginState.UNKNOWN;
+        }
+        try {
+            String currentUrl = readLivePageUrl(page);
+            if (currentUrl == null || currentUrl.isBlank() || currentUrl.toLowerCase(Locale.ROOT).startsWith("about:")) {
+                return GxrcLoginState.UNKNOWN;
+            }
+            if (!isHostMatchingDomain(currentUrl, GXRC_DOMAIN)) {
+                return GxrcLoginState.UNKNOWN;
+            }
+            if (com.zeqi.worker.gxrc.GxrcReadPage.isLoginUrl(currentUrl)) {
+                return GxrcLoginState.SIGNED_OUT;
+            }
+            if (com.zeqi.worker.gxrc.GxrcReadPage.isSameOriginHost(currentUrl, com.zeqi.worker.gxrc.GxrcReadPage.HOST_SEARCH)) {
+                var probe = com.zeqi.worker.gxrc.GxrcReadPage.getJsonSameOrigin(
+                        page, com.zeqi.worker.gxrc.GxrcCollector.IDENTITY_API_URL, com.zeqi.worker.gxrc.GxrcReadPage.HOST_SEARCH);
+                if (probe.statusCode() == 401) {
+                    return GxrcLoginState.SIGNED_OUT;
+                }
+                if (probe.ok() && probe.statusCode() == 200 && probe.body() != null && !probe.body().isBlank()) {
+                    try {
+                        org.json.JSONObject root = new org.json.JSONObject(probe.body());
+                        org.json.JSONObject data = root.optJSONObject("data");
+                        if (root.optInt("code", 0) == 1 && data != null && data.has("jobSeekerID") && !data.isNull("jobSeekerID")) {
+                            String seekerId = String.valueOf(data.opt("jobSeekerID")).trim();
+                            if (!seekerId.isEmpty() && !"0".equals(seekerId)) {
+                                return needsFreshPlatformAuth("gxrc") && !hasActivePlatformAuthCookie("gxrc")
+                                        ? GxrcLoginState.SIGNED_OUT : GxrcLoginState.SIGNED_IN;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        return GxrcLoginState.UNKNOWN;
+                    }
+                }
+                return GxrcLoginState.UNKNOWN;
+            }
+            if (com.zeqi.worker.gxrc.GxrcReadPage.isSameOriginHost(currentUrl, com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY)) {
+                var probe = com.zeqi.worker.gxrc.GxrcReadPage.getJsonSameOrigin(
+                        page, "https://my.gxrc.com/api/my/info", com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY);
+                if (probe.statusCode() == 401) {
+                    return GxrcLoginState.SIGNED_OUT;
+                }
+                if (probe.ok() && probe.statusCode() == 200 && probe.body() != null && !probe.body().isBlank()) {
+                    try {
+                        org.json.JSONObject root = new org.json.JSONObject(probe.body());
+                        org.json.JSONObject data = root.optJSONObject("data");
+                        if (root.optInt("code", 0) == 1 && data != null
+                                && (data.has("jobSeekerName") || data.has("deliverCount") || data.has("favoriteCount"))) {
+                            return needsFreshPlatformAuth("gxrc") && !hasActivePlatformAuthCookie("gxrc")
+                                    ? GxrcLoginState.SIGNED_OUT : GxrcLoginState.SIGNED_IN;
+                        }
+                    } catch (Exception ignored) {
+                        return GxrcLoginState.UNKNOWN;
+                    }
+                }
+                return GxrcLoginState.UNKNOWN;
+            }
+            if (com.zeqi.worker.gxrc.GxrcReadPage.isSameOriginHost(currentUrl, com.zeqi.worker.gxrc.GxrcReadPage.HOST_WWW)) {
+                var probe = com.zeqi.worker.gxrc.GxrcReadPage.postEmptySameOrigin(
+                        page, "https://www.gxrc.com/UserService/LoginInfo", com.zeqi.worker.gxrc.GxrcReadPage.HOST_WWW);
+                if (probe.statusCode() == 401) {
+                    return GxrcLoginState.SIGNED_OUT;
+                }
+                if (probe.ok() && probe.statusCode() == 200 && probe.body() != null && !probe.body().isBlank()) {
+                    try {
+                        org.json.JSONObject root = new org.json.JSONObject(probe.body());
+                        if (root.has("IsLogin") && root.opt("IsLogin") instanceof Boolean isLogin) {
+                            if (!isLogin) return GxrcLoginState.SIGNED_OUT;
+                            return needsFreshPlatformAuth("gxrc") && !hasActivePlatformAuthCookie("gxrc")
+                                    ? GxrcLoginState.SIGNED_OUT : GxrcLoginState.SIGNED_IN;
+                        }
+                    } catch (Exception ignored) {
+                        return GxrcLoginState.UNKNOWN;
+                    }
+                }
+                return GxrcLoginState.UNKNOWN;
+            }
+            return GxrcLoginState.UNKNOWN;
+        } catch (Exception e) {
+            log.debug("检测广西人才网登录态异常（保持 UNKNOWN 不误判掉线）: {}", e.getMessage());
+            return GxrcLoginState.UNKNOWN;
+        }
+    }
+
+    boolean checkIfGxrcLoggedIn(Page page) {
+        return observeGxrcLogin(page) == GxrcLoginState.SIGNED_IN;
+    }
+
+    void checkGxrcLoginStatus(Page page) {
+        GxrcLoginState observed = observeGxrcLogin(page);
+        if (observed == GxrcLoginState.SIGNED_OUT) {
+            setLoginStatus("gxrc", false);
+        } else if (observed == GxrcLoginState.SIGNED_IN) {
+            if (!isLoggedIn("gxrc")) {
+                setLoginStatus("gxrc", true);
+                clearLoginInteraction("gxrc");
+                syncAuthCookiesIfRotated("gxrc", "广西人才网登录成功自动保存", true);
+            } else {
+                syncAuthCookiesIfRotated("gxrc", "gxrc session cookie rotated", false);
+            }
+        }
+    }
+
+    public void triggerGxrcLogin() {
+        withForegroundBrowserOperation(() -> {
+            triggerGxrcLoginInternal();
+            return null;
+        });
+    }
+
+    private void triggerGxrcLoginInternal() {
+        markLoginInteractionActive("gxrc");
+        boolean directToLogin = ensurePlatformReadyForLogin("gxrc");
+        if (checkIfGxrcLoggedIn()) {
+            clearLoginInteraction("gxrc");
+            runOnPlaywright(() -> {
+                if (gxrcPage != null && !gxrcPage.isClosed()) {
+                    gxrcPage.bringToFront();
+                }
+            });
+            return;
+        }
+        runOnPlaywright(() -> {
+            boolean freshLogin = prepareExpiredSessionLogin("gxrc");
+            if (gxrcPage == null || gxrcPage.isClosed()) {
+                gxrcPage = context.newPage();
+                gxrcPage.setDefaultTimeout(DEFAULT_TIMEOUT);
+                attachDiagnosticResponseListener("gxrc", gxrcPage);
+            }
+            gxrcPage.bringToFront();
+            String currentUrl = "";
+            try { currentUrl = gxrcPage.url(); } catch (Exception ignored) {}
+            if (freshLogin || !directToLogin || !com.zeqi.worker.gxrc.GxrcReadPage.isLoginUrl(currentUrl)) {
+                gxrcPage.navigate(GXRC_LOGIN_URL, new Page.NavigateOptions()
+                        .setTimeout(35_000)
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+            }
+            gxrcPage.bringToFront();
+        });
+    }
+
+    public void invalidateGxrcLogin() {
+        runOnPlaywright(() -> {
+            markLoginExpired("gxrc");
+            resetGxrcLoginPage();
+        });
+    }
+
+    private void resetGxrcLoginPage() {
+        setLoginStatus("gxrc", false);
+        Page page = gxrcPage;
+        if (page == null || page.isClosed()) return;
+        try {
+            page.navigate("about:blank", new Page.NavigateOptions()
+                    .setTimeout(5_000)
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+        } catch (Exception e) {
+            gxrcPage = null;
+            closeQuietly(page, "广西人才网过期会话页面");
+        }
+    }
+
+    public void pauseGxrcMonitoring() {
+        gxrcMonitoringPaused = true;
+    }
+
+    public void resumeGxrcMonitoring() {
+        gxrcMonitoringPaused = false;
+    }
+
     /**
      * 检查登录状态（Boss 支持三态只读观测、掉线回写与轮换 Cookie 节流同步）
      *
@@ -3766,6 +4028,16 @@ public class PlaywrightManager {
                         || lower.contains("user") || lower.contains("auth") || lower.contains("token")
                         || lower.contains("login") || lower.startsWith("qs_");
             }
+            case "gxrc" -> {
+                // 调研 3.2：严格收敛为已观测的 .gxrc.com HttpOnly 鉴权 Cookie（js / st / sr），排除匿名 ASP.NET_SessionId 与统计 Cookie
+                String lower = name.toLowerCase(Locale.ROOT);
+                if (lower.equals("asp.net_sessionid") || lower.equals("bid")
+                        || lower.startsWith("hm_lvt_") || lower.startsWith("hm_lpvt_")
+                        || lower.equals("_ga") || lower.equals("_gid") || lower.startsWith("acw_")) {
+                    yield false;
+                }
+                yield lower.equals("js") || lower.equals("st") || lower.equals("sr");
+            }
             default -> false;
         };
     }
@@ -3802,6 +4074,8 @@ public class PlaywrightManager {
                         }
                         if ("wpin".equals(key)) {
                             resetWpinLoginPage();
+                        } else if ("gxrc".equals(key)) {
+                            resetGxrcLoginPage();
                         }
                     } finally {
                         setLoginStatus(key, false, "MANUAL_LOGOUT", null);
@@ -4180,6 +4454,9 @@ public class PlaywrightManager {
                 if (wpinPage != null && !wpinPage.isClosed() && !wpinMonitoringPaused) {
                     checkWpinLoginStatus(wpinPage);
                 }
+                if (gxrcPage != null && !gxrcPage.isClosed() && !gxrcMonitoringPaused) {
+                    checkGxrcLoginStatus(gxrcPage);
+                }
             } catch (Exception e) {
                 log.debug("定时登录检测异常: {}", e.getMessage());
             }
@@ -4221,6 +4498,7 @@ public class PlaywrightManager {
                 closeQuietly(job51Page, "51job页面");
                 closeQuietly(zhilianPage, "智联招聘页面");
                 closeQuietly(wpinPage, "外聘网页面");
+                closeQuietly(gxrcPage, "广西人才网页面");
                 for (Page blank : new ArrayList<>(startupBlankPages)) {
                     closeQuietly(blank, "启动空白页");
                 }
@@ -4248,6 +4526,7 @@ public class PlaywrightManager {
                 job51Page = null;
                 zhilianPage = null;
                 wpinPage = null;
+                gxrcPage = null;
                 activeBrowserSession = null;
                 activeProfilePendingClears = Set.of();
                 initializedPlatforms.clear();
@@ -4612,6 +4891,20 @@ public class PlaywrightManager {
      */
     private Page createBackgroundTabOrFallback(String label) {
         return createBackgroundTab(label, true);
+    }
+
+    /**
+     * 供已在 Playwright 线程上运行的跨子域采集任务按需创建后台只读临时页并挂载详细诊断监听器，避免抢夺前台焦点。
+     */
+    public Page openBackgroundReadOnlySubTab(String platform, String label) {
+        String key = normalizePlatform(platform);
+        if (context == null || browserClosed) return null;
+        Page page = createBackgroundTabOrFallback(label);
+        if (page != null) {
+            page.setDefaultTimeout(DEFAULT_TIMEOUT);
+            attachDiagnosticResponseListener(key, page);
+        }
+        return page;
     }
 
     private Page createBackgroundTab(String label, boolean allowForegroundFallback) {
@@ -5421,6 +5714,10 @@ public class PlaywrightManager {
                     || lower.contains("passport.51job.com/")
                     || lower.contains("vapi.51job.com/");
             case "wpin" -> lower.contains("wpinjobs.com/members/") || lower.contains("wpinjobs.com/home/jobs/");
+            case "gxrc" -> lower.contains("s.gxrc.com/api/")
+                    || lower.contains("my.gxrc.com/api/")
+                    || lower.contains("www.gxrc.com/cdn-api/")
+                    || lower.contains("www.gxrc.com/userservice/");
             default -> false;
         };
     }

@@ -10,7 +10,7 @@ interface DigestMarkdownViewProps {
 }
 
 const RECRUITMENT_DOMAINS = [
-  'zhipin.com', 'zhaopin.com', 'liepin.com', '51job.com', 'wpinjobs.com',
+  'zhipin.com', 'zhaopin.com', 'liepin.com', '51job.com', 'wpinjobs.com', 'gxrc.com',
   'iguopin.com', 'ncss.cn', 'zhiye.com', 'wecruit.hotjob.cn',
 ]
 

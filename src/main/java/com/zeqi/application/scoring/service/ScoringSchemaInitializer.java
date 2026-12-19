@@ -71,6 +71,7 @@ public class ScoringSchemaInitializer {
             ensureSoeTables(stmt);
             ensureJobFeedbackTable(stmt);
             ensureWpinTables(stmt);
+            ensureGxrcTables(stmt);
             ensureExploreAndStarTables(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
@@ -1588,6 +1589,159 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "monitor_max_scan", "INTEGER NOT NULL DEFAULT 40");
         addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "full_max_scan", "INTEGER NOT NULL DEFAULT 100");
         addColumnIfMissing(stmt, wpinCfgCols, "wpin_config", "manual_batch_deliver_limit", "INTEGER NOT NULL DEFAULT 10");
+    }
+
+    /**
+     * M1.3：初始化第 7 平台「广西人才网（gxrc）」岗位与配置表（个人业务表，绝不入 BuildCleanTemplateDb 保留白名单）。
+     */
+    private void ensureGxrcTables(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS gxrc_data (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_key TEXT NOT NULL UNIQUE,
+                    external_job_id TEXT NOT NULL,
+                    numeric_position_id TEXT,
+                    numeric_enterprise_id TEXT,
+                    enterprise_guid TEXT,
+                    job_name TEXT NOT NULL,
+                    company_name TEXT NOT NULL,
+                    salary TEXT,
+                    city_code TEXT,
+                    district_code TEXT,
+                    location TEXT,
+                    experience TEXT,
+                    degree TEXT,
+                    industry TEXT,
+                    company_scale TEXT,
+                    company_nature TEXT,
+                    company_address TEXT,
+                    introduce TEXT,
+                    job_description TEXT,
+                    job_labels TEXT,
+                    welfare_tags_json TEXT,
+                    major_requirements TEXT,
+                    recruitment_type TEXT,
+                    source_url TEXT NOT NULL,
+                    published_at TEXT,
+                    jd_complete INTEGER NOT NULL DEFAULT 0,
+                    recruitment_status TEXT,
+                    hr_name TEXT,
+                    hr_active_status TEXT,
+                    hr_status_observed_at TEXT,
+                    longitude REAL,
+                    latitude REAL,
+                    business_district TEXT,
+                    geo_source TEXT,
+                    is_platform_favorite INTEGER NOT NULL DEFAULT 0,
+                    platform_favorited_at TEXT,
+                    source_expect_id TEXT,
+                    source_expect_label TEXT,
+                    delivery_status TEXT NOT NULL DEFAULT '未投递',
+                    delivered_at TEXT,
+                    delivered_at_precision TEXT,
+                    delivered_at_unknown INTEGER NOT NULL DEFAULT 0,
+                    first_seen_at TEXT,
+                    last_seen_at TEXT,
+                    seen_count INTEGER NOT NULL DEFAULT 1,
+                    observation_status TEXT NOT NULL DEFAULT 'ACTIVE',
+                    user_ignored INTEGER NOT NULL DEFAULT 0,
+                    user_archived INTEGER NOT NULL DEFAULT 0,
+                    is_baseline INTEGER NOT NULL DEFAULT 0,
+                    closed_at TEXT,
+                    last_detail_fetched_at TEXT,
+                    last_verified_active_at TEXT,
+                    search_keywords TEXT,
+                    track_ids_json TEXT,
+                    source_type TEXT NOT NULL DEFAULT 'KEYWORD_SEARCH',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT
+                )
+                """);
+        Set<String> gxrcDataCols = loadTableColumns(stmt, "gxrc_data");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "numeric_position_id", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "numeric_enterprise_id", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "enterprise_guid", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "city_code", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "district_code", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "company_nature", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "introduce", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "welfare_tags_json", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "major_requirements", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "recruitment_type", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "jd_complete", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "recruitment_status", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "hr_name", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "hr_active_status", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "hr_status_observed_at", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "longitude", "REAL");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "latitude", "REAL");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "business_district", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "geo_source", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "is_platform_favorite", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "platform_favorited_at", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "source_expect_id", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "source_expect_label", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "delivered_at_precision", "TEXT");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "delivered_at_unknown", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcDataCols, "gxrc_data", "last_verified_active_at", "TEXT");
+        stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_gxrc_job_key ON gxrc_data (job_key)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_gxrc_data_external_id ON gxrc_data (external_job_id)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_gxrc_data_obs_status ON gxrc_data (observation_status, user_ignored, user_archived)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_gxrc_data_favorite ON gxrc_data (is_platform_favorite)");
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS gxrc_config (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    monitor_enabled INTEGER NOT NULL DEFAULT 0,
+                    monitor_interval_minutes INTEGER NOT NULL DEFAULT 60,
+                    monitor_active_hours TEXT NOT NULL DEFAULT '08:00-22:00',
+                    keywords_json TEXT NOT NULL DEFAULT '[]',
+                    target_cities_json TEXT NOT NULL DEFAULT '[]',
+                    target_districts_json TEXT NOT NULL DEFAULT '[]',
+                    order_type INTEGER NOT NULL DEFAULT 2,
+                    work_property INTEGER NOT NULL DEFAULT 0,
+                    salary_codes_json TEXT NOT NULL DEFAULT '[]',
+                    degree_code INTEGER NOT NULL DEFAULT 0,
+                    work_age TEXT NOT NULL DEFAULT '',
+                    first_day TEXT NOT NULL DEFAULT '',
+                    enterprise_properties_json TEXT NOT NULL DEFAULT '[]',
+                    welfares_json TEXT NOT NULL DEFAULT '[]',
+                    employee_numbers_json TEXT NOT NULL DEFAULT '[]',
+                    emergency_only INTEGER NOT NULL DEFAULT 0,
+                    only_online_hr INTEGER NOT NULL DEFAULT 0,
+                    max_jobs_per_keyword INTEGER NOT NULL DEFAULT 60,
+                    detail_budget_per_run INTEGER NOT NULL DEFAULT 30,
+                    daily_detail_budget INTEGER NOT NULL DEFAULT 150,
+                    daily_detail_used INTEGER NOT NULL DEFAULT 0,
+                    daily_detail_date TEXT,
+                    pending_queue_limit INTEGER NOT NULL DEFAULT 150,
+                    pending_queue_resume_limit INTEGER NOT NULL DEFAULT 100,
+                    enable_expect_feed INTEGER NOT NULL DEFAULT 0,
+                    enable_keyword_search INTEGER NOT NULL DEFAULT 1,
+                    monitor_max_scan INTEGER NOT NULL DEFAULT 60,
+                    full_max_scan INTEGER NOT NULL DEFAULT 120,
+                    account_fingerprint TEXT,
+                    updated_at TEXT
+                )
+                """);
+        Set<String> gxrcCfgCols = loadTableColumns(stmt, "gxrc_config");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "target_districts_json", "TEXT NOT NULL DEFAULT '[]'");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "order_type", "INTEGER NOT NULL DEFAULT 2");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "work_property", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "salary_codes_json", "TEXT NOT NULL DEFAULT '[]'");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "degree_code", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "work_age", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "first_day", "TEXT NOT NULL DEFAULT ''");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "enterprise_properties_json", "TEXT NOT NULL DEFAULT '[]'");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "welfares_json", "TEXT NOT NULL DEFAULT '[]'");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "employee_numbers_json", "TEXT NOT NULL DEFAULT '[]'");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "emergency_only", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "only_online_hr", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "enable_expect_feed", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "enable_keyword_search", "INTEGER NOT NULL DEFAULT 1");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "monitor_max_scan", "INTEGER NOT NULL DEFAULT 60");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "full_max_scan", "INTEGER NOT NULL DEFAULT 120");
+        addColumnIfMissing(stmt, gxrcCfgCols, "gxrc_config", "account_fingerprint", "TEXT");
     }
 
     /**

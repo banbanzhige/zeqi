@@ -195,9 +195,10 @@ class CrossPlatformOverviewP5CTest {
         Map<String, Object> summary = overviewService.getHomeOverview();
         assertEquals(Boolean.TRUE, summary.get("success"));
 
-        // 1. 全 6 平台全部开启智能评分 & 支持快扫（5 个登录平台支持登录触发，soe 为免登录公开源）
+        // 1. 全 7 平台全部开启智能评分 & 支持快扫（6 个登录平台支持登录触发，soe 为免登录公开源）
         List<Map<String, Object>> platforms = (List<Map<String, Object>>) summary.get("platforms");
-        assertEquals(6, platforms.size());
+        assertEquals(7, platforms.size());
+        assertTrue(platforms.stream().anyMatch(pf -> "gxrc".equals(pf.get("code")) && "广西人才网".equals(pf.get("name"))));
         for (Map<String, Object> pf : platforms) {
             assertEquals(Boolean.TRUE, pf.get("scoringEnabled"), "平台应已开启智能评分: " + pf.get("code"));
             assertEquals(Boolean.TRUE, pf.get("supportsQuickScan"));
@@ -207,7 +208,7 @@ class CrossPlatformOverviewP5CTest {
 
         // 2. 跨平台 KPI 聚合正确
         Map<String, Object> kpi = (Map<String, Object>) summary.get("funnelKpi");
-        assertEquals(6, kpi.get("scoringEnabledPlatformCount"));
+        assertEquals(7, kpi.get("scoringEnabledPlatformCount"));
         assertEquals(4, kpi.get("activeTotalCount"));
         assertEquals(4, kpi.get("pendingHighGradeCount"));
         assertEquals(6, kpi.get("todayDeliveredCount")); // 3 + 2 + 0 + 1
@@ -242,7 +243,8 @@ class CrossPlatformOverviewP5CTest {
         Map<String, Object> monitorSummary = overviewService.getMonitorStatusSummary();
         assertEquals(Boolean.TRUE, monitorSummary.get("anyRunning"));
         Map<String, Object> monitorPlatforms = (Map<String, Object>) monitorSummary.get("platforms");
-        assertEquals(6, monitorPlatforms.size());
+        assertEquals(7, monitorPlatforms.size());
+        assertTrue(monitorPlatforms.containsKey("gxrc"));
         assertEquals(Boolean.TRUE, ((Map<String, Object>) monitorPlatforms.get("51job")).get("isRunning"));
     }
 

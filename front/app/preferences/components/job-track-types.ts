@@ -140,11 +140,16 @@ export const TRACK_PLATFORM_OPTIONS = [
   { code: 'zhilian', label: '智联招聘', short: '智联', href: '/zhilian?tab=config' },
   { code: 'soe', label: '央国企招聘', short: '央国企', href: '/soe?tab=config' },
   { code: 'wpin', label: '外聘网', short: '外聘', href: '/wpin?tab=config' },
+  { code: 'gxrc', label: '广西人才网', short: '广西人才', href: '/gxrc?tab=config' },
 ] as const
 
 export function normalizePlatformCode(code: string): string {
   const lower = (code || '').trim().toLowerCase()
-  return lower === '51job' ? 'job51' : lower
+  if (lower === '51job' || lower === 'job51') return 'job51'
+  if (lower === 'gxrc' || lower === 'gxrc.com' || lower === '广西人才' || lower === '广西人才网') return 'gxrc'
+  if (lower === 'wpin' || lower === 'wpinjobs' || lower === '外聘' || lower === '外聘网') return 'wpin'
+  if (lower === 'soe' || lower === '央国企' || lower === '央国企招聘') return 'soe'
+  return lower
 }
 
 export function formatPlatformShort(code: string): string {

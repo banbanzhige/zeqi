@@ -231,13 +231,14 @@ export default function StarredJobsTab({
               onChange={(e) => setPlatformFilter(e.target.value)}
               className="h-9 w-36 text-xs"
             >
-              <option value="all">全部 6 平台</option>
+              <option value="all">全部 7 平台</option>
               <option value="boss">Boss直聘</option>
               <option value="zhilian">智联招聘</option>
               <option value="liepin">猎聘</option>
               <option value="job51">51job</option>
               <option value="soe">央国企招聘</option>
               <option value="wpin">外聘网</option>
+              <option value="gxrc">广西人才网</option>
             </Select>
             <Select
               value={sortBy}
@@ -316,7 +317,7 @@ export default function StarredJobsTab({
                   显示全部 {items.length} 个关注岗位
                 </button>
               ) : (
-                '在「定向寻岗」搜到心仪机会点一下「关注」，或在 Boss、智联、猎聘、51job、央国企、外聘网任意列表点星标，都会集中汇总到这里，方便你统一拉 JD、精修简历与投递。'
+                '在「定向寻岗」搜到心仪机会点一下「关注」，或在 Boss、智联、猎聘、51job、央国企、外聘网、广西人才网任意列表点星标，都会集中汇总到这里，方便你统一拉 JD、精修简历与投递。'
               )}
             </p>
           </CardContent>

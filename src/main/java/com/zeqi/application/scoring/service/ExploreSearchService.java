@@ -241,6 +241,8 @@ public class ExploreSearchService {
                         searchClient.searchPlatformFirstPage(p, queryText, city, maxPerPlatform);
                 List<ExploreJobItemDto> liveList = res != null && res.items() != null ? res.items() : List.of();
                 int liveCount = liveList.size();
+                int platformLiveNew = 0;
+                int platformLiveOverlap = 0;
                 for (ExploreJobItemDto liveItem : liveList) {
                     if (liveItem == null || !isNonBlank(liveItem.getJobKey())) continue;
                     String normP = ScoringModels.normalizePlatform(liveItem.getPlatform());
@@ -251,6 +253,7 @@ public class ExploreSearchService {
                     if (merged != null) {
                         // 本机搜索已命中 + 实时再次出现 → 标记 BOTH，补齐缺失展示字段但不改本地状态
                         merged.setSourceOrigin(ExploreSearchModels.ORIGIN_BOTH);
+                        platformLiveOverlap++;
                         if (!isNonBlank(merged.getSalary()) && isNonBlank(liveItem.getSalary())) {
                             merged.setSalary(liveItem.getSalary());
                             merged.setParsedSalaryMedianK(liveItem.getParsedSalaryMedianK());
@@ -267,6 +270,7 @@ public class ExploreSearchService {
                         ExploreJobItemDto hydrated = buildFromLocalJob(
                                 normP, liveItem.getJobKey(), localExisting, localPreEvalMap.get(ck), starredMap.get(ck));
                         hydrated.setSourceOrigin(ExploreSearchModels.ORIGIN_BOTH);
+                        platformLiveOverlap++;
                         if (!hydrated.isHasFullJd() && liveItem.isHasFullJd()) {
                             hydrated.setJobDescription(liveItem.getJobDescription());
                             hydrated.setHasFullJd(true);
@@ -279,6 +283,17 @@ public class ExploreSearchService {
                         applyRelevanceAndNoise(liveItem, company, role);
                         mergedByKey.put(ck, liveItem);
                         totalLiveNew++;
+                        platformLiveNew++;
+                    }
+                }
+                String statusMsg = res != null ? res.message() : "查询无响应";
+                if (res != null && ExploreSearchModels.STATUS_SUCCESS.equals(res.status()) && liveCount > 0) {
+                    if (platformLiveNew > 0 && platformLiveOverlap > 0) {
+                        statusMsg = statusMsg + "（新增 " + platformLiveNew + " 条，" + platformLiveOverlap + " 条已在本地库）";
+                    } else if (platformLiveNew > 0) {
+                        statusMsg = statusMsg + "（新增 " + platformLiveNew + " 条）";
+                    } else if (platformLiveOverlap > 0) {
+                        statusMsg = statusMsg + "（均已在本地库）";
                     }
                 }
                 statusMap.put(p, PlatformSearchStatusDto.builder()
@@ -289,7 +304,7 @@ public class ExploreSearchService {
                         .localHitCount(localCount)
                         .liveHitCount(liveCount)
                         .elapsedMs(res != null ? res.elapsedMs() : 0L)
-                        .message(res != null ? res.message() : "查询无响应")
+                        .message(statusMsg)
                         .build());
             }
         }

@@ -306,11 +306,17 @@ class MultiPlatformFoundationP5ATest {
     void registryNormalizesPlatformAliasesAndExposesCapabilities() {
         PlatformJobAdapter dummyBoss = new StubAdapter(ScoringModels.PLATFORM_BOSS, "Boss直聘");
         PlatformJobAdapter dummyZl = new StubAdapter(ScoringModels.PLATFORM_ZHILIAN, "智联招聘");
-        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(dummyBoss, dummyZl));
+        PlatformJobAdapter dummyGxrc = new StubAdapter(ScoringModels.PLATFORM_GXRC, "广西人才网");
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(dummyBoss, dummyZl, dummyGxrc));
 
         assertEquals("zhilian", registry.getRequired("智联").platform());
         assertEquals("boss", registry.getRequired("BOSS").platform());
-        assertEquals(2, registry.listCapabilities().size());
+        assertEquals("gxrc", registry.getRequired("广西人才网").platform());
+        assertEquals("gxrc", ScoringModels.normalizePlatform("广西人才"));
+        assertEquals("广西人才网", ScoringModels.platformLabel("gxrc"));
+        assertEquals("广西人才", ScoringModels.platformShortLabel("gxrc"));
+        assertTrue(ScoringModels.ALL_PLATFORMS.contains(ScoringModels.PLATFORM_GXRC));
+        assertEquals(3, registry.listCapabilities().size());
         assertThrows(IllegalArgumentException.class, () -> ScoringModels.normalizePlatform("unknown_site"));
     }
 

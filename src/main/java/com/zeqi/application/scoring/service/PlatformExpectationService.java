@@ -25,6 +25,10 @@ import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.application.gxrc.GxrcJobKey;
+import com.zeqi.application.gxrc.dto.GxrcModels.GxrcConfigDto;
+import com.zeqi.application.gxrc.entity.GxrcJobEntity;
+import com.zeqi.application.gxrc.service.GxrcService;
 import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.service.WpinService;
@@ -69,6 +73,8 @@ import java.util.function.BooleanSupplier;
 public class PlatformExpectationService {
 
     public static final long AUTO_SYNC_COOLDOWN_HOURS = 6L;
+    /** 上次探测返回 EMPTY（0 条期望）时使用较短冷却，避免新配期望或修复升级后被锁死 6 小时 */
+    public static final long AUTO_SYNC_EMPTY_COOLDOWN_MINUTES = 15L;
     public static final long AUTO_SYNC_FAILURE_COOLDOWN_MINUTES = 4L;
     public static final int FAVORITE_MAX_DETAIL_BACKFILL_PER_SYNC = 30;
     /** 收藏岗位对用户价值高，独立预留每日保底详情补抓额度（常规每日桶耗尽时仍可按风控节奏继续补齐收藏 JD） */
@@ -102,6 +108,9 @@ public class PlatformExpectationService {
 
     @Autowired(required = false)
     private WpinService wpinService;
+
+    @Autowired(required = false)
+    private GxrcService gxrcService;
 
     @Autowired(required = false)
     private List<PlatformExpectationProvider> expectationProviders = List.of();
@@ -166,6 +175,10 @@ public class PlatformExpectationService {
         this.job51Service = job51Service;
     }
 
+    public void setGxrcServiceForTesting(GxrcService gxrcService) {
+        this.gxrcService = gxrcService;
+    }
+
     public void setDataSourceForTesting(DataSource dataSource) {
         this.dataSource = dataSource;
     }
@@ -195,6 +208,7 @@ public class PlatformExpectationService {
     /**
      * 判断该平台在登录态就绪时是否需要静默自动同步自选期望：
      * - 风控或异常等同步失败后冷却 4 分钟，未登录导致的失败在重新登录后可立即重试；
+     * - 上次探测为空（STATUS_EMPTY，0 条期望）时冷却 15 分钟，避免新添期望或重启后被 6 小时冷却锁死；
      * - 从未成功同步过，或距离上次成功同步已超过 6 小时，允许自动同步。
      */
     public boolean shouldAutoSyncOnLogin(String rawPlatform) {
@@ -219,6 +233,10 @@ public class PlatformExpectationService {
         }
         if (state.getLastSyncedAt() == null) {
             return true;
+        }
+        if (STATUS_EMPTY.equals(lastStatus)) {
+            long emptyElapsedMinutes = Math.max(0L, Duration.between(state.getLastSyncedAt(), now).toMinutes());
+            return emptyElapsedMinutes >= AUTO_SYNC_EMPTY_COOLDOWN_MINUTES;
         }
         long elapsedHours = Duration.between(state.getLastSyncedAt(), now).toHours();
         return elapsedHours >= AUTO_SYNC_COOLDOWN_HOURS;
@@ -477,10 +495,14 @@ public class PlatformExpectationService {
             boolean alreadyAutoEnabled = state != null && Integer.valueOf(1).equals(state.getAutoEnabledOnce());
             boolean autoEnabledNow = !detected.isEmpty() && !alreadyAutoEnabled;
             if (autoEnabledNow) enablePlatformExpectFeed(platform);
+            if (ScoringModels.PLATFORM_GXRC.equals(platform) && !detected.isEmpty() && gxrcService != null) {
+                backfillGxrcRegionsFromDetected(detected);
+            }
             int nextAutoEnabledOnce = alreadyAutoEnabled || autoEnabledNow ? 1 : 0;
 
             String summaryMsg = buildSyncSummaryMessage(detected.size(), createdTrackCount, autoEnabledNow, result.message());
-            if (ScoringModels.PLATFORM_WPIN.equals(platform) && !authoritative) {
+            if ((ScoringModels.PLATFORM_WPIN.equals(platform) || ScoringModels.PLATFORM_GXRC.equals(platform))
+                    && !authoritative) {
                 summaryMsg += "。部分简历未完整读取，已保留原有期望绑定。";
             }
 
@@ -1168,6 +1190,9 @@ public class PlatformExpectationService {
         String normalizeKey(String rawKey);
         Long insertFavoriteJob(PlatformFavoriteItem item, String normalizedKey, String defaultTrackJson);
         void markFavorite(Long rowId, boolean favorite);
+        default void markFavorite(Long rowId, boolean favorite, String favoritedAt) {
+            markFavorite(rowId, favorite);
+        }
         void markClosed(Long rowId);
         void reopen(Long rowId);
         void touchDetailAttempted(Long rowId);
@@ -1245,6 +1270,10 @@ public class PlatformExpectationService {
                 if (detail != null && (PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(detail.status())
                         || PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status()))) {
                     stoppedByAuthOrRisk = true;
+                    break;
+                }
+                if (detail != null && (PlatformCommFetcher.STATUS_BROWSER_BUSY.equals(detail.status())
+                        || PlatformCommFetcher.STATUS_QUOTA_EXHAUSTED.equals(detail.status()))) {
                     break;
                 }
                 String detailKey = detail != null ? store.normalizeKey(detail.externalJobKey()) : null;
@@ -1463,7 +1492,7 @@ public class PlatformExpectationService {
                 newlyInserted++;
             } else {
                 if (!matchedIds.add(row.rowId())) continue;
-                store.markFavorite(row.rowId(), true);
+                store.markFavorite(row.rowId(), true, item.favoritedAt());
                 existingMarked++;
             }
             if (item.platformClosed()) {
@@ -1753,6 +1782,75 @@ public class PlatformExpectationService {
                     return wpinService.reserveDetailAttempt(dailyLimit);
                 }
             };
+            case ScoringModels.PLATFORM_GXRC -> new NonBossFavoriteStore() {
+                @Override public boolean isReady() { return gxrcService != null; }
+                @Override public List<StoredFavoriteRow> loadAll() {
+                    return gxrcService.listAllJobs().stream()
+                            .filter(r -> r != null && r.getId() != null)
+                            .map(r -> {
+                                String hex = GxrcJobKey.extractGuidHex(firstNonBlank(r.getJobKey(), r.getExternalJobId()));
+                                return new StoredFavoriteRow(
+                                        r.getId(),
+                                        hex != null ? GxrcJobKey.PREFIX + hex : null,
+                                        Integer.valueOf(1).equals(r.getIsPlatformFavorite()),
+                                        BossService.OBS_CLOSED_CONFIRMED.equalsIgnoreCase(r.getObservationStatus())
+                                                || BossService.isClosedRecruitmentStatus(r.getRecruitmentStatus()),
+                                        Integer.valueOf(1).equals(r.getJdComplete())
+                                                && r.getJobDescription() != null && !r.getJobDescription().isBlank(),
+                                        r.getLastDetailFetchedAt()
+                                );
+                            })
+                            .filter(r -> r.externalKey() != null)
+                            .toList();
+                }
+                @Override public String normalizeKey(String rawKey) {
+                    return GxrcJobKey.normalize(rawKey);
+                }
+                @Override public Long insertFavoriteJob(PlatformFavoriteItem item, String key, String defaultTrackJson) {
+                    String guidHex = GxrcJobKey.extractGuidHex(key);
+                    if (guidHex == null) return null;
+                    GxrcJobEntity e = new GxrcJobEntity();
+                    e.setExternalJobId(guidHex);
+                    e.setJobKey(GxrcJobKey.PREFIX + guidHex);
+                    e.setEnterpriseGuid(GxrcJobKey.extractGuidHex(item.encryptUserId()));
+                    e.setJobName(firstNonBlank(item.jobName(), "广西人才网收藏岗位"));
+                    e.setCompanyName(firstNonBlank(item.companyName(), "未知公司"));
+                    e.setSalary(trimNullable(item.salary()));
+                    e.setLocation(trimNullable(item.location()));
+                    e.setExperience(trimNullable(item.experience()));
+                    e.setDegree(trimNullable(item.degree()));
+                    e.setIndustry(trimNullable(item.industry()));
+                    e.setCompanyScale(trimNullable(item.companyScale()));
+                    e.setCompanyNature(trimNullable(item.financingStage()));
+                    e.setJobLabels(trimNullable(item.jobLabels()));
+                    e.setSourceUrl(GxrcJobKey.canonicalDetailUrl(guidHex));
+                    e.setDeliveryStatus("未投递");
+                    e.setObservationStatus(BossService.OBS_ACTIVE);
+                    e.setSourceType(CanonicalJob.SOURCE_PLATFORM_FAVORITE);
+                    e.setIsPlatformFavorite(1);
+                    e.setPlatformFavoritedAt(trimNullable(item.favoritedAt()));
+                    List<Long> trackIds = JobTrackService.parseTrackIds(defaultTrackJson);
+                    var outcome = gxrcService.upsertJob(e, false, trackIds, null);
+                    return outcome != null && outcome.entity() != null ? outcome.entity().getId() : null;
+                }
+                @Override public void markFavorite(Long rowId, boolean fav) { gxrcService.markJobFavorite(rowId, fav); }
+                @Override public void markFavorite(Long rowId, boolean fav, String favoritedAt) {
+                    gxrcService.markJobFavorite(rowId, fav, favoritedAt);
+                }
+                @Override public void markClosed(Long rowId) { gxrcService.markJobClosedWithoutTouchingUpdatedAt(rowId); }
+                @Override public void reopen(Long rowId) { gxrcService.reopenJobWithoutTouchingUpdatedAt(rowId); }
+                @Override public void touchDetailAttempted(Long rowId) { gxrcService.touchDetailAttempted(rowId); }
+                @Override public void fillMissingDetail(Long rowId, PlatformCommFetcher.FetchedJobDetail d) {
+                    gxrcService.fillMissingFavoriteJobDetail(rowId, d);
+                }
+                @Override public int resolveDailyDetailLimit() {
+                    GxrcConfigDto cfg = gxrcService.getConfig();
+                    return cfg.getDailyDetailBudget();
+                }
+                @Override public boolean reserveDetailAttempt(int dailyLimit) {
+                    return gxrcService.reserveDetailAttempt(dailyLimit);
+                }
+            };
             default -> null;
         };
     }
@@ -1769,6 +1867,8 @@ public class PlatformExpectationService {
                     ? job51Service.reassignExpectationJobsTrack(expectId, oldTrackId, newTrackId) : 0;
             case ScoringModels.PLATFORM_WPIN -> wpinService != null
                     ? wpinService.reassignExpectationJobsTrack(expectId, oldTrackId, newTrackId) : 0;
+            case ScoringModels.PLATFORM_GXRC -> gxrcService != null
+                    ? gxrcService.reassignExpectationJobsTrack(expectId, oldTrackId, newTrackId) : 0;
             default -> 0;
         };
     }
@@ -1786,6 +1886,9 @@ public class PlatformExpectationService {
             }
             case ScoringModels.PLATFORM_WPIN -> {
                 if (wpinService != null) wpinService.replaceExpectationSourceId(derivedId, platformId);
+            }
+            case ScoringModels.PLATFORM_GXRC -> {
+                if (gxrcService != null) gxrcService.replaceExpectationSourceId(derivedId, platformId);
             }
             default -> {}
         }
@@ -2100,6 +2203,13 @@ public class PlatformExpectationService {
                     keywordSearch = cfg.isEnableKeywordSearch();
                 }
             }
+            case ScoringModels.PLATFORM_GXRC -> {
+                if (gxrcService != null) {
+                    GxrcConfigDto cfg = gxrcService.getConfig();
+                    expectFeed = cfg.isEnableExpectFeed();
+                    keywordSearch = cfg.isEnableKeywordSearch();
+                }
+            }
             default -> {}
         }
         return new boolean[]{expectFeed, keywordSearch};
@@ -2141,10 +2251,43 @@ public class PlatformExpectationService {
                         wpinService.enableExpectFeedOnly();
                     }
                 }
+                case ScoringModels.PLATFORM_GXRC -> {
+                    if (gxrcService != null) {
+                        gxrcService.enableExpectFeedOnly();
+                    }
+                }
                 default -> {}
             }
         } catch (Exception e) {
             log.warn("自动启用 {} 平台自选期望流失败（忽略）: {}", platform, e.getMessage());
+        }
+    }
+
+    private void backfillGxrcRegionsFromDetected(List<DetectedExpectation> detected) {
+        if (gxrcService == null || detected == null || detected.isEmpty()) return;
+        LinkedHashSet<String> regionTokens = new LinkedHashSet<>();
+        for (DetectedExpectation item : detected) {
+            if (item == null) continue;
+            String code = trimNullable(item.cityCode());
+            if (code != null) {
+                for (String part : code.split("[,，、;；]+")) {
+                    String p = part.trim();
+                    if (!p.isEmpty() && !p.matches("0+")) regionTokens.add(p);
+                }
+            }
+            String name = trimNullable(item.cityName());
+            if (name != null) {
+                for (String part : name.split("[,，、;；]+")) {
+                    String p = part.trim();
+                    if (!p.isEmpty() && !"不限".equals(p)) regionTokens.add(p);
+                }
+            }
+        }
+        if (regionTokens.isEmpty()) return;
+        try {
+            gxrcService.backfillEmptyTargetRegionsFromExpectations(new ArrayList<>(regionTokens));
+        } catch (Exception e) {
+            log.debug("回填广西人才网期望地区到空平台配置失败（忽略）: {}", e.getMessage());
         }
     }
 
@@ -2268,6 +2411,15 @@ public class PlatformExpectationService {
         } else if (ScoringModels.PLATFORM_LIEPIN.equals(platform) && liepinService != null) {
             var options = liepinService.getOptionsByType("city");
             if (options != null) options.forEach(option -> putExpectationCity(cities, option.getCode(), option.getName()));
+        } else if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            putExpectationCity(cities, com.zeqi.worker.gxrc.GxrcDictionaries.ALL_GUANGXI_CODE,
+                    com.zeqi.worker.gxrc.GxrcDictionaries.ALL_GUANGXI_NAME);
+            for (var city : com.zeqi.worker.gxrc.GxrcDictionaries.listCities()) {
+                putExpectationCity(cities, city.code(), city.name());
+                for (var dist : city.districts()) {
+                    putExpectationCity(cities, dist.code(), city.name() + "·" + dist.name());
+                }
+            }
         }
         return cities;
     }

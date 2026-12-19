@@ -88,7 +88,10 @@ const PLATFORM_NAMES: Record<string, string> = {
   zhilian: '智联招聘',
   liepin: '猎聘',
   '51job': '51job',
+  job51: '51job',
+  soe: '央国企招聘',
   wpin: '外聘网',
+  gxrc: '广西人才网',
   system: '系统',
 }
 

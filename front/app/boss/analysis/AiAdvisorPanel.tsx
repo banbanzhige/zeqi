@@ -1101,7 +1101,9 @@ export default function AiAdvisorPanel({
         success: true,
         text:
           data.message ||
-          "已存入「简历中心 → AI 简历优化」！后续点「打招呼」将自动优先匹配该方案与配套图片。",
+          (platformDesc.deliveryMode === "CHAT_GREETING"
+            ? "已存入「简历中心 → AI 简历优化」！后续点「打招呼」将自动优先匹配该方案与配套图片。"
+            : "已存入「简历中心 → AI 简历优化」，可随时前往查看对照或导出！"),
       })
     } catch {
       setNotice({ success: false, text: "存入简历中心请求失败，请确认后端服务正常" })
@@ -1144,26 +1146,57 @@ export default function AiAdvisorPanel({
       })
       return
     }
-    if (deliveringId != null) return
+    const targetUrl = ("jobUrl" in base ? base.jobUrl : undefined) ?? jobDetail?.jobUrl
+    if (targetUrl) {
+      void openInControlledBrowser(targetUrl, platform)
+    } else {
+      setNotice({ success: false, text: `该${platformDesc.shortLabel}岗位暂无原页链接，请核对详情` })
+    }
+  }
+
+  const handleMarkDeliveredManual = async (target?: { id: number }) => {
+    const targetId = target?.id ?? selectedPoolItem?.jobId
+    if (!targetId || deliveringId != null) return
     try {
       setDeliveringId(targetId)
-      const targetUrl = ("jobUrl" in base ? base.jobUrl : undefined) ?? jobDetail?.jobUrl
-      if (targetUrl) {
-        void openInControlledBrowser(targetUrl, platform)
-      }
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${targetId}/mark-delivered`, { method: "POST" })
       const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data.success)
       setNotice({
-        success: Boolean(res.ok && data.success),
-        text: data.message || (res.ok ? `已标记为「${platformDesc.deliverDoneLabel}」并加入投后追踪` : "标记已投递失败"),
+        success: ok,
+        text: data.message || (ok ? `已标记为「${platformDesc.deliverDoneLabel}」并加入投后追踪` : "标记已投递失败"),
       })
-      if (res.ok && data.success) {
+      if (ok) {
         await loadSelectedReport(targetId, true)
         await loadPool(true)
         onDataMutated?.()
       }
     } catch {
-      setNotice({ success: false, text: "提交投递请求失败，请检查后端连接" })
+      setNotice({ success: false, text: "标记已投递失败，请检查后端连接" })
+    } finally {
+      setDeliveringId(null)
+    }
+  }
+
+  const handleUnmarkDeliveredManual = async (target?: { id: number }) => {
+    const targetId = target?.id ?? selectedPoolItem?.jobId
+    if (!targetId || deliveringId != null) return
+    try {
+      setDeliveringId(targetId)
+      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${targetId}/unmark-delivered`, { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data.success)
+      setNotice({
+        success: ok,
+        text: data.message || (ok ? `已撤销「${platformDesc.deliverDoneLabel}」标记并恢复为未投递` : "撤销标记失败"),
+      })
+      if (ok) {
+        await loadSelectedReport(targetId, true)
+        await loadPool(true)
+        onDataMutated?.()
+      }
+    } catch {
+      setNotice({ success: false, text: "撤销标记失败，请检查后端连接" })
     } finally {
       setDeliveringId(null)
     }
@@ -1738,7 +1771,7 @@ export default function AiAdvisorPanel({
                             {it.jobName || "未命名岗位"}
                           </div>
                           <div className="text-[11px] text-muted-foreground truncate mt-0.5">
-                            {it.companyName || "未知公司"} · <span className="font-semibold text-emerald-700 dark:text-emerald-400">{it.salary || "-"}</span>
+                            {it.companyName || "未知公司"} · <span className="font-semibold text-emerald-700 dark:text-emerald-400 privacy-mask">{it.salary || "-"}</span>
                           </div>
                         </div>
                         {it.evaluated && it.aiScore != null ? (
@@ -1805,7 +1838,7 @@ export default function AiAdvisorPanel({
                           )}
                           {!it.tracker && it.deliveryStatus === "已投递" && (
                             <span className="rounded bg-teal-500/12 text-teal-700 dark:text-teal-300 px-1.5 py-0.2 font-medium">
-                              已打招呼
+                              {platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}
                             </span>
                           )}
                           {(it.highRedFlagCount ?? 0) > 0 && (
@@ -1920,7 +1953,7 @@ export default function AiAdvisorPanel({
                         <h2 className="text-lg font-bold text-foreground leading-snug">
                           {selectedPoolItem.jobName || "未命名岗位"}
                         </h2>
-                        <span className="text-base font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                        <span className="text-base font-bold text-emerald-600 dark:text-emerald-400 tabular-nums privacy-mask">
                           {selectedPoolItem.salary || "-"}
                         </span>
                         {isDelivered && (
@@ -2051,7 +2084,7 @@ export default function AiAdvisorPanel({
 
                   {/* 投后求职漏斗阶段 + 面试与复盘笔记 */}
                   <ApplicationTrackerBar
-                    key={selectedPoolItem.jobId}
+                    key={`${platform}:${selectedPoolItem.jobId}`}
                     platform={platform}
                     jobId={selectedPoolItem.jobId}
                     tracker={report?.tracker !== undefined ? report.tracker : selectedPoolItem.tracker}
@@ -2444,11 +2477,11 @@ export default function AiAdvisorPanel({
                                   切入点 #{idx + 1}
                                 </div>
                                 <div className="font-semibold text-foreground leading-5">JD 诉求：{ang.jdNeed}</div>
-                                <div className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] leading-5 text-emerald-800 dark:text-emerald-300">
+                                <div className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-[11.5px] leading-5 text-emerald-800 dark:text-emerald-300 privacy-mask">
                                   ✓ {ang.cvProof}
                                 </div>
                                 {ang.pitchAngle && (
-                                  <div className="text-[11.5px] leading-5 text-muted-foreground">
+                                  <div className="text-[11.5px] leading-5 text-muted-foreground privacy-mask">
                                     <strong className="text-foreground/85">破局角度：</strong>
                                     {ang.pitchAngle}
                                   </div>
@@ -2474,7 +2507,7 @@ export default function AiAdvisorPanel({
                               <div className="font-bold text-sky-800 dark:text-sky-300 flex items-center gap-1.5">
                                 <Wallet className="h-3.5 w-3.5" /> 谈薪锚点 & 首轮必核底线
                               </div>
-                              <p className="text-[11.5px] leading-6 text-foreground/90">{signals.negotiationAnchor}</p>
+                              <p className="text-[11.5px] leading-6 text-foreground/90 privacy-mask-strong">{signals.negotiationAnchor}</p>
                             </div>
                           )}
                         </div>
@@ -2588,7 +2621,7 @@ export default function AiAdvisorPanel({
                         </div>
 
                         <CompanyResearchSection
-                          key={selectedPoolItem.jobId}
+                          key={`${platform}:${selectedPoolItem.jobId}`}
                           companyName={selectedPoolItem.companyName || report.companyName}
                           industry={selectedPoolItem.industry}
                           location={selectedPoolItem.location}
@@ -2619,6 +2652,8 @@ export default function AiAdvisorPanel({
                             content={
                               platformDesc.deliveryMode === "CHAT_GREETING"
                                 ? "已融入本岗核心切入点，可直接编辑；点击发送后会先弹出发前确认框（支持勾选附带图片简历），所见即所发。"
+                                : !platformDesc.supportsSingleDeliver || platformDesc.deliveryMode === "EXTERNAL_LINK_ONLY"
+                                ? `${platformDesc.displayName}当前仅支持前往原页查看或投递，上方话术供复制用于联系招聘方或面试开场；在原页投递后可点击下方「标记已投递」纳入跟进。`
                                 : `${platformDesc.displayName}采用直接提交简历流程，上方话术供复制用于投后沟通或面试开场，不会随简历自动发送；点击下方按钮会先弹出投递二次确认框。`
                             }
                           />
@@ -2648,7 +2683,7 @@ export default function AiAdvisorPanel({
                         value={draftGreeting}
                         onChange={(e) => setGreetingEdit({ key: reportScope.key, text: e.target.value })}
                         rows={4}
-                        className="w-full rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50/50 dark:bg-black/20 px-3 py-2 text-xs leading-6 text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40 resize-y"
+                        className="w-full rounded-xl border border-slate-200 dark:border-white/15 bg-slate-50/50 dark:bg-black/20 px-3 py-2 text-xs leading-6 text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40 resize-y privacy-mask-strong"
                       />
                       <div className="flex flex-wrap items-center justify-end gap-2">
                         <div className="flex flex-wrap items-center gap-2">
@@ -2673,29 +2708,90 @@ export default function AiAdvisorPanel({
                             去准备面试与 STAR 腹稿
                             <ArrowRight className="ml-1 h-3.5 w-3.5" />
                           </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            disabled={
-                              deliveringId != null ||
-                              isDelivered ||
-                              isClosed ||
-                              (platformDesc.deliveryMode === "CHAT_GREETING" && !draftGreeting.trim())
-                            }
-                            onClick={() => handleOpenGreetingConfirm()}
-                            className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
-                          >
-                            <Send className="mr-1.5 h-3.5 w-3.5" />
-                            {deliveringId === selectedPoolItem.jobId
-                              ? `${platformDesc.deliverActionLabel}中...`
-                              : isDelivered
-                              ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
-                              : platformDesc.deliveryMode === "CHAT_GREETING"
-                              ? "用此开场白打招呼"
-                              : platformDesc.supportsSingleDeliver
-                              ? `一键${platformDesc.deliverActionLabel}`
-                              : platformDesc.externalLinkFallbackLabel}
-                          </Button>
+                          {!platformDesc.supportsSingleDeliver || platformDesc.deliveryMode === "EXTERNAL_LINK_ONLY" ? (
+                            <>
+                              {isDelivered ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={deliveringId != null}
+                                  onClick={() => void handleUnmarkDeliveredManual({ id: selectedPoolItem.jobId })}
+                                  title={`点击撤销「${platform === "soe" ? "已网申" : platformDesc.deliverDoneLabel}」标记并恢复为未投递`}
+                                  className="h-8 px-3 text-xs text-emerald-700 dark:text-emerald-300 border-emerald-500/40 hover:bg-amber-500/10 hover:text-amber-700 hover:border-amber-500/40"
+                                >
+                                  <RotateCcw className="mr-1 h-3.5 w-3.5" />
+                                  {deliveringId === selectedPoolItem.jobId
+                                    ? "撤销中..."
+                                    : platform === "soe"
+                                    ? "✓ 已网申 · 撤销"
+                                    : `✓ ${platformDesc.deliverDoneLabel} · 撤销`}
+                                </Button>
+                              ) : !isClosed ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={deliveringId != null}
+                                  onClick={() => void handleMarkDeliveredManual({ id: selectedPoolItem.jobId })}
+                                  title={`已在${platformDesc.shortLabel}原页投递？手动标记并加入「面试与 Offer」追踪`}
+                                  className="h-8 px-3 text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                                >
+                                  <Check className="mr-1 h-3.5 w-3.5" />
+                                  {deliveringId === selectedPoolItem.jobId
+                                    ? "标记中..."
+                                    : platform === "soe"
+                                    ? "标记已网申"
+                                    : "标记已投递"}
+                                </Button>
+                              ) : null}
+                              {jobDetail?.jobUrl && (
+                                <Button
+                                  asChild
+                                  size="sm"
+                                  className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                                >
+                                  <a
+                                    href={jobDetail.jobUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) =>
+                                      handleControlledJobLinkClick(
+                                        e,
+                                        jobDetail.jobUrl,
+                                        platform
+                                      )
+                                    }
+                                  >
+                                    {platformDesc.externalLinkFallbackLabel}
+                                    <ExternalLink className="ml-1.5 h-3.5 w-3.5" />
+                                  </a>
+                                </Button>
+                              )}
+                            </>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={
+                                deliveringId != null ||
+                                isDelivered ||
+                                isClosed ||
+                                (platformDesc.deliveryMode === "CHAT_GREETING" && !draftGreeting.trim())
+                              }
+                              onClick={() => handleOpenGreetingConfirm()}
+                              className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                            >
+                              <Send className="mr-1.5 h-3.5 w-3.5" />
+                              {deliveringId === selectedPoolItem.jobId
+                                ? `${platformDesc.deliverActionLabel}中...`
+                                : isDelivered
+                                ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
+                                : platformDesc.deliveryMode === "CHAT_GREETING"
+                                ? "用此开场白打招呼"
+                                : `一键${platformDesc.deliverActionLabel}`}
+                            </Button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -2812,7 +2908,7 @@ export default function AiAdvisorPanel({
                                 {copiedKey === "opening_pitch" ? "已复制" : "复制"}
                               </button>
                             </div>
-                            <p className="rounded-xl bg-slate-50 dark:bg-white/[0.04] p-3 text-xs leading-6 text-foreground/90 whitespace-pre-wrap">
+                            <p className="rounded-xl bg-slate-50 dark:bg-white/[0.04] p-3 text-xs leading-6 text-foreground/90 whitespace-pre-wrap privacy-mask-strong">
                               {report.interviewPrep.openingPitch}
                             </p>
                           </div>
@@ -2866,7 +2962,7 @@ export default function AiAdvisorPanel({
                               {report.interviewPrep.starScripts.map((st, i) => (
                                 <div
                                   key={i}
-                                  className="rounded-xl border border-violet-500/25 bg-violet-500/[0.04] p-3.5 space-y-2.5 text-xs"
+                                  className="rounded-xl border border-violet-500/25 bg-violet-500/[0.04] p-3.5 space-y-2.5 text-xs privacy-mask-strong"
                                 >
                                   <div className="flex flex-wrap items-center justify-between gap-2">
                                     <span className="font-bold text-violet-900 dark:text-violet-200">{st.title}</span>
@@ -2912,7 +3008,7 @@ export default function AiAdvisorPanel({
                               <div className="font-bold text-foreground">4. 短板与薄弱点追问攻防</div>
                               <div className="space-y-2">
                                 {report.interviewPrep.weaknessDefenses.map((wd, i) => (
-                                  <div key={i} className="rounded-xl bg-amber-500/[0.06] border border-amber-500/20 p-3 space-y-1">
+                                  <div key={i} className="rounded-xl bg-amber-500/[0.06] border border-amber-500/20 p-3 space-y-1 privacy-mask">
                                     <div className="font-semibold text-amber-900 dark:text-amber-200">短板：{wd.weakness}</div>
                                     {wd.likelyFollowUp && (
                                       <div className="text-[11px] text-muted-foreground">可能追问：{wd.likelyFollowUp}</div>
@@ -2958,7 +3054,7 @@ export default function AiAdvisorPanel({
                                   <HelpCircle className="h-3.5 w-3.5 text-emerald-600" />
                                   6. 谈薪与底线话术脚本
                                 </div>
-                                <p className="rounded-xl bg-emerald-500/[0.06] border border-emerald-500/20 p-3 text-[11.5px] leading-6 text-foreground/90 whitespace-pre-wrap">
+                                <p className="rounded-xl bg-emerald-500/[0.06] border border-emerald-500/20 p-3 text-[11.5px] leading-6 text-foreground/90 whitespace-pre-wrap privacy-mask-strong">
                                   {report.interviewPrep.salaryNegotiationScript}
                                 </p>
                               </div>
@@ -2998,12 +3094,18 @@ export default function AiAdvisorPanel({
                             </Tooltip>
                           </span>
                           <span className="rounded-full bg-white/80 dark:bg-black/25 px-2 py-0.2 text-[10.5px] font-medium">
-                            {savedJobTailored.hasImageResume ? "含 Boss 图片简历" : "暂未配图"}
+                            {savedJobTailored.hasImageResume
+                              ? platformDesc.supportsImageResume
+                                ? "含 Boss 图片简历"
+                                : "含配套图片简历"
+                              : "暂未配图"}
                           </span>
                           {savedJobTailored.imagePredatesSuggestion && (
                             <span className="text-amber-800 dark:text-amber-300">建议已更新，若已修改简历请重新上传定稿图。</span>
                           )}
-                          <span className="text-[11px] opacity-80">（打招呼弹窗自动优先匹配）</span>
+                          {platformDesc.deliveryMode === "CHAT_GREETING" && (
+                            <span className="text-[11px] opacity-80">（打招呼弹窗自动优先匹配）</span>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <Button
@@ -3278,7 +3380,7 @@ export default function AiAdvisorPanel({
                               </div>
                             )}
                             {report.resumeTailor.tailoredSummary && (
-                              <p className="rounded-xl bg-slate-50 dark:bg-white/[0.04] p-3 text-xs leading-6 text-foreground/90 whitespace-pre-wrap">
+                              <p className="rounded-xl bg-slate-50 dark:bg-white/[0.04] p-3 text-xs leading-6 text-foreground/90 whitespace-pre-wrap privacy-mask-strong">
                                 {report.resumeTailor.tailoredSummary}
                               </p>
                             )}
@@ -3402,7 +3504,7 @@ export default function AiAdvisorPanel({
                                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                                     <div className="rounded-lg bg-white dark:bg-[#171d29] border border-slate-200/80 dark:border-white/10 p-2.5 space-y-1">
                                       <div className="text-[10.5px] font-semibold text-muted-foreground">当前侧重 / 原表述</div>
-                                      <div className="text-[11.5px] leading-5 text-foreground/80 whitespace-pre-wrap">
+                                      <div className="text-[11.5px] leading-5 text-foreground/80 whitespace-pre-wrap privacy-mask-strong">
                                         {rw.originalFocus || "原简历相关描述偏泛，建议按右侧聚焦改写"}
                                       </div>
                                     </div>
@@ -3410,7 +3512,7 @@ export default function AiAdvisorPanel({
                                       <div className="text-[10.5px] font-semibold text-teal-700 dark:text-teal-300">
                                         建议改写草稿
                                       </div>
-                                      <div className="text-[11.5px] leading-5 text-foreground whitespace-pre-wrap">
+                                      <div className="text-[11.5px] leading-5 text-foreground whitespace-pre-wrap privacy-mask-strong">
                                         {rw.suggestedRewrite}
                                       </div>
                                     </div>
@@ -3515,7 +3617,14 @@ export default function AiAdvisorPanel({
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         ignoreDisabledReason={selectedIgnoreBlocked ? IGNORE_RUNNING_HINT : undefined}
-        onDeliver={(targetJob, customGreeting, trackId) => handleOpenGreetingConfirm(targetJob, customGreeting, trackId)}
+        onDeliver={
+          platformDesc.supportsSingleDeliver
+            ? (targetJob, customGreeting, trackId) => handleOpenGreetingConfirm(targetJob, customGreeting, trackId)
+            : undefined
+        }
+        onMarkDelivered={(targetJob) => void handleMarkDeliveredManual(targetJob)}
+        onUnmarkDelivered={(targetJob) => void handleUnmarkDeliveredManual(targetJob)}
+        originalJobUrl={jobDetail?.jobUrl}
         onToggleIgnore={handleToggleIgnoreJob}
         onMarkClosed={handleMarkJobClosed}
         onBlacklistCompany={handleQuickBlacklistCompany}

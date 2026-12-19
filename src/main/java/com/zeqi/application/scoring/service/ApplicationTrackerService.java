@@ -1184,7 +1184,8 @@ public class ApplicationTrackerService implements ApplicationRunner {
             case ScoringModels.PLATFORM_ZHILIAN,
                  ScoringModels.PLATFORM_JOB51,
                  ScoringModels.PLATFORM_SOE,
-                 ScoringModels.PLATFORM_WPIN -> RESUME_SENT;
+                 ScoringModels.PLATFORM_WPIN,
+                 ScoringModels.PLATFORM_GXRC -> RESUME_SENT;
             default -> null;
         };
     }

@@ -146,7 +146,7 @@ export default function Sidebar({
   const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
   // 全站跨平台星标关注数量（通过事件实时同步，0 额外轮询）
   const [starredCount, setStarredCount] = useState<number>(0)
-  // 招聘平台侧栏显隐状态（默认 6 平台全显，用户可将不常用平台收纳至「已隐藏平台」折叠分组）
+  // 招聘平台侧栏显隐状态（默认 7 平台全显，用户可将不常用平台收纳至「已隐藏平台」折叠分组）
   const [hiddenPlatforms, setHiddenPlatforms] = useState<string[]>([])
   const [hiddenGroupExpanded, setHiddenGroupExpanded] = useState(false)
   const [togglingPlatformCode, setTogglingPlatformCode] = useState<string | null>(null)
@@ -417,6 +417,11 @@ export default function Sidebar({
                   checked: Boolean(p.wpinChecked ?? p.wpinLoggedIn),
                   savedSession: Boolean(p.wpinSavedSession),
                 },
+                gxrc: {
+                  isLoggedIn: Boolean(p.gxrcLoggedIn),
+                  checked: Boolean(p.gxrcChecked ?? p.gxrcLoggedIn),
+                  savedSession: Boolean(p.gxrcSavedSession),
+                },
               })
               applyQueueSummary(p.aiQueue)
             } catch {}
@@ -501,6 +506,14 @@ export default function Sidebar({
       indicatorColor: 'bg-primary',
       requiresLogin: true,
       overseas: true,
+    },
+    {
+      code: 'gxrc',
+      href: '/gxrc',
+      label: '广西人才网',
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      indicatorColor: 'bg-primary',
+      requiresLogin: true,
     },
   ]
   const visiblePlatformItems = platformItems.filter(
@@ -726,7 +739,7 @@ export default function Sidebar({
             </Link>
           </Tooltip>
 
-          <Tooltip content={collapsed ? '市场行情（跨 4 平台聚合大盘）' : undefined} side="right" asBlock>
+          <Tooltip content={collapsed ? '市场行情（跨平台聚合大盘）' : undefined} side="right" asBlock>
             <Link
               href="/market"
               prefetch={false}

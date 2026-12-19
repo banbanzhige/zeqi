@@ -1790,28 +1790,10 @@ const AnalysisContent = memo(function AnalysisContent({
       })
       return
     }
-    try {
-      setDeliveringId(job.id)
-      setActionNotice(null)
-      if (job.jobUrl && platform !== "soe") {
-        void openInControlledBrowser(job.jobUrl, platform)
-      }
-      const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${job.id}/mark-delivered`, { method: "POST" })
-      const data = await res.json().catch(() => ({}))
-      setActionNotice({
-        success: Boolean(res.ok && data.success),
-        text: data.message || (res.ok ? `已标记为「${platformDesc.deliverDoneLabel}」并加入投后追踪` : "标记已投递失败"),
-      })
-      if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
-      if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
-      if (externalDrawerJob && externalDrawerJob.id === job.id) {
-        handleOpenJobDetailById(job.id)
-      }
-      onDataMutated?.()
-    } catch {
-      setActionNotice({ success: false, text: "提交投递请求失败，请检查后端连接" })
-    } finally {
-      setDeliveringId(null)
+    if (job.jobUrl) {
+      void openInControlledBrowser(job.jobUrl, platform)
+    } else {
+      setActionNotice({ success: false, text: `该${platformDesc.shortLabel}岗位暂无原页链接，请核对详情` })
     }
   }
 
@@ -4104,7 +4086,10 @@ const AnalysisContent = memo(function AnalysisContent({
           <CardContent className="px-4 sm:px-5 pt-0">
             {(() => {
               const hasExtraCols = Object.values(extraCols).some(Boolean)
-              const actionColCls = platform === "soe" ? "w-[172px] min-w-[172px]" : "w-[148px] min-w-[148px]"
+              const actionColCls =
+                platform === "soe" || platformDesc.deliveryMode === "EXTERNAL_LINK_ONLY"
+                  ? "w-[172px] min-w-[172px]"
+                  : "w-[148px] min-w-[148px]"
               return (
             <div className="overflow-x-auto rounded-xl border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection">
               <table className={`w-full border-collapse text-left ${hasExtraCols ? "table-auto" : "min-w-[900px] table-fixed"}`}>
@@ -5076,28 +5061,34 @@ const AnalysisContent = memo(function AnalysisContent({
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex items-center justify-center gap-1">
-                              {platform === "soe" ? (
+                              {platform === "soe" || platformDesc.deliveryMode === "EXTERNAL_LINK_ONLY" || !platformDesc.supportsSingleDeliver ? (
                                 <>
                                   {it.jobUrl ? (
-                                    <Button
-                                      asChild
-                                      size="sm"
-                                      variant={isDelivered ? "outline" : "default"}
-                                      className={`h-7 px-2 justify-center text-xs ${
-                                        isDelivered
-                                          ? "text-muted-foreground border-slate-200/90 dark:border-white/15 bg-slate-50 dark:bg-white/5"
-                                          : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
-                                      }`}
-                                    >
-                                      <a
-                                        href={it.jobUrl}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        onClick={(e) => handleControlledJobLinkClick(e, it.jobUrl, "soe", true)}
+                                    <Tooltip content={platform === "soe" ? undefined : platformDesc.externalLinkFallbackLabel}>
+                                      <Button
+                                        asChild
+                                        size="sm"
+                                        variant={isDelivered ? "outline" : "default"}
+                                        className={`h-7 px-2 justify-center text-xs ${
+                                          isDelivered
+                                            ? "text-muted-foreground border-slate-200/90 dark:border-white/15 bg-slate-50 dark:bg-white/5"
+                                            : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
+                                        }`}
                                       >
-                                        {it.entryType === "NOTICE" ? "看公告" : "去网申"}
-                                      </a>
-                                    </Button>
+                                        <a
+                                          href={it.jobUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          onClick={(e) => handleControlledJobLinkClick(e, it.jobUrl, platform, true)}
+                                        >
+                                          {platform === "soe"
+                                            ? it.entryType === "NOTICE"
+                                              ? "看公告"
+                                              : "去网申"
+                                            : "去原页"}
+                                        </a>
+                                      </Button>
+                                    </Tooltip>
                                   ) : (
                                     <Button
                                       type="button"
@@ -5110,12 +5101,18 @@ const AnalysisContent = memo(function AnalysisContent({
                                     </Button>
                                   )}
                                   {!isDelivered && !isClosed && (
-                                    <Tooltip content="标记为已网申，自动加入「面试与 Offer」追踪漏斗">
+                                    <Tooltip
+                                      content={
+                                        platform === "soe"
+                                          ? "标记为已网申，自动加入「面试与 Offer」追踪漏斗"
+                                          : `已在${platformDesc.shortLabel}原页投递？手动标记已投递并加入「面试与 Offer」追踪漏斗`
+                                      }
+                                    >
                                       <button
                                         type="button"
                                         disabled={deliveringId !== null}
-                                        onClick={() => void handleDeliverSingle(it)}
-                                        aria-label="标记已网申"
+                                        onClick={() => void handleMarkDeliveredManual(it)}
+                                        aria-label={platform === "soe" ? "标记已网申" : "标记已投递"}
                                         className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
                                       >
                                         {deliveringId === it.id ? (
@@ -5645,10 +5642,10 @@ const AnalysisContent = memo(function AnalysisContent({
                 <ExternalLink className="h-3 w-3" />
               </a>
             )}
-            {platformDesc.supportsSingleDeliver &&
-              !(rowMenu.job.deliveryStatus || "").includes("已投递") &&
+            {!(rowMenu.job.deliveryStatus || "").includes("已投递") &&
               !(rowMenu.job.deliveryStatus || "").includes("已发送") &&
               !(rowMenu.job.deliveryStatus || "").includes("已沟通") &&
+              !(rowMenu.job.deliveryStatus || "").includes("已网申") &&
               !(rowMenu.job.platformClosed || rowMenu.job.observationStatus === "CLOSED_CONFIRMED") && (
                 <button
                   type="button"
@@ -5660,7 +5657,11 @@ const AnalysisContent = memo(function AnalysisContent({
                   }}
                   className="w-full text-left rounded-lg px-2.5 py-1.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
                 >
-                  {isChatFirstPlatform(platform) ? "标记已打招呼（手动聊完同步）" : "标记已投递（手动投完同步）"}
+                  {platform === "soe"
+                    ? "标记已网申（手动投完同步）"
+                    : isChatFirstPlatform(platform)
+                    ? "标记已打招呼（手动聊完同步）"
+                    : "标记已投递（手动投完同步）"}
                 </button>
               )}
             {(rowMenu.job.deliveryStatus || "").includes("已投递") && (
@@ -5802,7 +5803,7 @@ const AnalysisContent = memo(function AnalysisContent({
         deliveringId={deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
-        onDeliver={handleDeliverSingle}
+        onDeliver={platformDesc.supportsSingleDeliver ? handleDeliverSingle : undefined}
         onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
         onUnmarkDelivered={(target) => void handleUnmarkDeliveredManual(target)}
         fetchingOriginalJd={drawerJob != null && fetchingOriginalJdId === drawerJob.id}

@@ -1806,7 +1806,7 @@ public class UserResumeService {
         if (entity == null || entity.getPlatformSyncSource() == null) return null;
         String source = entity.getPlatformSyncSource().trim().toLowerCase(Locale.ROOT);
         return switch (source) {
-            case "boss", "zhilian", "liepin", "job51" -> source;
+            case "boss", "zhilian", "liepin", "job51", "wpin", "gxrc" -> source;
             default -> null;
         };
     }
@@ -1826,6 +1826,7 @@ public class UserResumeService {
             case ScoringModels.PLATFORM_ZHILIAN -> "智联招聘";
             case ScoringModels.PLATFORM_SOE -> "央国企招聘";
             case ScoringModels.PLATFORM_WPIN -> "外聘网";
+            case ScoringModels.PLATFORM_GXRC -> "广西人才网";
             default -> platform;
         };
     }

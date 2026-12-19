@@ -98,6 +98,9 @@ public class JobTrackService {
     private com.zeqi.application.wpin.service.WpinService wpinService;
 
     @Autowired(required = false)
+    private com.zeqi.application.gxrc.service.GxrcService gxrcService;
+
+    @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
@@ -772,6 +775,11 @@ public class JobTrackService {
                 }
             } else if (ScoringModels.PLATFORM_WPIN.equals(p) && wpinService != null) {
                 var cfg = wpinService.getConfig();
+                if (cfg != null && !cfg.isEnableKeywordSearch()) {
+                    disabled.add(p);
+                }
+            } else if (ScoringModels.PLATFORM_GXRC.equals(p) && gxrcService != null) {
+                var cfg = gxrcService.getConfig();
                 if (cfg != null && !cfg.isEnableKeywordSearch()) {
                     disabled.add(p);
                 }

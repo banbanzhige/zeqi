@@ -33,7 +33,8 @@ public class OptionalPlatformVisibilityService {
             ScoringModels.PLATFORM_LIEPIN,
             ScoringModels.PLATFORM_JOB51,
             ScoringModels.PLATFORM_SOE,
-            ScoringModels.PLATFORM_WPIN
+            ScoringModels.PLATFORM_WPIN,
+            ScoringModels.PLATFORM_GXRC
     );
 
     private static final ObjectMapper MAPPER = new ObjectMapper();

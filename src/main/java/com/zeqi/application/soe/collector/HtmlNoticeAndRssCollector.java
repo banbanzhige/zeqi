@@ -1,11 +1,20 @@
 package com.zeqi.application.soe.collector;
 
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.SoePlatformJobAdapter;
+import com.zeqi.application.scoring.service.JobChangeLogService;
+import com.zeqi.application.service.BossService;
 import com.zeqi.application.soe.dto.SoeModels;
 import com.zeqi.application.soe.dto.SoeModels.SoeConfigDto;
 import com.zeqi.application.soe.dto.SoeModels.SourceItemView;
+import com.zeqi.application.soe.entity.SoeJobEntity;
+import com.zeqi.application.soe.mapper.SoeJobMapper;
 import com.zeqi.application.soe.service.SoeSourceValidator;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -59,6 +68,16 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
 
     private final HttpClient httpClient;
 
+    @Autowired(required = false)
+    private SoeJobMapper soeJobMapper;
+
+    @Autowired(required = false)
+    private SoePlatformJobAdapter soePlatformJobAdapter;
+
+    @Autowired(required = false)
+    private JobChangeLogService jobChangeLogService;
+
+    @Autowired
     public HtmlNoticeAndRssCollector() {
         this(HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(12))
@@ -68,6 +87,18 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
 
     public HtmlNoticeAndRssCollector(HttpClient httpClient) {
         this.httpClient = httpClient;
+    }
+
+    public HtmlNoticeAndRssCollector(
+            HttpClient httpClient,
+            SoeJobMapper soeJobMapper,
+            SoePlatformJobAdapter soePlatformJobAdapter,
+            JobChangeLogService jobChangeLogService
+    ) {
+        this.httpClient = httpClient;
+        this.soeJobMapper = soeJobMapper;
+        this.soePlatformJobAdapter = soePlatformJobAdapter;
+        this.jobChangeLogService = jobChangeLogService;
     }
 
     @Override
@@ -117,7 +148,163 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         if (SoeModels.ENGINE_RSS_FEED.equalsIgnoreCase(source.getEngine())) {
             return parseRssXml(resp.body(), source, allowedTypes);
         }
+        if (SydwGxrcNoticeParser.isSydwSource(source)) {
+            return collectSydwGxrc(source, uri, resp, allowedTypes, stopRequested);
+        }
         return parseNoticeHtml(resp.body(), resp.uri(), source, allowedTypes);
+    }
+
+    private List<CollectedSoeItem> collectSydwGxrc(
+            SourceItemView source,
+            URI requestedUri,
+            HttpResponse<String> firstResponse,
+            List<String> allowedTypes,
+            BooleanSupplier stopRequested
+    ) throws Exception {
+        int maxItems = com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMax(MAX_ITEMS_PER_SOURCE);
+        int maxPages = SydwGxrcNoticeParser.DEFAULT_MAX_PAGES;
+        URI originBaseUri = firstResponse.uri() != null ? firstResponse.uri() : requestedUri;
+
+        Map<String, CollectedSoeItem> activeByKey = new LinkedHashMap<>();
+        Map<String, CollectedSoeItem> expiredByKey = new LinkedHashMap<>();
+        Set<String> visitedUrls = new LinkedHashSet<>();
+        visitedUrls.add(requestedUri.toString());
+        visitedUrls.add(originBaseUri.toString());
+        Set<String> seenPageSignatures = new HashSet<>();
+
+        HttpResponse<String> currentResp = firstResponse;
+        URI currentUri = originBaseUri;
+        int pageIndex = 1;
+
+        while (true) {
+            SydwGxrcNoticeParser.ParsedPage parsed = SydwGxrcNoticeParser.parsePage(
+                    currentResp.body(), currentUri, source, allowedTypes);
+
+            if (pageIndex > 1 && parsed.totalRows() == 0) {
+                break;
+            }
+            String signature = String.join("\n", parsed.rowSignatureKeys());
+            if (!signature.isEmpty() && !seenPageSignatures.add(signature)) {
+                log.debug("sydw_gxrc_recruit 第 {} 页检测到重复内容，已停止翻页", pageIndex);
+                break;
+            }
+
+            for (CollectedSoeItem active : parsed.activeItems()) {
+                expiredByKey.remove(active.getJobKey());
+                if (!activeByKey.containsKey(active.getJobKey()) && activeByKey.size() < maxItems) {
+                    activeByKey.put(active.getJobKey(), active);
+                }
+            }
+            for (CollectedSoeItem expired : parsed.expiredItems()) {
+                if (!activeByKey.containsKey(expired.getJobKey())) {
+                    expiredByKey.putIfAbsent(expired.getJobKey(), expired);
+                }
+            }
+
+            if (stopRequested.getAsBoolean() || activeByKey.size() >= maxItems || pageIndex >= maxPages) {
+                break;
+            }
+
+            int nextPage = pageIndex + 1;
+            Optional<URI> nextUriOpt = SydwGxrcNoticeParser.resolveNextPageUri(originBaseUri, parsed.pagination(), nextPage);
+            if (nextUriOpt.isEmpty()) {
+                break;
+            }
+            URI nextUri = nextUriOpt.get();
+            if (!visitedUrls.add(nextUri.toString())) {
+                break;
+            }
+
+            URI validatedNextUri = SoeSourceValidator.validatePublicHttpUrl(nextUri.toString(), false);
+            HttpResponse<String> nextResp = sendGet(validatedNextUri);
+            if (nextResp.statusCode() == 412 || (nextResp.body() != null && nextResp.body().contains("$_ts"))) {
+                log.warn("sydw_gxrc_recruit 翻页第 {} 页触发动态安全防护（HTTP {}），保留已采集页", nextPage, nextResp.statusCode());
+                break;
+            }
+            if (nextResp.statusCode() != 200) {
+                log.warn("sydw_gxrc_recruit 翻页第 {} 页返回 HTTP {}，保留已采集页", nextPage, nextResp.statusCode());
+                break;
+            }
+
+            URI resolvedNextUri = nextResp.uri() != null ? nextResp.uri() : validatedNextUri;
+            if (!SydwGxrcNoticeParser.isSameOrigin(originBaseUri, resolvedNextUri)) {
+                log.warn("sydw_gxrc_recruit 翻页第 {} 页跳转到非同源地址 {}，已拒绝", nextPage, resolvedNextUri);
+                break;
+            }
+            if (!resolvedNextUri.toString().equals(nextUri.toString()) && !visitedUrls.add(resolvedNextUri.toString())) {
+                log.debug("sydw_gxrc_recruit 翻页第 {} 页重定向回已访问页面 {}，已停止", nextPage, resolvedNextUri);
+                break;
+            }
+
+            currentResp = nextResp;
+            currentUri = resolvedNextUri;
+            pageIndex = nextPage;
+        }
+
+        if (!stopRequested.getAsBoolean() && !expiredByKey.isEmpty()) {
+            int closedCount = closeExistingExpiredNotices(source.getId(), expiredByKey.values());
+            if (closedCount > 0) {
+                log.info("sydw_gxrc_recruit 复查已过期公告并关闭已有在招记录 {} 条", closedCount);
+            }
+        }
+
+        return new ArrayList<>(activeByKey.values());
+    }
+
+    private int closeExistingExpiredNotices(String sourceId, Collection<CollectedSoeItem> expiredItems) {
+        if (soeJobMapper == null || expiredItems == null || expiredItems.isEmpty()) {
+            return 0;
+        }
+        int closedCount = 0;
+        LocalDateTime now = LocalDateTime.now();
+        for (CollectedSoeItem expired : expiredItems) {
+            if (expired == null || expired.getJobKey() == null || expired.getJobKey().isBlank()) continue;
+            SoeJobEntity existing = soeJobMapper.selectOne(new QueryWrapper<SoeJobEntity>()
+                    .eq("job_key", expired.getJobKey())
+                    .eq("source_id", sourceId)
+                    .last("LIMIT 1"));
+            if (existing == null || existing.getId() == null) continue;
+            if (BossService.OBS_CLOSED_CONFIRMED.equals(existing.getObservationStatus())) continue;
+            if (Integer.valueOf(1).equals(existing.getUserIgnored())) continue;
+            if (Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(existing.getUserArchived())) continue;
+
+            boolean marked;
+            if (soePlatformJobAdapter != null) {
+                marked = soePlatformJobAdapter.markObjectivePlatformClosed(existing.getId());
+            } else {
+                UpdateWrapper<SoeJobEntity> update = new UpdateWrapper<SoeJobEntity>()
+                        .eq("id", existing.getId())
+                        .set("observation_status", BossService.OBS_CLOSED_CONFIRMED)
+                        .set("recruitment_status", SydwGxrcNoticeParser.STATUS_EXPIRED_LABEL)
+                        .set("closed_at", existing.getClosedAt() != null
+                                ? existing.getClosedAt()
+                                : (existing.getDeadlineAt() != null ? existing.getDeadlineAt() : now));
+                if (Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(existing.getUserArchived())) {
+                    update.set("user_archived", BossService.ARCHIVE_NONE);
+                }
+                marked = soeJobMapper.update(null, update) > 0;
+            }
+
+            if (marked) {
+                closedCount++;
+                if (jobChangeLogService != null) {
+                    try {
+                        var canonical = SoePlatformJobAdapter.toCanonical(existing);
+                        if (canonical != null) {
+                            jobChangeLogService.recordManualLifecycleChange(
+                                    ScoringModels.PLATFORM_SOE,
+                                    canonical.toScoringView(),
+                                    JobChangeLogService.TYPE_CLOSED,
+                                    firstNonBlank(existing.getRecruitmentStatus(), SydwGxrcNoticeParser.STATUS_ACTIVE_LABEL),
+                                    SydwGxrcNoticeParser.STATUS_EXPIRED_LABEL,
+                                    "广西人才网事业单位公告列表标记为已过期，已自动关闭在招状态"
+                            );
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+        return closedCount;
     }
 
     private HttpResponse<String> sendGet(URI uri) throws Exception {
@@ -139,6 +326,10 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             String html, URI baseUri, SourceItemView source, List<String> allowedTypes
     ) {
         if (html == null || html.isBlank()) return List.of();
+        int maxItems = com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMax(MAX_ITEMS_PER_SOURCE);
+        if (SydwGxrcNoticeParser.isSydwSource(source)) {
+            return SydwGxrcNoticeParser.parseActiveNotices(html, baseUri, source, allowedTypes, maxItems);
+        }
         Map<String, CollectedSoeItem> dedup = new LinkedHashMap<>();
         Matcher m = ANCHOR_PATTERN.matcher(html);
 
@@ -146,7 +337,6 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         String subPlatform = source != null && source.getName() != null ? source.getName() : baseUri.getHost();
         String province = source != null ? source.getProvince() : null;
 
-        int maxItems = com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMax(MAX_ITEMS_PER_SOURCE);
         while (m.find() && dedup.size() < maxItems) {
             String fullTag = m.group(0);
             String rawHref = m.group(1).trim();

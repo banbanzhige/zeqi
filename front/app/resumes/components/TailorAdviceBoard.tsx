@@ -40,6 +40,10 @@ const PLATFORM_LABELS: Record<string, string> = {
   liepin: '猎聘',
   zhilian: '智联',
   '51job': '51job',
+  job51: '51job',
+  soe: '央国企招聘',
+  wpin: '外聘网',
+  gxrc: '广西人才网',
   custom: '外部 JD',
 }
 
@@ -714,60 +718,73 @@ export default function TailorAdviceBoard({
         </Card>
       )}
 
-      {/* 5. 本岗专属打招呼开场白（自动对接 Boss 打招呼弹窗） */}
-      <Card>
-        <CardHeader className="pb-2.5 flex flex-row items-center justify-between gap-2">
-          <CardTitle className="text-sm flex items-center gap-1.5">
-            <MessageSquareText className="h-4 w-4 text-teal-600" />
-            <span>本岗专属「打招呼开场白」</span>
-            <InfoTip
-              maxWidth={320}
-              content="回到 Boss 对应岗位点击「打招呼」时，确认弹窗会自动优先匹配并带出这段专属开场白。"
-            />
-          </CardTitle>
-          <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={!greetingDraft.trim()}
-              onClick={() => void handleCopy('greeting', greetingDraft)}
-              className="h-7 rounded-lg px-2.5 text-xs"
-            >
-              {copiedKey === 'greeting' ? (
-                <Check className="mr-1 h-3 w-3 text-emerald-600" />
-              ) : (
-                <Copy className="mr-1 h-3 w-3" />
-              )}
-              {copiedKey === 'greeting' ? '已复制' : '复制'}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              disabled={saving || !greetingDirty}
-              onClick={() => void onSaveGreeting(greetingDraft.trim())}
-              className="h-7 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-2.5 text-xs"
-            >
-              {saving ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
-              保存开场白
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-1.5">
-          <Textarea
-            value={greetingDraft}
-            onChange={(e) => setGreetingDraft(e.target.value)}
-            rows={3}
-            maxLength={500}
-            placeholder="针对该岗位的定制打招呼话术..."
-            className="text-xs leading-6 privacy-mask-strong"
-          />
-          <div className="flex justify-between text-[11px] text-muted-foreground">
-            <span>保存时自动本地脱敏，Boss 对该岗位打招呼时自动优先推荐</span>
-            <span className="tabular-nums">{greetingDraft.length} / 500 字</span>
-          </div>
-        </CardContent>
-      </Card>
+      {/* 5. 本岗专属沟通 / 打招呼开场白（Boss 自动对接打招呼弹窗，其他平台支持一键复制） */}
+      {(() => {
+        const isBossTarget = !resume.targetPlatform || resume.targetPlatform === 'boss'
+        return (
+          <Card>
+            <CardHeader className="pb-2.5 flex flex-row items-center justify-between gap-2">
+              <CardTitle className="text-sm flex items-center gap-1.5">
+                <MessageSquareText className="h-4 w-4 text-teal-600" />
+                <span>{isBossTarget ? '本岗专属「打招呼开场白」' : '本岗专属「沟通与开场白」'}</span>
+                <InfoTip
+                  maxWidth={320}
+                  content={
+                    isBossTarget
+                      ? '回到 Boss 对应岗位点击「打招呼」时，确认弹窗会自动优先匹配并带出这段专属开场白。'
+                      : '可一键复制用于联系招聘方、邮件求职信或面试开场；仅存本机并支持 Alt+P 隐私保护。'
+                  }
+                />
+              </CardTitle>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!greetingDraft.trim()}
+                  onClick={() => void handleCopy('greeting', greetingDraft)}
+                  className="h-7 rounded-lg px-2.5 text-xs"
+                >
+                  {copiedKey === 'greeting' ? (
+                    <Check className="mr-1 h-3 w-3 text-emerald-600" />
+                  ) : (
+                    <Copy className="mr-1 h-3 w-3" />
+                  )}
+                  {copiedKey === 'greeting' ? '已复制' : '复制'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={saving || !greetingDirty}
+                  onClick={() => void onSaveGreeting(greetingDraft.trim())}
+                  className="h-7 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-2.5 text-xs"
+                >
+                  {saving ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
+                  保存开场白
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-1.5">
+              <Textarea
+                value={greetingDraft}
+                onChange={(e) => setGreetingDraft(e.target.value)}
+                rows={3}
+                maxLength={500}
+                placeholder={isBossTarget ? '针对该岗位的定制打招呼话术...' : '针对该岗位的沟通或自我介绍话术...'}
+                className="text-xs leading-6 privacy-mask-strong"
+              />
+              <div className="flex justify-between text-[11px] text-muted-foreground">
+                <span>
+                  {isBossTarget
+                    ? '保存时自动本地脱敏，Boss 对该岗位打招呼时自动优先推荐'
+                    : '保存时自动本地脱敏，可随时一键复制用于原页沟通'}
+                </span>
+                <span className="tabular-nums">{greetingDraft.length} / 500 字</span>
+              </div>
+            </CardContent>
+          </Card>
+        )
+      })()}
 
       {/* 6. 可选：挂载用户自行改好后的专属定稿图片简历 */}
       <details className="rounded-2xl border border-slate-200/85 dark:border-white/10 bg-white dark:bg-[#171d29] px-4 py-3 text-xs">

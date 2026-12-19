@@ -492,12 +492,12 @@ export default function ApplicationTrackerBar({
       {!expanded && hasNotesSummary && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-foreground/85 pt-0.5">
           {tracker?.interviewRound && (
-            <span className="rounded bg-violet-500/10 px-1.5 py-0.2 text-violet-800 dark:text-violet-300 font-medium">
+            <span className="rounded bg-violet-500/10 px-1.5 py-0.2 text-violet-800 dark:text-violet-300 font-medium privacy-mask">
               轮次：{tracker.interviewRound}
             </span>
           )}
           {tracker?.nextActionAt && (
-            <span className="text-sky-700 dark:text-sky-300 font-medium tabular-nums">
+            <span className="text-sky-700 dark:text-sky-300 font-medium tabular-nums privacy-mask">
               节点：{tracker.nextActionAt}
             </span>
           )}
@@ -529,7 +529,7 @@ export default function ApplicationTrackerBar({
                 onChange={(e) => setInterviewRound(e.target.value)}
                 maxLength={60}
                 placeholder="如：一面技术面 / 二面总监 / HR面"
-                className="w-full h-8 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2.5 text-[11.5px] text-foreground focus:outline-none focus:ring-2 focus:ring-violet-500/35"
+                className="w-full h-8 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2.5 text-[11.5px] text-foreground focus:outline-none focus:ring-2 focus:ring-violet-500/35 privacy-mask"
               />
             </div>
             <div className="space-y-1">
@@ -541,7 +541,7 @@ export default function ApplicationTrackerBar({
                 onChange={(e) => setNextActionAt(e.target.value)}
                 maxLength={40}
                 placeholder="如：11-29 14:30 腾讯会议"
-                className="w-full h-8 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2.5 text-[11.5px] text-foreground focus:outline-none focus:ring-2 focus:ring-violet-500/35"
+                className="w-full h-8 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2.5 text-[11.5px] text-foreground focus:outline-none focus:ring-2 focus:ring-violet-500/35 privacy-mask"
               />
             </div>
             <div className="space-y-1">

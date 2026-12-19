@@ -807,7 +807,7 @@ export default function JobIntelPanel({
                 onChange={(e) => setContent(e.target.value)}
                 onPaste={handlePaste}
                 rows={3}
-                placeholder="粘贴 Boss / 微信聊天记录、面试纪要或 Offer 要点，也支持直接 Ctrl+V 粘贴截图或拖入图片..."
+                placeholder="粘贴平台 / 微信聊天记录、面试纪要或 Offer 要点，也支持直接 Ctrl+V 粘贴截图或拖入图片..."
                 className={`w-full bg-transparent px-3 pt-2 pb-1 text-xs leading-5 text-foreground placeholder:text-muted-foreground/70 focus:outline-none resize-y ${
                   privacyMode ? "privacy-mask-strong" : ""
                 }`}
@@ -1145,9 +1145,12 @@ export default function JobIntelPanel({
                 className="rounded-xl border border-slate-200/85 dark:border-white/10 bg-white dark:bg-[#171d29] p-3.5 space-y-2"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10.5px] font-semibold text-primary">
                       {item.sourceTypeLabel}
+                    </span>
+                    <span className="rounded-full border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/[0.04] px-1.5 py-0.2 text-[10px] text-muted-foreground">
+                      人工补充
                     </span>
                     <span className="text-[11px] text-muted-foreground tabular-nums">{item.createdAt}</span>
                   </div>

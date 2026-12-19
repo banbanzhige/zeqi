@@ -37,7 +37,7 @@ import {
 } from 'react-icons/bi'
 import { Check, Layers, Loader2, TrendingUp, Wand2 } from 'lucide-react'
 
-const ALL_PLATFORMS: PlatformId[] = ['boss', 'liepin', 'job51', 'zhilian']
+const ALL_PLATFORMS: PlatformId[] = ['boss', 'liepin', 'job51', 'zhilian', 'gxrc']
 
 const PLATFORM_PILL_ACTIVE_STYLE: Record<PlatformId, { pill: string; check: string }> = {
   boss: {
@@ -63,6 +63,10 @@ const PLATFORM_PILL_ACTIVE_STYLE: Record<PlatformId, { pill: string; check: stri
   wpin: {
     pill: 'border-[#FF5B34]/85 dark:border-[#FF7D5C]/80 bg-[#FF5B34]/16 dark:bg-[#FF5B34]/24 text-[#9A270C] dark:text-[#FFD6CC] ring-1 ring-[#FF5B34]/25 shadow-2xs',
     check: 'bg-[#FF5B34] text-white',
+  },
+  gxrc: {
+    pill: 'border-[#059669]/85 dark:border-[#10B981]/80 bg-[#059669]/16 dark:bg-[#059669]/24 text-[#064E3B] dark:text-[#D1FAE5] ring-1 ring-[#059669]/25 shadow-2xs',
+    check: 'bg-[#059669] text-white dark:bg-[#10B981] dark:text-emerald-950',
   },
 }
 
@@ -112,6 +116,7 @@ export default function CrossPlatformMarketPage() {
   const [drawerPlatform, setDrawerPlatform] = useState<PlatformId>('boss')
   const [drawerJob, setDrawerJob] = useState<BossJob | null>(null)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('jd')
+  const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const detailReqRef = useRef(0)
@@ -318,6 +323,56 @@ export default function CrossPlatformMarketPage() {
     [appliedFilters, includeInactive, primaryPlatformForListJump, router, selectedTrackId]
   )
 
+  const handleDrawerMarkDelivered = async (job: BossJob) => {
+    if (deliveringId != null) return
+    const desc = getPlatformDescriptor(drawerPlatform)
+    try {
+      setDeliveringId(job.id)
+      const res = await fetch(`${API_BASE}/api/scoring/${drawerPlatform}/jobs/${job.id}/mark-delivered`, {
+        method: 'POST',
+      })
+      const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data.success)
+      setActionNotice({
+        success: ok,
+        text: data.message || (ok ? `已标记为「${desc.deliverDoneLabel}」并加入投后追踪` : '标记已投递失败'),
+      })
+      if (ok) {
+        setRefreshSignal((n) => n + 1)
+        void handleOpenJobDetail(job.id, drawerPlatform)
+      }
+    } catch {
+      setActionNotice({ success: false, text: '标记已投递失败，请检查后端连接' })
+    } finally {
+      setDeliveringId(null)
+    }
+  }
+
+  const handleDrawerUnmarkDelivered = async (job: BossJob) => {
+    if (deliveringId != null) return
+    const desc = getPlatformDescriptor(drawerPlatform)
+    try {
+      setDeliveringId(job.id)
+      const res = await fetch(`${API_BASE}/api/scoring/${drawerPlatform}/jobs/${job.id}/unmark-delivered`, {
+        method: 'POST',
+      })
+      const data = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && data.success)
+      setActionNotice({
+        success: ok,
+        text: data.message || (ok ? `已撤销「${desc.deliverDoneLabel}」标记并恢复为未投递` : '撤销标记失败'),
+      })
+      if (ok) {
+        setRefreshSignal((n) => n + 1)
+        void handleOpenJobDetail(job.id, drawerPlatform)
+      }
+    } catch {
+      setActionNotice({ success: false, text: '撤销标记失败，请检查后端连接' })
+    } finally {
+      setDeliveringId(null)
+    }
+  }
+
   const handleDrawerToggleIgnore = async (job: BossJob) => {
     if (updatingObsId != null) return
     const nextStatus = job.userIgnored || job.observationStatus === 'IGNORED' ? 'ACTIVE' : 'IGNORED'
@@ -443,11 +498,11 @@ export default function CrossPlatformMarketPage() {
                 市场行情
               </h1>
               <span className="inline-flex items-center rounded-full border border-teal-500/30 bg-white/85 dark:bg-teal-500/15 px-2.5 py-0.5 text-[11px] font-medium text-teal-700 dark:text-teal-300 shadow-[0_1px_2px_rgba(20,184,166,0.08)]">
-                查 · 跨 4 平台聚合
+                查 · 跨 {ALL_PLATFORMS.length} 平台聚合
               </span>
               <InfoTip
                 maxWidth={340}
-                content="跨 Boss直聘 / 猎聘 / 51job / 智联自动去重聚合真实挂牌薪资分位、全行业技能需求与商圈聚集，辅助定方向与谈薪议价。"
+                content="跨 Boss直聘 / 猎聘 / 51job / 智联 / 广西人才网自动去重聚合真实挂牌薪资分位、全行业技能需求与商圈聚集，辅助定方向与谈薪议价。"
               />
             </div>
           </>
@@ -515,7 +570,7 @@ export default function CrossPlatformMarketPage() {
                   : 'border-slate-200 dark:border-white/15 bg-slate-50/90 dark:bg-white/[0.04] text-muted-foreground hover:text-foreground hover:border-slate-300'
               }`}
             >
-              <span>全部 4 平台</span>
+              <span>全部 {ALL_PLATFORMS.length} 平台</span>
               {insightsMeta.uniqueJobCount > 0 && (
                 <span className={`tabular-nums text-[10.5px] ${allPlatformsSelected ? 'opacity-90' : 'opacity-70'}`}>
                   {insightsMeta.uniqueJobCount}岗
@@ -1174,16 +1229,23 @@ export default function CrossPlatformMarketPage() {
         onNext={() => {}}
         onClose={closeJobDetail}
         prefHint={prefHint}
-        deliveringId={null}
+        deliveringId={deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
-        onDeliver={(targetJob, _customGreeting, explicitTrackId) => {
-          const desc = getPlatformDescriptor(drawerPlatform)
-          const qs = new URLSearchParams({ tab: 'jobs', jobId: String(targetJob.id) })
-          const trackId = explicitTrackId ?? selectedTrackId
-          if (trackId != null) qs.set('trackId', String(trackId))
-          router.push(`${desc.routePath}?${qs.toString()}`)
-        }}
+        onDeliver={
+          getPlatformDescriptor(drawerPlatform).supportsSingleDeliver
+            ? (targetJob, _customGreeting, explicitTrackId) => {
+                const desc = getPlatformDescriptor(drawerPlatform)
+                const qs = new URLSearchParams({ tab: 'jobs', jobId: String(targetJob.id) })
+                const trackId = explicitTrackId ?? selectedTrackId
+                if (trackId != null) qs.set('trackId', String(trackId))
+                router.push(`${desc.routePath}?${qs.toString()}`)
+              }
+            : undefined
+        }
+        onMarkDelivered={handleDrawerMarkDelivered}
+        onUnmarkDelivered={handleDrawerUnmarkDelivered}
+        originalJobUrl={drawerJob?.jobUrl}
         onToggleIgnore={handleDrawerToggleIgnore}
         onMarkClosed={handleDrawerMarkClosed}
         onBlacklistCompany={handleDrawerBlacklist}

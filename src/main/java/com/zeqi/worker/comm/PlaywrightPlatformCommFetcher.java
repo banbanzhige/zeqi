@@ -87,6 +87,28 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     @Autowired(required = false)
     private BrowserDiagnosticsService diagnosticsService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.gxrc.service.GxrcService gxrcService;
+
+    /**
+     * E01 严格守护开关（默认绝对关闭 false）：
+     * 在维护者完成自然未读对照验收 E01 前，所有自动/定时/进页/后台同步路径严禁请求
+     * latestsessions 或 dialogueposition，确保手机端未读数零干扰（0 次直聊请求）。
+     */
+    private volatile boolean gxrcChatSummaryVerifiedE01 = false;
+
+    public void setGxrcServiceForTesting(com.zeqi.application.gxrc.service.GxrcService gxrcService) {
+        this.gxrcService = gxrcService;
+    }
+
+    public boolean isGxrcChatSummaryVerifiedE01() {
+        return gxrcChatSummaryVerifiedE01;
+    }
+
+    void setGxrcChatSummaryVerifiedE01ForTesting(boolean enabled) {
+        this.gxrcChatSummaryVerifiedE01 = enabled;
+    }
+
     @Override
     public boolean isPlatformLoggedIn(String platform) {
         if (playwrightManager == null) return false;
@@ -253,6 +275,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinComm(page);
             case ScoringModels.PLATFORM_JOB51 -> fetchJob51Comm(page);
             case ScoringModels.PLATFORM_WPIN -> fetchWpinComm(page);
+            case ScoringModels.PLATFORM_GXRC -> fetchGxrcComm(page);
             default -> FetchedCommBatch.error(platform, "不支持的平台：" + platform);
         };
     }
@@ -324,6 +347,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 case ScoringModels.PLATFORM_LIEPIN -> fetchLiepinSingleDetail(page, targetUrl, expectedKey);
                 case ScoringModels.PLATFORM_JOB51 -> fetchJob51SingleDetail(page, targetUrl, targetKey);
                 case ScoringModels.PLATFORM_WPIN -> fetchWpinSingleDetail(page, targetUrl, targetKey);
+                case ScoringModels.PLATFORM_GXRC -> fetchGxrcSingleDetail(page, targetUrl, targetKey);
                 default -> FetchedJobDetail.error("不支持的平台：" + platform);
             };
         } catch (PlaywrightException e) {
@@ -340,6 +364,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             key = PlatformCommSyncService.wpinExternalJobId(key);
             if (key == null) return null;
         }
+        if (ScoringModels.PLATFORM_GXRC.equals(platform) && !key.isEmpty()) {
+            key = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(key);
+            if (key == null) return null;
+        }
         URI supplied = parseUri(rawJobUrl);
         if (supplied != null && !supplied.isAbsolute()) {
             String base = switch (platform) {
@@ -348,6 +376,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 case ScoringModels.PLATFORM_LIEPIN -> "https://www.liepin.com/";
                 case ScoringModels.PLATFORM_JOB51 -> "https://we.51job.com/";
                 case ScoringModels.PLATFORM_WPIN -> WPIN_ORIGIN + "/";
+                case ScoringModels.PLATFORM_GXRC -> "https://www.gxrc.com/";
                 default -> null;
             };
             if (base != null) supplied = URI.create(base).resolve(supplied);
@@ -355,6 +384,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String url = supplied != null ? supplied.toString() : null;
         String suppliedKey = detailJobKey(platform, url);
         if (suppliedKey != null && (key.isEmpty() || isMatchingPlatformDetailKey(platform, key, suppliedKey))) return url;
+        if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            return com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(key);
+        }
         String keyPattern = ScoringModels.PLATFORM_JOB51.equals(platform)
                 || ScoringModels.PLATFORM_LIEPIN.equals(platform)
                 || ScoringModels.PLATFORM_WPIN.equals(platform)
@@ -380,6 +412,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             String jid = PlatformCommSyncService.wpinExternalJobId(expectedKey);
             return jid != null && jid.equals(PlatformCommSyncService.wpinExternalJobId(actualKey));
         }
+        if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            return com.zeqi.application.gxrc.GxrcJobKey.matches(expectedKey, actualKey);
+        }
         return !expectedKey.isBlank() && expectedKey.trim().equals(actualKey.trim());
     }
 
@@ -396,6 +431,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_LIEPIN -> host.equals("liepin.com") || host.endsWith(".liepin.com");
             case ScoringModels.PLATFORM_JOB51 -> host.equals("51job.com") || host.endsWith(".51job.com");
             case ScoringModels.PLATFORM_WPIN -> host.equals("wpinjobs.com") || host.endsWith(".wpinjobs.com");
+            case ScoringModels.PLATFORM_GXRC -> host.equals("gxrc.com") || host.endsWith(".gxrc.com");
             default -> false;
         };
     }
@@ -417,6 +453,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 yield null;
             }
             case ScoringModels.PLATFORM_WPIN -> matchedPathId(WPIN_DETAIL_PATH, path);
+            case ScoringModels.PLATFORM_GXRC -> com.zeqi.application.gxrc.GxrcJobKey.extractGuidFromDetailUrl(url);
             default -> null;
         };
     }
@@ -2186,6 +2223,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         boolean verification = isVerificationUrl(platform, url)
                 || (ScoringModels.PLATFORM_WPIN.equals(platform)
                 && WpinCollector.isAliyunWafOrSliderPage(url, safeTitle(page), safeContent(page)))
+                || (ScoringModels.PLATFORM_GXRC.equals(platform)
+                && com.zeqi.worker.gxrc.GxrcReadPage.isRiskOrChallengePage(url, safeTitle(page), safeContent(page)))
                 || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page))
                 || (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && hasVisibleZhilianVerification(page));
         if (!verification) {
@@ -2206,11 +2245,14 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_LIEPIN -> isLiepinLoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_JOB51 -> isJob51LoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_WPIN -> isWpinLoginOrVerifyUrl(url);
+            case ScoringModels.PLATFORM_GXRC -> com.zeqi.worker.gxrc.GxrcReadPage.isLoginUrl(url);
             default -> false;
         };
         if (login && playwrightManager != null) {
             if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
                 playwrightManager.invalidateWpinLogin();
+            } else if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+                playwrightManager.invalidateGxrcLogin();
             } else {
                 playwrightManager.markLoginExpired(toManagerPlatformKey(platform));
             }
@@ -2233,11 +2275,14 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_LIEPIN -> isLiepinLoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_JOB51 -> isJob51LoginOrVerifyUrl(url);
             case ScoringModels.PLATFORM_WPIN -> isWpinLoginOrVerifyUrl(url);
+            case ScoringModels.PLATFORM_GXRC -> com.zeqi.worker.gxrc.GxrcReadPage.isLoginUrl(url);
             default -> false;
         };
         if (needsLogin && playwrightManager != null) {
             if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
                 playwrightManager.invalidateWpinLogin();
+            } else if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+                playwrightManager.invalidateGxrcLogin();
             } else {
                 playwrightManager.markLoginExpired(toManagerPlatformKey(platform));
             }
@@ -2365,6 +2410,550 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         ? com.zeqi.application.wpin.service.WpinService.writeJson(new ArrayList<>(mergedTags)) : null,
                 landedUrl
         );
+    }
+
+    private FetchedJobDetail fetchGxrcSingleDetail(Page page, String targetUrl, String externalJobKey) {
+        String canonicalUrl = com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(externalJobKey);
+        String urlToVisit = canonicalUrl != null ? canonicalUrl : targetUrl;
+        com.zeqi.worker.gxrc.GxrcReadPage resp = com.zeqi.worker.gxrc.GxrcReadPage.navigateSameOrigin(
+                page, urlToVisit, com.zeqi.worker.gxrc.GxrcReadPage.HOST_WWW, 600);
+        com.zeqi.worker.gxrc.GxrcReadPage.AvailabilityVerdict verdict =
+                com.zeqi.worker.gxrc.GxrcReadPage.evaluateDetailAvailability(
+                        externalJobKey, null, resp.finalUrl(), resp.statusCode(), resp.title(), resp.body());
+        if (verdict == com.zeqi.worker.gxrc.GxrcReadPage.AvailabilityVerdict.RISK_PAUSED) {
+            if (platformRiskCooldown != null) {
+                platformRiskCooldown.recordPause(ScoringModels.PLATFORM_GXRC, Instant.now());
+            }
+            return FetchedJobDetail.riskPaused("广西人才网详情页需要安全验证，已暂停保护账号");
+        }
+        if (verdict == com.zeqi.worker.gxrc.GxrcReadPage.AvailabilityVerdict.NOT_LOGGED_IN) {
+            if (playwrightManager != null) playwrightManager.invalidateGxrcLogin();
+            return FetchedJobDetail.notLoggedIn("广西人才网登录态已失效，请重新登录后再试");
+        }
+        if (verdict == com.zeqi.worker.gxrc.GxrcReadPage.AvailabilityVerdict.CLOSED) {
+            return FetchedJobDetail.closed("广西人才网该岗位已下线或过期");
+        }
+        if (verdict != com.zeqi.worker.gxrc.GxrcReadPage.AvailabilityVerdict.ACTIVE) {
+            return FetchedJobDetail.error("未能确认广西人才网岗位详情状态，保持原状态");
+        }
+        String landedKey = com.zeqi.application.gxrc.GxrcJobKey.extractGuidFromDetailUrl(resp.finalUrl());
+        if (!isMatchingPlatformDetailKey(ScoringModels.PLATFORM_GXRC, externalJobKey, landedKey)) {
+            return wrongJobPage();
+        }
+        com.zeqi.worker.gxrc.GxrcCollector.GxrcDetailDraft detail =
+                com.zeqi.worker.gxrc.GxrcCollector.parseDetailPageHtml(resp.body(), resp.finalUrl(), null, null, null);
+        LinkedHashSet<String> mergedTags = new LinkedHashSet<>();
+        if (detail.getWelfareTags() != null) mergedTags.addAll(detail.getWelfareTags());
+        if (detail.getJobLabels() != null) mergedTags.addAll(detail.getJobLabels());
+        return new FetchedJobDetail(
+                STATUS_SUCCESS,
+                "已读取广西人才网原岗详情",
+                landedKey,
+                null,
+                detail.getJobName(),
+                detail.getCompanyName(),
+                detail.getSalary(),
+                detail.getLocation(),
+                detail.getExperience(),
+                detail.getDegree(),
+                detail.getIndustry(),
+                detail.getCompanyScale(),
+                detail.getCompanyNature(),
+                detail.getCompanyAddress(),
+                detail.getHrName(),
+                null,
+                null,
+                detail.getJobDescription(),
+                !mergedTags.isEmpty()
+                        ? com.zeqi.application.gxrc.service.GxrcService.writeJson(new ArrayList<>(mergedTags)) : null,
+                resp.finalUrl()
+        );
+    }
+
+    // ==================== 广西人才网（gxrc）投递进展、企业访问与 E01 守护直聊（M3.4 / M3.6） ====================
+
+    public static final String GXRC_DELIVERY_API_PREFIX = "https://my.gxrc.com/api/my/delivery?state=0&ordertype=0&page=";
+    public static final String GXRC_VISIT_API_URL = "https://my.gxrc.com/api/my/enterprisevisit?page=1&pageSize=20&state=0";
+    public static final String GXRC_CHAT_LATEST_API_PREFIX = "https://my.gxrc.com/chat/api/im/latestsessions?page=1&size=20&positionId=0&_=";
+    public static final String GXRC_CHAT_DIALOGUE_POS_PREFIX = "https://my.gxrc.com/chat/api/im/dialogueposition/ent";
+
+    FetchedCommBatch fetchGxrcComm(Page page) {
+        String platform = ScoringModels.PLATFORM_GXRC;
+        if (page == null) {
+            return FetchedCommBatch.error(platform, "浏览器标签页未就绪");
+        }
+        String currentUrl = safeUrl(page);
+        if (!com.zeqi.worker.gxrc.GxrcReadPage.isSameOriginHost(currentUrl, com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY)) {
+            var nav = com.zeqi.worker.gxrc.GxrcReadPage.navigateSameOrigin(
+                    page, com.zeqi.worker.gxrc.GxrcPlatformFeedProvider.MY_HOME_URL,
+                    com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY, 600);
+            FetchedCommBatch interrupt = checkGxrcCommInterrupt(nav);
+            if (interrupt != null) return interrupt;
+        }
+
+        // 1. 先查 /api/my/info 核验登录与 SHA-256 切号守卫
+        var infoResp = com.zeqi.worker.gxrc.GxrcReadPage.getJsonSameOrigin(
+                page, com.zeqi.worker.gxrc.GxrcPlatformFeedProvider.MY_INFO_API_URL,
+                com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY);
+        FetchedCommBatch interrupt = checkGxrcCommInterrupt(infoResp);
+        if (interrupt != null) return interrupt;
+        if (!infoResp.ok() || infoResp.statusCode() != 200 || isBlank(infoResp.body())) {
+            return FetchedCommBatch.error(platform, "未能确认广西人才网个人中心身份，已保留上次同步结果");
+        }
+        String accountScope = "default";
+        try {
+            JsonNode infoRoot = MAPPER.readTree(infoResp.body());
+            if (infoRoot.path("code").asInt(0) == 401) {
+                if (playwrightManager != null) playwrightManager.invalidateGxrcLogin();
+                return FetchedCommBatch.skippedNotLoggedIn(platform, "广西人才网登录已失效，请重新登录后再同步");
+            }
+            JsonNode data = infoRoot.path("data");
+            if (infoRoot.path("code").asInt(0) != 1 || !data.isObject()) {
+                return FetchedCommBatch.error(platform, "广西人才网个人中心返回异常，已保留上次同步结果");
+            }
+            String seekerId = firstPositiveNumericJson(data, "jobSeekerID", "jobSeekerId", "userId");
+            if (isBlank(seekerId)) {
+                seekerId = com.zeqi.worker.gxrc.GxrcPlatformFeedProvider.probeSeekerIdViaSearchOrigin(playwrightManager);
+            }
+            if (!isBlank(seekerId)) {
+                if (gxrcService != null) {
+                    var guard = gxrcService.verifyOrRecordAccountFingerprint(seekerId);
+                    if (guard.status() == com.zeqi.application.gxrc.service.GxrcService.AccountGuardStatus.MISMATCH) {
+                        return FetchedCommBatch.error(platform, guard.message());
+                    }
+                    if (!isBlank(guard.fingerprint())) {
+                        accountScope = guard.fingerprint().substring(0, Math.min(8, guard.fingerprint().length()));
+                    }
+                } else {
+                    String fp = com.zeqi.application.gxrc.service.GxrcService.hashAccountIdentity(seekerId);
+                    if (!isBlank(fp)) accountScope = fp.substring(0, Math.min(8, fp.length()));
+                }
+            } else if (gxrcService != null && !isBlank(gxrcService.getStoredAccountFingerprint())) {
+                return FetchedCommBatch.error(platform,
+                        "未能核验广西人才网当前登录账号身份（无法确认是否切号），已暂停进展同步并保留本地记录");
+            }
+        } catch (Exception e) {
+            return FetchedCommBatch.error(platform, "解析广西人才网账号信息失败");
+        }
+
+        // 2. 分页读取投递记录（最多 5 页，每页 20 条，按 deliveryID 幂等，按 positionGuid 聚合）
+        Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
+        Set<String> seenDeliveryIds = new HashSet<>();
+        for (int p = 1; p <= 5; p++) {
+            var delResp = com.zeqi.worker.gxrc.GxrcReadPage.getJsonSameOrigin(
+                    page, GXRC_DELIVERY_API_PREFIX + p + "&pagesize=20",
+                    com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY);
+            interrupt = checkGxrcCommInterrupt(delResp);
+            if (interrupt != null) {
+                return p == 1 ? interrupt : buildGxrcSuccessBatch(merged);
+            }
+            if (!delResp.ok() || delResp.statusCode() != 200) {
+                if (p == 1) {
+                    return FetchedCommBatch.error(platform, "读取广西人才网投递记录失败，已保留上次同步结果");
+                }
+                break;
+            }
+            GxrcDeliveryPageResult parsed = parseGxrcDeliveryPageJson(delResp.body(), accountScope, seenDeliveryIds);
+            if (parsed.loginRequired()) {
+                if (playwrightManager != null) playwrightManager.invalidateGxrcLogin();
+                return p == 1 ? FetchedCommBatch.skippedNotLoggedIn(platform, "广西人才网登录已失效，请重新登录后再同步")
+                        : buildGxrcSuccessBatch(merged);
+            }
+            if (!parsed.valid()) {
+                if (p == 1) {
+                    return FetchedCommBatch.error(platform, "广西人才网投递记录格式异常，已保留上次同步结果");
+                }
+                break;
+            }
+            for (FetchedCommItem item : parsed.items()) {
+                merged.merge(item.externalThreadKey(), item, PlaywrightPlatformCommFetcher::mergeGxrcDeliveryItem);
+            }
+            if (!parsed.hasNextPages() || parsed.items().isEmpty()) {
+                break;
+            }
+        }
+
+        // 3. 被动企业查看记录（仅记企业关注，不标具体岗位被查看、不生成待回复提醒）
+        var visitResp = com.zeqi.worker.gxrc.GxrcReadPage.getJsonSameOrigin(
+                page, GXRC_VISIT_API_URL, com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY);
+        if (visitResp != null && visitResp.ok() && visitResp.statusCode() == 200) {
+            for (FetchedCommItem visit : parseGxrcEnterpriseVisitJson(visitResp.body(), accountScope)) {
+                merged.putIfAbsent(visit.externalThreadKey(), visit);
+            }
+        }
+
+        // 4. E01 严格守护：在未通过手机未读核验前，严禁发起任何 latestsessions / dialogueposition 请求！
+        //    绝对禁止打开 IM UI、加载云信 NIM SDK 或调用 /chat/api/im/account。
+        if (gxrcChatSummaryVerifiedE01) {
+            var chatResp = com.zeqi.worker.gxrc.GxrcReadPage.getJsonSameOrigin(
+                    page, GXRC_CHAT_LATEST_API_PREFIX + System.currentTimeMillis(),
+                    com.zeqi.worker.gxrc.GxrcReadPage.HOST_MY);
+            if (chatResp != null && chatResp.ok() && chatResp.statusCode() == 200) {
+                for (FetchedCommItem chatItem : parseGxrcLatestSessionsJson(chatResp.body(), accountScope, Map.of())) {
+                    merged.putIfAbsent(chatItem.externalThreadKey(), chatItem);
+                }
+            }
+        }
+
+        return buildGxrcSuccessBatch(merged);
+    }
+
+    private static FetchedCommBatch buildGxrcSuccessBatch(Map<String, FetchedCommItem> merged) {
+        List<FetchedCommItem> items = new ArrayList<>(merged.values());
+        int unread = items.stream().mapToInt(FetchedCommItem::unreadCount).sum();
+        return new FetchedCommBatch(
+                ScoringModels.PLATFORM_GXRC,
+                STATUS_SUCCESS,
+                items.isEmpty() ? "暂无广西人才网投递或企业访问记录" : ("读取 " + items.size() + " 条"),
+                unread,
+                items
+        );
+    }
+
+    private FetchedCommBatch checkGxrcCommInterrupt(com.zeqi.worker.gxrc.GxrcReadPage resp) {
+        if (resp == null) return null;
+        if (resp.statusCode() == 403 || resp.statusCode() == 429
+                || com.zeqi.worker.gxrc.GxrcReadPage.isRiskOrChallengePage(resp.finalUrl(), resp.title(), resp.body())) {
+            if (platformRiskCooldown != null) {
+                platformRiskCooldown.recordPause(ScoringModels.PLATFORM_GXRC, Instant.now());
+            }
+            return FetchedCommBatch.riskPaused(ScoringModels.PLATFORM_GXRC, "广西人才网需要完成安全验证后再同步");
+        }
+        if (resp.statusCode() == 401 || com.zeqi.worker.gxrc.GxrcReadPage.isLoginUrl(resp.finalUrl())) {
+            if (playwrightManager != null) playwrightManager.invalidateGxrcLogin();
+            return FetchedCommBatch.skippedNotLoggedIn(ScoringModels.PLATFORM_GXRC, "广西人才网登录已失效，请重新登录后再同步");
+        }
+        return null;
+    }
+
+    public record GxrcDeliveryPageResult(
+            boolean valid,
+            boolean loginRequired,
+            boolean hasNextPages,
+            List<FetchedCommItem> items
+    ) {}
+
+    /**
+     * 解析 my.gxrc.com/api/my/delivery 响应（M3.4 / E02）：
+     * - 用 deliveryID 幂等去重，按 positionGuid 聚合（positionID=0 绝不造键）；
+     * - 仅映射已证实的 statusType：0 待查看、1 被查看、5 不合适（E02 未验证前绝不按 state=2 反推 statusType=2）；
+     * - 保留 deliverTime 精度于 lastActivityLabel，绝不用 statusTime 冒充 deliverTime，绝不凭 isActive=false 判失败或停招。
+     */
+    public static GxrcDeliveryPageResult parseGxrcDeliveryPageJson(
+            String jsonBody,
+            String accountScope,
+            Set<String> seenDeliveryIds
+    ) {
+        if (isBlank(jsonBody)) {
+            return new GxrcDeliveryPageResult(false, false, false, List.of());
+        }
+        try {
+            JsonNode root = MAPPER.readTree(jsonBody.trim());
+            int code = root.path("code").asInt(0);
+            if (code == 401) {
+                return new GxrcDeliveryPageResult(false, true, false, List.of());
+            }
+            JsonNode data = root.path("data");
+            JsonNode itemsNode = data.path("items");
+            if (code != 1 || !data.isObject() || !itemsNode.isArray()) {
+                return new GxrcDeliveryPageResult(false, false, false, List.of());
+            }
+
+            String scope = !isBlank(accountScope) ? accountScope.trim() : "default";
+            Map<String, FetchedCommItem> grouped = new LinkedHashMap<>();
+            for (JsonNode row : itemsNode) {
+                if (row == null || !row.isObject()) continue;
+                String deliveryId = firstPositiveNumericJson(row, "deliveryID", "deliveryId");
+                if (!isBlank(deliveryId) && seenDeliveryIds != null && !seenDeliveryIds.add(deliveryId)) {
+                    continue;
+                }
+                String guidHex = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(
+                        firstNonBlankText(row.path("positionGuid").asText(""), row.path("positionGUID").asText("")));
+                if (guidHex == null) continue;
+
+                String posName = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("positionName").asText(""));
+                String entName = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("enterpriseName").asText(""));
+                String salary = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(
+                        firstNonBlankText(row.path("paypackage").asText(""), row.path("payPackage").asText("")));
+
+                int statusType = row.has("statusType") && !row.path("statusType").isNull()
+                        ? row.path("statusType").asInt(-1) : -1;
+                boolean entViewed = row.path("enterpriseViewFlag").asBoolean(false);
+                String rawStatusText = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("status").asText(""));
+
+                // M3.4 / E02 严格枚举：仅已证实的 0/1/5 直接映射；其余未知状态保留原文等待人工确认，绝不推定面试
+                String commStatus;
+                String statusLabel;
+                if (statusType == 5) {
+                    commStatus = PlatformCommSyncService.COMM_REJECTED;
+                    statusLabel = !isBlank(rawStatusText) ? rawStatusText : "不合适";
+                } else if (statusType == 1 || entViewed) {
+                    commStatus = PlatformCommSyncService.COMM_VIEWED;
+                    statusLabel = !isBlank(rawStatusText) ? rawStatusText : "企业已查看";
+                } else if (statusType == 0) {
+                    commStatus = PlatformCommSyncService.COMM_APPLIED;
+                    statusLabel = !isBlank(rawStatusText) ? rawStatusText : "待企业查看";
+                } else {
+                    commStatus = PlatformCommSyncService.COMM_APPLIED;
+                    statusLabel = !isBlank(rawStatusText) ? (rawStatusText + "（待确认）") : "已投递（状态待确认）";
+                }
+
+                String deliverTimeRaw = row.path("deliverTime").asText("").trim();
+                String statusTimeRaw = row.path("statusTime").asText("").trim();
+                LocalDateTime statusAt = parseGxrcDateTime(statusTimeRaw);
+                LocalDateTime activityAt = statusAt != null ? statusAt : parseGxrcDateTime(deliverTimeRaw);
+                // 明确区分 deliverTime 精度与 statusTime：缺失 deliverTime 时不把 statusTime 伪装成投递日期
+                String activityLabel = !isBlank(deliverTimeRaw)
+                        ? ("投递日期 " + deliverTimeRaw)
+                        : "投递日期未知";
+                String preview = !isBlank(statusTimeRaw)
+                        ? (statusLabel + "（状态更新 " + statusTimeRaw + "）")
+                        : statusLabel;
+
+                String threadKey = "gxrc:del:" + scope + ":" + guidHex;
+                FetchedCommItem candidate = new FetchedCommItem(
+                        ScoringModels.PLATFORM_GXRC,
+                        threadKey,
+                        com.zeqi.application.gxrc.GxrcJobKey.PREFIX + guidHex,
+                        entName,
+                        posName,
+                        isBlank(salary) ? null : salary,
+                        null,
+                        null,
+                        commStatus,
+                        statusLabel,
+                        0,
+                        com.zeqi.application.scoring.service.ResumeSanitizer.sanitizeForExternalAi(preview),
+                        false,
+                        activityAt,
+                        activityLabel,
+                        com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(guidHex),
+                        "GXRC_DELIVERY",
+                        "NONE"
+                );
+                grouped.merge(threadKey, candidate, PlaywrightPlatformCommFetcher::mergeGxrcDeliveryItem);
+            }
+
+            int pageIndex = data.path("pageIndex").asInt(1);
+            int totalPages = data.path("totalPages").asInt(0);
+            boolean hasNext = data.has("hasNextPages")
+                    ? data.path("hasNextPages").asBoolean(false)
+                    : (totalPages > 0 && pageIndex < totalPages);
+            return new GxrcDeliveryPageResult(true, false, hasNext, new ArrayList<>(grouped.values()));
+        } catch (Exception e) {
+            return new GxrcDeliveryPageResult(false, false, false, List.of());
+        }
+    }
+
+    /**
+     * 同岗位多条投递记录归并：新状态时间优先；同时间或无时间时显式反馈（不合适）优先于查看/待查看。
+     */
+    private static FetchedCommItem mergeGxrcDeliveryItem(FetchedCommItem prev, FetchedCommItem incoming) {
+        if (prev == null) return incoming;
+        if (incoming == null) return prev;
+        LocalDateTime pa = prev.lastActivityAt();
+        LocalDateTime ia = incoming.lastActivityAt();
+        if (pa != null && ia != null) {
+            if (ia.isBefore(pa)) return prev;
+            if (ia.isAfter(pa)) {
+                if (PlatformCommSyncService.COMM_REJECTED.equals(prev.commStatus())
+                        && (PlatformCommSyncService.COMM_APPLIED.equals(incoming.commStatus())
+                        || PlatformCommSyncService.COMM_VIEWED.equals(incoming.commStatus()))) {
+                    return prev;
+                }
+                return incoming;
+            }
+        }
+        if (PlatformCommSyncService.COMM_REJECTED.equals(incoming.commStatus())) return incoming;
+        if (PlatformCommSyncService.COMM_REJECTED.equals(prev.commStatus())) return prev;
+        return PlatformCommSyncService.commStatusRank(incoming.commStatus())
+                >= PlatformCommSyncService.commStatusRank(prev.commStatus()) ? incoming : prev;
+    }
+
+    /**
+     * 解析 my.gxrc.com/api/my/enterprisevisit：仅作为被动企业关注信号（externalJobKey=null、unread=0、lastMessageFromHr=false）。
+     */
+    public static List<FetchedCommItem> parseGxrcEnterpriseVisitJson(String jsonBody, String accountScope) {
+        if (isBlank(jsonBody)) return List.of();
+        try {
+            JsonNode root = MAPPER.readTree(jsonBody.trim());
+            if (root.path("code").asInt(0) != 1) return List.of();
+            JsonNode itemsNode = root.path("data").path("items");
+            if (!itemsNode.isArray()) return List.of();
+            String scope = !isBlank(accountScope) ? accountScope.trim() : "default";
+            Map<String, FetchedCommItem> out = new LinkedHashMap<>();
+            for (JsonNode row : itemsNode) {
+                if (row == null || !row.isObject()) continue;
+                String entName = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("enterpriseName").asText(""));
+                if (isBlank(entName)) continue;
+                String entGuid = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(row.path("enterpriseGuid").asText(""));
+                String entKey = entGuid != null ? entGuid : entName.toLowerCase(Locale.ROOT);
+                String lastView = row.path("lastViewTime").asText("").trim();
+                int viewCount = Math.max(1, row.path("viewCount").asInt(1));
+                String preview = "企业查看了你的简历（共 " + viewCount + " 次）";
+                String threadKey = "gxrc:visit:" + scope + ":" + entKey;
+                out.putIfAbsent(threadKey, new FetchedCommItem(
+                        ScoringModels.PLATFORM_GXRC,
+                        threadKey,
+                        null,
+                        entName,
+                        "谁看过我 · 企业关注",
+                        null,
+                        null,
+                        null,
+                        PlatformCommSyncService.COMM_VIEWED,
+                        "企业查看简历",
+                        0,
+                        preview,
+                        false,
+                        parseGxrcDateTime(lastView),
+                        !isBlank(lastView) ? lastView : null,
+                        "https://my.gxrc.com/WhoViewedMe",
+                        "GXRC_VISIT",
+                        "NONE"
+                ));
+            }
+            return new ArrayList<>(out.values());
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    public record GxrcDialoguePositionRef(
+            String enterpriseId,
+            String positionGuid,
+            String positionName,
+            String enterpriseName
+    ) {}
+
+    /**
+     * 解析 my.gxrc.com/chat/api/im/latestsessions 与可选 dialogueposition 关联结果（M3.4 / E01 / E09）：
+     * - 按 accountScope + accID/localID 生成独立 externalThreadKey（与 delivery/visit 隔离）；
+     * - 仅当 dialogueposition 返回合法 GUID 且企业名与当前职位名与会话一致时才挂接 externalJobKey；
+     *   仅凭企业名+岗位名或岗位已切换时保留 externalJobKey=null（候选态，不自动迁移投递阶段）；
+     * - 【邀投递】/【新招呼】仅标注为 GXRC_CHAT_INVITE（绝不算已投递、邀面试或已读）；
+     * - 摘要经 ResumeSanitizer 脱敏并截断，未确认发送方不标 HR 发言（lastMessageFromHr=false）。
+     */
+    public static List<FetchedCommItem> parseGxrcLatestSessionsJson(
+            String jsonBody,
+            String accountScope,
+            Map<String, GxrcDialoguePositionRef> dialoguePosByEnterprise
+    ) {
+        if (isBlank(jsonBody)) return List.of();
+        try {
+            JsonNode root = MAPPER.readTree(jsonBody.trim());
+            if (root.path("code").asInt(0) != 1) return List.of();
+            JsonNode dataNode = root.path("data");
+            if (!dataNode.isArray()) return List.of();
+            String scope = !isBlank(accountScope) ? accountScope.trim() : "default";
+            Map<String, FetchedCommItem> out = new LinkedHashMap<>();
+            for (JsonNode row : dataNode) {
+                if (row == null || !row.isObject()) continue;
+                String sessionId = firstNonBlankText(row.path("accID").asText(""), row.path("localID").asText(""));
+                if (isBlank(sessionId)) continue;
+                String entName = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("name").asText(""));
+                String curPosName = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("curPositionName").asText(""));
+                String tagStr = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("sessionTagString").asText(""));
+                String lastContent = com.zeqi.worker.gxrc.GxrcCollector.stripHtml(row.path("lastContent").asText(""));
+                String timeText = row.path("time").asText("").trim();
+                long updateTs = row.path("updatetime").asLong(0L);
+                LocalDateTime actAt = updateTs > 0
+                        ? LocalDateTime.ofInstant(Instant.ofEpochMilli(updateTs > 1_000_000_000_000L ? updateTs : updateTs * 1000L), ZoneId.systemDefault())
+                        : parseGxrcDateTime(timeText);
+
+                boolean isInviteTag = tagStr.contains("邀投递") || tagStr.contains("新招呼");
+                String rawSource = isInviteTag ? "GXRC_CHAT_INVITE" : "GXRC_CHAT";
+                String commStatus = isInviteTag ? PlatformCommSyncService.COMM_APPLIED : PlatformCommSyncService.COMM_VIEWED;
+                String statusLabel = isInviteTag ? "对方邀投递（待确认）" : "直聊摘要（待确认）";
+
+                // E09 核对：dialogueposition 返回 GUID 时必须与当前企业和当前职位匹配，否则仅留候选（externalJobKey=null）
+                String verifiedJobKey = null;
+                String externalUrl = "https://my.gxrc.com/Chat";
+                if (dialoguePosByEnterprise != null && !dialoguePosByEnterprise.isEmpty()) {
+                    GxrcDialoguePositionRef ref = dialoguePosByEnterprise.get(sessionId);
+                    if (ref == null && !isBlank(entName)) {
+                        ref = dialoguePosByEnterprise.get(entName);
+                    }
+                    if (ref != null) {
+                        String guidHex = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(ref.positionGuid());
+                        boolean companyMatch = isBlank(ref.enterpriseName()) || isBlank(entName)
+                                || ref.enterpriseName().trim().equalsIgnoreCase(entName.trim());
+                        boolean positionMatch = isBlank(ref.positionName()) || isBlank(curPosName)
+                                || ref.positionName().trim().equalsIgnoreCase(curPosName.trim());
+                        if (guidHex != null && companyMatch && positionMatch) {
+                            verifiedJobKey = com.zeqi.application.gxrc.GxrcJobKey.PREFIX + guidHex;
+                            externalUrl = com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(guidHex);
+                        }
+                    }
+                }
+
+                String sanitizedPreview = com.zeqi.application.scoring.service.ResumeSanitizer.sanitizeForExternalAi(
+                        !isBlank(lastContent) ? lastContent : tagStr);
+                if (sanitizedPreview.length() > 80) {
+                    sanitizedPreview = sanitizedPreview.substring(0, 80) + "…";
+                }
+                String threadKey = "gxrc:chat:" + scope + ":" + sessionId.trim();
+                out.putIfAbsent(threadKey, new FetchedCommItem(
+                        ScoringModels.PLATFORM_GXRC,
+                        threadKey,
+                        verifiedJobKey,
+                        entName,
+                        curPosName,
+                        null,
+                        null,
+                        null,
+                        commStatus,
+                        statusLabel,
+                        0,
+                        sanitizedPreview,
+                        false, // 未确定发送方，严禁标 lastMessageFromHr=true
+                        actAt,
+                        !isBlank(timeText) ? timeText : null,
+                        externalUrl,
+                        rawSource,
+                        "NONE"
+                ));
+            }
+            return new ArrayList<>(out.values());
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private static LocalDateTime parseGxrcDateTime(String raw) {
+        if (isBlank(raw)) return null;
+        String s = raw.trim().replace('T', ' ');
+        try {
+            if (s.matches("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}")) {
+                return LocalDateTime.parse(s, FLEX_DT);
+            }
+            if (s.matches("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}")) {
+                return LocalDateTime.parse(s, FLEX_DT_MIN);
+            }
+            if (s.matches("\\d{4}-\\d{2}-\\d{2}")) {
+                return java.time.LocalDate.parse(s).atStartOfDay();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private static String firstPositiveNumericJson(JsonNode obj, String... keys) {
+        if (obj == null || !obj.isObject()) return null;
+        for (String k : keys) {
+            JsonNode n = obj.path(k);
+            if (!n.isMissingNode() && !n.isNull()) {
+                String s = n.asText("").trim();
+                if (s.matches("\\d+") && !s.matches("0+")) return s;
+            }
+        }
+        return null;
+    }
+
+    private static String firstNonBlankText(String... vals) {
+        for (String v : vals) {
+            if (v != null && !v.isBlank()) return v.trim();
+        }
+        return "";
     }
 
     public static List<FetchedCommItem> parseWpinInterviewHtml(String html) {

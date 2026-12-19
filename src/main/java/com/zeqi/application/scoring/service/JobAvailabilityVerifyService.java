@@ -670,6 +670,13 @@ public class JobAvailabilityVerifyService {
             String wpinId = PlatformCommSyncService.wpinExternalJobId(BossService.buildBossJobKey(job));
             if (wpinId != null && !wpinId.isBlank()) return wpinId;
         }
+        if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            String guid = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(key);
+            if (guid == null && job.getJobUrl() != null) {
+                guid = com.zeqi.application.gxrc.GxrcJobKey.extractGuidFromDetailUrl(job.getJobUrl());
+            }
+            if (guid != null && !guid.isBlank()) return guid;
+        }
         return key;
     }
 

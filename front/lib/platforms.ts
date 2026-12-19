@@ -6,7 +6,7 @@
  * 严禁在 UI 组件中硬编码 if (platform === ...)。
  */
 
-export type PlatformId = 'boss' | 'zhilian' | 'liepin' | 'job51' | 'soe' | 'wpin'
+export type PlatformId = 'boss' | 'zhilian' | 'liepin' | 'job51' | 'soe' | 'wpin' | 'gxrc'
 
 export type PlatformDeliveryMode =
   | 'CHAT_GREETING'
@@ -195,6 +195,32 @@ export const PLATFORM_DESCRIPTORS: Record<PlatformId, PlatformDescriptor> = {
     overseas: true,
     optInByDefault: false,
   },
+  gxrc: {
+    platform: 'gxrc',
+    displayName: '广西人才网',
+    shortLabel: '广西人才',
+    routePath: '/gxrc',
+    apiPrefix: 'gxrc',
+    sseKey: 'gxrc',
+    accentHex: '#059669',
+    badgeClassName: 'bg-emerald-600/12 text-emerald-800 dark:text-emerald-300 border-emerald-600/25',
+    deliveryMode: 'EXTERNAL_LINK_ONLY',
+    deliverActionLabel: '前往广西人才网原页',
+    deliverDoneLabel: '已投递',
+    externalLinkFallbackLabel: '前往广西人才网原页',
+    hasHrActiveStatus: true,
+    hasNativeGeoCoords: true,
+    supportsDetailFetch: true,
+    supportsImageResume: false,
+    supportsAutoDeliver: false,
+    supportsSingleDeliver: false,
+    supportsMonitor: true,
+    scoringEnabled: true,
+    requiresLogin: true,
+    supportsExpectationsSync: true,
+    overseas: false,
+    optInByDefault: false,
+  },
 }
 
 export const PLATFORM_VISIBILITY_CHANGED_EVENT = 'zeqi:platform-visibility-changed'
@@ -218,6 +244,7 @@ export function normalizePlatformId(platform?: string | null): PlatformId {
   if (raw === 'liepin') return 'liepin'
   if (raw === 'soe' || raw === '央国企' || raw === '央国企招聘') return 'soe'
   if (raw === 'wpin' || raw === 'wpinjobs' || raw === '外聘' || raw === '外聘网') return 'wpin'
+  if (raw === 'gxrc' || raw === 'gxrc.com' || raw === '广西人才' || raw === '广西人才网') return 'gxrc'
   return 'boss'
 }
 

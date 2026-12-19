@@ -159,6 +159,7 @@
 .accent-orange { --accent-rgb: 234 88 12; }
 .accent-amber { --accent-rgb: 245 158 11; }
 .accent-sky { --accent-rgb: 2 132 199; }
+.accent-emerald { --accent-rgb: 5 150 105; }
 
 .content-bg {
   background-image: none;

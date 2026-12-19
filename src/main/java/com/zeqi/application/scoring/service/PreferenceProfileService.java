@@ -93,6 +93,9 @@ public class PreferenceProfileService {
     private Job51Service job51Service;
 
     @Autowired(required = false)
+    private com.zeqi.application.gxrc.service.GxrcService gxrcService;
+
+    @Autowired(required = false)
     private UserResumeMapper userResumeMapper;
 
     @Autowired(required = false)
@@ -967,6 +970,61 @@ public class PreferenceProfileService {
             if (!j51Warnings.isEmpty()) j51Summary.put("warnings", j51Warnings);
             platforms.put(ScoringModels.PLATFORM_JOB51, j51Summary);
             syncedPlatforms.add("51job");
+        }
+
+        // 5. 广西人才网（仅接受广西区内城市/区县，区外城市提示跳过且绝不静默改为全广西）
+        if (gxrcService != null) {
+            Map<String, Object> gxrcSummary = new LinkedHashMap<>();
+            List<String> gxrcWarnings = new ArrayList<>();
+            com.zeqi.application.gxrc.dto.GxrcModels.GxrcConfigDto current = gxrcService.getConfig();
+            if (!roles.isEmpty()) {
+                current.setKeywords(new ArrayList<>(roles));
+            }
+            List<String> matchedCityNames = new ArrayList<>();
+            if (!rawCity.isEmpty()) {
+                if (isNationwideCity(rawCity)) {
+                    String warn = "全局城市为「" + rawCity + "」，广西人才网已保留原有区内城市设置（如需全区扫描请显式勾选全广西）";
+                    gxrcWarnings.add(warn);
+                    allWarnings.add("广西人才网：" + warn);
+                } else {
+                    var loc = com.zeqi.worker.gxrc.GxrcDictionaries.resolveSearchLocations(
+                            List.of(rawCity), profile.getPreferredDistricts());
+                    if (loc.hasValidTarget()) {
+                        List<String> nextCities = new ArrayList<>();
+                        if (loc.explicitAllGuangxi()) {
+                            nextCities.add(com.zeqi.worker.gxrc.GxrcDictionaries.ALL_GUANGXI_CODE);
+                        } else {
+                            for (Integer wp : loc.workPlaceCodes()) {
+                                nextCities.add(String.valueOf(wp));
+                            }
+                            if (nextCities.isEmpty() && loc.parentCityHint() != null) {
+                                var parentCity = com.zeqi.worker.gxrc.GxrcDictionaries.resolveCity(loc.parentCityHint());
+                                if (parentCity != null) nextCities.add(parentCity.code());
+                            }
+                        }
+                        current.setTargetCities(nextCities);
+                        current.setTargetDistricts(new ArrayList<>(loc.businessDistinctCodes()));
+                        matchedCityNames.addAll(loc.matchedCityNames());
+                    } else {
+                        String warn = "城市「" + rawCity + "」不在广西人才网支持的广西区内范围内，已保留原城市设置";
+                        gxrcWarnings.add(warn);
+                        allWarnings.add("广西人才网：" + warn);
+                    }
+                }
+            }
+            String salaryCode = com.zeqi.worker.gxrc.GxrcDictionaries.mapExpectedSalaryToPaypackage(minK, maxK);
+            if (!salaryCode.isEmpty()) {
+                current.setSalaryCodes(List.of(salaryCode));
+            }
+            gxrcService.saveConfig(current);
+            gxrcSummary.put("synced", true);
+            gxrcSummary.put("platformLabel", "广西人才网");
+            gxrcSummary.put("keywords", roles);
+            gxrcSummary.put("city", String.join("、", matchedCityNames));
+            gxrcSummary.put("salary", salaryCode.isEmpty() ? List.of() : List.of(salaryCode));
+            if (!gxrcWarnings.isEmpty()) gxrcSummary.put("warnings", gxrcWarnings);
+            platforms.put(ScoringModels.PLATFORM_GXRC, gxrcSummary);
+            syncedPlatforms.add("广西人才网");
         }
 
         Map<String, Object> result = new LinkedHashMap<>();

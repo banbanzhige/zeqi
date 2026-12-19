@@ -94,6 +94,9 @@ public class JobLifecycleCleanupService {
     @Autowired(required = false)
     private WpinService wpinService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.gxrc.service.GxrcService gxrcService;
+
     public JobLifecycleCleanupService(
             PlatformJobAdapterRegistry adapterRegistry,
             PreferenceProfileService preferenceProfileService
@@ -293,6 +296,13 @@ public class JobLifecycleCleanupService {
                     dailyUsed = cfg != null ? Math.max(0, cfg.getDailyDetailUsed()) : 0;
                 }
             }
+            case ScoringModels.PLATFORM_GXRC -> {
+                if (gxrcService != null) {
+                    com.zeqi.application.gxrc.dto.GxrcModels.GxrcConfigDto cfg = gxrcService.getConfig();
+                    dailyLimit = cfg != null ? Math.max(0, cfg.getDailyDetailBudget()) : 150;
+                    dailyUsed = cfg != null ? Math.max(0, cfg.getDailyDetailUsed()) : 0;
+                }
+            }
             default -> {
             }
         }
@@ -311,6 +321,7 @@ public class JobLifecycleCleanupService {
             case ScoringModels.PLATFORM_LIEPIN -> liepinService == null || liepinService.reserveDetailAttempt(dailyLimit);
             case ScoringModels.PLATFORM_JOB51 -> job51Service == null || job51Service.reserveDetailAttempt(dailyLimit);
             case ScoringModels.PLATFORM_WPIN -> wpinService == null || wpinService.reserveDetailAttempt(dailyLimit);
+            case ScoringModels.PLATFORM_GXRC -> gxrcService == null || gxrcService.reserveDetailAttempt(dailyLimit);
             default -> true;
         };
     }

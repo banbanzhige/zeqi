@@ -7,6 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import { handleControlledJobLinkClick, openInControlledBrowser } from '@/lib/controlled-browser'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { maskVetoReasonForPrivacy } from '@/lib/veto-display'
 import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
@@ -137,7 +138,7 @@ type PlatformMonitorStatus = {
 
 function allMonitorStatusSignature(statuses?: Record<string, PlatformMonitorStatus> | null) {
   if (!statuses) return ''
-  const ordered = ['boss', 'liepin', '51job', 'zhilian'].map((code) => {
+  const ordered = ['boss', 'liepin', '51job', 'zhilian', 'soe', 'wpin', 'gxrc'].map((code) => {
     const s = statuses[code]
     return [
       code,
@@ -245,6 +246,7 @@ const PLATFORM_ORDER: Record<PlatformId, number> = {
   job51: 3,
   soe: 4,
   wpin: 5,
+  gxrc: 6,
 }
 
 const PLATFORM_BADGE_STYLES: Record<string, string> = {
@@ -255,6 +257,7 @@ const PLATFORM_BADGE_STYLES: Record<string, string> = {
   zhilian: 'border border-slate-200/90 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] text-slate-600 dark:text-slate-300',
   soe: 'border border-amber-700/25 bg-amber-700/10 text-amber-800 dark:text-amber-300',
   wpin: 'border border-indigo-600/25 bg-indigo-600/10 text-indigo-800 dark:text-indigo-300',
+  gxrc: 'border border-emerald-600/25 bg-emerald-600/10 text-emerald-800 dark:text-emerald-300',
 }
 
 function getGreetingByHour(): string {
@@ -515,6 +518,16 @@ export default function HomeOverviewPage() {
                   isLoggedIn: Boolean(payload.zhilianLoggedIn),
                   checked: Boolean(payload.zhilianChecked ?? payload.zhilianLoggedIn),
                   savedSession: Boolean(payload.zhilianSavedSession),
+                },
+                wpin: {
+                  isLoggedIn: Boolean(payload.wpinLoggedIn),
+                  checked: Boolean(payload.wpinChecked ?? payload.wpinLoggedIn),
+                  savedSession: Boolean(payload.wpinSavedSession),
+                },
+                gxrc: {
+                  isLoggedIn: Boolean(payload.gxrcLoggedIn),
+                  checked: Boolean(payload.gxrcChecked ?? payload.gxrcLoggedIn),
+                  savedSession: Boolean(payload.gxrcSavedSession),
                 },
               })
             } catch {}
@@ -914,6 +927,15 @@ export default function HomeOverviewPage() {
   const handleDeliverSingle = async (job: BossJob, platform: PlatformId, customGreeting?: string, explicitTrackId?: number | null) => {
     if (deliveringKey != null) return
     const norm = normalizePlatformId(platform)
+    const desc = getPlatformDescriptor(norm)
+    if (!desc.supportsSingleDeliver) {
+      if (job.jobUrl) {
+        void openInControlledBrowser(job.jobUrl, norm)
+      } else {
+        setActionNotice({ success: false, text: `该${desc.shortLabel}岗位暂无原页链接，请打开详情核对` })
+      }
+      return
+    }
     if (norm === 'boss') {
       setGreetingModalTrackId(explicitTrackId ?? selectedTrackId ?? job.bestTrackId ?? null)
       setGreetingModalDraft(customGreeting?.trim() || '')
@@ -921,6 +943,50 @@ export default function HomeOverviewPage() {
     } else {
       setSingleDeliverError(null)
       setSingleDeliverTarget({ platform: norm, job })
+    }
+  }
+
+  const handleMarkDeliveredManual = async (job: BossJob, platform: PlatformId) => {
+    if (deliveringKey != null) return
+    const norm = normalizePlatformId(platform)
+    const desc = getPlatformDescriptor(norm)
+    try {
+      setDeliveringKey(`${norm}:${job.id}`)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/scoring/${norm}/jobs/${job.id}/mark-delivered`, { method: 'POST' })
+      const body = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && body.success)
+      setActionNotice({
+        success: ok,
+        text: body.message || (ok ? `已标记为「${desc.deliverDoneLabel}」并加入投后追踪` : '标记已投递失败'),
+      })
+      if (ok) await fetchOverview(true)
+    } catch {
+      setActionNotice({ success: false, text: '标记已投递失败，请检查后端连接' })
+    } finally {
+      setDeliveringKey(null)
+    }
+  }
+
+  const handleUnmarkDeliveredManual = async (job: BossJob, platform: PlatformId) => {
+    if (deliveringKey != null) return
+    const norm = normalizePlatformId(platform)
+    const desc = getPlatformDescriptor(norm)
+    try {
+      setDeliveringKey(`${norm}:${job.id}`)
+      setActionNotice(null)
+      const res = await fetch(`${API_BASE}/api/scoring/${norm}/jobs/${job.id}/unmark-delivered`, { method: 'POST' })
+      const body = await res.json().catch(() => ({}))
+      const ok = Boolean(res.ok && body.success)
+      setActionNotice({
+        success: ok,
+        text: body.message || (ok ? `已撤销「${desc.deliverDoneLabel}」标记并恢复为未投递` : '撤销标记失败'),
+      })
+      if (ok) await fetchOverview(true)
+    } catch {
+      setActionNotice({ success: false, text: '撤销标记失败，请检查后端连接' })
+    } finally {
+      setDeliveringKey(null)
     }
   }
 
@@ -1886,27 +1952,67 @@ export default function HomeOverviewPage() {
                       </div>
 
                       <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          disabled={deliveringKey != null || isDelivered}
-                          onClick={() => handleDeliverSingle(job, itemPlatform)}
-                          className={`h-7 w-[92px] px-0 justify-center text-xs font-medium rounded-lg shadow-none transition-colors ${
-                            isDelivered
-                              ? 'border-slate-200/80 dark:border-white/10 bg-slate-100 dark:bg-white/10 text-muted-foreground'
-                              : 'border-primary/25 bg-primary/[0.08] text-primary hover:bg-primary hover:text-primary-foreground hover:border-primary'
-                          }`}
-                        >
-                          <Send className="mr-1 h-3 w-3 shrink-0" />
-                          <span>
-                            {isDelivering
-                              ? '发送中'
-                              : isDelivered
-                              ? itemDesc.deliverDoneLabel
-                              : itemDesc.deliverActionLabel}
-                          </span>
-                        </Button>
+                        {!itemDesc.supportsSingleDeliver ? (
+                          job.jobUrl ? (
+                            <Tooltip content={itemDesc.externalLinkFallbackLabel}>
+                              <Button
+                                asChild
+                                size="sm"
+                                variant="outline"
+                                className={`h-7 w-[92px] px-0 justify-center text-xs font-medium rounded-lg shadow-none transition-colors ${
+                                  isDelivered
+                                    ? 'border-slate-200/80 dark:border-white/10 bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                                    : 'border-primary/25 bg-primary/[0.08] text-primary hover:bg-primary hover:text-primary-foreground hover:border-primary'
+                                }`}
+                              >
+                                <a
+                                  href={job.jobUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, itemPlatform, true)}
+                                >
+                                  <ExternalLink className="mr-1 h-3 w-3 shrink-0" />
+                                  <span>{isDelivered ? itemDesc.deliverDoneLabel : itemPlatform === 'soe' ? '去网申' : '去原页'}</span>
+                                </a>
+                              </Button>
+                            </Tooltip>
+                          ) : (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                setDrawerTarget({ platform: itemPlatform, jobId: job.id })
+                                setDrawerTab('jd')
+                              }}
+                              className="h-7 w-[92px] px-0 justify-center text-xs font-medium rounded-lg shadow-none"
+                            >
+                              看详情
+                            </Button>
+                          )
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={deliveringKey != null || isDelivered}
+                            onClick={() => handleDeliverSingle(job, itemPlatform)}
+                            className={`h-7 w-[92px] px-0 justify-center text-xs font-medium rounded-lg shadow-none transition-colors ${
+                              isDelivered
+                                ? 'border-slate-200/80 dark:border-white/10 bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                                : 'border-primary/25 bg-primary/[0.08] text-primary hover:bg-primary hover:text-primary-foreground hover:border-primary'
+                            }`}
+                          >
+                            <Send className="mr-1 h-3 w-3 shrink-0" />
+                            <span>
+                              {isDelivering
+                                ? '发送中'
+                                : isDelivered
+                                ? itemDesc.deliverDoneLabel
+                                : itemDesc.deliverActionLabel}
+                            </span>
+                          </Button>
+                        )}
                       </div>
                     </div>
                   )
@@ -1988,7 +2094,9 @@ export default function HomeOverviewPage() {
                             {pf.todayDelivered > 0
                               ? pf.requiresLogin === false
                                 ? ` · 今日网申 ${pf.todayDelivered}`
-                                : ` · 今日 ${pf.todayDelivered}/${pf.dailyGreetLimit || 30}`
+                                : pf.dailyGreetLimit > 0
+                                ? ` · 今日 ${pf.todayDelivered}/${pf.dailyGreetLimit}`
+                                : ` · 今日已投 ${pf.todayDelivered}`
                               : ''}
                             {pf.monitorEnabled
                               ? pf.pausedByWaterline
@@ -2243,7 +2351,14 @@ export default function HomeOverviewPage() {
           drawerJob && updatingObsKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null
         }
         blacklistingCompany={blacklistingCompany}
-        onDeliver={(targetJob, greeting, trackId) => handleDeliverSingle(targetJob, drawerPlatform, greeting, trackId)}
+        onDeliver={
+          getPlatformDescriptor(drawerPlatform).supportsSingleDeliver
+            ? (targetJob, greeting, trackId) => handleDeliverSingle(targetJob, drawerPlatform, greeting, trackId)
+            : undefined
+        }
+        onMarkDelivered={(targetJob) => handleMarkDeliveredManual(targetJob, drawerPlatform)}
+        onUnmarkDelivered={(targetJob) => handleUnmarkDeliveredManual(targetJob, drawerPlatform)}
+        originalJobUrl={drawerJob?.jobUrl}
         onToggleIgnore={(targetJob) => handleToggleIgnoreJob(targetJob, drawerPlatform)}
         onMarkClosed={(targetJob) => handleMarkJobClosed(targetJob, drawerPlatform)}
         onBlacklistCompany={handleQuickBlacklistCompany}

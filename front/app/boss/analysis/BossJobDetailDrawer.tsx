@@ -862,7 +862,7 @@ export default function BossJobDetailDrawer({
               </div>
             </div>
             <div className="text-right shrink-0">
-              <div className="text-lg font-bold text-orange-600 dark:text-orange-400 tabular-nums">
+              <div className="text-lg font-bold text-orange-600 dark:text-orange-400 tabular-nums privacy-mask">
                 {job.salary || "面议"}
               </div>
               <div className="text-[11px] text-muted-foreground mt-0.5">
@@ -1538,7 +1538,11 @@ export default function BossJobDetailDrawer({
               refreshKey={aiReportRefreshKey}
               deliveringId={deliveringId}
               onStartAnalysis={(target, forceRefresh) => onQueueAiDeep([target], forceRefresh, effectiveTrackId)}
-              onDeliverWithGreeting={onDeliver ? (target, greeting) => onDeliver(target, greeting, effectiveTrackId) : undefined}
+              onDeliverWithGreeting={
+                onDeliver && platformDesc.supportsSingleDeliver
+                  ? (target, greeting) => onDeliver(target, greeting, effectiveTrackId)
+                  : undefined
+              }
               onReportNotice={onReportNotice}
               onTrackerChanged={onTrackerChanged}
               onCompanyNotesChanged={onCompanyNotesChanged}
@@ -1686,7 +1690,7 @@ export default function BossJobDetailDrawer({
                 )}
 
                 <Link
-                  href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}`}
+                  href={`/resumes?tab=tailor&platform=${encodeURIComponent(platform)}&jobId=${job.id}${effectiveTrackId != null && effectiveTrackId > 0 ? `&trackId=${effectiveTrackId}` : ""}`}
                   className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs font-medium text-foreground/85 hover:border-primary/40 hover:text-primary transition-colors shrink-0"
                   title="在简历中心基于你的简历原版生成该岗位的 AI 简历优化方案"
                 >
@@ -1694,9 +1698,9 @@ export default function BossJobDetailDrawer({
                   AI 简历优化
                 </Link>
 
-                {platform === "soe" ? (
+                {platform === "soe" || platformDesc.deliveryMode === "EXTERNAL_LINK_ONLY" || !platformDesc.supportsSingleDeliver ? (
                   <>
-                    {(onDeliver || onMarkDelivered) && (
+                    {(onMarkDelivered || (platform === "soe" && onDeliver)) && (
                       isDelivered && onUnmarkDelivered ? (
                         <Button
                           type="button"
@@ -1704,10 +1708,14 @@ export default function BossJobDetailDrawer({
                           variant="outline"
                           disabled={loadingTrackView || deliveringId != null}
                           onClick={() => onUnmarkDelivered(activeJob)}
-                          title="点击撤销「已网申」标记并恢复为未投递"
+                          title={`点击撤销「${platform === "soe" ? "已网申" : platformDesc.deliverDoneLabel}」标记并恢复为未投递`}
                           className="h-8 px-2.5 text-xs shrink-0 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 hover:bg-amber-500/10 hover:text-amber-700 hover:border-amber-500/40"
                         >
-                          {deliveringId === job.id ? "撤销中..." : "✓ 已网申 · 撤销"}
+                          {deliveringId === job.id
+                            ? "撤销中..."
+                            : platform === "soe"
+                            ? "✓ 已网申 · 撤销"
+                            : `✓ ${platformDesc.deliverDoneLabel} · 撤销`}
                         </Button>
                       ) : (
                         <Button
@@ -1716,27 +1724,40 @@ export default function BossJobDetailDrawer({
                           variant="outline"
                           disabled={loadingTrackView || deliveringId != null || isDelivered || isClosed}
                           onClick={() =>
-                            onDeliver
-                              ? onDeliver(activeJob, undefined, effectiveTrackId)
-                              : onMarkDelivered?.(activeJob)
+                            onMarkDelivered
+                              ? onMarkDelivered(activeJob)
+                              : onDeliver?.(activeJob, undefined, effectiveTrackId)
+                          }
+                          title={
+                            platform === "soe"
+                              ? "标记为已网申并加入「面试与 Offer」追踪"
+                              : `已在${platformDesc.shortLabel}原页投递？手动标记已投递并加入「面试与 Offer」追踪`
                           }
                           className={`h-8 px-2.5 text-xs shrink-0 ${
                             isDelivered ? "text-emerald-700 dark:text-emerald-300 border-emerald-500/40" : ""
                           }`}
                         >
-                          {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已网申" : "标记已网申"}
+                          {deliveringId === job.id
+                            ? "标记中..."
+                            : isDelivered
+                            ? platform === "soe"
+                              ? "✓ 已网申"
+                              : `✓ ${platformDesc.deliverDoneLabel}`
+                            : platform === "soe"
+                            ? "标记已网申"
+                            : "标记已投递"}
                         </Button>
                       )
                     )}
-                    {job.jobUrl && (
+                    {(originalJobUrl || job.jobUrl) && (
                       <Button asChild size="sm" className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0">
                         <a
-                          href={job.jobUrl}
+                          href={originalJobUrl || job.jobUrl || undefined}
                           target="_blank"
                           rel="noopener noreferrer"
-                          onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, "soe")}
+                          onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl || job.jobUrl, platform)}
                         >
-                          前往官网网申 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                          {platformDesc.externalLinkFallbackLabel} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
                         </a>
                       </Button>
                     )}

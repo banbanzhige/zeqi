@@ -82,6 +82,21 @@ class DiagnosticModeTest {
     }
 
     @Test
+    void gxrcHonorsDiagnosticWhitelistAndBasicModeRestrictions() throws Exception {
+        var stable = start("1.1.10");
+        assertEquals(BASIC, stable.mode());
+        stable.record("gxrc", "LOGIN_DIAG", "WARN", "GXRC_LOGIN_PROBE", "sensitive detail", Map.of());
+        stable.record("gxrc", "COMM_SYNC_DIAG", "INFO", "COMM_INGEST_SUMMARY", "sensitive detail",
+                Map.of("fetched", 3, "rawBody", "should-be-dropped"));
+        assertEquals(1, stable.getEventCount());
+        var ev = stable.getRecentEvents(1).getFirst();
+        assertEquals("gxrc", ev.platform());
+        assertEquals(Map.of("fetched", 3L), ev.meta());
+        stable.flushHistory();
+        assertEquals(1, start("1.1.10").getEventCount());
+    }
+
+    @Test
     void releaseDiagnosticsCheckerBlocksDbSidecarsSqliteAndNestedTemplatePaths() throws Exception {
         Path script = Path.of("scripts/CheckReleaseDiagnostics.java").toAbsolutePath();
         assertTrue(Files.isRegularFile(script), "CheckReleaseDiagnostics.java 应存在");

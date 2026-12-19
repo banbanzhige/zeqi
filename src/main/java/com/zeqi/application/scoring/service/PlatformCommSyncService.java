@@ -33,6 +33,9 @@ import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.application.gxrc.GxrcJobKey;
+import com.zeqi.application.gxrc.entity.GxrcJobEntity;
+import com.zeqi.application.gxrc.service.GxrcService;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.service.WpinService;
 import lombok.extern.slf4j.Slf4j;
@@ -96,7 +99,8 @@ public class PlatformCommSyncService {
             ScoringModels.PLATFORM_ZHILIAN,
             ScoringModels.PLATFORM_LIEPIN,
             ScoringModels.PLATFORM_JOB51,
-            ScoringModels.PLATFORM_WPIN
+            ScoringModels.PLATFORM_WPIN,
+            ScoringModels.PLATFORM_GXRC
     );
 
     public static final long DEFAULT_COOLDOWN_SECONDS = 180L;
@@ -147,6 +151,9 @@ public class PlatformCommSyncService {
     private WpinService wpinService;
 
     @Autowired(required = false)
+    private GxrcService gxrcService;
+
+    @Autowired(required = false)
     private PreScreenScoringService preScreenScoringService;
 
     @Autowired(required = false)
@@ -172,6 +179,10 @@ public class PlatformCommSyncService {
 
     @Autowired(required = false)
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
+
+    public void setGxrcServiceForTesting(GxrcService gxrcService) {
+        this.gxrcService = gxrcService;
+    }
 
     private final Map<String, LocalDateTime> lastAutoAttemptAt = new ConcurrentHashMap<>();
     private final AtomicBoolean syncRunning = new AtomicBoolean(false);
@@ -602,6 +613,20 @@ public class PlatformCommSyncService {
         PlatformCommSnapshotEntity existing = findSnapshot(platform, threadKey);
         String previousClaim = existing != null ? existing.getClaimStatus() : null;
         String previousStatus = existing != null ? existing.getCommStatus() : null;
+        // 乱序防回退与显式反馈优先（M3.4）：旧记录不得覆盖较新状态；已拒绝/邀面试等显式反馈不被被动查看覆写
+        if (existing != null && !isBlank(previousStatus)) {
+            if (isOlderActivity(item, existing)) {
+                commStatus = normalizeCommStatus(previousStatus);
+                statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
+            } else if (COMM_REJECTED.equals(previousStatus) && (COMM_APPLIED.equals(commStatus) || COMM_VIEWED.equals(commStatus))) {
+                commStatus = COMM_REJECTED;
+                statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
+            } else if (COMM_INTERVIEW_INVITED.equals(previousStatus)
+                    && (COMM_APPLIED.equals(commStatus) || COMM_VIEWED.equals(commStatus))) {
+                commStatus = COMM_INTERVIEW_INVITED;
+                statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
+            }
+        }
         int previousUnread = existing != null && existing.getUnreadCount() != null ? existing.getUnreadCount() : 0;
         String externalJobKey = firstNonBlank(item.externalJobKey(), existing != null ? existing.getExternalJobKey() : null);
         boolean strongProgress = isStrongProgress(commStatus);
@@ -630,9 +655,10 @@ public class PlatformCommSyncService {
         }
 
         boolean keepDismissed = CLAIM_DISMISSED.equals(previousClaim) && !upgraded;
-        String targetStage = mapCommStatusToTrackerStage(commStatus);
+        boolean passiveOrInviteOnly = isGxrcEnterpriseVisit(item.rawSource()) || isGxrcInviteOnlySource(item.rawSource());
+        String targetStage = passiveOrInviteOnly ? null : mapCommStatusToTrackerStage(commStatus);
         var outcome = ApplicationTrackerService.OneWayAdvanceOutcome.NOT_TRACKED;
-        if (trackerService != null && !keepDismissed) {
+        if (trackerService != null && !keepDismissed && !passiveOrInviteOnly) {
             if (keepClaimKey) {
                 outcome = trackerService.advanceExistingTrackerOneWay(platform, matchedKey, targetStage, item.lastActivityAt());
             } else if (matched != null) {
@@ -681,6 +707,11 @@ public class PlatformCommSyncService {
                 && isJob51ApplicationHistory(effectiveRawSource)) {
             job51Service.syncAlreadyDelivered(matched.getId());
             return true;
+        } else if (ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null
+                && isGxrcDeliveryHistory(effectiveRawSource)) {
+            // M3.4：仅使用历史回填路径（不改 updated_at、保留 deliverTime 日期精度，缺失时标 delivered_at_unknown=1）
+            String[] timeAndPrecision = extractGxrcDeliverTimeFromActivityLabel(item.lastActivityLabel());
+            return gxrcService.backfillHistoricalDelivery(matched.getId(), timeAndPrecision[0], timeAndPrecision[1]);
         }
         return false;
     }
@@ -1122,6 +1153,40 @@ public class PlatformCommSyncService {
             return res != null && res.entity() != null && res.entity().getId() != null
                     ? new PersistedJobRef(res.entity().getId(), "wpin:" + cleanExtId) : null;
         }
+
+        if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            if (gxrcService == null) return null;
+            String guidHex = GxrcJobKey.extractGuidHex(extKey);
+            if (guidHex == null) return null;
+            GxrcJobEntity entity = new GxrcJobEntity();
+            entity.setExternalJobId(guidHex);
+            entity.setJobKey(GxrcJobKey.PREFIX + guidHex);
+            entity.setJobName(jobName);
+            entity.setCompanyName(companyName);
+            entity.setSalary(salary);
+            entity.setLocation(detail.location());
+            entity.setExperience(detail.experience());
+            entity.setDegree(detail.degree());
+            entity.setIndustry(detail.industry());
+            entity.setCompanyScale(detail.companyScale());
+            entity.setCompanyNature(detail.financingStage());
+            entity.setCompanyAddress(detail.companyAddress());
+            entity.setHrName(hrName);
+            entity.setHrActiveStatus(GxrcService.sanitizeHrActiveStatus(detail.hrActiveStatus()));
+            entity.setJobDescription(detail.jobDescription());
+            entity.setJobLabels(detail.jobLabels());
+            entity.setSourceUrl(GxrcJobKey.canonicalDetailUrl(guidHex));
+            entity.setDeliveryStatus("未投递");
+            var res = gxrcService.upsertJob(entity, true, List.of(), null);
+            if (res != null && res.entity() != null && res.entity().getId() != null) {
+                if (isGxrcDeliveryHistory(snap.getRawSource())) {
+                    String[] timeAndPrecision = extractGxrcDeliverTimeFromActivityLabel(snap.getLastActivityLabel());
+                    gxrcService.backfillHistoricalDelivery(res.entity().getId(), timeAndPrecision[0], timeAndPrecision[1]);
+                }
+                return new PersistedJobRef(res.entity().getId(), GxrcJobKey.PREFIX + guidHex);
+            }
+            return null;
+        }
         return null;
     }
 
@@ -1194,6 +1259,8 @@ public class PlatformCommSyncService {
         String externalKey = firstNonBlank(job.getEncryptId(), job.getJobKey(), String.valueOf(rowId));
         if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
             externalKey = firstNonBlank(wpinExternalJobId(job.getJobKey()), externalKey);
+        } else if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            externalKey = firstNonBlank(GxrcJobKey.extractGuidHex(job.getJobKey()), GxrcJobKey.extractGuidHex(externalKey), externalKey);
         }
         if (!detailFetchRunning.compareAndSet(false, true)) {
             if (autoTriggered) {
@@ -1363,6 +1430,10 @@ public class PlatformCommSyncService {
             entity.setJobLabels(detail.jobLabels());
             entity.setSourceUrl(detail.jobUrl());
             wpinService.upsertJob(entity, true, List.of(), null);
+            return;
+        }
+        if (ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null) {
+            gxrcService.fillMissingFavoriteJobDetail(rowId, detail);
         }
     }
 
@@ -1383,11 +1454,44 @@ public class PlatformCommSyncService {
         if (ScoringModels.PLATFORM_WPIN.equals(platform) && wpinService != null) {
             return wpinService.markJobClosedWithoutTouchingUpdatedAt(rowId);
         }
+        if (ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null) {
+            return gxrcService.markJobClosedWithoutTouchingUpdatedAt(rowId);
+        }
         return false;
     }
 
     private static boolean isJob51ApplicationHistory(String source) {
         return "JOB51_APPLY".equals(source) || "JOB51_INTERVIEW".equals(source);
+    }
+
+    private static boolean isGxrcDeliveryHistory(String source) {
+        return "GXRC_DELIVERY".equals(source);
+    }
+
+    private static boolean isGxrcEnterpriseVisit(String source) {
+        return "GXRC_VISIT".equals(source);
+    }
+
+    private static boolean isGxrcInviteOnlySource(String source) {
+        return "GXRC_CHAT_INVITE".equals(source);
+    }
+
+    /**
+     * 解析随 lastActivityLabel 携带的广西人才网历史投递日期（如 "投递日期 2026-11-15"），
+     * 缺失有效日期时返回 UNKNOWN 精度以免污染今日投递统计。
+     */
+    private static String[] extractGxrcDeliverTimeFromActivityLabel(String label) {
+        if (!isBlank(label)) {
+            java.util.regex.Matcher dt = java.util.regex.Pattern.compile("(\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}(?::\\d{2})?)").matcher(label);
+            if (dt.find()) {
+                return new String[]{dt.group(1), GxrcService.PRECISION_DATETIME};
+            }
+            java.util.regex.Matcher d = java.util.regex.Pattern.compile("(\\d{4}-\\d{2}-\\d{2})").matcher(label);
+            if (d.find()) {
+                return new String[]{d.group(1), GxrcService.PRECISION_DATE};
+            }
+        }
+        return new String[]{null, GxrcService.PRECISION_UNKNOWN};
     }
 
     private static boolean isZhilianApplicationHistory(String source) {
@@ -1403,6 +1507,9 @@ public class PlatformCommSyncService {
             return existingSource;
         }
         if (isJob51ApplicationHistory(existingSource) && !isJob51ApplicationHistory(incomingSource)) {
+            return existingSource;
+        }
+        if (isGxrcDeliveryHistory(existingSource) && !isGxrcDeliveryHistory(incomingSource)) {
             return existingSource;
         }
         if (isZhilianApplicationHistory(existingSource) && isZhilianApplicationHistory(incomingSource)) {
@@ -2152,7 +2259,17 @@ public class PlatformCommSyncService {
                 if (jid == null) return null;
                 return index.byJobKey().getOrDefault("wpin:" + jid, index.byJobKey().get(jid));
             }
+            if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+                String normKey = GxrcJobKey.normalize(externalJobKey);
+                if (normKey == null) return null;
+                String hex = GxrcJobKey.extractGuidHex(normKey);
+                return index.byJobKey().getOrDefault(normKey, hex != null ? index.byJobKey().get(hex) : null);
+            }
             return index.byJobKey().get(externalJobKey);
+        }
+        // M3.4 / E09：广西人才网无有效 positionGuid 时（企业访问、弱匹配直聊）绝不凭公司+岗位名自动挂接本地投递阶段
+        if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            return null;
         }
         BossJobDataEntity byThread = index.byJobKey().get(threadKey);
         if (byThread != null) return byThread;
@@ -2176,6 +2293,9 @@ public class PlatformCommSyncService {
         if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
             String jid = wpinExternalJobId(key);
             return jid != null && jid.equals(wpinExternalJobId(BossService.buildBossJobKey(job)));
+        }
+        if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            return GxrcJobKey.matches(key, BossService.buildBossJobKey(job));
         }
         if (!key.equals(job.getEncryptId()) && !key.equals(BossService.buildBossJobKey(job))) return false;
         if (!ScoringModels.PLATFORM_BOSS.equals(platform)) return true;
@@ -2277,6 +2397,7 @@ public class PlatformCommSyncService {
             case ScoringModels.PLATFORM_LIEPIN -> "https://c.liepin.com/im/";
             case ScoringModels.PLATFORM_JOB51 -> "https://i.51job.com/userset/my_apply.php?lang=c";
             case ScoringModels.PLATFORM_WPIN -> "https://www.wpinjobs.com/personal/jobs_apply.htm";
+            case ScoringModels.PLATFORM_GXRC -> "https://my.gxrc.com/Delivery";
             default -> "";
         };
     }
@@ -2292,6 +2413,13 @@ public class PlatformCommSyncService {
             return switch (Objects.toString(e.getRawSource(), "")) {
                 case "WPIN_INTERVIEW" -> "https://www.wpinjobs.com/personal/jobs_interview.htm";
                 case "WPIN_ATTENTION" -> "https://www.wpinjobs.com/personal/attention_me.htm";
+                default -> defaultPlatformCommUrl(platform);
+            };
+        }
+        if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
+            return switch (Objects.toString(e.getRawSource(), "")) {
+                case "GXRC_VISIT" -> "https://my.gxrc.com/WhoViewedMe";
+                case "GXRC_CHAT", "GXRC_CHAT_INVITE" -> "https://my.gxrc.com/Chat";
                 default -> defaultPlatformCommUrl(platform);
             };
         }
@@ -2327,6 +2455,12 @@ public class PlatformCommSyncService {
                 return "https://www.wpinjobs.com/jobs/jobs-show-" + cleanKey + "-.htm";
             }
         }
+        if (ScoringModels.PLATFORM_GXRC.equals(p) && !key.isEmpty()) {
+            String canonical = GxrcJobKey.canonicalDetailUrl(key);
+            if (canonical != null && (url.isEmpty() || url.contains("my.gxrc.com"))) {
+                return canonical;
+            }
+        }
         return !url.isEmpty() ? url : defaultPlatformCommUrl(p);
     }
 
@@ -2335,7 +2469,12 @@ public class PlatformCommSyncService {
     private static final int MESSAGE_SENDER_UNKNOWN = -1;
 
     private static boolean isPassiveWpinSource(String source) {
-        return "WPIN_APPLY".equals(source) || "WPIN_ATTENTION".equals(source);
+        return "WPIN_APPLY".equals(source)
+                || "WPIN_ATTENTION".equals(source)
+                || "GXRC_DELIVERY".equals(source)
+                || "GXRC_VISIT".equals(source)
+                || "GXRC_CHAT_INVITE".equals(source)
+                || "GXRC_CHAT".equals(source);
     }
 
     private static int lastMessageSender(FetchedCommItem item) {

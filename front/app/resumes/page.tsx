@@ -99,6 +99,10 @@ const PLATFORM_LABELS: Record<string, string> = {
   liepin: '猎聘',
   zhilian: '智联',
   '51job': '51job',
+  job51: '51job',
+  soe: '央国企招聘',
+  wpin: '外聘网',
+  gxrc: '广西人才网',
   custom: '外部 JD',
 }
 
@@ -127,6 +131,7 @@ export default function ResumesCenterPage() {
     'liepin',
     'job51',
     'wpin',
+    'gxrc',
   ])
   const [syncMenuOpen, setSyncMenuOpen] = useState(false)
   const syncMenuRef = useRef<HTMLDivElement | null>(null)
@@ -187,6 +192,7 @@ export default function ResumesCenterPage() {
   const [urlJobIntent, setUrlJobIntent] = useState<{
     platform?: string | null
     jobId?: number | null
+    trackId?: number | null
   }>({})
 
   const [dragging, setDragging] = useState(false)
@@ -297,6 +303,7 @@ export default function ResumesCenterPage() {
     selectTailoredId?: number | null
     urlResumeId?: number | null
     urlTab?: string | null
+    urlTrackId?: number | null
     hasUrlJobIntent?: boolean
   }) => {
     try {
@@ -307,8 +314,12 @@ export default function ResumesCenterPage() {
         fetch(`${API_BASE}/api/tracks`).then((r) => r.json()),
       ])
 
+      const loadedTracks: JobTrack[] =
+        resTracks.status === 'fulfilled' && resTracks.value?.success && Array.isArray(resTracks.value.tracks)
+          ? (resTracks.value.tracks as JobTrack[])
+          : []
       if (resTracks.status === 'fulfilled' && resTracks.value?.success && Array.isArray(resTracks.value.tracks)) {
-        setTracks(resTracks.value.tracks as JobTrack[])
+        setTracks(loadedTracks)
       }
 
       if (resProfile.status === 'fulfilled' && resProfile.value?.success && resProfile.value.profile) {
@@ -350,6 +361,12 @@ export default function ResumesCenterPage() {
         } else if (opts?.hasUrlJobIntent || opts?.urlTab === 'tailor' || opts?.urlTab === 'tailored') {
           setTopTab('tailored')
           setAdviceModalOpen(true)
+          if (opts?.urlTrackId) {
+            const boundTrack = loadedTracks.find((t) => t.id === opts.urlTrackId)
+            if (boundTrack?.resumeId && masters.some((m) => m.id === boundTrack.resumeId)) {
+              setTailorSourceMasterId(boundTrack.resumeId)
+            }
+          }
         }
 
         // 稳妥计算选中的母版与定制版 ID
@@ -445,14 +462,19 @@ export default function ResumesCenterPage() {
   useEffect(() => {
     let urlResumeId: number | null = null
     let urlTab: string | null = null
+    let urlTrackId: number | null = null
     let hasUrlJobIntent = false
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search)
       urlTab = params.get('tab')
       const jobIdRaw = params.get('jobId')
       const platformRaw = params.get('platform')
+      const trackIdRaw = params.get('trackId')
+      if (trackIdRaw && !Number.isNaN(Number(trackIdRaw)) && Number(trackIdRaw) > 0) {
+        urlTrackId = Number(trackIdRaw)
+      }
       if (jobIdRaw && !Number.isNaN(Number(jobIdRaw)) && Number(jobIdRaw) > 0) {
-        setUrlJobIntent({ platform: platformRaw || 'boss', jobId: Number(jobIdRaw) })
+        setUrlJobIntent({ platform: platformRaw || 'boss', jobId: Number(jobIdRaw), trackId: urlTrackId })
         hasUrlJobIntent = true
       }
       const ridRaw = params.get('resumeId')
@@ -460,7 +482,7 @@ export default function ResumesCenterPage() {
         urlResumeId = Number(ridRaw)
       }
     }
-    void loadList({ urlResumeId, urlTab, hasUrlJobIntent })
+    void loadList({ urlResumeId, urlTab, urlTrackId, hasUrlJobIntent })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -2553,6 +2575,7 @@ export default function ResumesCenterPage() {
             aiConfigured={aiConfigured}
             initialPlatform={urlJobIntent.platform}
             initialJobId={urlJobIntent.jobId}
+            initialTrackId={urlJobIntent.trackId}
             onGenerated={async (savedId) => {
               setImageVersion(Date.now())
               await loadList({ selectTailoredId: savedId })
@@ -2646,6 +2669,7 @@ export default function ResumesCenterPage() {
         aiConfigured={aiConfigured}
         initialPlatform={urlJobIntent.platform}
         initialJobId={urlJobIntent.jobId}
+        initialTrackId={urlJobIntent.trackId}
         onClose={() => setAdviceModalOpen(false)}
         onGenerated={async (savedId) => {
           setImageVersion(Date.now())

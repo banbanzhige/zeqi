@@ -81,6 +81,9 @@ public class ScoringController {
     private Job51MonitorScheduler job51MonitorScheduler;
 
     @Autowired(required = false)
+    private com.zeqi.worker.gxrc.GxrcMonitorScheduler gxrcMonitorScheduler;
+
+    @Autowired(required = false)
     private UserResumeService userResumeService;
 
     @Autowired(required = false)
@@ -107,7 +110,7 @@ public class ScoringController {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.JobAvailabilityVerifyService jobAvailabilityVerifyService;
 
-    private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51|soe|wpin}";
+    private static final String PLATFORM_REGEX = "{platform:boss|zhilian|liepin|job51|soe|wpin|gxrc}";
 
     /**
      * 查询所有已接入平台的能力清单（供共享前端工作台按平台能力自适应渲染）
@@ -254,6 +257,7 @@ public class ScoringController {
         if (zhilianMonitorScheduler != null) zhilianMonitorScheduler.onConfigUpdated(false);
         if (liepinMonitorScheduler != null) liepinMonitorScheduler.onConfigUpdated(false);
         if (job51MonitorScheduler != null) job51MonitorScheduler.onConfigUpdated(false);
+        if (gxrcMonitorScheduler != null) gxrcMonitorScheduler.onConfigUpdated(false);
 
         @SuppressWarnings("unchecked")
         List<String> syncedPlatforms = (List<String>) applied.getOrDefault("syncedPlatforms", Collections.emptyList());

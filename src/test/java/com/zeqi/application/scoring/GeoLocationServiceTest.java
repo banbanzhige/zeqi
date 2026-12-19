@@ -430,4 +430,37 @@ class GeoLocationServiceTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void bd09ToGcj02ConvertsKnownGuangxiCoordsOnceAndRejectsInvalidOrConflictingCoords() {
+        // 南宁青秀区已知 BD-09 坐标单次转换为 GCJ-02（百度比火星东偏约 0.0065、北偏约 0.0060）
+        GeoLocationService.GeoPoint gcj = GeoLocationService.bd09ToGcj02(108.3982, 22.8214);
+        assertNotNull(gcj);
+        assertTrue(Math.abs(gcj.lng() - 108.3917) < 0.002, "经度转换精度应符合 BD-09->GCJ-02 偏移: " + gcj.lng());
+        assertTrue(Math.abs(gcj.lat() - 22.8154) < 0.002, "纬度转换精度应符合 BD-09->GCJ-02 偏移: " + gcj.lat());
+
+        // 非法、零值、经纬颠倒或与城市严重冲突的坐标必须返回 null，绝不造假坐标
+        assertNull(GeoLocationService.bd09ToGcj02(0.0, 0.0));
+        assertNull(GeoLocationService.bd09ToGcj02(Double.NaN, 22.8));
+        assertNull(GeoLocationService.bd09ToGcj02(22.8214, 108.3982)); // 经纬反序
+        assertNull(GeoLocationService.convertAndValidateGxrcBd09(116.4139, 39.9102, "南宁市")); // 北京坐标冲突南宁
+
+        // 验证 GXRC_BD09 精准坐标与广西 15 城缺失坐标时的诚实估算降级
+        GeoLocationService svc = new GeoLocationService(null, null, null);
+        BossJobDataEntity gxrcExact = new BossJobDataEntity();
+        gxrcExact.setLocation("南宁市·青秀区");
+        gxrcExact.setLongitude(gcj.lng());
+        gxrcExact.setLatitude(gcj.lat());
+        gxrcExact.setGeoSource(GeoLocationService.SOURCE_GXRC_BD09);
+        GeoLocationService.ResolvedGeo rExact = svc.resolveForJob(gxrcExact, Map.of());
+        assertEquals(GeoLocationService.PRECISION_EXACT, rExact.precision());
+        assertEquals(GeoLocationService.SOURCE_GXRC_BD09, rExact.geoSource());
+
+        BossJobDataEntity gxrcNoCoord = new BossJobDataEntity();
+        gxrcNoCoord.setLocation("凭祥市");
+        GeoLocationService.ResolvedGeo rEst = svc.resolveForJob(gxrcNoCoord, Map.of());
+        assertEquals(GeoLocationService.PRECISION_CITY_ESTIMATE, rEst.precision());
+        assertEquals(GeoLocationService.SOURCE_CITY_FALLBACK, rEst.geoSource());
+        assertTrue(rEst.hasCoordinate());
+    }
 }

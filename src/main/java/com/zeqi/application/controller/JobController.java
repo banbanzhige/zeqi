@@ -162,6 +162,7 @@ public class JobController {
             boolean job51LoggedIn = playwrightManager.isLoggedIn("51job");
             boolean zhilianLoggedIn = playwrightManager.isLoggedIn("zhilian");
             boolean wpinLoggedIn = playwrightManager.isLoggedIn("wpin");
+            boolean gxrcLoggedIn = playwrightManager.isLoggedIn("gxrc");
 
             Map<String, Object> connectedPayload = new HashMap<>();
             connectedPayload.put("message", "已连接到登录状态推送");
@@ -170,16 +171,19 @@ public class JobController {
             connectedPayload.put("job51LoggedIn", job51LoggedIn);
             connectedPayload.put("zhilianLoggedIn", zhilianLoggedIn);
             connectedPayload.put("wpinLoggedIn", wpinLoggedIn);
+            connectedPayload.put("gxrcLoggedIn", gxrcLoggedIn);
             connectedPayload.put("bossChecked", playwrightManager.isLoginChecked("boss"));
             connectedPayload.put("liepinChecked", playwrightManager.isLoginChecked("liepin"));
             connectedPayload.put("job51Checked", playwrightManager.isLoginChecked("51job"));
             connectedPayload.put("zhilianChecked", playwrightManager.isLoginChecked("zhilian"));
             connectedPayload.put("wpinChecked", playwrightManager.isLoginChecked("wpin"));
+            connectedPayload.put("gxrcChecked", playwrightManager.isLoginChecked("gxrc"));
             connectedPayload.put("bossSavedSession", playwrightManager.hasSavedSession("boss"));
             connectedPayload.put("liepinSavedSession", playwrightManager.hasSavedSession("liepin"));
             connectedPayload.put("job51SavedSession", playwrightManager.hasSavedSession("51job"));
             connectedPayload.put("zhilianSavedSession", playwrightManager.hasSavedSession("zhilian"));
             connectedPayload.put("wpinSavedSession", playwrightManager.hasSavedSession("wpin"));
+            connectedPayload.put("gxrcSavedSession", playwrightManager.hasSavedSession("gxrc"));
             connectedPayload.put("browserRunning", playwrightManager.isInitialized());
             connectedPayload.put("syncingPlatforms", platformExpectationService != null
                     ? platformExpectationService.getSyncingPlatforms() : List.of());

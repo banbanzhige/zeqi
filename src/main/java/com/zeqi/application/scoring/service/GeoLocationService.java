@@ -53,6 +53,7 @@ public class GeoLocationService {
     public static final String PRECISION_NONE = "NONE";
 
     public static final String SOURCE_BOSS_RAW = "BOSS_RAW";
+    public static final String SOURCE_GXRC_BD09 = "GXRC_BD09";
     public static final String SOURCE_AMAP_GEOCODE = "AMAP_GEOCODE";
     public static final String SOURCE_AMAP_ESTIMATED = "AMAP_ESTIMATED";
     public static final String SOURCE_DISTRICT_FALLBACK = "DISTRICT_FALLBACK";
@@ -1304,10 +1305,55 @@ public class GeoLocationService {
         return normalizeCityName(city) + "|" + safe(address).replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
     }
 
+    private static final double BD_X_PI = Math.PI * 3000.0 / 180.0;
+    private static final double GXRC_CITY_MAX_DISTANCE_KM = 180.0;
+
     public static boolean isValidChinaCoord(Double lng, Double lat) {
         if (lng == null || lat == null) return false;
         if (!Double.isFinite(lng) || !Double.isFinite(lat)) return false;
         return lng >= 73.0 && lng <= 136.0 && lat >= 3.0 && lat <= 54.0;
+    }
+
+    /**
+     * 离线将百度坐标系（BD-09）精准转换为国测局火星坐标系（GCJ-02）。
+     * 非法、零值、NaN 或越界坐标返回 null，绝不写入伪造坐标；调用方须确保仅转换一次。
+     */
+    public static GeoPoint bd09ToGcj02(double bdLng, double bdLat) {
+        if (!isValidChinaCoord(bdLng, bdLat)) {
+            return null;
+        }
+        double x = bdLng - 0.0065;
+        double y = bdLat - 0.006;
+        double z = Math.sqrt(x * x + y * y) - 0.00002 * Math.sin(y * BD_X_PI);
+        double theta = Math.atan2(y, x) - 0.000003 * Math.cos(x * BD_X_PI);
+        double gcjLng = z * Math.cos(theta);
+        double gcjLat = z * Math.sin(theta);
+        if (!isValidChinaCoord(gcjLng, gcjLat)) {
+            return null;
+        }
+        return new GeoPoint(gcjLng, gcjLat);
+    }
+
+    /**
+     * 校验广西人才网原始 BD-09 坐标并单次转换为 GCJ-02；若坐标为空、为零、顺序颠倒、越界或与已知目标城市严重冲突则降级返回 null。
+     */
+    public static GeoPoint convertAndValidateGxrcBd09(Double bdLng, Double bdLat, String expectedCityHint) {
+        if (!isValidChinaCoord(bdLng, bdLat)) {
+            return null;
+        }
+        GeoPoint gcj = bd09ToGcj02(bdLng, bdLat);
+        if (gcj == null) {
+            return null;
+        }
+        String city = normalizeCityName(extractCity(expectedCityHint, null));
+        if (!city.isEmpty()) {
+            GeoPoint cityCenter = CITY_CENTERS.get(city);
+            if (cityCenter != null
+                    && straightLineKm(gcj.lng(), gcj.lat(), cityCenter.lng(), cityCenter.lat()) > GXRC_CITY_MAX_DISTANCE_KM) {
+                return null;
+            }
+        }
+        return gcj;
     }
 
     public static GeoPoint lookupDistrictCenter(String city, String districtOrQuery) {
@@ -1481,6 +1527,18 @@ public class GeoLocationService {
         m.put("柳州", new GeoPoint(109.4281, 24.3264));
         m.put("桂林", new GeoPoint(110.2902, 25.2736));
         m.put("北海", new GeoPoint(109.1199, 21.4813));
+        // 广西其余地级市及站内单列凭祥市（GCJ-02 中心估算点，绝不写成岗位精准坐标）
+        m.put("梧州", new GeoPoint(111.2791, 23.4769));
+        m.put("防城港", new GeoPoint(108.3547, 21.6869));
+        m.put("钦州", new GeoPoint(108.6543, 21.9809));
+        m.put("贵港", new GeoPoint(109.5989, 23.1115));
+        m.put("玉林", new GeoPoint(110.1810, 22.6545));
+        m.put("百色", new GeoPoint(106.6183, 23.9024));
+        m.put("贺州", new GeoPoint(111.5667, 24.4036));
+        m.put("河池", new GeoPoint(108.0853, 24.6929));
+        m.put("来宾", new GeoPoint(109.2215, 23.7503));
+        m.put("崇左", new GeoPoint(107.3650, 22.3773));
+        m.put("凭祥", new GeoPoint(106.7556, 22.1066));
         return Collections.unmodifiableMap(m);
     }
 
@@ -1497,6 +1555,11 @@ public class GeoLocationService {
         m.put("南宁:高新区", new GeoPoint(108.2686, 22.8559));
         m.put("南宁:经开区", new GeoPoint(108.2994, 22.7460));
         m.put("南宁:五象新区", new GeoPoint(108.3824, 22.7536));
+        m.put("南宁:横州市", new GeoPoint(109.2660, 22.6815));
+        m.put("南宁:隆安县", new GeoPoint(107.6915, 23.1733));
+        m.put("南宁:马山县", new GeoPoint(108.1769, 23.7082));
+        m.put("南宁:上林县", new GeoPoint(108.6052, 23.4321));
+        m.put("南宁:宾阳县", new GeoPoint(108.8104, 23.2179));
         // 北京
         m.put("北京:海淀区", new GeoPoint(116.2981, 39.9599));
         m.put("北京:朝阳区", new GeoPoint(116.4431, 39.9215));

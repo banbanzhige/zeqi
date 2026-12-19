@@ -591,7 +591,7 @@ export default function AppearancePrivacyPanel() {
       {/* 4. 采集浏览器内核兜底切换与网络代理 */}
       <BrowserEngineSettingsCard />
 
-      {/* 招聘平台侧栏管理（6 平台默认全显，任意不常用平台可收进隐藏折叠分组） */}
+      {/* 招聘平台侧栏管理（全部平台默认全显，任意不常用平台可收进隐藏折叠分组） */}
       <Card className="border-border/80 bg-card/85 shadow-sm">
         <CardHeader className="pb-3">
           <div className="flex items-center gap-2">
@@ -599,7 +599,7 @@ export default function AppearancePrivacyPanel() {
             <CardTitle className="text-base">招聘平台侧栏管理</CardTitle>
           </div>
           <p className="text-xs text-muted-foreground mt-1">
-            全部 6 个招聘平台默认展示在左侧「招聘平台」栏；关闭开关即可将其收纳进侧栏「已隐藏平台」折叠分组并在首页静默（也可直接在侧栏悬停一键收纳或移回）。
+            全部 {sidebarPlatforms.length || 7} 个招聘平台默认展示在左侧「招聘平台」栏；关闭开关即可将其收纳进侧栏「已隐藏平台」折叠分组并在首页静默（也可直接在侧栏悬停一键收纳或移回）。
           </p>
         </CardHeader>
         <CardContent className="space-y-2.5">

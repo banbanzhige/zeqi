@@ -89,6 +89,9 @@ public class StarredJobService {
     private WpinService wpinService;
 
     @Autowired(required = false)
+    private com.zeqi.application.gxrc.service.GxrcService gxrcService;
+
+    @Autowired(required = false)
     private SoeJobMapper soeJobMapper;
 
     @Autowired(required = false)
@@ -778,6 +781,45 @@ public class StarredJobService {
                     return new PersistedRef(outcome.entity().getId(), outcome.entity().getJobKey(), outcome.insertedNew());
                 }
                 throw new IllegalStateException("外聘网岗位落库失败");
+            }
+            case ScoringModels.PLATFORM_GXRC -> {
+                if (gxrcService == null) throw new IllegalStateException("GxrcService 未就绪");
+                String rawId = isNonBlank(c.getJobKey()) ? c.getJobKey().trim()
+                        : (isNonBlank(c.getExternalJobId()) ? c.getExternalJobId().trim() : safeTrim(c.getJobUrl()));
+                String guidHex = com.zeqi.application.gxrc.GxrcJobKey.extractGuidHex(rawId);
+                if (guidHex == null && isNonBlank(c.getJobUrl())) {
+                    guidHex = com.zeqi.application.gxrc.GxrcJobKey.extractGuidFromDetailUrl(c.getJobUrl());
+                }
+                if (guidHex == null) throw new IllegalArgumentException("广西人才网岗位缺少合法 GUID，无法收录");
+                com.zeqi.application.gxrc.entity.GxrcJobEntity existing = gxrcService.findByExternalJobId(guidHex);
+                if (existing != null && existing.getId() != null) {
+                    return new PersistedRef(existing.getId(), existing.getJobKey(), false);
+                }
+                com.zeqi.application.gxrc.entity.GxrcJobEntity e = new com.zeqi.application.gxrc.entity.GxrcJobEntity();
+                e.setExternalJobId(guidHex);
+                e.setJobKey(com.zeqi.application.gxrc.GxrcJobKey.PREFIX + guidHex);
+                e.setJobName(c.getJobName());
+                e.setCompanyName(c.getCompanyName());
+                e.setSalary(c.getSalary());
+                e.setLocation(c.getLocation());
+                e.setExperience(c.getExperience());
+                e.setDegree(c.getDegree());
+                e.setIndustry(c.getIndustry());
+                e.setCompanyScale(c.getCompanyScale());
+                e.setCompanyAddress(c.getCompanyAddress());
+                e.setJobDescription(c.getJobDescription());
+                e.setJobLabels(labelsJson);
+                e.setSourceUrl(com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(guidHex));
+                e.setDeliveryStatus("未投递");
+                e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
+                boolean hasJd = isNonBlank(c.getJobDescription()) && c.getJobDescription().trim().length() >= 40;
+                List<Long> gxrcTrackIds = (requestedTrackId != null && requestedTrackId > 0)
+                        ? List.of(requestedTrackId) : Collections.emptyList();
+                var outcome = gxrcService.upsertJob(e, hasJd, gxrcTrackIds, searchKeyword);
+                if (outcome != null && outcome.entity() != null && outcome.entity().getId() != null) {
+                    return new PersistedRef(outcome.entity().getId(), outcome.entity().getJobKey(), outcome.insertedNew());
+                }
+                throw new IllegalStateException("广西人才网岗位落库失败");
             }
             case ScoringModels.PLATFORM_SOE -> {
                 if (soeJobMapper == null) throw new IllegalStateException("SoeJobMapper 未就绪");

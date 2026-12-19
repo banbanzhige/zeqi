@@ -1,0 +1,9 @@
+package com.zeqi.application.gxrc.mapper;
+
+import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.zeqi.application.gxrc.entity.GxrcJobEntity;
+import org.apache.ibatis.annotations.Mapper;
+
+@Mapper
+public interface GxrcJobMapper extends BaseMapper<GxrcJobEntity> {
+}

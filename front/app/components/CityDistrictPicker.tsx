@@ -15,6 +15,46 @@ const OVERSEAS_SEARCH_KEYWORDS = [
   'overseas', 'abroad', 'singapore', 'dubai', 'japan', 'usa', 'uk', 'europe', 'australia', 'canada',
 ]
 
+const GUANGXI_LEVEL1_CITIES = [
+  '南宁', '桂林', '柳州', '河池', '贵港', '百色', '梧州', '北海',
+  '防城港', '钦州', '贺州', '来宾', '崇左', '玉林', '凭祥',
+] as const
+
+const GUANGXI_CITY_DISTRICTS: Record<string, readonly string[]> = {
+  南宁: ['青秀区', '兴宁区', '江南区', '西乡塘区', '良庆区', '邕宁区', '武鸣区', '横州市', '隆安县', '马山县', '上林县', '宾阳县'],
+}
+
+function normalizeCityBaseName(city: string): string {
+  return (city || '').trim().replace(/市$/, '')
+}
+
+function mergeGuangxiCities(base: string[]): string[] {
+  const seen = new Set(base.map(normalizeCityBaseName))
+  const merged = [...base]
+  for (const gxCity of GUANGXI_LEVEL1_CITIES) {
+    if (!seen.has(gxCity)) {
+      seen.add(gxCity)
+      merged.push(gxCity)
+    }
+  }
+  return merged
+}
+
+function mergeGuangxiDistricts(city: string, base: string[]): string[] {
+  const key = normalizeCityBaseName(city)
+  const extra = GUANGXI_CITY_DISTRICTS[key]
+  if (!extra) return base
+  const seen = new Set(base)
+  const merged = [...base]
+  for (const d of extra) {
+    if (!seen.has(d)) {
+      seen.add(d)
+      merged.push(d)
+    }
+  }
+  return merged
+}
+
 function isOverseasSearchQuery(raw: string): boolean {
   const q = (raw || '').trim().toLowerCase()
   if (!q) return false
@@ -43,12 +83,21 @@ export function useCityDistrictOptions(city: string) {
         if (seq !== seqRef.current) return
         if (data.success) {
           if (Array.isArray(data.cities) && data.cities.length > 0) {
-            setCities(data.cities)
+            setCities(mergeGuangxiCities(data.cities))
+          } else {
+            setCities((prev) => (prev.length > 0 ? prev : [...GUANGXI_LEVEL1_CITIES]))
           }
-          setDistrictsByCity({ city: trimmed, options: Array.isArray(data.districts) ? data.districts : [] })
+          const rawDistricts = Array.isArray(data.districts) ? data.districts : []
+          setDistrictsByCity({ city: trimmed, options: mergeGuangxiDistricts(trimmed, rawDistricts) })
         }
       } catch {
         // 忽略网络抖动，允许手输
+        setCities((prev) => (prev.length > 0 ? prev : [...GUANGXI_LEVEL1_CITIES]))
+        if (trimmed) {
+          setDistrictsByCity((prev) =>
+            prev?.city === trimmed ? prev : { city: trimmed, options: mergeGuangxiDistricts(trimmed, []) }
+          )
+        }
       } finally {
         if (seq === seqRef.current) setLoading(false)
       }
@@ -116,6 +165,13 @@ export function SearchableCitySelect({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     if (!q) return cities.slice(0, 48)
+    if (q.includes('广西')) {
+      const gxMatched = cities.filter((c) =>
+        GUANGXI_LEVEL1_CITIES.includes(normalizeCityBaseName(c) as (typeof GUANGXI_LEVEL1_CITIES)[number])
+      )
+      const rest = cities.filter((c) => c.toLowerCase().includes(q) && !gxMatched.includes(c))
+      return [...gxMatched, ...rest].slice(0, 48)
+    }
     return cities.filter((c) => c.toLowerCase().includes(q)).slice(0, 48)
   }, [cities, query])
 

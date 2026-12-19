@@ -520,6 +520,60 @@ class CrossPlatformMetadataAndScoringTest {
         assertTrue(BossRecommendationService.matchesBaseFilters(j51NoExp, null, null, "经验不限", null, null, null, null, false));
     }
 
+    @Test
+    void gxrcHrActiveStatusNeverFalselyScoresOfflineOrZhiliaoAndHonorsThreeBlacklists() {
+        // 调研 4：不在线 / 在线直聊严禁送入 hrActiveStatus，防止误命中 hrHeatRank(".contains(在线)")
+        assertEquals("在线", com.zeqi.application.gxrc.service.GxrcService.sanitizeHrActiveStatus("在线"));
+        assertNull(com.zeqi.application.gxrc.service.GxrcService.sanitizeHrActiveStatus("不在线"));
+        assertNull(com.zeqi.application.gxrc.service.GxrcService.sanitizeHrActiveStatus("在线直聊"));
+        assertNull(com.zeqi.application.gxrc.service.GxrcService.sanitizeHrActiveStatus("支持直聊"));
+        assertEquals(4, JobChangeLogService.hrHeatRank("在线"));
+
+        LocalDateTime now = LocalDateTime.of(2026, 12, 19, 10, 0);
+        com.zeqi.application.gxrc.entity.GxrcJobEntity gxrc = new com.zeqi.application.gxrc.entity.GxrcJobEntity();
+        gxrc.setId(55L);
+        gxrc.setJobKey("gxrc:11111111222233334444555555555555");
+        gxrc.setExternalJobId("11111111222233334444555555555555");
+        gxrc.setJobName("Java开发工程师");
+        gxrc.setCompanyName("南宁优企科技");
+        gxrc.setSalary("8-12K");
+        gxrc.setLocation("南宁市·青秀区");
+        gxrc.setHrName("陈经理");
+        gxrc.setHrActiveStatus("在线直聊"); // 适配器必须过滤掉，避免误打高分
+        gxrc.setHrStatusObservedAt(now);
+        gxrc.setFirstSeenAt(now);
+        gxrc.setLastSeenAt(now);
+
+        CanonicalJob canonical = com.zeqi.application.scoring.platform.GxrcPlatformJobAdapter.toCanonical(gxrc);
+        assertNull(canonical.getHrActiveStatus());
+
+        PreScreenScoringService scoring = new PreScreenScoringService(null, null);
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .homeCity("南宁")
+                .targetRoles(List.of("Java开发"))
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity view = canonical.toScoringView();
+        // 缺少招聘人职级时绝不凭姓氏误触发招聘人黑名单
+        JobEvaluationEntity notVetoedBySurname = scoring.evaluateSingleJob(
+                ScoringModels.PLATFORM_GXRC, view, profile,
+                Set.of(), Set.of(), Set.of("陈经理"), null, List.of(), now);
+        assertEquals(0, notVetoedBySurname.getVetoTriggered());
+
+        // 命中公司、岗位、招聘人职级三类全局黑名单均触发一票否决
+        assertEquals(1, scoring.evaluateSingleJob(
+                ScoringModels.PLATFORM_GXRC, view, profile,
+                Set.of("南宁优企"), Set.of(), Set.of(), null, List.of(), now).getVetoTriggered());
+        assertEquals(1, scoring.evaluateSingleJob(
+                ScoringModels.PLATFORM_GXRC, view, profile,
+                Set.of(), Set.of("Java开发"), Set.of(), null, List.of(), now).getVetoTriggered());
+        view.setHrPosition("猎头顾问");
+        assertEquals(1, scoring.evaluateSingleJob(
+                ScoringModels.PLATFORM_GXRC, view, profile,
+                Set.of(), Set.of(), Set.of("猎头"), null, List.of(), now).getVetoTriggered());
+    }
+
     private static Map<String, DimensionScore> dimsOf(
             PreScreenScoringService scoring,
             String platform,

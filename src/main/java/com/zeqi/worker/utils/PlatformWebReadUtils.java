@@ -28,9 +28,9 @@ import java.util.regex.Pattern;
 public final class PlatformWebReadUtils {
 
     private static final Pattern SALARY_WAN_PATTERN =
-            Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*[-~—至]\\s*(\\d+(?:\\.\\d+)?)\\s*[万wW]");
+            Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*[万wW]?\\s*[-~—至]\\s*(\\d+(?:\\.\\d+)?)\\s*[万wW]");
     private static final Pattern SALARY_K_PATTERN =
-            Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*[-~—至]\\s*(\\d+(?:\\.\\d+)?)\\s*[kK千]");
+            Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*[kK千]?\\s*[-~—至]\\s*(\\d+(?:\\.\\d+)?)\\s*[kK千]");
     private static final Pattern SALARY_RAW_PATTERN =
             Pattern.compile("(\\d{1,6})\\s*[-~—至]\\s*(\\d{1,6})");
     private static final Pattern BOILERPLATE_LINE_PATTERN = Pattern.compile(

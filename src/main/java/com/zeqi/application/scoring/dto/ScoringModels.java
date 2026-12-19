@@ -24,13 +24,15 @@ public final class ScoringModels {
     public static final String PLATFORM_JOB51 = "job51";
     public static final String PLATFORM_SOE = "soe";
     public static final String PLATFORM_WPIN = "wpin";
+    public static final String PLATFORM_GXRC = "gxrc";
     public static final List<String> ALL_PLATFORMS = List.of(
             PLATFORM_BOSS,
             PLATFORM_ZHILIAN,
             PLATFORM_LIEPIN,
             PLATFORM_JOB51,
             PLATFORM_SOE,
-            PLATFORM_WPIN
+            PLATFORM_WPIN,
+            PLATFORM_GXRC
     );
 
     public static String normalizePlatform(String raw) {
@@ -45,6 +47,7 @@ public final class ScoringModels {
             case "job51", "51job", "前程无忧", "51" -> PLATFORM_JOB51;
             case "soe", "央国企", "央国企招聘", "国企", "央企", "国央企" -> PLATFORM_SOE;
             case "wpin", "wpinjobs", "外聘", "外聘网" -> PLATFORM_WPIN;
+            case "gxrc", "广西人才", "广西人才网" -> PLATFORM_GXRC;
             default -> throw new IllegalArgumentException("不支持的招聘平台: " + raw);
         };
     }
@@ -58,6 +61,7 @@ public final class ScoringModels {
             case PLATFORM_JOB51 -> "51job";
             case PLATFORM_SOE -> "央国企招聘";
             case PLATFORM_WPIN -> "外聘网";
+            case PLATFORM_GXRC -> "广西人才网";
             default -> p;
         };
     }
@@ -71,6 +75,7 @@ public final class ScoringModels {
             case PLATFORM_JOB51 -> "51job";
             case PLATFORM_SOE -> "央国企";
             case PLATFORM_WPIN -> "外聘";
+            case PLATFORM_GXRC -> "广西人才";
             default -> p;
         };
     }

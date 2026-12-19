@@ -80,7 +80,7 @@ public class DiagnosticsController {
     private static final URI BOSS_PROBE = URI.create("https://www.zhipin.com");
     private static final URI JOB51_LOGIN_PROBE = URI.create("https://login.51job.com");
     private static final URI ZHILIAN_PROBE = URI.create("https://www.zhaopin.com");
-    private static final List<String> MONITORED_PLATFORMS = List.of("boss", "zhilian", "liepin", "51job", "wpin");
+    private static final List<String> MONITORED_PLATFORMS = List.of("boss", "zhilian", "liepin", "51job", "wpin", "gxrc");
     private static final List<String> ECHO_HEADER_ALLOWLIST = List.of(
             "User-Agent",
             "Sec-CH-UA",

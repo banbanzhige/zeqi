@@ -266,6 +266,8 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
     'zhilian',
     'liepin',
     'job51',
+    'wpin',
+    'gxrc',
   ])
   const [step2Notice, setStep2Notice] = useState<{ ok: boolean; text: string } | null>(null)
 
@@ -1456,7 +1458,7 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
               <span>登录招聘平台与同步</span>
               <InfoTip
                 maxWidth={340}
-                content="严格单向只读（平台 → 择栖），绝不反向修改平台账号；已调权重与本地母版简历不会被覆盖。Boss直聘、智联招聘、猎聘、51job 均支持一键同步平台自选方向与在线简历。"
+                content="严格单向只读（平台 → 择栖），绝不反向修改平台账号；已调权重与本地母版简历不会被覆盖。Boss直聘、智联招聘、猎聘、51job、外聘网、广西人才网等已登录平台均支持按能力只读同步自选方向与在线简历。"
               />
             </h3>
             <p className="text-xs text-muted-foreground">

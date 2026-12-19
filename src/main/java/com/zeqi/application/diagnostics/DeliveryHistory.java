@@ -15,7 +15,7 @@ final class DeliveryHistory {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int LIMIT = 300;
     private static final long RETENTION = Duration.ofDays(3).toMillis();
-    private static final Set<String> PLATFORMS = Set.of("boss", "zhilian", "liepin", "51job", "wpin");
+    private static final Set<String> PLATFORMS = Set.of("boss", "zhilian", "liepin", "51job", "wpin", "gxrc");
     private static final Set<String> COUNTERS = Set.of("index", "elapsedMs", "total", "processed", "success",
             "skipped", "failed", "consecutiveFailures", "matchedLocal", "unmatchedLocal", "deliveryBackfilled",
             "fetched", "feedbackItems", "talkDelivered", "talkChatOnly", "mergedCount", "parsedItems",

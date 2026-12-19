@@ -112,5 +112,22 @@ class PlatformExpectationLoginSyncHookTest {
         assertTrue(PlatformExpectationLoginSyncHook.resolveLoginSyncDelaySeconds(ScoringModels.PLATFORM_LIEPIN) >= 8L);
         assertTrue(PlatformExpectationLoginSyncHook.resolveLoginSyncDelaySeconds(ScoringModels.PLATFORM_JOB51) >= 8L);
         assertTrue(PlatformExpectationLoginSyncHook.resolveLoginSyncDelaySeconds(ScoringModels.PLATFORM_BOSS) >= 6L);
+        assertTrue(PlatformExpectationLoginSyncHook.resolveLoginSyncDelaySeconds(ScoringModels.PLATFORM_GXRC) >= 6L);
+    }
+
+    @Test
+    void triggersDelayedAutoSyncForGxrcLogin() {
+        String gxrc = ScoringModels.PLATFORM_GXRC;
+        when(pm.isLoggedIn("gxrc")).thenReturn(true);
+        when(pm.isAnyPlatformLoggingIn()).thenReturn(false);
+        when(expService.supportsExpectationDetection(gxrc)).thenReturn(true);
+        when(expService.shouldAutoSyncOnLogin(gxrc)).thenReturn(true);
+        when(expService.markAutoSyncPending(gxrc)).thenReturn(99L);
+
+        hook.onLoginStatusChange(new PlaywrightManager.LoginStatusChange("gxrc", true, System.currentTimeMillis()));
+        hook.runDelayedAutoSync("gxrc", gxrc, 99L, 0);
+
+        verify(expService).detectAndSync(gxrc, true);
+        verify(expService).clearAutoSyncPending(gxrc, 99L);
     }
 }

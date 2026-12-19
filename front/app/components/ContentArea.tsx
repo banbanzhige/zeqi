@@ -18,6 +18,7 @@ export default function ContentArea({
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
 
   const accentClass = useMemo(() => {
+    if (pathname.startsWith('/gxrc')) return 'accent-emerald'
     switch (pathname) {
       case '/boss':
         return 'accent-teal'
