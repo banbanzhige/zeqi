@@ -3528,7 +3528,7 @@ public class Boss {
                                     imagePath.getFileName(), afterErr.optString("status", ""));
                             recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, beforeState, afterErr,
                                     afterErr.optBoolean("sending", false), observedUploadSuccess.get(),
-                                    false, false, uploadRespSeen.get(), inFlightUploads.size(), 0);
+                                    false, uploadRespSeen.get(), inFlightUploads.size(), 0);
                             return ImageResumeOutcome.FAILED;
                         }
                         if (hasCandidateAfterErr || hasLocalPreviewAfterErr || !inFlightUploads.isEmpty()) {
@@ -3537,7 +3537,7 @@ public class Boss {
                         }
                     }
                     recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, beforeState, null,
-                            false, observedUploadSuccess.get(), false, false, uploadRespSeen.get(), inFlightUploads.size(), 0);
+                            false, observedUploadSuccess.get(), false, uploadRespSeen.get(), inFlightUploads.size(), 0);
                     return ImageResumeOutcome.UNCONFIRMED;
                 }
                 log.info("已选择图片简历，等待 Boss 确认发送：{}", imagePath.getFileName());
@@ -3902,16 +3902,6 @@ public class Boss {
         return "送达".equals(s) || "已送达".equals(s);
     }
 
-    private static boolean hasExplicitDeliveredReceipt(JSONObject beforeState, JSONObject currentState) {
-        return beforeState != null
-                && currentState != null
-                && beforeState.optBoolean("rootFound", false)
-                && beforeState.optInt("totalOwnCount", 0) > 0
-                && currentState.optInt("totalOwnCount", 0) > beforeState.optInt("totalOwnCount", 0)
-                && currentState.optBoolean("lastImageRemoteUrl", false)
-                && isExplicitDeliveredReceiptStatus(currentState.optString("status", ""));
-    }
-
     private static boolean isCandidateNewTailImage(
             JSONObject beforeState,
             Set<String> beforeKeys,
@@ -3919,21 +3909,6 @@ public class Boss {
             boolean observedSendingTransition,
             boolean observedUploadSuccess,
             boolean observedPreviewToRemote
-    ) {
-        return isCandidateNewTailImage(
-                beforeState, beforeKeys, currentState,
-                observedSendingTransition, observedUploadSuccess, observedPreviewToRemote, false
-        );
-    }
-
-    private static boolean isCandidateNewTailImage(
-            JSONObject beforeState,
-            Set<String> beforeKeys,
-            JSONObject currentState,
-            boolean observedSendingTransition,
-            boolean observedUploadSuccess,
-            boolean observedPreviewToRemote,
-            boolean observedDeliveredReceipt
     ) {
         if (!hasStructuralNewTailImage(beforeState, beforeKeys, currentState)) {
             return false;
@@ -3944,22 +3919,19 @@ public class Boss {
         }
         // 本地 blob:/data: 乐观预览只能证明浏览器已选图，绝不能单独证明已发送成功：
         // 气泡仍为本地预览时必须观察到真实上传请求返回 2xx/3xx 成功响应；
-        // 已替换为远端图片地址时需具备上传成功响应、真实 sending -> 完成流转、同一气泡由本地预览切换为远端图片地址、
-        // 或在发送前聊天容器已稳定就绪的前提下，尾部新追加远端图片并明确亮出可见的 Boss 服务端「送达/已送达」回执（不接受历史旧图常见的「已读」）。
+        // 已替换为远端图片地址时必须具备客观发送证据之一（真实上传成功响应、sending -> 完成流转、或同一气泡由本地预览原地切换为远端图片地址），
+        // 绝不接受 0 上传/0 预览/0 发送态下仅凭可见「送达」单独判 SENT，杜绝异步加载的历史未读旧图误判。
         boolean hasLocalPreview = currentState.optBoolean("lastImageLocalPreview", false);
         if (hasLocalPreview) {
             return observedUploadSuccess;
         }
-        boolean hasDeliveredReceipt = observedDeliveredReceipt
-                || hasExplicitDeliveredReceipt(beforeState, currentState);
         return observedSendingTransition
                 || observedUploadSuccess
-                || observedPreviewToRemote
-                || hasDeliveredReceipt;
+                || observedPreviewToRemote;
     }
 
     private static final Pattern NON_UPLOAD_TELEMETRY_URL = Pattern.compile(
-            "(?i)(?:/|^|[._-])(heartbeat|ping|beacon|log|logs|metric|metrics|report|track|stat|stats|collect|analytics|trace|telemetry)(?:[/?#._-]|$)"
+            "(?i)(?:/|^|[._-])(heartbeat|ping|beacon|log|logs|metric|metrics|report|track|stat|stats|collect|analytics|trace|telemetry|event|events|monitor|perf|sentry)(?:[/?#._-]|$)"
     );
     private static final Pattern IMAGE_UPLOAD_PATH = Pattern.compile(
             "(?i)(?:^|[/_.-])(?:upload[a-z0-9]*|sendimg|sendimage|send-img|send_img|chatphoto|chat_photo|chat-photo|image|img|picture|media)(?:[/_.-]|$)"
@@ -3975,6 +3947,8 @@ public class Boss {
                     + "|[a-z0-9.-]+\\.bcebos\\.com"
                     + "|[a-z0-9.-]+\\.volces\\.com)$"
     );
+    private static final long BINARY_UPLOAD_MIN_PAYLOAD_BYTES = 1024L;
+    private static final long TEXT_OR_JSON_UPLOAD_MIN_PAYLOAD_BYTES = 4096L;
 
     static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req) {
         if (req == null) return false;
@@ -3991,16 +3965,62 @@ public class Boss {
                 return false;
             }
             // Playwright 中 FormData 自动生成的 multipart/form-data Content-Type 往往仅在 allHeaders() 可见，优先读取并回退 headers()
-            if (hasBinaryUploadContentType(readRequestHeadersSafely(req))) {
+            Map<String, String> headers = readRequestHeadersSafely(req);
+            if (hasBinaryUploadContentType(headers)) {
                 return true;
             }
             if (!pathOnly.isBlank() && IMAGE_UPLOAD_PATH.matcher(pathOnly).find()) {
                 return true;
             }
-            return !host.isBlank() && IMAGE_UPLOAD_HOST.matcher(host).matches();
+            if (!host.isBlank() && IMAGE_UPLOAD_HOST.matcher(host).matches()) {
+                return true;
+            }
+            return hasSubstantialUploadPayload(req, headers);
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private static boolean hasSubstantialUploadPayload(com.microsoft.playwright.Request req, Map<String, String> headers) {
+        long payloadBytes = readRequestPayloadBytes(req, headers);
+        if (payloadBytes < BINARY_UPLOAD_MIN_PAYLOAD_BYTES) {
+            return false;
+        }
+        String ct = readHeaderIgnoreCase(headers, "content-type").toLowerCase(Locale.ROOT);
+        boolean isTextOrJson = ct.contains("application/json")
+                || ct.contains("application/x-www-form-urlencoded")
+                || ct.startsWith("text/");
+        return isTextOrJson
+                ? payloadBytes >= TEXT_OR_JSON_UPLOAD_MIN_PAYLOAD_BYTES
+                : payloadBytes >= BINARY_UPLOAD_MIN_PAYLOAD_BYTES;
+    }
+
+    private static long readRequestPayloadBytes(com.microsoft.playwright.Request req, Map<String, String> headers) {
+        long headerLen = -1L;
+        String cl = readHeaderIgnoreCase(headers, "content-length");
+        if (!cl.isBlank()) {
+            try {
+                headerLen = Long.parseLong(cl.trim());
+            } catch (NumberFormatException ignored) {}
+        }
+        long bodyLen = -1L;
+        try {
+            byte[] buf = req.postDataBuffer();
+            if (buf != null) {
+                bodyLen = buf.length;
+            }
+        } catch (Throwable ignored) {}
+        return Math.max(headerLen, bodyLen);
+    }
+
+    private static String readHeaderIgnoreCase(Map<String, String> headers, String targetKey) {
+        if (headers == null || headers.isEmpty() || targetKey == null) return "";
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (targetKey.equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                return entry.getValue();
+            }
+        }
+        return "";
     }
 
     private static Map<String, String> readRequestHeadersSafely(com.microsoft.playwright.Request req) {
@@ -4063,7 +4083,6 @@ public class Boss {
             boolean observedSending,
             boolean observedUploadOk,
             boolean observedPreviewToRemote,
-            boolean observedDeliveredReceipt,
             int uploadRespSeen,
             int inFlightAtEnd,
             int elapsedSeconds
@@ -4076,8 +4095,7 @@ public class Boss {
             int afterImg = lastState != null ? lastState.optInt("imageCount", 0) : 0;
             boolean rootFound = lastState != null && lastState.optBoolean("rootFound", false);
             boolean localPreview = lastState != null && lastState.optBoolean("lastImageLocalPreview", false);
-            boolean statusDelivered = observedDeliveredReceipt
-                    || (lastState != null && isExplicitDeliveredReceiptStatus(lastState.optString("status", "")));
+            boolean statusDelivered = lastState != null && isExplicitDeliveredReceiptStatus(lastState.optString("status", ""));
             if (!diagnosticsService.isDetailedEnabled()) {
                 if (outcome != ImageResumeOutcome.UNCONFIRMED) {
                     return;
@@ -4174,9 +4192,6 @@ public class Boss {
         boolean observedPreviewToRemote = false;
         String verifiedRemoteMsgId = "";
         String verifiedRemoteDomId = "";
-        boolean observedDeliveredReceipt = false;
-        String verifiedDeliveredMsgId = "";
-        String verifiedDeliveredDomId = "";
         String stableImageIdentity = "";
         long stableSinceNs = 0L;
         boolean observedRealClockSleep = false;
@@ -4187,7 +4202,7 @@ public class Boss {
                 log.warn("图片简历发送回执未确认：聊天页面在等待期间关闭，文件：{}", filename);
                 recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, baseline, lastState,
                         observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
-                        observedPreviewToRemote, observedDeliveredReceipt,
+                        observedPreviewToRemote,
                         uploadRespSeen != null ? uploadRespSeen.get() : 0,
                         inFlightUploads != null ? inFlightUploads.size() : 0, second);
                 return ImageResumeOutcome.UNCONFIRMED;
@@ -4226,16 +4241,13 @@ public class Boss {
                 String currentMsgId = lastState.optString("lastImageMsgId", "");
                 String currentDomId = lastState.optString("lastImageDomId", "");
                 if (!structuralTail) {
-                    // 本地预览、已确认远端气泡或送达回执一旦消失，立即清空证据与稳定计数，防止后续异步加载出的历史图冒充
+                    // 本地预览或已确认远端气泡一旦消失，立即清空证据与稳定计数，防止后续异步加载出的历史图冒充
                     observedLocalPreviewBubble = false;
                     localPreviewMsgId = "";
                     localPreviewDomId = "";
                     observedPreviewToRemote = false;
                     verifiedRemoteMsgId = "";
                     verifiedRemoteDomId = "";
-                    observedDeliveredReceipt = false;
-                    verifiedDeliveredMsgId = "";
-                    verifiedDeliveredDomId = "";
                     stableSeconds = 0;
                     stableImageIdentity = "";
                     stableSinceNs = 0L;
@@ -4292,26 +4304,6 @@ public class Boss {
                         stableImageIdentity = "";
                         stableSinceNs = 0L;
                     }
-
-                    // 绑定「送达/已送达」回执到具体新气泡身份：稳定等待期间即使 HR 秒读（送达→已读）仍保留同一气泡的回执，
-                    // 一旦气泡被替换或失去远端地址则立即清除证据与稳定计时。
-                    if (observedDeliveredReceipt) {
-                        boolean stillSameDeliveredMessage = lastState.optBoolean("lastImageRemoteUrl", false)
-                                && isSameImageMessageIdentity(verifiedDeliveredMsgId, verifiedDeliveredDomId, currentMsgId, currentDomId);
-                        if (!stillSameDeliveredMessage) {
-                            observedDeliveredReceipt = false;
-                            verifiedDeliveredMsgId = "";
-                            verifiedDeliveredDomId = "";
-                            stableSeconds = 0;
-                            stableImageIdentity = "";
-                            stableSinceNs = 0L;
-                        }
-                    }
-                    if (!observedDeliveredReceipt && hasExplicitDeliveredReceipt(baseline, lastState)) {
-                        observedDeliveredReceipt = true;
-                        verifiedDeliveredMsgId = currentMsgId;
-                        verifiedDeliveredDomId = currentDomId;
-                    }
                 }
 
                 boolean uploadOk = observedUploadSuccess != null && observedUploadSuccess.get();
@@ -4321,13 +4313,12 @@ public class Boss {
                         lastState,
                         observedSendingTransition,
                         uploadOk,
-                        observedPreviewToRemote,
-                        observedDeliveredReceipt
+                        observedPreviewToRemote
                 );
                 if (hasNewTailImage && failed) {
                     log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}", filename, status);
                     recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, baseline, lastState,
-                            observedSendingTransition, uploadOk, observedPreviewToRemote, observedDeliveredReceipt,
+                            observedSendingTransition, uploadOk, observedPreviewToRemote,
                             uploadRespSeen != null ? uploadRespSeen.get() : 0,
                             inFlightUploads != null ? inFlightUploads.size() : 0, second);
                     return ImageResumeOutcome.FAILED;
@@ -4354,7 +4345,7 @@ public class Boss {
                         log.info("图片简历已出现在本人聊天记录尾部，确认发送完成，文件：{}，状态：{}",
                                 filename, status);
                         recordBossImageReceiptDiag(ImageResumeOutcome.SENT, baseline, lastState,
-                                observedSendingTransition, uploadOk, observedPreviewToRemote, observedDeliveredReceipt,
+                                observedSendingTransition, uploadOk, observedPreviewToRemote,
                                 uploadRespSeen != null ? uploadRespSeen.get() : 0,
                                 inFlightUploads != null ? inFlightUploads.size() : 0, second);
                         return ImageResumeOutcome.SENT;
@@ -4385,7 +4376,7 @@ public class Boss {
                 formatSanitizedImageStateForLog(lastState));
         recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, baseline, lastState,
                 observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
-                observedPreviewToRemote, observedDeliveredReceipt,
+                observedPreviewToRemote,
                 uploadRespSeen != null ? uploadRespSeen.get() : 0,
                 inFlightUploads != null ? inFlightUploads.size() : 0, IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS);
         return ImageResumeOutcome.UNCONFIRMED;
@@ -4597,11 +4588,12 @@ public class Boss {
                     return '';
                   };
                   const status = readStatusText(last);
-                  const classText = [last, ...last.querySelectorAll('*')]
+                  const visibleNodes = [last, ...Array.from(last.querySelectorAll('*'))].filter(isVisibleNode);
+                  const classText = visibleNodes
                     .map(el => typeof el.className === 'string' ? el.className : '')
                     .join(' ')
                     .toLowerCase();
-                  const messageText = (last.textContent || '').trim();
+                  const messageText = visibleTextOf(last);
                   const sending = /uploading|sending|upload-progress|send-progress/.test(classText)
                     || /上传中|发送中/.test(messageText + status);
                   const failed = /upload-fail|upload-error|send-fail|send-error|message-fail/.test(classText)

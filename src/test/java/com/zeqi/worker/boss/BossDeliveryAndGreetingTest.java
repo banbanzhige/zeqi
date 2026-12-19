@@ -535,19 +535,19 @@ class BossDeliveryAndGreetingTest {
                     "无消息 ID 但同一 DOM 节点原地切换为有效远端地址并稳定时应正常确认为 SENT");
         }
 
-        // 12. 真实 Boss 场景：发送前容器已就绪且已有招呼语，选图后无上传 HTTP 命中、无 blob 预览，但尾部新追加远端图片并明确亮出「送达」 -> 3 秒稳定确认 SENT
+        // 12. P1 回归（复检员核心场景）：发送前已有本人文字，选图后 0 网络上传/0 本地预览/0 sending，随后异步出现带可见「送达」的历史远端图 -> 绝不能误判为 SENT
         clearInvocations(uploadInput);
         submitted.set(false);
         pollTick.set(0);
         when(frame.evaluate(anyString())).thenAnswer(inv -> {
             if (!submitted.get()) return emptyBaseline;
-            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:boss-live-1\",\"lastImageMsgId\":\"id:boss-live-1\",\"lastImageDomId\":\"dom:10\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:boss-live-1\"]}";
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:boss-hist-delivered\",\"lastImageMsgId\":\"id:boss-hist-delivered\",\"lastImageDomId\":\"dom:10\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:boss-hist-delivered\"]}";
         });
         try (var ignored = mockStatic(PlaywrightUtil.class)) {
-            Boss.ImageResumeOutcome deliveredReceiptOutcome = ReflectionTestUtils.invokeMethod(
+            Boss.ImageResumeOutcome noUploadDeliveredOutcome = ReflectionTestUtils.invokeMethod(
                     boss, "sendImageResume", chatPage, null, null, null);
-            assertEquals(Boss.ImageResumeOutcome.SENT, deliveredReceiptOutcome,
-                    "基线已就绪且尾部新追加远端图片明确显示「送达」时，必须确认为 SENT 而不白等 45 秒");
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, noUploadDeliveredOutcome,
+                    "0 上传且无本地预览/发送态跃迁时，即便历史图片可见显示「送达」也绝不能误判为 SENT");
         }
 
         // 13. 防历史图误判：无上传/无预览跃迁，尾部出现带「已读」的图片（常见于历史旧图） -> 绝不能误判为 SENT
@@ -592,14 +592,17 @@ class BossDeliveryAndGreetingTest {
             boss.setDiagnosticsService(null);
         }
 
-        // 15. 连续观察 3 次（约 2 秒）后在第 4 次轮询翻红失败 -> 绝不能提前确认 SENT，必须识别为 FAILED
+        // 15. 预览转远端后连续观察 3 次（约 2 秒）在第 4 次轮询翻红失败 -> 绝不能提前确认 SENT，必须识别为 FAILED
         clearInvocations(uploadInput);
         submitted.set(false);
         pollTick.set(0);
         when(frame.evaluate(anyString())).thenAnswer(inv -> {
             if (!submitted.get()) return emptyBaseline;
             int tick = pollTick.incrementAndGet();
-            if (tick <= 3) {
+            if (tick == 1) {
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:late-fail-1\",\"lastImageMsgId\":\"id:late-fail-1\",\"lastImageDomId\":\"dom:20\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"id:late-fail-1\"]}";
+            }
+            if (tick <= 4) {
                 return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:late-fail-1\",\"lastImageMsgId\":\"id:late-fail-1\",\"lastImageDomId\":\"dom:20\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:late-fail-1\"]}";
             }
             return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":true,\"status\":\"发送失败\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:late-fail-1\",\"lastImageMsgId\":\"id:late-fail-1\",\"lastImageDomId\":\"dom:20\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:late-fail-1\"]}";
@@ -608,27 +611,10 @@ class BossDeliveryAndGreetingTest {
             Boss.ImageResumeOutcome lateFailOutcome = ReflectionTestUtils.invokeMethod(
                     boss, "sendImageResume", chatPage, null, null, null);
             assertEquals(Boss.ImageResumeOutcome.FAILED, lateFailOutcome,
-                    "第 1~3 次观察显示送达、第 4 次转为发送失败时，必须拦截并返回 FAILED");
+                    "转远端后仅观察 3 次（约 2 秒）、第 4 次转为发送失败时，必须拦截并返回 FAILED");
         }
 
-        // 16. 同一新气泡先亮出「送达」，稳定等待期间 HR 秒读变为「已读」 -> 绑定气泡身份后仍应正常确认为 SENT
-        clearInvocations(uploadInput);
-        submitted.set(false);
-        pollTick.set(0);
-        when(frame.evaluate(anyString())).thenAnswer(inv -> {
-            if (!submitted.get()) return emptyBaseline;
-            int tick = pollTick.incrementAndGet();
-            String st = tick == 1 ? "送达" : "已读";
-            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"" + st + "\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:instant-read-1\",\"lastImageMsgId\":\"id:instant-read-1\",\"lastImageDomId\":\"dom:21\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:instant-read-1\"]}";
-        });
-        try (var ignored = mockStatic(PlaywrightUtil.class)) {
-            Boss.ImageResumeOutcome readAfterDeliveredOutcome = ReflectionTestUtils.invokeMethod(
-                    boss, "sendImageResume", chatPage, null, null, null);
-            assertEquals(Boss.ImageResumeOutcome.SENT, readAfterDeliveredOutcome,
-                    "同一新气泡观察到送达后被 HR 秒读为已读并稳定满 3 秒，应正常确认为 SENT");
-        }
-
-        // 17. 「送达」气泡在稳定窗口内被另一条不同身份的「已读」图片替换 -> 必须立即清空送达回执证据并返回 UNCONFIRMED
+        // 16. 同一新气泡预览转远端后亮出「送达」，稳定等待期间 HR 秒读变为「已读」 -> 仍应正常确认为 SENT
         clearInvocations(uploadInput);
         submitted.set(false);
         pollTick.set(0);
@@ -636,16 +622,43 @@ class BossDeliveryAndGreetingTest {
             if (!submitted.get()) return emptyBaseline;
             int tick = pollTick.incrementAndGet();
             if (tick == 1) {
-                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:del-orig\",\"lastImageMsgId\":\"id:del-orig\",\"lastImageDomId\":\"dom:22\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:del-orig\"]}";
+                return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:instant-read-1\",\"lastImageMsgId\":\"id:instant-read-1\",\"lastImageDomId\":\"dom:21\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":true,\"lastImageRemoteUrl\":false,\"imageKeys\":[\"id:instant-read-1\"]}";
             }
-            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:hist-swap\",\"lastImageMsgId\":\"id:hist-swap\",\"lastImageDomId\":\"dom:23\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:hist-swap\"]}";
+            String st = tick == 2 ? "送达" : "已读";
+            return "{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"" + st + "\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"id:instant-read-1\",\"lastImageMsgId\":\"id:instant-read-1\",\"lastImageDomId\":\"dom:21\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"imageKeys\":[\"id:instant-read-1\"]}";
         });
         try (var ignored = mockStatic(PlaywrightUtil.class)) {
-            Boss.ImageResumeOutcome swappedDeliveredOutcome = ReflectionTestUtils.invokeMethod(
+            Boss.ImageResumeOutcome readAfterDeliveredOutcome = ReflectionTestUtils.invokeMethod(
                     boss, "sendImageResume", chatPage, null, null, null);
-            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, swappedDeliveredOutcome,
-                    "送达气泡被不同身份的历史已读图替代后，必须重置证据并返回 UNCONFIRMED");
+            assertEquals(Boss.ImageResumeOutcome.SENT, readAfterDeliveredOutcome,
+                    "同一新气泡预览转远端后被 HR 秒读为已读并稳定满 3 秒，应正常确认为 SENT");
         }
+
+        // 17. 物理载荷上传请求识别：非遥测陌生路径 >=1KB 二进制 / >=4KB JSON 可准确识别，小 JSON 与大遥测日志绝不误判
+        com.microsoft.playwright.Request customBinUpload = mock(com.microsoft.playwright.Request.class);
+        when(customBinUpload.method()).thenReturn("POST");
+        when(customBinUpload.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/custom-bin-push");
+        when(customBinUpload.headers()).thenReturn(Map.of("content-type", "application/x-custom-bin", "content-length", "2048"));
+        assertTrue(Boss.isLikelyImageUploadRequest(customBinUpload), "陌生路径 >=1KB 非文本上传请求应被物理载荷规则识别");
+
+        com.microsoft.playwright.Request largeBase64Json = mock(com.microsoft.playwright.Request.class);
+        when(largeBase64Json.method()).thenReturn("POST");
+        when(largeBase64Json.url()).thenReturn("https://www.zhipin.com/wapi/zpchat/msg");
+        when(largeBase64Json.headers()).thenReturn(Map.of("content-type", "application/json"));
+        when(largeBase64Json.postDataBuffer()).thenReturn(new byte[6144]);
+        assertTrue(Boss.isLikelyImageUploadRequest(largeBase64Json), "陌生路径 >=4KB JSON 图片载荷应被识别");
+
+        com.microsoft.playwright.Request smallProfileJson = mock(com.microsoft.playwright.Request.class);
+        when(smallProfileJson.method()).thenReturn("POST");
+        when(smallProfileJson.url()).thenReturn("https://www.zhipin.com/api/profile/view");
+        when(smallProfileJson.headers()).thenReturn(Map.of("content-type", "application/json", "content-length", "120"));
+        assertFalse(Boss.isLikelyImageUploadRequest(smallProfileJson), "小体积普通 JSON POST 绝不能误判为图片上传");
+
+        com.microsoft.playwright.Request largeTelemetryLog = mock(com.microsoft.playwright.Request.class);
+        when(largeTelemetryLog.method()).thenReturn("POST");
+        when(largeTelemetryLog.url()).thenReturn("https://www.zhipin.com/wapi/metrics/report");
+        when(largeTelemetryLog.headers()).thenReturn(Map.of("content-type", "application/json", "content-length", "20480"));
+        assertFalse(Boss.isLikelyImageUploadRequest(largeTelemetryLog), "大体积遥测/日志上报绝不能误判为图片上传");
     }
 
     @Test

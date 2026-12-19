@@ -199,13 +199,16 @@ function ExplorePageContent() {
   const lastUrlQuerySigRef = useRef<string | null>(null)
   const searchSeqRef = useRef(0)
   const drawerSeqRef = useRef(0)
-  const activeDrawerRef = useRef<{ platform: PlatformId; id: number } | null>(null)
+  const selectedTrackIdRef = useRef<number | null>(selectedTrackId)
+  selectedTrackIdRef.current = selectedTrackId
+  const activeDrawerRef = useRef<{ platform: PlatformId; id: number; trackId: number | null } | null>(null)
   const autoFetchedJdRef = useRef<Set<string>>(new Set())
   const autoFetchPausedRef = useRef<
     Record<string, { reason: 'RISK_COOLDOWN' | 'QUOTA_EXHAUSTED'; day: string; untilMs: number } | undefined>
   >({})
   const inFlightJdFetchRef = useRef(false)
   const inFlightJdTargetRef = useRef<{ platform: PlatformId; id: number } | null>(null)
+  const recentFetchedJdRef = useRef<Map<string, { item: BossJob; trackId: number | null; fetchedAt: number }>>(new Map())
   const pendingAutoFetchRef = useRef<{ platform: PlatformId; jobId: number; trackId: number | null; fromStar: boolean } | null>(null)
 
   const loadBootstrap = useCallback(async () => {
@@ -373,6 +376,98 @@ function ExplorePageContent() {
     }
   }, [searchParams, executeSearch, selectedTrackId])
 
+  const RECENT_FETCHED_JD_TTL_MS = 60 * 1000
+
+  const resolveEffectiveTrackId = (explicitTrackId: number | null | undefined, job: BossJob | null | undefined) =>
+    explicitTrackId ?? job?.bestTrackId ?? job?.trackScores?.[0]?.trackId ?? null
+
+  const recordRecentFetchedJd = (
+    targetPlatform: PlatformId,
+    targetJobId: number,
+    fetched: BossJob,
+    reqTrackId: number | null
+  ) => {
+    if (!fetched.jobDescription || !fetched.jobDescription.trim()) return
+    const now = Date.now()
+    const cache = recentFetchedJdRef.current
+    for (const [k, v] of cache.entries()) {
+      if (now - v.fetchedAt > RECENT_FETCHED_JD_TTL_MS) {
+        cache.delete(k)
+      }
+    }
+    cache.set(`${targetPlatform}:${targetJobId}`, {
+      item: fetched,
+      trackId: resolveEffectiveTrackId(reqTrackId, fetched),
+      fetchedAt: now,
+    })
+    if (cache.size > 24) {
+      const oldestKey = cache.keys().next().value
+      if (oldestKey) cache.delete(oldestKey)
+    }
+  }
+
+  const mergeRecentFetchedJdIfNeeded = (
+    targetPlatform: PlatformId,
+    loaded: BossJob,
+    resolvedTrackId: number | null
+  ): { item: BossJob; needsLocalScoreRefresh: boolean } => {
+    if (loaded.jobDescription && loaded.jobDescription.trim().length > 0) {
+      return { item: loaded, needsLocalScoreRefresh: false }
+    }
+    const reqKey = `${targetPlatform}:${loaded.id}`
+    const cached = recentFetchedJdRef.current.get(reqKey)
+    if (!cached || Date.now() - cached.fetchedAt > RECENT_FETCHED_JD_TTL_MS) {
+      if (cached) recentFetchedJdRef.current.delete(reqKey)
+      return { item: loaded, needsLocalScoreRefresh: false }
+    }
+    if (!cached.item.jobDescription || !cached.item.jobDescription.trim()) {
+      return { item: loaded, needsLocalScoreRefresh: false }
+    }
+    if (cached.trackId === resolvedTrackId) {
+      return {
+        item: {
+          ...cached.item,
+          starred: loaded.starred ?? cached.item.starred,
+          starredAt: loaded.starredAt ?? cached.item.starredAt,
+        },
+        needsLocalScoreRefresh: false,
+      }
+    }
+    // 跨方向共享 JD 正文但严禁覆盖当前方向评分，随后静默重读一次本地推荐分（0 次外网请求）
+    return {
+      item: {
+        ...loaded,
+        jobDescription: cached.item.jobDescription,
+        platformClosed: cached.item.platformClosed ?? loaded.platformClosed,
+        observationStatus: cached.item.observationStatus ?? loaded.observationStatus,
+      },
+      needsLocalScoreRefresh: true,
+    }
+  }
+
+  const refreshLocalDrawerScoreForTrack = useCallback(
+    async (targetPlatform: PlatformId, rowId: number, expectedTrackId: number | null) => {
+      try {
+        const sp = new URLSearchParams()
+        if (expectedTrackId != null && expectedTrackId > 0) sp.set('trackId', String(expectedTrackId))
+        const res = await fetch(
+          `${API_BASE}/api/scoring/${targetPlatform}/recommendations/${rowId}${sp.toString() ? `?${sp}` : ''}`,
+          { cache: 'no-store' }
+        )
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data.success || !data.item) return
+        const cur = activeDrawerRef.current
+        if (!cur || cur.platform !== targetPlatform || cur.id !== rowId || cur.trackId !== expectedTrackId) {
+          return
+        }
+        setDrawerJob(data.item as BossJob)
+      } catch {
+        // 静默刷新失败不打断用户查看已加载的 JD 正文
+      }
+    },
+    []
+  )
+
   const openJobDetailById = useCallback(
     async (platform: PlatformId, rowId: number, trackId?: number | null, initialTab: DrawerTab = 'jd') => {
       const seq = ++drawerSeqRef.current
@@ -387,10 +482,12 @@ function ExplorePageContent() {
         if (seq !== drawerSeqRef.current) return
         if (res.ok && data.success && data.item) {
           const loaded = data.item as BossJob
-          activeDrawerRef.current = { platform, id: loaded.id }
+          const resolvedTrackId = resolveEffectiveTrackId(trackId, loaded)
+          const merged = mergeRecentFetchedJdIfNeeded(platform, loaded, resolvedTrackId)
+          activeDrawerRef.current = { platform, id: loaded.id, trackId: resolvedTrackId }
           setDrawerPlatform(platform)
-          setDrawerJob(loaded)
-          setDrawerTrackId(trackId ?? loaded.bestTrackId ?? loaded.trackScores?.[0]?.trackId ?? null)
+          setDrawerJob(merged.item)
+          setDrawerTrackId(resolvedTrackId)
           setDrawerTab(initialTab)
           const matchingInFlight =
             inFlightJdTargetRef.current?.platform === platform &&
@@ -398,6 +495,9 @@ function ExplorePageContent() {
           setFetchingOriginalJd(Boolean(matchingInFlight))
           setOriginalJdError(null)
           setAutoFetchSkipHint(null)
+          if (merged.needsLocalScoreRefresh) {
+            void refreshLocalDrawerScoreForTrack(platform, loaded.id, resolvedTrackId)
+          }
         } else {
           setNotice({ success: false, text: data.message || '加载岗位详情失败' })
         }
@@ -406,7 +506,7 @@ function ExplorePageContent() {
         setNotice({ success: false, text: '加载岗位详情失败，请检查后端连接' })
       }
     },
-    []
+    [refreshLocalDrawerScoreForTrack]
   )
 
   const handleIngestOrToggleStar = async (item: ExploreJobItemDto, openDrawerAfter = false) => {
@@ -503,10 +603,12 @@ function ExplorePageContent() {
         if (openDrawerAfter) {
           if (openSeq !== drawerSeqRef.current) return
           if (rec) {
-            activeDrawerRef.current = { platform: item.platform, id: rec.id }
+            const resolvedTrackId = resolveEffectiveTrackId(selectedTrackId, rec)
+            const merged = mergeRecentFetchedJdIfNeeded(item.platform, rec, resolvedTrackId)
+            activeDrawerRef.current = { platform: item.platform, id: rec.id, trackId: resolvedTrackId }
             setDrawerPlatform(item.platform)
-            setDrawerJob(rec)
-            setDrawerTrackId(selectedTrackId ?? rec.bestTrackId ?? rec.trackScores?.[0]?.trackId ?? null)
+            setDrawerJob(merged.item)
+            setDrawerTrackId(resolvedTrackId)
             setDrawerTab('jd')
             const matchingInFlight =
               inFlightJdTargetRef.current?.platform === item.platform &&
@@ -514,6 +616,9 @@ function ExplorePageContent() {
             setFetchingOriginalJd(Boolean(matchingInFlight))
             setOriginalJdError(null)
             setAutoFetchSkipHint(null)
+            if (merged.needsLocalScoreRefresh) {
+              void refreshLocalDrawerScoreForTrack(item.platform, rec.id, resolvedTrackId)
+            }
           } else {
             await openJobDetailById(item.platform, newRowId, selectedTrackId)
           }
@@ -666,9 +771,31 @@ function ExplorePageContent() {
         }
         if (data.item) {
           const fetched = data.item as BossJob
+          const fetchedTrackId = resolveEffectiveTrackId(targetTrackId, fetched)
+          recordRecentFetchedJd(targetPlatform, fetched.id, fetched, targetTrackId)
           if (isMatchingOpenDrawer()) {
-            setDrawerJob(fetched)
+            const curTrackId = activeDrawerRef.current?.trackId ?? null
+            if (curTrackId === fetchedTrackId) {
+              setDrawerJob(fetched)
+            } else {
+              // 跨方向禁止覆盖当前方向的评分与分析，仅共享 JD 正文并静默刷新当前方向的本地重算分
+              setDrawerJob((prev) =>
+                prev &&
+                prev.id === fetched.id &&
+                activeDrawerRef.current?.platform === targetPlatform &&
+                activeDrawerRef.current?.trackId === curTrackId
+                  ? {
+                      ...prev,
+                      jobDescription: fetched.jobDescription ?? prev.jobDescription,
+                      platformClosed: fetched.platformClosed ?? prev.platformClosed,
+                      observationStatus: fetched.observationStatus ?? prev.observationStatus,
+                    }
+                  : prev
+              )
+              void refreshLocalDrawerScoreForTrack(targetPlatform, fetched.id, curTrackId)
+            }
           }
+          const sameListTrack = (selectedTrackIdRef.current ?? null) === (targetTrackId ?? null)
           setSearchResult((prev) => {
             if (!prev) return prev
             const nextItems = prev.items.map((x) =>
@@ -678,8 +805,8 @@ function ExplorePageContent() {
                     ...x,
                     jobDescription: fetched.jobDescription ?? x.jobDescription,
                     hasFullJd: Boolean(fetched.jobDescription && fetched.jobDescription.trim().length > 0) || x.hasFullJd,
-                    localScore: fetched.preScreen?.totalScore ?? x.localScore,
-                    localGrade: fetched.preScreen?.grade ?? x.localGrade,
+                    localScore: sameListTrack ? (fetched.preScreen?.totalScore ?? x.localScore) : x.localScore,
+                    localGrade: sameListTrack ? (fetched.preScreen?.grade ?? x.localGrade) : x.localGrade,
                   }
                 : x
             )
