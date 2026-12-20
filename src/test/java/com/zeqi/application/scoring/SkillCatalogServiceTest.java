@@ -312,6 +312,53 @@ class SkillCatalogServiceTest {
         assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "物流网络规划"),
                 "自动驾驶/路径规划语境的 route planning 不应标成物流网络规划");
     }
+    @Test
+    void educationAndPublishingPhrasesMatchTheirOwnEntries() {
+        String educationJd = (
+                "负责 instructional design 与 LMS 课程平台建设，"
+                + "按照 SCORM/xAPI 标准制作在线课程，"
+                + "参与 IB curriculum 设计，"
+                + "并负责 digital publishing 和 copy editing。"
+        ).toLowerCase(Locale.ROOT);
+
+        List<String> expectedEducationSkills = List.of(
+                "教研开发/课程设计",
+                "学习管理系统/LMS",
+                "数字学习标准/SCORM/xAPI",
+                "国际课程体系/IB/AP/A-Level",
+                "编辑出版/审校排版"
+        );
+
+        for (String canonical : expectedEducationSkills) {
+            assertTrue(
+                    CrossIndustrySkillCatalog.matchesProfileSkill(educationJd, canonical),
+                    canonical + " should match the education JD"
+            );
+        }
+    }
+
+    @Test
+    void genericCorporateTrainingAndDocumentReviewMustNotClaimEducationEntries() {
+        String genericJd = (
+                "负责团队内部培训与文档审核，协调跨部门会议，"
+                + "跟进项目进度并整理工作报告。"
+        ).toLowerCase(Locale.ROOT);
+
+        List<CrossIndustrySkillCatalog.SkillDefinition> educationSkills =
+                CrossIndustrySkillCatalog.builtinSkills().stream()
+                        .filter(skill -> "EDUCATION_CONTENT".equals(skill.category()))
+                        .toList();
+
+        assertFalse(educationSkills.isEmpty(), "Education catalog should not be empty");
+
+        for (CrossIndustrySkillCatalog.SkillDefinition skill : educationSkills) {
+            assertFalse(
+                    CrossIndustrySkillCatalog.matchesProfileSkill(genericJd, skill.canonical()),
+                    "Generic corporate training/document review must not match: "
+                            + skill.canonical()
+            );
+        }
+    }
 
     @Test
     void qualifiedPhrasesAndBareAcronymsHitTheirOwnEntries() {
