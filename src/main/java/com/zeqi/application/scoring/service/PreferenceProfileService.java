@@ -51,6 +51,8 @@ public class PreferenceProfileService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern DISTRICT_EXTRACT_PATTERN = Pattern.compile("([\\p{IsHan}]{2,6}(?:区|新区|高新区|开发区|商务区|科技园|软件园|CBD))");
+    public static final Pattern TAG_SPLIT_PATTERN = Pattern.compile("[,，、;；\\r\\n]+");
+    private static final Pattern TAG_CONTROL_CHARS = Pattern.compile("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]");
 
     // 技能提取已统一收口至 CrossIndustrySkillCatalog（含用户自定义与停用词条）
 
@@ -178,6 +180,66 @@ public class PreferenceProfileService {
                 .set("expected_salary_max_k", null)
                 .set("hard_floor_salary_k", null)
                 .set("profile_input_hash", computeInputHash(profile))) > 0;
+    }
+
+    /**
+     * 幂等清洗存量偏好档案中的顿号/分号粘连串及大小写重复标签（仅改实际有脏数据的行，绝不触碰固定选项字典）。
+     * 返回发生变更的 profileId -> 最新 PreferenceProfileDto，供上层仅对受影响方向触发 AI 过期标记与规则重算。
+     */
+    public Map<Long, PreferenceProfileDto> sanitizeLegacyDirtyTagProfiles() {
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockProfileWrites,
+                () -> {
+                    List<UserPreferenceProfileEntity> all = profileMapper.selectList(null);
+                    if (all == null || all.isEmpty()) return Collections.emptyMap();
+                    Map<Long, PreferenceProfileDto> changed = new LinkedHashMap<>();
+                    LocalDateTime now = LocalDateTime.now();
+                    for (UserPreferenceProfileEntity entity : all) {
+                        if (entity == null || entity.getId() == null) continue;
+                        PreferenceProfileDto dto = toDto(entity);
+                        List<String> rawRoles = dto.getTargetRoles() != null ? dto.getTargetRoles() : Collections.emptyList();
+                        List<String> rawCore = dto.getCoreSkills() != null ? dto.getCoreSkills() : Collections.emptyList();
+                        List<String> rawBonus = dto.getBonusSkills() != null ? dto.getBonusSkills() : Collections.emptyList();
+                        List<String> rawExcludes = dto.getExcludeKeywords() != null ? dto.getExcludeKeywords() : Collections.emptyList();
+                        List<String> rawDistricts = dto.getPreferredDistricts() != null ? dto.getPreferredDistricts() : Collections.emptyList();
+
+                        List<String> cleanRoles = splitAndCleanTagList(rawRoles);
+                        List<String> cleanCore = splitAndCleanTagList(rawCore);
+                        List<String> cleanBonus = splitAndCleanTagList(rawBonus);
+                        List<String> cleanExcludes = splitAndCleanTagList(rawExcludes);
+                        List<String> cleanDistricts = splitAndCleanTagList(rawDistricts);
+
+                        if (cleanRoles.equals(rawRoles)
+                                && cleanCore.equals(rawCore)
+                                && cleanBonus.equals(rawBonus)
+                                && cleanExcludes.equals(rawExcludes)
+                                && cleanDistricts.equals(rawDistricts)) {
+                            continue;
+                        }
+
+                        dto.setTargetRoles(cleanRoles);
+                        dto.setCoreSkills(cleanCore);
+                        dto.setBonusSkills(cleanBonus);
+                        dto.setExcludeKeywords(cleanExcludes);
+                        dto.setPreferredDistricts(cleanDistricts);
+
+                        String newHash = computeInputHash(dto);
+                        dto.setProfileInputHash(newHash);
+                        applyDtoToEntity(dto, entity);
+                        long nextRev = entity.getScoringRevision() != null ? entity.getScoringRevision() + 1 : 1L;
+                        entity.setScoringRevision(nextRev);
+                        entity.setUpdatedAt(now);
+                        profileMapper.updateById(entity);
+
+                        dto.setScoringRevision(nextRev);
+                        dto.setUpdatedAt(now);
+                        changed.put(entity.getId(), dto);
+                        log.info("已幂等清洗偏好档案(profileId={})中的历史粘连/重复标签，scoringRevision={}", entity.getId(), nextRev);
+                    }
+                    return changed;
+                }
+        );
     }
 
     /**
@@ -399,7 +461,7 @@ public class PreferenceProfileService {
                             if (isNationwideCity(dto.getHomeCity())) {
                                 dto.setPreferredDistricts(new ArrayList<>());
                             } else if (req.getPreferredDistricts() != null) {
-                                dto.setPreferredDistricts(cleanStringList(req.getPreferredDistricts()));
+                                dto.setPreferredDistricts(splitAndCleanTagList(req.getPreferredDistricts()));
                             }
                         }
                         if (req.getRemotePreference() != null && !req.getRemotePreference().isBlank()) {
@@ -519,7 +581,7 @@ public class PreferenceProfileService {
                     UserPreferenceProfileEntity entity = profileMapper.selectById(profileId);
                     if (entity == null) return null;
                     PreferenceProfileDto dto = toDto(entity);
-                    List<String> cleaned = cleanStringList(roles);
+                    List<String> cleaned = splitAndCleanTagList(roles);
                     dto.setTargetRoles(cleaned);
                     String newHash = computeInputHash(dto);
                     boolean changed = !Objects.equals(newHash, entity.getProfileInputHash());
@@ -624,7 +686,7 @@ public class PreferenceProfileService {
                         return null;
                     }
 
-                    List<String> bossKeywords = parseFlexibleList(bossCfg.getKeywords());
+                    List<String> bossKeywords = splitAndCleanTagList(parseFlexibleList(bossCfg.getKeywords()));
                     if (!bossKeywords.isEmpty()) {
                         current.setTargetRoles(bossKeywords);
                     }
@@ -717,7 +779,7 @@ public class PreferenceProfileService {
         List<String> warnings = new ArrayList<>();
 
         // 1. 关键词（目标岗位方向）
-        List<String> roles = cleanStringList(profile.getTargetRoles());
+        List<String> roles = splitAndCleanTagList(profile.getTargetRoles());
         if (!roles.isEmpty()) {
             patch.setKeywords(toJson(roles));
         }
@@ -1809,17 +1871,17 @@ public class PreferenceProfileService {
                 req != null && req.getHomeCity() != null ? req.getHomeCity() : base.getHomeCity());
         List<String> sanitizedDistricts = isNationwideCity(normalizedHomeCity)
                 ? new ArrayList<>()
-                : cleanStringList(req != null && req.getPreferredDistricts() != null
+                : splitAndCleanTagList(req != null && req.getPreferredDistricts() != null
                         ? req.getPreferredDistricts() : base.getPreferredDistricts());
 
         return PreferenceProfileDto.builder()
                 .id(base.getId())
                 .presetMode(nonBlankOr(req != null ? req.getPresetMode() : null, base.getPresetMode(), "BALANCED"))
-                .targetRoles(cleanStringList(req != null && req.getTargetRoles() != null ? req.getTargetRoles() : base.getTargetRoles()))
+                .targetRoles(splitAndCleanTagList(req != null && req.getTargetRoles() != null ? req.getTargetRoles() : base.getTargetRoles()))
                 .targetLevel(targetLevels.isEmpty() ? "" : targetLevels.get(0))
                 .targetLevels(targetLevels)
-                .coreSkills(cleanStringList(req != null && req.getCoreSkills() != null ? req.getCoreSkills() : base.getCoreSkills()))
-                .bonusSkills(cleanStringList(req != null && req.getBonusSkills() != null ? req.getBonusSkills() : base.getBonusSkills()))
+                .coreSkills(splitAndCleanTagList(req != null && req.getCoreSkills() != null ? req.getCoreSkills() : base.getCoreSkills()))
+                .bonusSkills(splitAndCleanTagList(req != null && req.getBonusSkills() != null ? req.getBonusSkills() : base.getBonusSkills()))
                 .resumeText(req != null && req.getResumeText() != null ? req.getResumeText().trim() : (base.getResumeText() != null ? base.getResumeText() : ""))
                 .expectedSalaryMinK(minK)
                 .expectedSalaryMaxK(maxK)
@@ -1842,7 +1904,7 @@ public class PreferenceProfileService {
                 .jobType(nonBlankOr(req != null ? req.getJobType() : null, base.getJobType(), "全职"))
                 .filterDeadHr(req != null ? req.isFilterDeadHr() : base.isFilterDeadHr())
                 .userDegree(req != null && req.getUserDegree() != null ? req.getUserDegree().trim() : (base.getUserDegree() != null ? base.getUserDegree() : ""))
-                .excludeKeywords(cleanStringList(req != null && req.getExcludeKeywords() != null ? req.getExcludeKeywords() : base.getExcludeKeywords()))
+                .excludeKeywords(splitAndCleanTagList(req != null && req.getExcludeKeywords() != null ? req.getExcludeKeywords() : base.getExcludeKeywords()))
                 .activeResumeId(resolvedActiveResumeId)
                 .greetingIntroduce(req != null && req.getGreetingIntroduce() != null ? req.getGreetingIntroduce().trim() : (base.getGreetingIntroduce() != null ? base.getGreetingIntroduce() : ""))
                 .build();
@@ -1872,21 +1934,21 @@ public class PreferenceProfileService {
     public static String computeInputHash(PreferenceProfileDto dto) {
         try {
             Map<String, Object> canonical = new LinkedHashMap<>();
-            canonical.put("targetRoles", cleanStringList(dto.getTargetRoles()));
+            canonical.put("targetRoles", splitAndCleanTagList(dto.getTargetRoles()));
             List<String> levels = dto.getTargetLevels() != null && !dto.getTargetLevels().isEmpty()
                     ? cleanStringList(dto.getTargetLevels())
                     : (dto.getTargetLevel() != null && !dto.getTargetLevel().isBlank()
                             ? parseTargetLevelsField(dto.getTargetLevel())
                             : Collections.emptyList());
             canonical.put("targetLevels", levels);
-            canonical.put("coreSkills", cleanStringList(dto.getCoreSkills()));
-            canonical.put("bonusSkills", cleanStringList(dto.getBonusSkills()));
+            canonical.put("coreSkills", splitAndCleanTagList(dto.getCoreSkills()));
+            canonical.put("bonusSkills", splitAndCleanTagList(dto.getBonusSkills()));
             canonical.put("resumeText", dto.getResumeText() != null ? dto.getResumeText().trim() : "");
             canonical.put("expectedSalaryMinK", dto.getExpectedSalaryMinK());
             canonical.put("expectedSalaryMaxK", dto.getExpectedSalaryMaxK());
             canonical.put("hardFloorSalaryK", dto.getHardFloorSalaryK());
             canonical.put("homeCity", dto.getHomeCity() != null ? dto.getHomeCity().trim() : "");
-            canonical.put("preferredDistricts", cleanStringList(dto.getPreferredDistricts()));
+            canonical.put("preferredDistricts", splitAndCleanTagList(dto.getPreferredDistricts()));
             canonical.put("remotePreference", dto.getRemotePreference() != null ? dto.getRemotePreference() : "ANY");
             canonical.put("preferredIndustries", filterUnlimited(cleanStringList(dto.getPreferredIndustries())));
             canonical.put("preferredScales", filterUnlimited(cleanStringList(dto.getPreferredScales())));
@@ -1896,7 +1958,7 @@ public class PreferenceProfileService {
             canonical.put("jobType", dto.getJobType() != null ? dto.getJobType().trim() : "全职");
             canonical.put("filterDeadHr", dto.isFilterDeadHr());
             canonical.put("userDegree", dto.getUserDegree() != null ? dto.getUserDegree().trim() : "");
-            canonical.put("excludeKeywords", cleanStringList(dto.getExcludeKeywords()));
+            canonical.put("excludeKeywords", splitAndCleanTagList(dto.getExcludeKeywords()));
             HardVetoRules v = dto.getHardVetoRules() != null ? dto.getHardVetoRules() : new HardVetoRules();
             canonical.put("vetoBlacklist", v.isVetoBlacklist());
             canonical.put("vetoOutsource", v.isVetoOutsource());
@@ -2094,6 +2156,26 @@ public class PreferenceProfileService {
     private static Integer normalizeToK(Integer val) {
         if (val == null || val <= 0) return null;
         return val >= 1000 ? val / 1000 : val;
+    }
+
+    /**
+     * 自由文本标签 / 关键词统一清洗：
+     * 1. 按安全分隔符（中英文逗号、顿号、中英文分号、换行）拆分，保留词内空格与 / + # . - 等语义符号；
+     * 2. 清理控制字符与首尾空白；
+     * 3. 忽略英文大小写去重并保留首次出现的写法，避免重复计分或重复扣分。
+     */
+    public static List<String> splitAndCleanTagList(List<String> list) {
+        if (list == null || list.isEmpty()) return new ArrayList<>();
+        Map<String, String> dedup = new LinkedHashMap<>();
+        for (String item : list) {
+            if (item == null || item.isBlank()) continue;
+            for (String part : TAG_SPLIT_PATTERN.split(item)) {
+                String clean = TAG_CONTROL_CHARS.matcher(part).replaceAll("").trim();
+                if (clean.isEmpty()) continue;
+                dedup.putIfAbsent(clean.toLowerCase(Locale.ROOT), clean);
+            }
+        }
+        return new ArrayList<>(dedup.values());
     }
 
     private static List<String> cleanStringList(List<String> list) {

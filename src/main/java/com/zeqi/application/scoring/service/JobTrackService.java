@@ -1608,7 +1608,7 @@ public class JobTrackService {
     }
 
     public static List<String> resolveTrackKeywords(JobTrackEntity track, PreferenceProfileDto profile) {
-        List<String> kws = parseStringList(track != null ? track.getSearchKeywordsJson() : null);
+        List<String> kws = cleanKeywords(parseStringList(track != null ? track.getSearchKeywordsJson() : null));
         if (!kws.isEmpty()) return kws;
         if (profile != null && profile.getTargetRoles() != null && !profile.getTargetRoles().isEmpty()) {
             return cleanKeywords(profile.getTargetRoles());
@@ -1943,6 +1943,47 @@ public class JobTrackService {
         );
     }
 
+    /**
+     * 幂等清洗存量偏好档案与求职方向搜索词（两张表各自就地清洗，不互相覆盖独立配置）。
+     * 只要偏好档案（user_preference_profile）或方向搜索词（job_track.search_keywords_json）任一发生有效变化，
+     * 均将该受影响方向的 trackId -> 最新 PreferenceProfileDto 返回，供调用方触发 AI 过期标与规则重算。
+     */
+    public Map<Long, PreferenceProfileDto> sanitizeLegacyDirtyTagData() {
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeTrackWriteLock,
+                () -> {
+                    Map<Long, PreferenceProfileDto> changedProfiles = preferenceProfileService.sanitizeLegacyDirtyTagProfiles();
+                    Map<Long, PreferenceProfileDto> changedTrackProfiles = new LinkedHashMap<>();
+                    LocalDateTime now = LocalDateTime.now();
+                    for (JobTrackEntity track : listTrackEntitiesRaw()) {
+                        if (track == null || track.getId() == null) continue;
+                        List<String> rawKws = parseStringList(track.getSearchKeywordsJson());
+                        List<String> cleanKws = cleanKeywords(rawKws);
+                        boolean trackKeywordsChanged = !cleanKws.equals(rawKws);
+                        if (trackKeywordsChanged) {
+                            jobTrackMapper.update(null, new UpdateWrapper<JobTrackEntity>()
+                                    .eq("id", track.getId())
+                                    .set("search_keywords_json", toJsonArray(cleanKws))
+                                    .set("updated_at", now));
+                            log.info("已幂等清洗求职方向(trackId={})的历史粘连/重复搜索关键词（{} -> {} 项）",
+                                    track.getId(), rawKws.size(), cleanKws.size());
+                        }
+                        PreferenceProfileDto changedProf = changedProfiles.get(track.getProfileId());
+                        if (changedProf != null) {
+                            changedTrackProfiles.put(track.getId(), changedProf);
+                        } else if (trackKeywordsChanged && track.getProfileId() != null) {
+                            PreferenceProfileDto currentProf = preferenceProfileService.getProfileById(track.getProfileId());
+                            if (currentProf != null) {
+                                changedTrackProfiles.put(track.getId(), currentProf);
+                            }
+                        }
+                    }
+                    return changedTrackProfiles;
+                }
+        );
+    }
+
     private boolean retireBlankBaselineLocked(Long preferredPromotedTrackId) {
         List<JobTrackEntity> all = listTrackEntitiesRaw();
         if (all.size() <= 1) return false;
@@ -2233,16 +2274,18 @@ public class JobTrackService {
     }
 
     public static List<String> cleanKeywords(List<String> raw) {
-        if (raw == null) return new ArrayList<>();
-        LinkedHashSet<String> set = new LinkedHashSet<>();
+        if (raw == null || raw.isEmpty()) return new ArrayList<>();
+        Map<String, String> dedup = new LinkedHashMap<>();
         for (String s : raw) {
-            if (s == null) continue;
-            String clean = CONTROL_CHARS.matcher(s).replaceAll("").trim();
-            if (!clean.isEmpty()) {
-                set.add(trimLen(clean, 40));
+            if (s == null || s.isBlank()) continue;
+            for (String part : PreferenceProfileService.TAG_SPLIT_PATTERN.split(s)) {
+                String clean = CONTROL_CHARS.matcher(part).replaceAll("").trim();
+                if (clean.isEmpty()) continue;
+                String clipped = trimLen(clean, 40);
+                dedup.putIfAbsent(clipped.toLowerCase(Locale.ROOT), clipped);
             }
         }
-        return new ArrayList<>(set);
+        return new ArrayList<>(dedup.values());
     }
 
     public static List<String> parseStringList(String json) {
@@ -2256,7 +2299,7 @@ public class JobTrackService {
             }
             return out;
         } catch (Exception ignore) {
-            for (String s : json.split("[,，\\n]+")) {
+            for (String s : PreferenceProfileService.TAG_SPLIT_PATTERN.split(json)) {
                 String t = s.trim();
                 if (!t.isEmpty()) out.add(t);
             }

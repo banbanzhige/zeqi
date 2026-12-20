@@ -58,7 +58,8 @@ public class PlaywrightController {
     }
 
     /**
-     * 在择栖已登录的受控浏览器中打开招聘平台职位原页（仅允许本机请求与四大招聘平台官方域名）。
+     * [T-52] 仅限受控浏览器内滑块/安全验证恢复采集使用（普通职位原页与聊天页已收口至用户默认浏览器、零 Cookie 共享）；
+     * 仅允许本机请求与招聘平台官方域名。
      */
     @PostMapping("/open-url")
     public ResponseEntity<Map<String, Object>> openUrlInControlledBrowser(
@@ -76,7 +77,8 @@ public class PlaywrightController {
             resp.put("mode", result.mode());
             resp.put("message", result.message());
             if (!result.opened()) {
-                resp.put("fallbackToSystemBrowser", true);
+                // [T-52] 安全验证必须在受控采集窗口内完成，禁止引导前端回退系统浏览器
+                resp.put("fallbackToSystemBrowser", false);
             }
             return ResponseEntity.ok(resp);
         } catch (IllegalArgumentException e) {
@@ -85,11 +87,12 @@ public class PlaywrightController {
                     "message", e.getMessage()
             ));
         } catch (Exception e) {
-            log.warn("在受控浏览器中打开原岗页失败: {}", e.getMessage());
+            log.warn("在受控浏览器中打开验证页失败: {}", e.getMessage());
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", false);
-            resp.put("fallbackToSystemBrowser", true);
-            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "受控浏览器打开失败"));
+            resp.put("fallbackToSystemBrowser", false);
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(
+                    e, "未能自动打开择栖专用采集窗口，请手动切到该窗口完成验证（请勿在日常浏览器中验证）"));
             return ResponseEntity.ok(resp);
         }
     }

@@ -26,7 +26,7 @@ import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
-import { openInControlledBrowser } from '@/lib/controlled-browser'
+import { openRiskVerifyInControlledBrowser } from '@/lib/controlled-browser'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
@@ -636,9 +636,17 @@ export default function GxrcPage() {
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={() =>
-                      void openInControlledBrowser(monitorStatus.riskVerifyUrl || 'https://s.gxrc.com/', 'gxrc')
-                    }
+                    onClick={() => {
+                      setResumeError(null)
+                      void openRiskVerifyInControlledBrowser(monitorStatus.riskVerifyUrl || 'https://s.gxrc.com/', 'gxrc')
+                        .then((result) => {
+                          if (!result.opened) {
+                            setResumeError(
+                              result.message || '未能自动打开择栖专用采集窗口，请直接切到该窗口完成验证后再继续采集'
+                            )
+                          }
+                        })
+                    }}
                     className="h-8 text-xs border-rose-500/40 text-rose-700 dark:text-rose-200"
                   >
                     <ExternalLink className="mr-1 h-3.5 w-3.5" />

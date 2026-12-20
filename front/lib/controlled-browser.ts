@@ -54,11 +54,12 @@ function openInSystemBrowser(url: URL) {
 }
 
 /**
- * 优先在择栖已登录的受控浏览器（抓取浏览器）中打开招聘平台原岗页，
- * 方便用户直接带登录态查看完整岗位详情或与 HR 沟通；
- * 若后端不可达、受控浏览器无法拉起或链接不属于四大招聘平台，自动平滑回退到常规浏览器打开。
+ * [T-52] 在用户自己的系统默认浏览器中打开招聘平台岗位原页或聊天页（零凭据共享）：
+ * 1. 择栖受控浏览器仅专用于自动登录保活、采集岗位、后台投递与必要滑块验证，绝不往受控窗口塞人工浏览/聊天页签；
+ * 2. 严禁向用户本地浏览器同步、导出或注入受控端登录凭据，由用户在自己浏览器独立登录一次（或用手机 APP），
+ *    隔离本地凭证以减少同凭证会话争抢（跨浏览器独立登录是否仍存在账号级聊天连接互踢待 R-06 真机实测确认）。
  */
-export async function openInControlledBrowser(url?: string | null, platform?: string): Promise<void> {
+export function openInUserBrowser(url?: string | null): void {
   let target: URL
   try {
     target = new URL((url || '').trim())
@@ -66,11 +67,31 @@ export async function openInControlledBrowser(url?: string | null, platform?: st
     return
   }
   if (target.protocol !== 'https:' && target.protocol !== 'http:') return
+  openInSystemBrowser(target)
+}
 
-  // 免登录公开招聘源（央国企招聘）直接交由常规系统浏览器打开官网原页，绝不启动 Playwright 受控浏览器
-  if (platform === 'soe') {
-    openInSystemBrowser(target)
-    return
+export interface RiskVerifyOpenResult {
+  opened: boolean
+  message?: string
+}
+
+/**
+ * [T-52] 仅限「安全验证 / 滑块验证恢复采集」场景使用：
+ * 必须在择栖受控浏览器上下文内完成滑块验证才能放行同一采集会话；
+ * 当受控窗口忙碌、超时或失败时严禁自动回退到用户系统浏览器，由调用方明确提示用户在专用采集窗口中完成验证。
+ */
+export async function openRiskVerifyInControlledBrowser(
+  url?: string | null,
+  platform?: string
+): Promise<RiskVerifyOpenResult> {
+  let target: URL
+  try {
+    target = new URL((url || '').trim())
+  } catch {
+    return { opened: false, message: '验证页链接无效，请直接切到择栖专用采集窗口完成验证' }
+  }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+    return { opened: false, message: '验证页链接协议不支持，请直接切到择栖专用采集窗口完成验证' }
   }
 
   const controller = new AbortController()
@@ -82,18 +103,41 @@ export async function openInControlledBrowser(url?: string | null, platform?: st
       body: JSON.stringify({ url: target.href, platform }),
       signal: controller.signal,
     })
-    if (res.ok && (await res.json())?.success) return
-  } catch {
-    // 连接失败时使用系统浏览器。
+    const data = await res.json().catch(() => null)
+    if (res.ok && data?.success) {
+      return { opened: true, message: typeof data.message === 'string' ? data.message : undefined }
+    }
+    return {
+      opened: false,
+      message:
+        (typeof data?.message === 'string' && data.message.trim()) ||
+        '未能自动在择栖专用采集窗口打开验证页，请等待当前任务空闲后重试，或直接切到择栖专用采集窗口完成验证（请勿在日常浏览器中验证）',
+    }
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    return {
+      opened: false,
+      message: isAbort
+        ? '拉起择栖专用采集窗口超时，请直接切到择栖专用采集窗口完成验证后再点击继续采集（请勿在日常浏览器中验证）'
+        : '未能连接择栖专用采集窗口，请确认后台运行正常后重试，或直接切到择栖专用采集窗口完成验证（请勿在日常浏览器中验证）',
+    }
   } finally {
     clearTimeout(timeout)
   }
-  openInSystemBrowser(target)
+}
+
+/**
+ * @deprecated [T-52] 普通职位原页与聊天页已统一收口至用户默认浏览器（零 Cookie 共享），
+ * 请新代码直接调用 {@link openInUserBrowser}；仅滑块/安全验证页调用 {@link openRiskVerifyInControlledBrowser}。
+ */
+export async function openInControlledBrowser(url?: string | null, _platform?: string): Promise<void> {
+  openInUserBrowser(url)
 }
 
 /**
  * 绑定到 `<a href={url} target="_blank">` 的点击事件：
- * 普通左键点击优先走择栖受控浏览器打开；按住 Ctrl / Cmd / Shift 或中键时保留原生打开方式。
+ * [T-52] 统一在用户自己的系统默认浏览器中打开原页（不向受控采集浏览器塞人工页签，不共享 Cookie）；
+ * 按住 Ctrl / Cmd / Shift 或中键时保留原生打开方式。
  */
 export function handleControlledJobLinkClick(
   event: {
@@ -106,7 +150,7 @@ export function handleControlledJobLinkClick(
     stopPropagation: () => void
   },
   url?: string | null,
-  platform?: string,
+  _platform?: string,
   stopPropagation = false
 ): void {
   if (!url) return
@@ -123,5 +167,5 @@ export function handleControlledJobLinkClick(
     return
   }
   event.preventDefault()
-  void openInControlledBrowser(url, platform)
+  openInUserBrowser(url)
 }

@@ -62,7 +62,7 @@ export default function CommercialPlatformTour({
           : '先扫码登录，再开启深度建库 / 快扫',
         description: isLoggedInOrSaved
           ? '点按钮右侧小箭头可切换「深度建库」与「增量快扫」；熟悉后可在「平台配置」开启低频定时，自动追新岗。'
-          : '点这里打开本机受控浏览器扫码登录，凭据仅保存在本地；登录后即可按方向拉取岗位并开启低频追新。',
+          : '点这里打开择栖专用采集窗口扫码登录，凭据仅保存在本地；该窗口专用于登录与采集，日常看岗与聊天请用手机 APP 或自己的浏览器。',
         primaryLabel: '我知道了',
         secondaryLink: {
           label: '去平台配置',

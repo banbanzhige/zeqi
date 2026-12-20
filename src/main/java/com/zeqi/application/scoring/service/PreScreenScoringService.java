@@ -52,7 +52,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.1";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.2";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -778,7 +778,7 @@ public class PreScreenScoringService {
 
         // 3. 独立风险惩罚（与维度内部扣分严格互斥，杜绝双重扣分）
         List<String> riskNotes = new ArrayList<>();
-        double riskPenalty = evaluateIndependentRiskPenalty(job, normPlatform, profile, now, riskNotes);
+        double riskPenalty = evaluateIndependentRiskPenalty(job, labels, normPlatform, profile, now, riskNotes);
         String gradeCap = ScoringAggregator.inferGradeCapFromRiskNotes(riskNotes);
 
         // 4. 聚合总分与互斥等级（含学历硬门槛等级封顶）
@@ -1097,9 +1097,9 @@ public class PreScreenScoringService {
             PreferenceProfileDto profile,
             List<String> topReasons
     ) {
-        List<String> targetRoles = profile.getTargetRoles() != null ? profile.getTargetRoles() : Collections.emptyList();
-        List<String> coreSkills = profile.getCoreSkills() != null ? profile.getCoreSkills() : Collections.emptyList();
-        List<String> bonusSkills = profile.getBonusSkills() != null ? profile.getBonusSkills() : Collections.emptyList();
+        List<String> targetRoles = PreferenceProfileService.splitAndCleanTagList(profile.getTargetRoles());
+        List<String> coreSkills = PreferenceProfileService.splitAndCleanTagList(profile.getCoreSkills());
+        List<String> bonusSkills = PreferenceProfileService.splitAndCleanTagList(profile.getBonusSkills());
 
         String titleLower = safe(job.getJobName()).toLowerCase(Locale.ROOT);
         String bodyLower = (safe(job.getJobName()) + " " + safe(job.getJobDescription()) + " "
@@ -1911,8 +1911,62 @@ public class PreScreenScoringService {
                 || profile.getWeights().getOrDefault(ScoringModels.DIM_JOB_FRESHNESS, 0.0) > 0.0001;
     }
 
+    /**
+     * 构造与负向排雷词完全一致的检索文本（含公司、职位、JD、行业与岗位标签），
+     * 字段间以换行分隔，避免前一字段或标签末尾的否定词跨字段影响后一标签。
+     */
+    public static String buildExcludeHaystack(
+            String companyName,
+            String jobName,
+            String jobDescription,
+            String industry,
+            List<String> labels
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(safe(companyName)).append('\n')
+                .append(safe(jobName)).append('\n')
+                .append(safe(jobDescription)).append('\n')
+                .append(safe(industry));
+        if (labels != null && !labels.isEmpty()) {
+            for (String label : labels) {
+                if (label != null && !label.isBlank()) {
+                    sb.append('\n').append(label.trim());
+                }
+            }
+        }
+        return sb.toString().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 复用与评分阶段完全一致的排雷词匹配逻辑（ASCII 词边界 + 中文否定前缀保护）。
+     */
+    public static boolean matchesExcludeKeyword(String haystackLower, String rawKeyword) {
+        if (haystackLower == null || haystackLower.isBlank() || rawKeyword == null || rawKeyword.isBlank()) {
+            return false;
+        }
+        String trimmed = rawKeyword.trim();
+        return isAsciiAlphaNum(trimmed.toLowerCase(Locale.ROOT).charAt(0))
+                ? matchesTerm(haystackLower, trimmed)
+                : containsPositiveTerm(haystackLower, trimmed);
+    }
+
+    public static boolean matchesExcludeKeyword(
+            String companyName,
+            String jobName,
+            String jobDescription,
+            String industry,
+            List<String> labels,
+            String rawKeyword
+    ) {
+        return matchesExcludeKeyword(
+                buildExcludeHaystack(companyName, jobName, jobDescription, industry, labels),
+                rawKeyword
+        );
+    }
+
     private double evaluateIndependentRiskPenalty(
             BossJobDataEntity job,
+            List<String> labels,
             String normPlatform,
             PreferenceProfileDto profile,
             LocalDateTime now,
@@ -1988,20 +2042,16 @@ public class PreScreenScoringService {
             }
         }
 
-        // 负向排雷词独立于硬红线计分，解除红线后仍保留原扣分。
-        List<String> excludes = profile != null && profile.getExcludeKeywords() != null
-                ? profile.getExcludeKeywords() : Collections.emptyList();
+        // 负向排雷词独立于硬红线计分，解除红线后仍保留原扣分；统一清洗去重并覆盖岗位标签。
+        List<String> excludes = profile != null
+                ? PreferenceProfileService.splitAndCleanTagList(profile.getExcludeKeywords())
+                : Collections.emptyList();
         if (!excludes.isEmpty()) {
-            String haystack = (safe(job.getCompanyName()) + " " + safe(job.getJobName()) + " "
-                    + safe(job.getJobDescription()) + " " + safe(job.getIndustry())).toLowerCase(Locale.ROOT);
+            String haystack = buildExcludeHaystack(
+                    job.getCompanyName(), job.getJobName(), job.getJobDescription(), job.getIndustry(), labels);
             List<String> matched = new ArrayList<>();
-            for (String kw : excludes) {
-                if (kw == null || kw.isBlank()) continue;
-                String trimmed = kw.trim();
-                boolean hit = isAsciiAlphaNum(trimmed.toLowerCase(Locale.ROOT).charAt(0))
-                        ? matchesTerm(haystack, trimmed)
-                        : containsPositiveTerm(haystack, trimmed);
-                if (hit) {
+            for (String trimmed : excludes) {
+                if (matchesExcludeKeyword(haystack, trimmed)) {
                     matched.add(trimmed);
                 }
             }

@@ -551,7 +551,7 @@ export default function PlatformWorkbenchShell({
       setNotice({
         success: Boolean(res.ok && data.success),
         tone: isCancelled ? 'info' : res.ok && data.success ? 'success' : 'error',
-        text: data.message || (res.ok ? `已打开 ${desc.displayName} 登录页，请在受控浏览器完成扫码` : '打开登录页失败，请稍后重试'),
+        text: data.message || (res.ok ? `已打开 ${desc.displayName} 登录页，请在择栖专用采集窗口完成扫码（日常沟通请用手机 APP 或自己的浏览器）` : '打开登录页失败，请稍后重试'),
       })
       if (data.alreadyLoggedIn) {
         setIsLoggedIn(true)

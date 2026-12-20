@@ -505,7 +505,7 @@ if ($IsFull) {
     $StagedChromeExe = Join-Path $ChromeOut 'chrome.exe'
     & $NodeExe (Join-Path $PSScriptRoot 'verify-bundled-chromium.cjs') (Join-Path $DriverDir 'package') $StagedChromeExe
     if ($LASTEXITCODE -ne 0) { throw '内置 Chromium 启动或许可校验失败' }
-    # Chromium 在 browser.close() 后可能仍有 helper/crashpad 子进程短暂占用 .pak 句柄，
+    # [PIT-07] Windows 下 Chromium browser.close() 后 helper/crashpad 子进程仍短暂占用 .pak 句柄，压缩前必须等退出（2026-12-20 真机实证）
     # 等待当前暂存目录内的 chrome.exe 子进程完全退出后再执行压缩，避免 Compress-Archive 读锁冲突。
     $chromeWaitDeadline = [DateTime]::UtcNow.AddSeconds(15)
     while ([DateTime]::UtcNow -lt $chromeWaitDeadline) {

@@ -18,7 +18,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { API_BASE } from '@/lib/api'
-import { openInControlledBrowser } from '@/lib/controlled-browser'
+import { openInUserBrowser } from '@/lib/controlled-browser'
 import type { PlatformId } from '@/lib/platforms'
 
 export interface CommReplySnapshotRef {
@@ -213,17 +213,17 @@ function CommReplyAdvisorEditor({
     try {
       await navigator.clipboard.writeText(draftText.trim())
       setCopied(true)
-      setNotice({ ok: true, text: '已复制回复话术，可粘贴到原平台聊天窗口人工确认后发送' })
+      setNotice({ ok: true, text: '已复制回复话术，可在手机 APP 或自己浏览器原平台聊天窗口粘贴确认后发送' })
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
       setNotice({ ok: false, text: '剪贴板复制失败，请手动全选复制' })
     }
   }
 
-  const handleOpenChat = async () => {
+  const handleOpenChat = () => {
     const targetUrl = snapshot.chatUrl || snapshot.externalUrl
     if (!targetUrl) return
-    await openInControlledBrowser(targetUrl, snapshot.platform)
+    openInUserBrowser(targetUrl)
   }
 
   const handleSetFollowup = async (nextState: string) => {
@@ -474,11 +474,12 @@ function CommReplyAdvisorEditor({
             <Button
               type="button"
               size="sm"
-              onClick={() => void handleOpenChat()}
+              onClick={handleOpenChat}
+              title="在自己的默认浏览器中打开原聊天页（首次需独立登录，日常沟通也推荐手机 APP）"
               className="h-8 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <ExternalLink className="mr-1 h-3.5 w-3.5" />
-              受控浏览器打开原聊天页
+              在自己浏览器打开原聊天页
             </Button>
           </div>
         </div>

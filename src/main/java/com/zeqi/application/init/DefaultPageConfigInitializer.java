@@ -2,10 +2,13 @@ package com.zeqi.application.init;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.ScoringWriteLock;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
@@ -41,6 +44,9 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
     private final JobTrackService jobTrackService;
     private final PlatformTransactionManager transactionManager;
 
+    @Autowired(required = false)
+    private PreScreenScoringService preScreenScoringService;
+
     @Override
     public void run(String... args) {
         boolean clearLegacySalary = ScoringWriteLock.executeInWriteTransaction(
@@ -57,6 +63,17 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
             jobTrackService.retireBlankBaselineIfRealTrackExists();
         } catch (Exception e) {
             log.warn("启动清理空白默认基线轨道时跳过: {}", e.getMessage());
+        }
+        try {
+            Map<Long, PreferenceProfileDto> dirtyTracks = jobTrackService.sanitizeLegacyDirtyTagData();
+            if (!dirtyTracks.isEmpty() && preScreenScoringService != null) {
+                for (Map.Entry<Long, PreferenceProfileDto> entry : dirtyTracks.entrySet()) {
+                    preScreenScoringService.markAiDeepReportsStaleForTrack(entry.getKey());
+                    preScreenScoringService.rescoreAllPlatforms(entry.getValue(), entry.getKey());
+                }
+            }
+        } catch (Exception e) {
+            log.warn("启动幂等清洗历史粘连标签数据时跳过: {}", e.getMessage());
         }
     }
 

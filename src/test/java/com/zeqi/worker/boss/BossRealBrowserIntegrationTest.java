@@ -1270,4 +1270,158 @@ class BossRealBrowserIntegrationTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void bossWaitForChatConnectionReadyPumpsRealChromiumWebSocketFramesWithoutHang(@TempDir Path tempDir) throws Exception {
+        // 1. 纯 JDK RFC-6455 最小回环 WebSocket 服务端：
+        //    - /chatws?mode=delayed-250：握手后延迟 250ms 推送 1 个服务端文本帧
+        //    - /telemetry：握手后立刻狂推 3 帧（用于验证非聊天 WS 不误放行半开 /chatws）
+        //    - /chatws?mode=silent：握手后永不推帧（模拟半开死连）
+        java.net.ServerSocket wsServer = new java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"));
+        int wsPort = wsServer.getLocalPort();
+        java.util.concurrent.ExecutorService wsPool = java.util.concurrent.Executors.newCachedThreadPool();
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        wsPool.submit(() -> {
+            while (running.get()) {
+                try {
+                    java.net.Socket client = wsServer.accept();
+                    wsPool.submit(() -> handleMinimalTestWebSocket(client));
+                } catch (Exception ignored) {
+                    break;
+                }
+            }
+        });
+
+        com.sun.net.httpserver.HttpServer httpServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        int httpPort = httpServer.getAddress().getPort();
+        httpServer.createContext("/web/geek/chat", ex -> {
+            String query = ex.getRequestURI().getQuery() != null ? ex.getRequestURI().getQuery() : "";
+            String html = query.contains("mode=silent")
+                    ? """
+                      <html><body><script>
+                        window.__tel = new WebSocket('ws://127.0.0.1:%d/telemetry');
+                        window.__chat = new WebSocket('ws://127.0.0.1:%d/chatws?mode=silent');
+                      </script></body></html>
+                      """.formatted(wsPort, wsPort)
+                    : """
+                      <html><body><script>
+                        window.__chat = new WebSocket('ws://127.0.0.1:%d/chatws?mode=delayed-250');
+                      </script></body></html>
+                      """.formatted(wsPort);
+            byte[] bytes = html.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "text/html; charset=utf-8");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (var os = ex.getResponseBody()) { os.write(bytes); }
+        });
+        httpServer.start();
+
+        BrowserContext context = launchRealPersistentContext(tempDir.resolve("profile-ws-event-wait"), true);
+        try {
+            Boss boss = new Boss(mock(BossService.class), null, null);
+            Class<?> trackerCls = Class.forName("com.zeqi.worker.boss.Boss$BossChatWsTracker");
+            var ctor = trackerCls.getDeclaredConstructor(boolean.class);
+            ctor.setAccessible(true);
+
+            // A. 250ms 后产生真实 WebSocket 首帧 -> 事件驱动等待必须在 < 3000ms 内完成（绝非 Thread.sleep 死等 12s）
+            Page pageOk = context.newPage();
+            AutoCloseable trackerOk = (AutoCloseable) ctor.newInstance(true);
+            try {
+                ReflectionTestUtils.invokeMethod(trackerOk, "attachPage", pageOk);
+                pageOk.navigate("http://127.0.0.1:" + httpPort + "/web/geek/chat?mode=delayed-250");
+                // 等待 WS 对象建立（< 1s）
+                long waitStart = System.nanoTime();
+                while (System.nanoTime() - waitStart < 3_000_000_000L
+                        && !Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(trackerOk, "isWaitingForInitialHandshake", pageOk))) {
+                    pageOk.waitForTimeout(20);
+                    if (Boolean.FALSE.equals(ReflectionTestUtils.invokeMethod(trackerOk, "isHalfOpenDeadWs", pageOk))
+                            && ((Number) ((java.util.Map<?, ?>) ReflectionTestUtils.invokeMethod(trackerOk, "snapshotDetailed", pageOk))
+                            .get("wsFramesRecvBefore")).intValue() > 0) {
+                        break;
+                    }
+                }
+                long t0 = System.nanoTime();
+                ReflectionTestUtils.invokeMethod(boss, "waitForChatConnectionReady", pageOk, trackerOk);
+                long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+                assertTrue(elapsedMs < 3_000L,
+                        "250ms 后到达的真实 WS 首帧必须由事件驱动等待快速解除，绝不可死等 12s，实际耗时=" + elapsedMs + "ms");
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(trackerOk, "isHalfOpenDeadWs", pageOk),
+                        "真实聊天 WS 收到首帧后必须判为健康连接");
+            } finally {
+                trackerOk.close();
+                pageOk.close();
+            }
+
+            // B. 非聊天 /telemetry 狂推帧但 /chatws 静默半开 -> 仍必须识别为半开死连
+            Page pageSilent = context.newPage();
+            AutoCloseable trackerSilent = (AutoCloseable) ctor.newInstance(true);
+            try {
+                ReflectionTestUtils.invokeMethod(trackerSilent, "attachPage", pageSilent);
+                pageSilent.navigate("http://127.0.0.1:" + httpPort + "/web/geek/chat?mode=silent");
+                pageSilent.waitForTimeout(400);
+                assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(trackerSilent, "isHalfOpenDeadWs", pageSilent),
+                        "非聊天 /telemetry 收到帧不得误放行 0 收帧的 /chatws 半开连接");
+            } finally {
+                trackerSilent.close();
+                pageSilent.close();
+            }
+        } finally {
+            running.set(false);
+            try { context.close(); } catch (Exception ignored) {}
+            try { httpServer.stop(0); } catch (Exception ignored) {}
+            try { wsServer.close(); } catch (Exception ignored) {}
+            wsPool.shutdownNow();
+        }
+    }
+
+    private static void handleMinimalTestWebSocket(java.net.Socket socket) {
+        try (socket) {
+            socket.setSoTimeout(5_000);
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(socket.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+            String requestLine = reader.readLine();
+            if (requestLine == null) return;
+            String wsKey = null;
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                if (line.toLowerCase(java.util.Locale.ROOT).startsWith("sec-websocket-key:")) {
+                    wsKey = line.substring("sec-websocket-key:".length()).trim();
+                }
+            }
+            if (wsKey == null) return;
+            java.security.MessageDigest sha1 = java.security.MessageDigest.getInstance("SHA-1");
+            String accept = java.util.Base64.getEncoder().encodeToString(
+                    sha1.digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            java.io.OutputStream out = socket.getOutputStream();
+            String handshake = "HTTP/1.1 101 Switching Protocols\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+            out.write(handshake.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+
+            if (requestLine.contains("/telemetry")) {
+                byte[] payload = "ping".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                for (int i = 0; i < 3; i++) {
+                    out.write(0x81);
+                    out.write(payload.length);
+                    out.write(payload);
+                    out.flush();
+                }
+                Thread.sleep(2_000);
+            } else if (requestLine.contains("mode=delayed-250")) {
+                Thread.sleep(250);
+                byte[] payload = "ready".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                out.write(0x81);
+                out.write(payload.length);
+                out.write(payload);
+                out.flush();
+                Thread.sleep(2_000);
+            } else {
+                // silent half-open: 保持连接打开但不发任何服务端帧
+                Thread.sleep(2_500);
+            }
+        } catch (Exception ignored) {
+        }
+    }
 }

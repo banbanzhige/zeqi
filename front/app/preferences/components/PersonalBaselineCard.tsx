@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { CommuteOriginField } from '@/app/components/CommuteOriginField'
+import { parseTagStringCaseInsensitive } from '@/lib/tag-input'
 
 export type PersonalBaselineData = {
   userDegree: string
@@ -127,17 +128,11 @@ export default function PersonalBaselineCard({
   const handleSubmit = async () => {
     const trimmedCity = homeCity.trim()
     const isNationwide = trimmedCity === '全国' || trimmedCity === '不限'
-    const parsedDistricts = isNationwide
-      ? []
-      : districtsDraft
-          .replace(/，/g, ',')
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
+    const parsedDistricts = isNationwide ? [] : parseTagStringCaseInsensitive(districtsDraft)
     const ok = await onSaveBaseline({
       userDegree,
       homeCity: trimmedCity,
-      preferredDistricts: Array.from(new Set(parsedDistricts)),
+      preferredDistricts: parsedDistricts,
       remotePreference,
       applyCityToAllTracks,
       hardVetoRules: {

@@ -12,6 +12,7 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import { parseTagStringCaseInsensitive } from '@/lib/tag-input'
 import {
   COLLECTION_LIMIT_BOUNDS,
   clampInt,
@@ -105,13 +106,7 @@ function parseKeywordsFromDb(raw?: string): string {
 }
 
 function serializeKeywordsForDb(display?: string): string {
-  const raw = (display || '').trim()
-  if (!raw) return '[]'
-  const tokens = raw
-    .replace(/，/g, ',')
-    .split(',')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
+  const tokens = parseTagStringCaseInsensitive(display || '')
   return JSON.stringify(tokens)
 }
 

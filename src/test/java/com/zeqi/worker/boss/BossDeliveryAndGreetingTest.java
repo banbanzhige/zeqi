@@ -963,4 +963,193 @@ class BossDeliveryAndGreetingTest {
             assertEquals("not_found", ev.meta().get("locateStage"));
         }
     }
+
+    @Test
+    void halfOpenDeadBossChatWsAbortsImageUploadWithoutCallingSetInputFiles(@TempDir Path tempDir) throws Exception {
+        java.nio.file.Path fakePng = tempDir.resolve("resume-ws-guard.png");
+        java.nio.file.Files.write(fakePng, new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A});
+        BossService bossService = mock(BossService.class);
+        BossResumeImageService imgService = mock(BossResumeImageService.class);
+        when(imgService.getCurrentImagePath()).thenReturn(Optional.of(fakePng));
+
+        java.util.Properties betaProps = new java.util.Properties();
+        betaProps.setProperty("version", "1.2.6-beta.1");
+        var betaDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                Optional.of(new org.springframework.boot.info.BuildProperties(betaProps)));
+
+        Boss boss = new Boss(bossService, null, null);
+        ReflectionTestUtils.setField(boss, "bossResumeImageService", imgService);
+        boss.setDiagnosticsService(betaDiag);
+
+        Page chatPage = mock(Page.class);
+        com.microsoft.playwright.Frame frame = mock(com.microsoft.playwright.Frame.class);
+        Locator uploadInput = mock(Locator.class);
+        when(chatPage.isClosed()).thenReturn(false);
+        when(chatPage.url()).thenReturn("https://www.zhipin.com/web/geek/chat");
+        when(chatPage.frames()).thenReturn(List.of(frame));
+        when(frame.isDetached()).thenReturn(false);
+        when(frame.locator(anyString())).thenReturn(uploadInput);
+        when(chatPage.locator(anyString())).thenReturn(uploadInput);
+        when(uploadInput.count()).thenReturn(1);
+        when(uploadInput.first()).thenReturn(uploadInput);
+        when(frame.evaluate(anyString())).thenReturn(
+                "{\"imageCount\":0,\"totalOwnCount\":0,\"totalMessageCount\":0,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":false,\"lastImageKey\":\"\",\"lastImageHistorical\":false,\"imageKeys\":[]}");
+
+        // 模拟复现 seq 239：ws6.zhipin.com/chatws 已创建且 open，但始终收到 0 帧
+        com.microsoft.playwright.WebSocket halfOpenWs = mock(com.microsoft.playwright.WebSocket.class);
+        when(halfOpenWs.isClosed()).thenReturn(false);
+        when(halfOpenWs.url()).thenReturn("wss://ws6.zhipin.com/chatws?token=secret123");
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocket>> wsListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> {
+            java.util.function.Consumer<com.microsoft.playwright.WebSocket> l = inv.getArgument(0);
+            wsListeners.add(l);
+            l.accept(halfOpenWs);
+            return null;
+        }).when(chatPage).onWebSocket(any());
+
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome outcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.FAILED, outcome,
+                    "聊天 IM WebSocket 始终 0 收帧（半开连接）时必须安全中止并返回 FAILED");
+            verify(uploadInput, never()).setInputFiles(any(java.nio.file.Path.class));
+            verify(uploadInput, never()).setInputFiles(any(com.microsoft.playwright.options.FilePayload.class));
+            var ev = betaDiag.getRecentEvents(1).getFirst();
+            assertEquals("BOSS_IMAGE_RECEIPT", ev.code());
+            assertEquals("FAILED", ev.meta().get("outcome"));
+            assertEquals(0, ((Number) ev.meta().get("wsFramesRecvBefore")).intValue());
+            assertTrue(String.valueOf(ev.meta().get("timeline")).contains("ws_half_open_abort"));
+            assertFalse(String.valueOf(ev.meta().get("wsHosts")).contains("secret123"),
+                    "WebSocket URL 诊断必须脱敏去掉 query 参数");
+        }
+
+        // 验证前置阶段超时诊断事件脱敏记录（不泄漏 query 参数或业务内容）
+        Page detailPage = mock(Page.class);
+        when(detailPage.url()).thenReturn("https://www.zhipin.com/job_detail/abc1234567890abcdef.html?lid=secret");
+        ReflectionTestUtils.invokeMethod(boss, "recordBossPreChatFailureDiag",
+                "open_chat", "playwright_exception",
+                new com.microsoft.playwright.TimeoutError("Timeout 20000ms exceeded"),
+                System.nanoTime() - 500_000_000L, detailPage);
+        var preEv = betaDiag.getRecentEvents(1).getFirst();
+        assertEquals("BOSS_DELIVER_PRECHAT_FAIL", preEv.code());
+        assertEquals("open_chat", preEv.meta().get("stage"));
+        assertEquals("TimeoutError", preEv.meta().get("errorType"));
+        assertFalse(String.valueOf(preEv.meta().get("pageUrlPath")).contains("secret"));
+    }
+
+    @Test
+    void wsWaitPumpsPlaywrightEventsAndEvaluatesPerActiveChatSocket() throws Exception {
+        BossService bossService = mock(BossService.class);
+        Boss boss = new Boss(bossService, null, null);
+        java.util.concurrent.atomic.AtomicBoolean stopFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
+        boss.setShouldStopCallback(stopFlag::get);
+
+        Page chatPage = mock(Page.class);
+        when(chatPage.isClosed()).thenReturn(false);
+        when(chatPage.url()).thenReturn("https://www.zhipin.com/web/geek/chat");
+
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocket>> pageWsListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> {
+            pageWsListeners.add(inv.getArgument(0));
+            return null;
+        }).when(chatPage).onWebSocket(any());
+
+        // 构造 3 个 WS：1) 已关闭的旧聊天 WS（收过 3 帧）；2) 非聊天遥测 WS（收过 5 帧）；3) 当前存活的聊天 WS（初始 0 帧）
+        com.microsoft.playwright.WebSocket closedOldChatWs = mock(com.microsoft.playwright.WebSocket.class);
+        java.util.concurrent.atomic.AtomicBoolean oldClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(closedOldChatWs.isClosed()).thenAnswer(inv -> oldClosed.get());
+        when(closedOldChatWs.url()).thenReturn("wss://ws.zhipin.com/chatws");
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocket>> oldCloseListeners = new java.util.ArrayList<>();
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocketFrame>> oldRecvListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> { oldCloseListeners.add(inv.getArgument(0)); return null; }).when(closedOldChatWs).onClose(any());
+        doAnswer(inv -> { oldRecvListeners.add(inv.getArgument(0)); return null; }).when(closedOldChatWs).onFrameReceived(any());
+
+        com.microsoft.playwright.WebSocket telemetryWs = mock(com.microsoft.playwright.WebSocket.class);
+        when(telemetryWs.isClosed()).thenReturn(false);
+        when(telemetryWs.url()).thenReturn("wss://log.zhipin.com/telemetry");
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocketFrame>> telRecvListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> { telRecvListeners.add(inv.getArgument(0)); return null; }).when(telemetryWs).onFrameReceived(any());
+
+        // 额外反例：/image 前缀与 /im 相撞、空 URL 与 URL 读异常连接均不得作为聊天连接健康证明
+        com.microsoft.playwright.WebSocket imagePathWs = mock(com.microsoft.playwright.WebSocket.class);
+        when(imagePathWs.isClosed()).thenReturn(false);
+        when(imagePathWs.url()).thenReturn("wss://ws6.zhipin.com/image/stream");
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocketFrame>> imgRecvListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> { imgRecvListeners.add(inv.getArgument(0)); return null; }).when(imagePathWs).onFrameReceived(any());
+
+        com.microsoft.playwright.WebSocket blankUrlWs = mock(com.microsoft.playwright.WebSocket.class);
+        when(blankUrlWs.isClosed()).thenReturn(false);
+        when(blankUrlWs.url()).thenReturn("");
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocketFrame>> blankRecvListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> { blankRecvListeners.add(inv.getArgument(0)); return null; }).when(blankUrlWs).onFrameReceived(any());
+
+        com.microsoft.playwright.WebSocket activeChatWs = mock(com.microsoft.playwright.WebSocket.class);
+        when(activeChatWs.isClosed()).thenReturn(false);
+        when(activeChatWs.url()).thenReturn("wss://ws6.zhipin.com/chatws");
+        List<java.util.function.Consumer<com.microsoft.playwright.WebSocketFrame>> activeRecvListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> { activeRecvListeners.add(inv.getArgument(0)); return null; }).when(activeChatWs).onFrameReceived(any());
+
+        Class<?> trackerCls = Class.forName("com.zeqi.worker.boss.Boss$BossChatWsTracker");
+        var ctor = trackerCls.getDeclaredConstructor(boolean.class);
+        ctor.setAccessible(true);
+        AutoCloseable tracker = (AutoCloseable) ctor.newInstance(true);
+        try {
+            ReflectionTestUtils.invokeMethod(tracker, "attachPage", chatPage);
+            com.microsoft.playwright.WebSocketFrame dummyFrame = mock(com.microsoft.playwright.WebSocketFrame.class);
+
+            // 旧聊天 WS 收到 3 帧后关闭
+            for (var l : List.copyOf(pageWsListeners)) l.accept(closedOldChatWs);
+            for (var l : List.copyOf(oldRecvListeners)) { l.accept(dummyFrame); l.accept(dummyFrame); l.accept(dummyFrame); }
+            oldClosed.set(true);
+            for (var l : List.copyOf(oldCloseListeners)) l.accept(closedOldChatWs);
+
+            // 非聊天遥测 WS、/image 路径 WS 与空 URL 未知 WS 均收到 5 帧
+            for (var l : List.copyOf(pageWsListeners)) {
+                l.accept(telemetryWs);
+                l.accept(imagePathWs);
+                l.accept(blankUrlWs);
+            }
+            for (var l : List.copyOf(telRecvListeners)) {
+                for (int i = 0; i < 5; i++) l.accept(dummyFrame);
+            }
+            for (var l : List.copyOf(imgRecvListeners)) {
+                for (int i = 0; i < 5; i++) l.accept(dummyFrame);
+            }
+            for (var l : List.copyOf(blankRecvListeners)) {
+                for (int i = 0; i < 5; i++) l.accept(dummyFrame);
+            }
+
+            // 新的当前存活聊天 WS 已连上但 0 收帧 -> 绝不能被旧聊天 WS 或遥测 WS 的累计帧数误放行
+            for (var l : List.copyOf(pageWsListeners)) l.accept(activeChatWs);
+            assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(tracker, "isWaitingForInitialHandshake", chatPage),
+                    "已关闭旧连接与非聊天 WS 的累计收帧不得误放行当前 0 收帧聊天连接");
+            assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(tracker, "isHalfOpenDeadWs", chatPage),
+                    "当前存活聊天连接 0 收帧必须仍判为半开连接");
+
+            // 1) stopFlag 置位时立即退出且 0 次等待
+            stopFlag.set(true);
+            Boolean waitedWhenStopped = ReflectionTestUtils.invokeMethod(boss, "waitForChatConnectionReady", chatPage, tracker);
+            assertEquals(Boolean.FALSE, waitedWhenStopped);
+            verify(chatPage, never()).waitForTimeout(anyDouble());
+            stopFlag.set(false);
+
+            // 2) 事件驱动等待：必须调用 page.waitForTimeout（泵出 Playwright 回调），在第 2 次切片收到帧后立刻解除等待
+            java.util.concurrent.atomic.AtomicInteger ticks = new java.util.concurrent.atomic.AtomicInteger(0);
+            doAnswer(inv -> {
+                if (ticks.incrementAndGet() == 2) {
+                    for (var l : List.copyOf(activeRecvListeners)) l.accept(dummyFrame);
+                }
+                return null;
+            }).when(chatPage).waitForTimeout(anyDouble());
+
+            Boolean waited = ReflectionTestUtils.invokeMethod(boss, "waitForChatConnectionReady", chatPage, tracker);
+            assertEquals(Boolean.TRUE, waited);
+            verify(chatPage, times(2)).waitForTimeout(anyDouble());
+            assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(tracker, "isHalfOpenDeadWs", chatPage),
+                    "当前存活聊天连接收到首帧后必须立即转为健康态");
+        } finally {
+            tracker.close();
+        }
+    }
 }

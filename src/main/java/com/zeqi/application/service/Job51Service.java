@@ -79,7 +79,8 @@ public class Job51Service {
             return config;
         }
 
-        config.setKeywords(parseListString(entity.getKeywords()));
+        config.setKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
+                .splitAndCleanTagList(parseListString(entity.getKeywords())));
 
         List<String> areaInputs = parseListString(entity.getJobArea());
         List<String> areaCodes = new ArrayList<>();

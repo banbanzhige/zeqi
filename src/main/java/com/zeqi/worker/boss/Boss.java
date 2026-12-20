@@ -2938,6 +2938,8 @@ public class Boss {
                 } catch (Throwable ignored) {}
             });
         } catch (Throwable ignored) {}
+        String deliverStage = "detail_navigate";
+        long deliverStartNs = System.nanoTime();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage);
              BossChatWsTracker wsTracker = effectiveSendImgResume
                      ? new BossChatWsTracker(diagnosticsService != null && diagnosticsService.isDetailedEnabled())
@@ -2956,6 +2958,7 @@ public class Boss {
             }
 
             // 3. 根据开关（或本次手动确认覆盖项）决定是否允许对已沟通过的Boss再次发送消息
+            deliverStage = "find_chat_btn";
             Locator chatBtn = detailPage.locator("a.btn-startchat, a.op-btn-chat");
             Locator chosenChatBtn = null;
             boolean foundChatBtn = false;
@@ -3004,6 +3007,7 @@ public class Boss {
                     return markJobClosedAndSkip(jobId, detailPage, job);
                 }
                 log.warn("未找到可用的沟通按钮，跳过岗位: {}", job.getJobName());
+                recordBossPreChatFailureDiag(deliverStage, "no_chat_btn", null, deliverStartNs, detailPage);
                 try { detailPage.close(); } catch (Exception ignore) {}
                 return NOT_SENT;
             }
@@ -3015,6 +3019,7 @@ public class Boss {
                     return NOT_SENT;
                 }
             }
+            deliverStage = "open_chat";
             final Page originDetailPage = detailPage;
             final long[] lastPostClickClosedCheckNs = { System.nanoTime() };
             final AtomicBoolean closedDetectedDuringOpen = new AtomicBoolean(false);
@@ -3060,8 +3065,10 @@ public class Boss {
                         return markJobClosedAndSkip(jobId, detailPage, job);
                     }
                 }
+                recordBossPreChatFailureDiag(deliverStage, "chat_open_null", null, deliverStartNs, detailPage);
                 return NOT_SENT;
             }
+            deliverStage = "send_greeting";
             detailPage = chat.page();
             block = detectDeliveryBlock(detailPage);
             if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
@@ -3183,7 +3190,44 @@ public class Boss {
             return sendSuccess
                     ? new SingleDeliverResult(true, false, DeliveryBlock.NONE, null, false, false, imageOutcome)
                     : NOT_SENT;
+        } catch (PlaywrightException e) {
+            recordBossPreChatFailureDiag(deliverStage, "playwright_exception", e, deliverStartNs, detailPage);
+            throw e;
         }
+    }
+
+    private void recordBossPreChatFailureDiag(
+            String stage,
+            String reason,
+            Throwable error,
+            long startNs,
+            Page targetPage
+    ) {
+        if (diagnosticsService == null) return;
+        try {
+            long elapsedMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("stage", stage != null ? stage : "unknown");
+            meta.put("reason", reason != null ? reason : "unknown");
+            meta.put("elapsedMs", elapsedMs);
+            if (error != null) {
+                meta.put("errorType", error.getClass().getSimpleName());
+            }
+            if (diagnosticsService.isDetailedEnabled()) {
+                meta.put("pageUrlPath", sanitizePagePathForDiag(targetPage));
+                meta.put("otherBossChatTabsOpen", countOtherBossChatTabs(targetPage));
+            }
+            String summary = String.format("Boss 投递前置阶段未完成（stage=%s, reason=%s, elapsed=%dms）",
+                    meta.get("stage"), meta.get("reason"), elapsedMs);
+            diagnosticsService.record(
+                    "boss",
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    "WARN",
+                    "BOSS_DELIVER_PRECHAT_FAIL",
+                    summary,
+                    meta
+            );
+        } catch (Throwable ignored) {}
     }
 
     static boolean isClosedJobText(String text) {
@@ -3439,6 +3483,9 @@ public class Boss {
         private static final class PageState {
             final Set<WebSocket> openSockets = Collections.newSetFromMap(new IdentityHashMap<>());
             final Set<WebSocket> attachedSockets = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Set<WebSocket> chatSocketsCreated = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Set<WebSocket> openChatSockets = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Map<WebSocket, Integer> chatFramesRecvBySocket = new IdentityHashMap<>();
             final List<String> wsHosts = new ArrayList<>();
             final Set<Request> friendListInFlight = Collections.newSetFromMap(new IdentityHashMap<>());
             final Set<Request> friendListCompleted = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -3526,8 +3573,40 @@ public class Boss {
             }
         }
 
+        private static boolean isChatWebSocket(WebSocket ws) {
+            if (ws == null) return false;
+            String rawUrl;
+            try {
+                rawUrl = ws.url();
+            } catch (Throwable ignored) {
+                return false;
+            }
+            if (rawUrl == null || rawUrl.isBlank()) {
+                return false;
+            }
+            String urlNoQuery = rawUrl.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+            String host = extractUrlHost(urlNoQuery);
+            String path = extractUrlPath(urlNoQuery);
+            if (hasPathSegment(path, "chatws") || hasPathSegment(path, "chat") || hasPathSegment(path, "im")) {
+                return true;
+            }
+            return host.endsWith("zhipin.com") && host.startsWith("ws") && hasPathSegment(path, "ws");
+        }
+
+        private static boolean hasPathSegment(String path, String segment) {
+            if (path == null || path.isBlank() || segment == null || segment.isBlank()) {
+                return false;
+            }
+            String normalized = path.startsWith("/") ? path : ("/" + path);
+            if (!normalized.endsWith("/")) {
+                normalized = normalized + "/";
+            }
+            return normalized.contains("/" + segment + "/");
+        }
+
         private void onWebSocketCreated(PageState st, WebSocket ws) {
             if (ws == null) return;
+            final boolean isChatWs = isChatWebSocket(ws);
             synchronized (this) {
                 if (!st.attachedSockets.add(ws)) return;
                 if (st.submitted) st.wsCreatedAfter++;
@@ -3536,6 +3615,13 @@ public class Boss {
                 try { closedNow = ws.isClosed(); } catch (Throwable ignored) {}
                 if (!closedNow) {
                     st.openSockets.add(ws);
+                }
+                if (isChatWs) {
+                    st.chatSocketsCreated.add(ws);
+                    st.chatFramesRecvBySocket.putIfAbsent(ws, 0);
+                    if (!closedNow) {
+                        st.openChatSockets.add(ws);
+                    }
                 }
                 if (captureDetailed && st.wsHosts.size() < 4) {
                     try {
@@ -3551,6 +3637,7 @@ public class Boss {
                 Consumer<WebSocket> onClose = closed -> {
                     synchronized (BossChatWsTracker.this) {
                         st.openSockets.remove(ws);
+                        st.openChatSockets.remove(ws);
                         if (st.submitted) st.wsClosedAfter++;
                         else st.wsClosedBefore++;
                     }
@@ -3571,6 +3658,9 @@ public class Boss {
                     synchronized (BossChatWsTracker.this) {
                         if (st.submitted) st.framesRecvAfter++;
                         else st.framesRecvBefore++;
+                        if (isChatWs) {
+                            st.chatFramesRecvBySocket.merge(ws, 1, Integer::sum);
+                        }
                     }
                 };
                 st.closeListeners.put(ws, onClose);
@@ -3592,14 +3682,37 @@ public class Boss {
             st.submitted = true;
         }
 
+        private static boolean hasHealthyOpenChatWsLocked(PageState st) {
+            for (WebSocket ws : st.openChatSockets) {
+                if (ws == null) continue;
+                boolean closed = false;
+                try { closed = ws.isClosed(); } catch (Throwable ignored) {}
+                if (closed) continue;
+                if (st.chatFramesRecvBySocket.getOrDefault(ws, 0) > 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         synchronized boolean isWaitingForInitialHandshake(Page page) {
             PageState st = states.get(page);
             if (st == null) return false;
             pruneClosedSocketsLocked(st);
-            int created = st.wsCreatedBefore + st.wsCreatedAfter;
-            boolean wsConnecting = created > 0 && (st.openSockets.isEmpty() || (st.framesRecvBefore + st.framesRecvAfter) == 0);
+            boolean chatWsConnecting = !st.chatSocketsCreated.isEmpty() && !hasHealthyOpenChatWsLocked(st);
             boolean friendListLoading = !st.friendListInFlight.isEmpty();
-            return wsConnecting || friendListLoading;
+            return chatWsConnecting || friendListLoading;
+        }
+
+        /**
+         * 按当前存活聊天连接独立判断是否已收到服务端帧（排除已关闭旧连接和非聊天 WS 的历史累计帧数误放行）。
+         * 未创建过任何聊天 WS 的本地/模拟页返回 false，不影响离线单测。
+         */
+        synchronized boolean isHalfOpenDeadWs(Page page) {
+            PageState st = states.get(page);
+            if (st == null) return false;
+            pruneClosedSocketsLocked(st);
+            return !st.chatSocketsCreated.isEmpty() && !hasHealthyOpenChatWsLocked(st);
         }
 
         synchronized int getWsClosedAfterSubmit(Page page) {
@@ -3665,7 +3778,12 @@ public class Boss {
         }
 
         private void pruneClosedSocketsLocked(PageState st) {
-            Iterator<WebSocket> it = st.openSockets.iterator();
+            pruneClosedSet(st.openSockets);
+            pruneClosedSet(st.openChatSockets);
+        }
+
+        private static void pruneClosedSet(Set<WebSocket> sockets) {
+            Iterator<WebSocket> it = sockets.iterator();
             while (it.hasNext()) {
                 WebSocket ws = it.next();
                 try {
@@ -3837,6 +3955,20 @@ public class Boss {
                 ));
             }
 
+            // [PIT-02] 若聊天页已发起 IM WebSocket 但在有界等待后仍未收到任何服务端帧（典型如 ws6 半开卡死），
+            // 严禁继续调用 setInputFiles 向死连接上传图片（否则 HTTP 200 但图片永久卡加载且浪费 45s 复查），直接安全中止。
+            if (wsTracker.isHalfOpenDeadWs(targetPage)) {
+                wsTracker.markSubmitStart(targetPage);
+                probeCtx.addTimeline("t0:ws_half_open_abort");
+                log.warn("Boss 聊天 IM WebSocket 通道未收到任何服务端帧（疑似半开/故障切换中），取消本次自动传图以避免卡死加载态，文件：{}",
+                        imagePath.getFileName());
+                recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, beforeState, null,
+                        false, false, false, 0, 0,
+                        (int) Math.max(0L, probeCtx.wsWaitMs / 1000L),
+                        targetPage, probeCtx);
+                return ImageResumeOutcome.FAILED;
+            }
+
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 return ImageResumeOutcome.FAILED;
             }
@@ -3844,9 +3976,7 @@ public class Boss {
             AtomicInteger uploadRespSeen = new AtomicInteger(0);
             Set<Request> inFlightUploads = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
             Set<Request> completedUploads = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
-            // 重要：onRequest 回调严禁调用会触发驱动 RPC 的 req.allHeaders()！
-            // 在无 context.route 的真实 Chromium 网络下，allHeaders() 要等 Network.responseReceived 才返回，
-            // 会导致 onResponse 重入先于 inFlightUploads.add(req) 执行，从而永久泄漏 inFlightUploads 并卡满 45 秒。
+            // [PIT-01] onRequest 回调严禁调用 req.allHeaders() 等阻塞 RPC，且需配合 completedUploads 防 onResponse 乱序重入（2026-12-20 真机实证）
             Consumer<Request> uploadRequestWatcher = req -> {
                 if (isLikelyImageUploadRequestSync(req) && !completedUploads.contains(req)) {
                     inFlightUploads.add(req);
@@ -4255,13 +4385,15 @@ public class Boss {
         return latest;
     }
 
-    private static final long CHAT_CONN_READY_POLL_MS = 250L;
-    private static final long CHAT_CONN_READY_MAX_WAIT_NS = 3_500_000_000L;
+    private static final long CHAT_CONN_READY_SLICE_MS = 50L;
+    private static final int CHAT_CONN_READY_MAX_POLLS = 240;
+    private static final long CHAT_CONN_READY_MAX_WAIT_NS = 12_000_000_000L;
 
     /**
-     * 在 /web/geek/chat 上，若页面已发起 WebSocket 连接或正在拉取 getGeekFriendList，
-     * 有界等待（最长 3.5 秒）初始握手完成与会话列表落定再选图，避免抢发丢包；
-     * 无 WebSocket 且无会话列表在途的离线模拟页直接返回，不增加额外等待。
+     * [PIT-02] 在 /web/geek/chat 上，若页面已发起聊天 WebSocket 连接或正在拉取 getGeekFriendList，
+     * 必须通过 Playwright 事件泵（page.waitForTimeout 短切片，严禁纯 Thread.sleep 冻死单线程事件分发）
+     * 有界等待（最长 12 秒，覆盖 ws6 -> ws 故障切换窗口）当前存活聊天连接收到首帧且会话列表落定再选图；
+     * 通道已就绪或无聊天 WebSocket 的离线模拟页在 0ms 直接返回，不增加额外等待（2026-12-20 真机实证）。
      */
     private boolean waitForChatConnectionReady(Page page, BossChatWsTracker wsTracker) {
         if (page == null || page.isClosed() || wsTracker == null) {
@@ -4278,7 +4410,7 @@ public class Boss {
         }
         boolean waited = false;
         long deadlineNs = System.nanoTime() + CHAT_CONN_READY_MAX_WAIT_NS;
-        while (System.nanoTime() < deadlineNs) {
+        for (int poll = 0; poll < CHAT_CONN_READY_MAX_POLLS && System.nanoTime() < deadlineNs; poll++) {
             if (page.isClosed() || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
                 break;
             }
@@ -4286,7 +4418,13 @@ public class Boss {
                 break;
             }
             waited = true;
-            PlaywrightUtil.sleepMs(CHAT_CONN_READY_POLL_MS);
+            long remainingMs = Math.max(1L, (deadlineNs - System.nanoTime()) / 1_000_000L);
+            long sliceMs = Math.min(CHAT_CONN_READY_SLICE_MS, remainingMs);
+            try {
+                page.waitForTimeout(sliceMs);
+            } catch (Throwable ignored) {
+                break;
+            }
         }
         return waited;
     }
@@ -4599,6 +4737,7 @@ public class Boss {
         return "送达".equals(s) || "已送达".equals(s);
     }
 
+    // [PIT-02] Boss 图片 HTTP 200 + 乐观气泡不等于 IM 送达，必须观测明确「送达/已读」回执才可判 SENT（2026-12-20 真机实证）
     static boolean isDeliveredOrReadReceiptStatus(String status) {
         if (status == null) return false;
         String s = status.trim();
@@ -4671,7 +4810,7 @@ public class Boss {
             "(?i)content-type\\s*:\\s*image/(?:png|jpe?g|webp|gif|bmp|avif)"
     );
 
-    /** 仅读取本地同步字段（绝不调用会发 RPC 的 req.allHeaders()），供 onRequest 回调安全使用。 */
+    // [PIT-01] 仅读取本地同步字段（绝不调用会发 RPC 的 req.allHeaders()），供 onRequest 回调安全使用（2026-12-20 真机实证）
     static boolean isLikelyImageUploadRequestSync(com.microsoft.playwright.Request req) {
         return isLikelyImageUploadRequest(req, false);
     }

@@ -83,6 +83,7 @@ export default function FeedbackInsightsCard({
   }, [trackId])
 
   useEffect(() => {
+    setAdoptedIds({})
     void fetchInsights()
     return () => { requestSeq.current++ }
   }, [fetchInsights, refreshSignal])
@@ -141,7 +142,7 @@ export default function FeedbackInsightsCard({
         <div className="border-t border-border/60 px-5 py-4 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-muted-foreground">
-              系统绝不会在后台偷偷改你的权重——所有建议均可先核对再手动一键采纳，采纳后自动保存并触发规则重算。
+              系统绝不会在后台偷偷改你的权重——所有建议均可先核对再手动采纳；当前无未保存修改时即时保存并重算，有未保存草稿时先合入草稿等你统一保存。
             </span>
             <Button
               type="button"

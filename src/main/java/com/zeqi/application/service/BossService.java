@@ -558,7 +558,8 @@ public class BossService {
         config.setWaitTime(entity.getWaitTime() != null ? String.valueOf(entity.getWaitTime()) : null);
 
         // 关键词（允许逗号或括号列表），直接解析为列表
-        config.setKeywords(parseListString(entity.getKeywords()));
+        config.setKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
+                .splitAndCleanTagList(parseListString(entity.getKeywords())));
 
         // 将中文名转换为代码，供 Worker 使用
         // 城市：单值或列表，统一转换为代码列表

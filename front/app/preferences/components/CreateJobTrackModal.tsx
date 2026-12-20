@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { API_BASE } from '@/lib/api'
+import { parseTagStringCaseInsensitive } from '@/lib/tag-input'
 import { ResumeSummary, formatParseModeLabel } from './resume-types'
 import {
   IndustryTrackPreset,
@@ -159,11 +160,7 @@ function CreateJobTrackForm({
       return
     }
     setError(null)
-    const parsedKeywords = keywordsInput
-      .replace(/[，、;；\n]+/g, ',')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
+    const parsedKeywords = parseTagStringCaseInsensitive(keywordsInput)
     await onSubmit({
       name: trimmedName,
       colorTag,

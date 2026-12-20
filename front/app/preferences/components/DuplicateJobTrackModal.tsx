@@ -9,6 +9,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { SearchableCitySelect } from '@/app/components/CityDistrictPicker'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { parseTagStringCaseInsensitive } from '@/lib/tag-input'
 import { isImeSafeEnter } from '@/lib/utils'
 import { ResumeSummary, formatParseModeLabel } from './resume-types'
 import {
@@ -207,12 +208,7 @@ function DuplicateJobTrackForm({
     (cityChanged || normalizedNextCity === '全国')
 
   const parsedDraftKeywords = useMemo(
-    () =>
-      keywordsInput
-        .replace(/[，、;；\n]+/g, ',')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
+    () => parseTagStringCaseInsensitive(keywordsInput),
     [keywordsInput]
   )
   const keywordsChanged =
