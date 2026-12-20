@@ -55,6 +55,8 @@ pub(crate) struct AppState {
     pub(crate) close_behavior: AtomicU8,
     pub(crate) close_prompt_ready: AtomicBool,
     pub(crate) pending_close_prompt: AtomicBool,
+    pub(crate) checking_exit: AtomicBool,
+    pub(crate) exit_prompt: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -76,6 +78,8 @@ impl AppState {
             close_behavior: AtomicU8::new(load_preferred_close_behavior().as_u8()),
             close_prompt_ready: AtomicBool::new(false),
             pending_close_prompt: AtomicBool::new(false),
+            checking_exit: AtomicBool::new(false),
+            exit_prompt: Mutex::new(None),
         }
     }
 

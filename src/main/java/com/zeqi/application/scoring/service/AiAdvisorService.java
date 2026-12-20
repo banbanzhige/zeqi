@@ -31,6 +31,8 @@ import java.util.*;
 public class AiAdvisorService {
 
     public static final String CFG_AUTO_ENABLED = "AI_ADVISOR_AUTO_ENABLED";
+    public static final String CFG_AUTO_RULE = "AI_ADVISOR_AUTO_RULE";
+    public static final String CFG_AUTO_MIN_SCORE = "AI_ADVISOR_AUTO_MIN_SCORE";
     public static final String CFG_AUTO_GRADES = "AI_ADVISOR_AUTO_GRADES";
     public static final String CFG_DAILY_LIMIT = "AI_ADVISOR_DAILY_LIMIT";
     public static final String CFG_CONCURRENCY = "AI_ADVISOR_CONCURRENCY";
@@ -138,6 +140,21 @@ public class AiAdvisorService {
         this.webSearchService = webSearchService;
     }
 
+    /** 计划页只读取策略、额度和模型可用性，无须加载整个平台的岗位池。 */
+    public Map<String, Object> planSummary() {
+        int used = jobAnalysisQueueService.advisorQuotaUsed(LocalDateTime.now());
+        return Map.of("success", true, "configured", aiDeepAnalysisService.isAiConfigured(),
+                "policy", AiAdvisorPolicyDto.builder()
+                        .autoEnabled(parseBool(configService.getConfigValue(CFG_AUTO_ENABLED), false))
+                        .autoRule("SCORE".equals(configService.getConfigValue(CFG_AUTO_RULE)) ? "SCORE" : "GRADE")
+                        .autoMinScore(configuredMinScore())
+                        .autoGrades(parseGrades(configService.getConfigValue(CFG_AUTO_GRADES)))
+                        .dailyLimit(parseDailyLimit(configService.getConfigValue(CFG_DAILY_LIMIT)))
+                        .concurrency(parseConcurrency(configService.getConfigValue(CFG_CONCURRENCY)))
+                        .onlyUndelivered(parseBool(configService.getConfigValue(CFG_ONLY_UNDELIVERED), true))
+                        .todayQuotaUsed(used).build());
+    }
+
     public AiAdvisorPolicyDto getPolicy() {
         return getPolicy(ScoringModels.PLATFORM_BOSS, null);
     }
@@ -154,6 +171,8 @@ public class AiAdvisorService {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         boolean autoEnabled = parseBool(configService != null ? configService.getConfigValue(CFG_AUTO_ENABLED) : null, false);
         List<String> autoGrades = parseGrades(configService != null ? configService.getConfigValue(CFG_AUTO_GRADES) : null);
+        boolean byScore = configService != null && "SCORE".equals(configService.getConfigValue(CFG_AUTO_RULE));
+        int minScore = configuredMinScore();
         int dailyLimit = parseDailyLimit(configService != null ? configService.getConfigValue(CFG_DAILY_LIMIT) : null);
         int concurrency = parseConcurrency(configService != null ? configService.getConfigValue(CFG_CONCURRENCY) : null);
         boolean onlyUndelivered = parseBool(configService != null ? configService.getConfigValue(CFG_ONLY_UNDELIVERED) : null, true);
@@ -164,11 +183,13 @@ public class AiAdvisorService {
         Set<String> activeKeys = loadActiveTaskJobKeys(normPlatform, effectiveTrackId);
 
         int todayAnalyzed = countTodayAnalyzed(aiMap.values());
-        List<Long> eligibleIds = findEligibleJobIds(normPlatform, autoGrades, onlyUndelivered, preMap, aiMap, activeKeys, candidateJobIds, requestedTrackId);
+        List<Long> eligibleIds = findEligibleJobIds(normPlatform, autoGrades, byScore ? minScore : null, onlyUndelivered, preMap, aiMap, activeKeys, candidateJobIds, requestedTrackId);
 
         return AiAdvisorPolicyDto.builder()
                 .autoEnabled(autoEnabled)
                 .autoGrades(autoGrades)
+                .autoRule(byScore ? "SCORE" : "GRADE")
+                .autoMinScore(minScore)
                 .dailyLimit(dailyLimit)
                 .concurrency(concurrency)
                 .onlyUndelivered(onlyUndelivered)
@@ -195,6 +216,14 @@ public class AiAdvisorService {
         if (configService != null) {
             Map<String, String> map = new LinkedHashMap<>();
             map.put(CFG_AUTO_ENABLED, req.isAutoEnabled() ? "1" : "0");
+            if (req.getAutoRule() != null) {
+                if (!Set.of("GRADE", "SCORE").contains(req.getAutoRule())) throw new IllegalArgumentException("请选择等级或分数");
+                map.put(CFG_AUTO_RULE, req.getAutoRule());
+            }
+            if (req.getAutoMinScore() != null) {
+                if (req.getAutoMinScore() < 0 || req.getAutoMinScore() > 100) throw new IllegalArgumentException("规则分须在 0～100 之间");
+                map.put(CFG_AUTO_MIN_SCORE, req.getAutoMinScore().toString());
+            }
             map.put(CFG_AUTO_GRADES, String.join(",", normalizedGrades));
             map.put(CFG_ONLY_UNDELIVERED, req.isOnlyUndelivered() ? "1" : "0");
             if (req.getDailyLimit() != null) {
@@ -619,19 +648,21 @@ public class AiAdvisorService {
         Map<String, JobEvaluationEntity> aiMap = loadStageMap(normPlatform, ScoringModels.STAGE_AI_DEEP, effectiveTrackId);
         Set<String> activeKeys = loadActiveTaskJobKeys(normPlatform, effectiveTrackId);
         List<Long> eligible = findEligibleJobIds(
-                normPlatform, policy.getAutoGrades(), policy.isOnlyUndelivered(),
+                normPlatform, policy.getAutoGrades(), "SCORE".equals(policy.getAutoRule()) ? policy.getAutoMinScore() : null, policy.isOnlyUndelivered(),
                 preMap, aiMap, activeKeys, candidateJobIds, requestedTrackId
         );
+        String threshold = "SCORE".equals(policy.getAutoRule()) ? "规则分至少 " + policy.getAutoMinScore()
+                : String.join("/", policy.getAutoGrades()) + " 级";
         if (eligible == null || eligible.isEmpty()) {
             resp.put("success", true);
             resp.put("queuedCount", 0);
             resp.put("policy", policy);
-            resp.put("message", "当前没有符合条件（" + String.join("/", policy.getAutoGrades()) + " 级）且待分析的岗位");
+            resp.put("message", "当前没有符合条件（" + threshold + "）且待分析的岗位");
             return resp;
         }
 
         int effectiveDailyLimit = policy.getDailyLimit() != null ? policy.getDailyLimit() : DEFAULT_DAILY_LIMIT;
-        JobAnalysisQueueService.EnqueueResult result = jobAnalysisQueueService.enqueueAdvisorJobs(normPlatform, eligible, effectiveDailyLimit, cap, requestedTrackId);
+        JobAnalysisQueueService.EnqueueResult result = jobAnalysisQueueService.enqueueAdvisorJobs(normPlatform, eligible, effectiveDailyLimit, cap, requestedTrackId, onlyWhenAutoEnabled);
 
         resp.put("success", true);
         resp.put("queuedCount", result.queuedTasks().size());
@@ -644,8 +675,8 @@ public class AiAdvisorService {
                 : "受今日额度上限 " + effectiveDailyLimit + " 保护";
         resp.put("message", result.queuedTasks().isEmpty()
                 ? result.message()
-                : String.format("已自动筛选 %d 个 %s 级待研判岗位送入 AI 参谋队列（%s）",
-                        result.queuedTasks().size(), String.join("/", policy.getAutoGrades()), quotaLabel));
+                : String.format("已将 %d 个符合条件（%s）的岗位加入研判队列（%s）",
+                        result.queuedTasks().size(), threshold, quotaLabel));
         log.info("AI 参谋条件入池: platform={}, trackId={}, autoTrigger={}, queued={}, eligibleTotal={}, grades={}",
                 normPlatform, requestedTrackId, onlyWhenAutoEnabled, result.queuedTasks().size(), eligible.size(), policy.getAutoGrades());
         return resp;
@@ -654,6 +685,7 @@ public class AiAdvisorService {
     private List<Long> findEligibleJobIds(
             String normPlatform,
             List<String> autoGrades,
+            Integer minScore,
             boolean onlyUndelivered,
             Map<String, JobEvaluationEntity> preMap,
             Map<String, JobEvaluationEntity> aiMap,
@@ -699,7 +731,8 @@ public class AiAdvisorService {
                 continue;
             }
             String grade = pre.getGrade() != null ? pre.getGrade().trim().toUpperCase(Locale.ROOT) : "";
-            if (!gradeSet.contains(grade)) {
+            if (minScore != null ? pre.getTotalScore() == null || !Double.isFinite(pre.getTotalScore())
+                    || pre.getTotalScore() < minScore : !gradeSet.contains(grade)) {
                 continue;
             }
             double score = pre.getTotalScore() != null ? pre.getTotalScore() : 0.0;
@@ -852,6 +885,32 @@ public class AiAdvisorService {
             case Phase3Models.VERDICT_SKIP -> 4;
             default -> 5;
         };
+    }
+
+    private int configuredMinScore() {
+        if (configService == null) return 85;
+        try {
+            return Math.clamp(Integer.parseInt(configService.getConfigValue(CFG_AUTO_MIN_SCORE)), 0, 100);
+        } catch (NumberFormatException ignored) { return 85; }
+    }
+
+    /** 入队后可能改了开关、阈值、屏蔽或投递状态。复核单岗，排除自身占用，不扫描历史库。 */
+    boolean stillAuthorized(String platform, Long track, Long jobId, String key) {
+        if (configService == null || !parseBool(configService.getConfigValue(CFG_AUTO_ENABLED), false)
+                || aiDeepAnalysisService == null || !aiDeepAnalysisService.isAiConfigured()) return false;
+        if (jobTrackService != null && !jobTrackService.hasExecutableTrack(platform, track)) return false;
+        var rows = evaluationMapper.selectList(new QueryWrapper<JobEvaluationEntity>().eq("platform", platform)
+                .eq("track_id", track).eq("job_key", key)
+                .in("eval_stage", ScoringModels.STAGE_PRE_SCREEN, ScoringModels.STAGE_AI_DEEP));
+        var pre = new HashMap<String, JobEvaluationEntity>();
+        for (var row : rows) {
+            if (ScoringModels.STAGE_AI_DEEP.equals(row.getEvalStage())) return false;
+            pre.put(key, row);
+        }
+        return findEligibleJobIds(platform, parseGrades(configService.getConfigValue(CFG_AUTO_GRADES)),
+                "SCORE".equals(configService.getConfigValue(CFG_AUTO_RULE)) ? configuredMinScore() : null,
+                parseBool(configService.getConfigValue(CFG_ONLY_UNDELIVERED), true), pre, Map.of(), Set.of(),
+                List.of(jobId), track).contains(jobId);
     }
 
     private static boolean parseBool(String raw, boolean fallback) {

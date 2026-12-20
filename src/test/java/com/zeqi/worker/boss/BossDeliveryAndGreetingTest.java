@@ -143,7 +143,7 @@ class BossDeliveryAndGreetingTest {
         entity.setDeliveryStatus("未投递");
 
         when(bossService.getBossJobById(7L)).thenReturn(entity);
-        when(pm.getBossPage()).thenReturn(mock(Page.class));
+        when(pm.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(Page.class));
         when(pm.isLoggedIn("boss")).thenReturn(true);
         when(configService.getBossConfig()).thenReturn(new BossConfig());
         when(pm.callTrackingLoginExpiry(eq("boss"), any(), any())).thenAnswer(inv -> {

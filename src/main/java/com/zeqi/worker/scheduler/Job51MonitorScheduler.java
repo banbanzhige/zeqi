@@ -21,7 +21,6 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
 /**
@@ -92,12 +91,13 @@ public class Job51MonitorScheduler {
             nextScanAt = null;
             return;
         }
-        if (pausedByRisk) {
+        if (pausedByRisk || job51JobService.isInRiskCooldown()) {
             return;
         }
 
         LocalDateTime now = LocalDateTime.now();
         if (!PlatformMonitorCoordinator.isWithinActiveHours(config.getMonitorActiveHours(), now.toLocalTime())) {
+            nextScanAt = PlatformMonitorCoordinator.nextActiveTime(config.getMonitorActiveHours(), now, nextScanAt);
             lastMessage = "当前处于静默时段（允许时段: " + config.getMonitorActiveHours() + "）";
             return;
         }
@@ -105,13 +105,14 @@ public class Job51MonitorScheduler {
         if (job51JobService.isRunning()) {
             return;
         }
-        if (monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)) {
+        if (Boolean.TRUE.equals(config.getAutoDeliver()) && monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)) {
             lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
             return;
         }
 
         if (nextScanAt == null) {
-            nextScanAt = now.plusSeconds(15);
+            nextScanAt = com.zeqi.worker.service.ScanHistory.initialDue(now, 15, config.getMonitorIntervalMinutes(),
+                    job51JobService.getLastRun());
             lastMessage = "51job 监控已就绪，即将开始首轮扫描";
             return;
         }
@@ -164,7 +165,7 @@ public class Job51MonitorScheduler {
             return;
         }
 
-        runScanAsync(null, "SCHEDULED");
+        runScanAsync(null, "SCHEDULED", Boolean.TRUE.equals(config.getAutoDeliver()) ? null : Boolean.FALSE, null);
     }
 
     public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
@@ -207,7 +208,7 @@ public class Job51MonitorScheduler {
             resp.put("message", "51job 任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        if (monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)) {
+        if (!Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;
@@ -398,6 +399,22 @@ public class Job51MonitorScheduler {
         return status;
     }
 
+    public boolean stopScan(String runId) { return job51JobService.stopScan(runId); }
+
+    public Map<String, Object> queueStatus() {
+        var status = getCachedStatus();
+        String id = job51JobService.currentScanId();
+        status.put("runId", id);
+        status.put("isRunning", id != null);
+        status.put("stopping", id != null && job51JobService.isStopping());
+        status.put("currentTriggerSource", job51JobService.getCurrentTriggerSource());
+        status.put("currentTaskMode", job51JobService.getCurrentTaskMode());
+        status.put("recentRuns", job51JobService.getRecentRuns());
+        LocalDateTime next = nextScanAt;
+        status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));
+        return status;
+    }
+
     private Map<String, Object> getCachedStatus() {
         Map<String, Object> status = new LinkedHashMap<>();
         BossJobService.RunHistoryItem lastRun = job51JobService.getLastRun();
@@ -433,7 +450,7 @@ public class Job51MonitorScheduler {
             List<Long> requestedTrackIds
     ) {
         lastMessage = "正在执行 51job 增量快扫...";
-        CompletableFuture.runAsync(() -> {
+        Thread.startVirtualThread(() -> {
             Job51Config config = configService.getJob51Config();
             java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
             Consumer<JobProgressMessage> callback = pm -> {

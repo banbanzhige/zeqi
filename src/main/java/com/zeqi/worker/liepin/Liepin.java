@@ -1,5 +1,7 @@
 package com.zeqi.worker.liepin;
 
+import com.zeqi.worker.manager.BackgroundReads;
+import com.zeqi.worker.service.DeliveryAttempt;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
@@ -180,6 +182,17 @@ public class Liepin {
     @Setter
     private Page page;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.manager.PlaywrightManager workPageManager;
+
+    private Page openWorkPage() {
+        // 独立构造的离线页面未装配容器。实际运行只允许创建后台页。
+        if (workPageManager == null) return page.context().newPage();
+        var tab = workPageManager.openBackgroundReadOnlySubTab("liepin", "岗位核对工作页");
+        if (tab == null) throw new IllegalStateException("暂时无法打开后台工作页");
+        return tab;
+    }
+
     @Setter
     @Autowired
     private LiepinService liepinService;
@@ -315,7 +328,7 @@ public class Liepin {
         }
 
         Consumer<Response> responseListener = this::handleSearchApiResponse;
-        page.onResponse(responseListener);
+        if (!BackgroundReads.active()) page.onResponse(responseListener);
         try {
             // 通道 1（优先）：平台自选求职意向推荐流（共享预算与风控熔断）
             if (runExpectFeed) {
@@ -409,7 +422,7 @@ public class Liepin {
             info(com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘任务执行失败"));
         } finally {
             try {
-                page.offResponse(responseListener);
+                if (!BackgroundReads.active()) page.offResponse(responseListener);
             } catch (Exception ignored) {}
         }
 
@@ -474,7 +487,6 @@ public class Liepin {
         ElementHandle clickedHandle = null;
         boolean clickStarted = false;
         try {
-            page.bringToFront();
             page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
@@ -538,8 +550,10 @@ public class Liepin {
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消沟通");
             }
+            DeliveryAttempt.submit("正在发起沟通");
             clickStarted = true;
             clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
+            DeliveryAttempt.receipt();
             waitForChatOverlayBriefly(page);
 
             // 原按钮可能已被替换，不能让同一位置的新按钮或推荐位充当本次回执。
@@ -963,6 +977,19 @@ public class Liepin {
     }
 
     private void collectByKeyword(String keyword, ExecutionMode mode, boolean effectiveAutoDeliver) {
+        if (BackgroundReads.active()) {
+            if (effectiveAutoDeliver) throw new IllegalStateException("只读巡检禁止自动联系");
+            String term = keyword == null ? "" : keyword.replace("\"", "").trim();
+            if (term.isEmpty()) return;
+            String searchUrl = getSearchUrl() + "&key=" + URLEncoder.encode(term, StandardCharsets.UTF_8);
+            BackgroundReads.search(page, searchUrl, () -> { lastPageApiEntities.clear(); }, this::handleSearchApiResponse,
+                    () -> collectSearchResults(keyword, mode, effectiveAutoDeliver, true));
+        } else {
+            collectSearchResults(keyword, mode, effectiveAutoDeliver, false);
+        }
+    }
+
+    private void collectSearchResults(String keyword, ExecutionMode mode, boolean effectiveAutoDeliver, boolean loaded) {
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
         if (cleanKeyword.isEmpty()) return;
 
@@ -979,16 +1006,17 @@ public class Liepin {
         int consecutiveEmptyPages = 0;
 
         try {
-            lastPageApiEntities.clear();
+            if (!loaded) lastPageApiEntities.clear();
             maxPage = modeMaxPages;
             String encodedKw = URLEncoder.encode(cleanKeyword, StandardCharsets.UTF_8);
             String targetUrl = getSearchUrl() + "&key=" + encodedKw;
             log.info("开始采集猎聘关键词: {} (mode={}, maxScan={}, autoDeliver={})",
                     cleanKeyword, mode, maxScanForKeyword, effectiveAutoDeliver);
-            page.navigate(targetUrl, new Page.NavigateOptions()
-                    .setTimeout(30_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            PlaywrightUtil.sleep(2);
+            if (!loaded) {
+                page.navigate(targetUrl, new Page.NavigateOptions().setTimeout(30_000)
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                PlaywrightUtil.sleep(2);
+            }
 
             if (checkAndRecordBlock(page)) {
                 log.warn("猎聘导航搜索页命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
@@ -1481,7 +1509,7 @@ public class Liepin {
             boolean transientError = false;
             Page detailPage = null;
             try {
-                detailPage = page.context().newPage();
+                detailPage = openWorkPage();
                 detailPage.navigate(link, new Page.NavigateOptions()
                         .setTimeout(20_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));

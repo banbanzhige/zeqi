@@ -151,7 +151,8 @@ public class AccessAuthFilter extends OncePerRequestFilter {
             return true;
         }
         // Tauri 桌面壳关闭窗口优雅停机使用独立随机 ZEQI_SHUTDOWN_TOKEN + 本机回环把关，不能被 Web 密码锁阻断
-        if ("POST".equals(method) && "/api/system/shutdown".equals(path)) {
+        if ("POST".equals(method) && ("/api/system/shutdown".equals(path)
+                || path.matches("/api/system/shutdown/(prepare|cancel|stop|status)"))) {
             return true;
         }
         // 抓岗浏览器指纹体检探针：仅限本机回环放行，仅回显非敏感 UA/Sec-CH-UA 头

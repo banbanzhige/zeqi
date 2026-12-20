@@ -1,5 +1,7 @@
 package com.zeqi.worker.zhilian;
 
+import com.zeqi.worker.manager.BackgroundReads;
+import com.zeqi.worker.service.DeliveryAttempt;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
@@ -200,6 +202,17 @@ public class ZhiLian {
     @Setter
     private Page page;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.manager.PlaywrightManager workPageManager;
+
+    private Page openWorkPage() {
+        // 独立构造的离线页面未装配容器。实际运行只允许创建后台页。
+        if (workPageManager == null) return page.context().newPage();
+        var tab = workPageManager.openBackgroundReadOnlySubTab("zhilian", "岗位核对工作页");
+        if (tab == null) throw new IllegalStateException("暂时无法打开后台工作页");
+        return tab;
+    }
+
     @Setter
     private ZhilianConfig config;
 
@@ -343,7 +356,7 @@ public class ZhiLian {
 
         Consumer<Response> responseListener = this::handleSearchApiResponse;
         if (page != null) {
-            page.onResponse(responseListener);
+            if (!BackgroundReads.active()) page.onResponse(responseListener);
         }
 
         try {
@@ -438,7 +451,7 @@ public class ZhiLian {
         } finally {
             if (page != null) {
                 try {
-                    page.offResponse(responseListener);
+                    if (!BackgroundReads.active()) page.offResponse(responseListener);
                 } catch (Exception ignored) {}
             }
         }
@@ -505,7 +518,6 @@ public class ZhiLian {
         ElementHandle clickedHandle = null;
         boolean clickStarted = false;
         try {
-            page.bringToFront();
             com.microsoft.playwright.Response navResp = page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
@@ -614,8 +626,10 @@ public class ZhiLian {
                     return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
                 }
                 page.onPopup(popup);
+                DeliveryAttempt.submit("正在提交申请");
                 clickStarted = true;
                 clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
+                DeliveryAttempt.receipt();
                 outcome = awaitApplyReceipt(clickedHandle, popup,
                         receiptAbsentBeforeClick, () -> !navigated.get() && matchesRequestedJob(page, entity));
             } finally {
@@ -1332,6 +1346,16 @@ public class ZhiLian {
     }
 
     private void collectByKeyword(String keyword, String searchUrl, ExecutionMode mode, boolean effectiveAutoDeliver) {
+        if (BackgroundReads.active()) {
+            if (effectiveAutoDeliver) throw new IllegalStateException("只读巡检禁止自动联系");
+            BackgroundReads.search(page, searchUrl, () -> { keywordApiBatch.clear(); keywordApiEndPage = false; keywordApiTotalCount = -1; }, this::handleSearchApiResponse,
+                    () -> collectSearchResults(keyword, searchUrl, mode, effectiveAutoDeliver, true));
+        } else {
+            collectSearchResults(keyword, searchUrl, mode, effectiveAutoDeliver, false);
+        }
+    }
+
+    private void collectSearchResults(String keyword, String searchUrl, ExecutionMode mode, boolean effectiveAutoDeliver, boolean loaded) {
         int maxScanForKeyword = mode == ExecutionMode.MONITOR_SCAN
                 ? Math.max(0, Math.min(com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorScan(),
                         config.getMonitorMaxScan() != null ? config.getMonitorMaxScan() : ZhilianConfig.DEFAULT_MONITOR_MAX_SCAN))
@@ -1343,17 +1367,20 @@ public class ZhiLian {
                 : baseMaxPages;
         int scannedForKeyword = 0;
 
-        keywordApiBatch.clear();
-        keywordApiEndPage = false;
-        keywordApiTotalCount = -1;
+        if (!loaded) {
+            keywordApiBatch.clear();
+            keywordApiEndPage = false;
+            keywordApiTotalCount = -1;
+        }
 
         try {
             log.info("开始采集智联关键词: {} (mode={}, maxScan={}, autoDeliver={}, url={})",
                     keyword, mode, maxScanForKeyword, effectiveAutoDeliver, searchUrl);
-            page.navigate(searchUrl, new Page.NavigateOptions()
-                    .setTimeout(30_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            PlaywrightUtil.sleep(2);
+            if (!loaded) {
+                page.navigate(searchUrl, new Page.NavigateOptions().setTimeout(30_000)
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                PlaywrightUtil.sleep(2);
+            }
 
             if (checkAndRecordBlock(page)) {
                 log.warn("智联导航搜索页命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
@@ -2479,7 +2506,7 @@ public class ZhiLian {
             boolean updated = false;
             Page detailPage = null;
             try {
-                detailPage = page.context().newPage();
+                detailPage = openWorkPage();
                 detailPage.navigate(job.getJobLink(), new Page.NavigateOptions()
                         .setTimeout(20_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));

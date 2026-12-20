@@ -1,0 +1,166 @@
+package com.zeqi.worker.manager;
+
+import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Request;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
+
+import java.time.Duration;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+
+/** 一轮只读采集的派发边界。页面和请求对象仅在控制线程上解引用。 */
+public final class ReadOnlyBrowserSteps {
+    private final PlaywrightManager manager;
+    private final PlatformMonitorCoordinator.Run run;
+    private final BooleanSupplier stopped;
+    private final LongSupplier clock;
+
+    public ReadOnlyBrowserSteps(PlaywrightManager manager, PlatformMonitorCoordinator.Run run, BooleanSupplier stopped) {
+        this(manager, run, stopped, System::nanoTime);
+    }
+
+    ReadOnlyBrowserSteps(PlaywrightManager manager, PlatformMonitorCoordinator.Run run,
+                         BooleanSupplier stopped, LongSupplier clock) {
+        this.manager = manager;
+        this.run = run;
+        this.stopped = stopped;
+        this.clock = clock;
+    }
+
+    private void checkActive() {
+        if (!run.ownsBrowser() || stopped.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            throw new CancellationException("本轮采集已停止");
+        }
+    }
+
+    public void navigate(Page page, String url) {
+        checkActive();
+        BackgroundReads.run(manager, "boss", () -> !run.ownsBrowser() || stopped.getAsBoolean(),
+                () -> BackgroundReads.navigate(page, url, 45));
+    }
+
+    public <T> T call(Supplier<T> action) {
+        checkActive();
+        return manager.callOnPlaywright(() -> {
+            checkActive();
+            return action.get();
+        });
+    }
+
+    // 解绑监听不受停止标志影响，不能因平台线程被中断而跳过。
+    public void cleanup(Runnable detach) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            manager.runOnPlaywright(detach);
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * 在本次动作之后开始的请求中认领一个 GET。正文下载期间只派发短消息循环，
+     * 由平台线程排下一步，其他已入队命令可先执行。无等待时不提交空转任务。
+     */
+    public String readAfterAction(Page page, Predicate<String> matches, Runnable action, Duration budget)
+            throws TimeoutException {
+        return readAfterAction(page, matches, action, budget, () -> false);
+    }
+
+    public String readAfterAction(Page page, Predicate<String> matches, Runnable action, Duration budget,
+                                  BooleanSupplier pageRequiresAttention) throws TimeoutException {
+        if (manager.onPlaywrightThread()) throw new IllegalStateException("控制线程不能等待采集结果");
+        checkActive();
+        long deadline = clock.getAsLong() + budget.toNanos();
+        var event = new GetEvent(matches);
+        manager.beginEventWait();
+        try {
+            manager.callOnPlaywright(() -> {
+                checkActive();
+                if (expired(deadline)) return null;
+                if (page.isClosed()) throw new IllegalStateException("采集页面已关闭");
+                event.attach(page);
+                checkActive();
+                if (!expired(deadline)) action.run();
+                return null;
+            });
+            while (!expired(deadline)) {
+                String result = call(() -> {
+                    if (page.isClosed()) throw new IllegalStateException("采集页面已关闭");
+                    if (!event.finished && !expired(deadline)) {
+                        page.waitForTimeout(Math.min(20, Math.max(1, (deadline - clock.getAsLong()) / 1_000_000)));
+                    }
+                    if (pageRequiresAttention.getAsBoolean()) throw new IllegalStateException("当前页面需要处理");
+                    if (event.failure != null) throw event.failure;
+                    if (!event.finished || expired(deadline)) return null;
+                    var response = event.target.response();
+                    if (response == null || !response.ok()) throw new IllegalStateException("未取得有效的岗位响应");
+                    return response.text();
+                });
+                if (result != null && !expired(deadline)) return result;
+            }
+            throw new TimeoutException("等待岗位响应超时");
+        } finally {
+            try {
+                cleanup(() -> event.detach(page));
+            } finally {
+                manager.endEventWait();
+            }
+        }
+    }
+
+    private boolean expired(long deadline) {
+        return clock.getAsLong() - deadline >= 0;
+    }
+
+    // 每次操作各用一组监听，只在控制线程读写。旧请求完成时不能命中新操作。
+    private static final class GetEvent {
+        private final Consumer<Request> started;
+        private Request target;
+        private boolean active;
+        private boolean finished;
+        private RuntimeException failure;
+        private final Consumer<Request> completed = request -> {
+            if (active && request == target) finished = true;
+        };
+        private final Consumer<Request> failed = request -> {
+            if (active && request == target) failure = new IllegalStateException("岗位请求未完成");
+        };
+
+        GetEvent(Predicate<String> matches) {
+            started = request -> {
+                if (!active || target != null || failure != null) return;
+                try {
+                    if ("GET".equalsIgnoreCase(request.method()) && matches.test(request.url())) target = request;
+                } catch (RuntimeException e) {
+                    failure = e;
+                }
+            };
+        }
+
+        void attach(Page page) {
+            active = true;
+            page.onRequest(started);
+            page.onRequestFinished(completed);
+            page.onRequestFailed(failed);
+        }
+
+        void detach(Page page) {
+            if (!active) return;
+            active = false;
+            try {
+                page.offRequest(started);
+            } finally {
+                try {
+                    page.offRequestFinished(completed);
+                } finally {
+                    page.offRequestFailed(failed);
+                }
+            }
+        }
+    }
+}

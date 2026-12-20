@@ -671,6 +671,32 @@ class AiDeepAnalysisPhase3Test {
     }
 
     @Test
+    void selectedActionsRecheckTaskStatusAndOnlyChangeTheConfirmedIds() throws Exception {
+        var h = createHarness("selected_tasks.db", WebSearchService.PROVIDER_NONE, "");
+        h.queueService.setAutoDispatchForTesting(false);
+        for (long i = 1; i <= 3; i++) {
+            when(h.bossService.getBossJobById(i)).thenReturn(sampleJob(i, "id-" + i, "hr", "示例", "运营", "10K"));
+        }
+        var tasks = h.queueService.enqueueBossJobs(List.of(1L, 2L, 3L), false).queuedTasks();
+        assertTrue(tasks.stream().allMatch(t -> "MANUAL".equals(t.getTaskSource())));
+        var started = h.taskMapper.selectById(tasks.getFirst().getId());
+        started.setStatus("COLLECTING");
+        h.taskMapper.updateById(started);
+        var selection = List.of(started.getId(), tasks.get(1).getId(), tasks.get(1).getId());
+        var cancelled = h.queueService.changeSelected(selection, "CANCEL");
+        assertEquals(1, cancelled.changed());
+        assertEquals(1, cancelled.skipped().get("状态已变化"));
+        assertEquals("COLLECTING", h.taskMapper.selectById(started.getId()).getStatus());
+        assertEquals("QUEUED", h.taskMapper.selectById(tasks.getLast().getId()).getStatus());
+        assertEquals(0, h.queueService.changeSelected(selection, "RETRY").changed());
+        started.setStatus("FAILED");
+        h.taskMapper.updateById(started);
+        assertEquals(1, h.queueService.changeSelected(selection, "RETRY").changed());
+        assertEquals(0, h.queueService.changeSelected(selection, "RETRY").changed());
+        assertEquals("CANCELLED", h.taskMapper.selectById(tasks.get(1).getId()).getStatus());
+    }
+
+    @Test
     void advisorQuotaReservesQueueSlotsAndFailedAttemptsUnderConcurrency() throws Exception {
         TestHarness h = createHarness("advisor_quota.db", WebSearchService.PROVIDER_NONE, "");
         h.queueService.setAutoDispatchForTesting(false);
@@ -1470,6 +1496,12 @@ class AiDeepAnalysisPhase3Test {
         AiAdvisorPolicyDto policy = (AiAdvisorPolicyDto) pool.get("policy");
         assertEquals(2, policy.getEligibleUnanalyzedCount());
 
+        when(h.configService.getConfigValue(AiAdvisorService.CFG_AUTO_RULE)).thenReturn("SCORE");
+        when(h.configService.getConfigValue(AiAdvisorService.CFG_AUTO_MIN_SCORE)).thenReturn("88");
+        assertEquals(List.of(403L), advisorService.getPolicy().getEligibleJobIds());
+        assertEquals(0, advisorService.enqueueNewJobsFromScan(List.of(404L)).get("queuedCount"));
+        when(h.configService.getConfigValue(AiAdvisorService.CFG_AUTO_RULE)).thenReturn("GRADE");
+
         // 历史 S 岗分数更高，定时入队仍只能选本轮新发现的 A 岗。
         assertEquals(List.of(403L, 404L), policy.getEligibleJobIds());
         assertEquals(0, advisorService.enqueueNewJobsFromScan(List.of()).get("queuedCount"));
@@ -1482,6 +1514,13 @@ class AiDeepAnalysisPhase3Test {
         when(h.bossService.getBlackCompanies()).thenReturn(Set.of(jUnanalyzedS.getCompanyName()));
         assertTrue(advisorService.getPolicy().getEligibleJobIds().isEmpty(), "新增黑名单应立即排除尚未重算的 S 岗");
         assertEquals(0, advisorService.enqueueNewJobsFromScan(List.of(403L)).get("queuedCount"));
+        assertEquals("AUTO", tasks.getFirst().getTaskSource());
+        ReflectionTestUtils.setField(h.queueService, "advisor", advisorService);
+        when(h.configService.getConfigValue(AiAdvisorService.CFG_AUTO_ENABLED)).thenReturn("0");
+        h.aiDeepService.setLlmCallerForTesting((a, b, c, d) -> { throw new AssertionError("关闭后不得调用模型"); });
+        assertTrue(h.queueService.processNextQueuedTaskOnce());
+        assertEquals("CANCELLED", h.taskMapper.selectById(tasks.getFirst().getId()).getStatus());
+        assertEquals(0, h.queueService.advisorQuotaUsed(LocalDateTime.now()));
     }
 
     @Test

@@ -10,45 +10,200 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.atomic.AtomicReference;
 
-/**
- * Phase 5：跨平台定时监控调度协调器与公共骨架工具。
- * <p>
- * 负责：
- * 1. 全局浏览器抓取互斥协调（同一时刻最多允许 1 个平台执行自动抓岗，避免多平台定时任务并发抢占浏览器与 SQLite 写锁）；
- * 2. 提供统一的静默时段判定与 ±15% 随机抖动间隔计算，供 Boss / 智联 / 猎聘 / 51job 监控调度器复用。
- */
+/** 账号从开始到业务收尾串行。页面收尾后可以提前归还浏览器，保留账号和升级保护。 */
 @Slf4j
 @Component
 public class PlatformMonitorCoordinator {
 
     private static final DateTimeFormatter HHMM_FMT = DateTimeFormatter.ofPattern("H:mm");
-    private final AtomicReference<String> activeBrowserPlatform = new AtomicReference<>(null);
-    private final AtomicReference<ActiveTrackInfo> activeTrackInfo = new AtomicReference<>(null);
+    private final Map<String, Run> accounts = new LinkedHashMap<>();
+    private volatile Capacity policy;
+    private com.zeqi.application.service.ConfigService settings;
+    private static final String CAPACITY_KEY = "TASK_BROWSER_CONCURRENCY";
+    public record Capacity(String mode, int limit) {}
+    private final java.util.ArrayDeque<Thread> waiters = new java.util.ArrayDeque<>();
+    private long sequence;
+
+    public PlatformMonitorCoordinator() {
+        policy = new Capacity("AUTO", 6);
+    }
+
+    // 兼容操作继续独占。只有逐步派发的读取可以共用浏览器。
+    PlatformMonitorCoordinator(int capacity) {
+        if (capacity < 1) throw new IllegalArgumentException("浏览器容量必须大于 0");
+        this.policy = new Capacity("CUSTOM", capacity);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreCapacity(@org.springframework.context.annotation.Lazy com.zeqi.application.service.ConfigService config) {
+        settings = config;
+        var value = settings.getConfigValue(CAPACITY_KEY);
+        if ("ALL".equals(value)) policy = new Capacity("ALL", 6);
+        else if (value != null && value.matches("[1-6]")) policy = new Capacity("CUSTOM", Integer.parseInt(value));
+    }
+
+    public void configureCapacity(Capacity request) {
+        if (request == null || request.mode() == null || !java.util.Set.of("AUTO", "ALL", "CUSTOM").contains(request.mode())
+                || ("CUSTOM".equals(request.mode()) && (request.limit() < 1 || request.limit() > 6))) {
+            throw new IllegalArgumentException("请选择自动、全部并行或 1～6 个平台");
+        }
+        boolean manual = "CUSTOM".equals(request.mode());
+        var next = new Capacity(request.mode(), manual ? request.limit() : 6);
+        if (settings == null) policy = next;
+        else settings.batchUpdateConfigs(Map.of(CAPACITY_KEY, manual ? Integer.toString(next.limit()) : next.mode()),
+                () -> policy = next);
+    }
+
+    private int capacity() {
+        var current = policy;
+        if (!"AUTO".equals(current.mode())) return current.limit();
+        // 只限制后来的工作页，不收回在用名额。读取系统压力失败时按单平台保守运行。
+        var os = java.lang.management.ManagementFactory.getOperatingSystemMXBean();
+        if (!(os instanceof com.sun.management.OperatingSystemMXBean machine)) return 1;
+        long available = machine.getFreeMemorySize();
+        if (available <= 0) return 1;
+        return Math.clamp(available / (512L * 1024 * 1024), 1, 6);
+    }
+
     private boolean maintenanceFrozen;
     private boolean browserMaintenanceLocked;
     private int foregroundBrowserOperations;
     private int activeAnalysisTasks;
+    private int deliveryBatches;
+
+    /** 在受理写库前登记，覆盖等待、条间停顿、超时后的底层收尾。 */
+    public synchronized boolean beginDeliveryBatch() {
+        if (maintenanceFrozen || browserMaintenanceLocked) return false;
+        deliveryBatches++;
+        return true;
+    }
+
+    public synchronized void endDeliveryBatch() {
+        if (deliveryBatches <= 0) throw new IllegalStateException("投递批次已释放");
+        deliveryBatches--;
+    }
+
+    public synchronized boolean hasDeliveries() { return deliveryBatches > 0; }
 
     public record ActiveTrackInfo(String platform, Long trackId, String trackName) {}
 
-    /**
-     * 尝试占用全局自动化抓取槽位。
-     *
-     * @param platform 平台标识（boss / zhilian / liepin / job51）
-     * @return true 表示成功占用；false 表示另一平台正在执行抓岗任务
-     */
-    public synchronized boolean tryAcquireBrowserSlot(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        return !maintenanceFrozen && !browserMaintenanceLocked && activeBrowserPlatform.compareAndSet(null, p);
+    public enum Operation { LEGACY, SCAN, READ_ONLY_STEP }
+
+    public record Activity(String platform, long runId, Operation operation, boolean usingBrowser,
+                           ActiveTrackInfo track) {}
+
+    public final class Run implements AutoCloseable {
+        private final String platform;
+        private final long id;
+        private final Operation operation;
+        private boolean usingBrowser = true;
+        private ActiveTrackInfo track;
+
+        private Run(String platform, Operation operation) {
+            this.platform = platform;
+            this.operation = operation;
+            this.id = ++sequence;
+        }
+
+        public boolean sharedRead() { return operation == Operation.READ_ONLY_STEP; }
+
+        public boolean ownsBrowser() {
+            synchronized (PlatformMonitorCoordinator.this) {
+                return usingBrowser && accounts.get(platform) == this;
+            }
+        }
+
+        public void setTrack(Long trackId, String name) {
+            synchronized (PlatformMonitorCoordinator.this) {
+                if (ownsBrowser()) track = trackId == null ? null : new ActiveTrackInfo(platform, trackId, name);
+            }
+        }
+
+        public void releaseBrowser() {
+            synchronized (PlatformMonitorCoordinator.this) {
+                usingBrowser = false;
+                track = null;
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (PlatformMonitorCoordinator.this) {
+                accounts.remove(platform, this);
+            }
+        }
+    }
+
+    private static String account(String platform) {
+        if (platform == null || platform.isBlank()) throw new IllegalArgumentException("缺少招聘平台");
+        String key = ScoringModels.normalizePlatform(platform);
+        if (ScoringModels.PLATFORM_SOE.equals(key)) throw new IllegalArgumentException("央国企采集不占用浏览器");
+        return key;
+    }
+
+    public synchronized Run tryAcquire(String platform, Operation operation) {
+        String key = account(platform);
+        if (!waiters.isEmpty() && waiters.peekFirst() != Thread.currentThread()) return null;
+        if (operation == null || maintenanceFrozen || browserMaintenanceLocked || accounts.containsKey(key)) return null;
+        int used = 0;
+        for (Run run : accounts.values()) {
+            if (!run.usingBrowser) continue;
+            if (operation != Operation.READ_ONLY_STEP || run.operation != Operation.READ_ONLY_STEP) return null;
+            used++;
+        }
+        if (used >= capacity()) return null;
+        Run run = new Run(key, operation);
+        accounts.put(key, run);
+        return run;
+    }
+
+    /** 仅供平台业务线程调用，绝不在控制线程或定时器上等待。先排队的独占操作不被新巡检越过。 */
+    public Run awaitScan(String platform, Operation operation, java.util.function.BooleanSupplier stopped,
+                         java.time.Duration budget) {
+        String key = account(platform);
+        long deadline = System.nanoTime() + budget.toNanos();
+        var thread = Thread.currentThread();
+        synchronized (this) {
+            if (accounts.containsKey(key) || maintenanceFrozen || browserMaintenanceLocked) return null;
+            waiters.addLast(thread);
+        }
+        try {
+            while (!stopped.getAsBoolean() && !thread.isInterrupted() && System.nanoTime() < deadline) {
+                synchronized (this) {
+                    if (maintenanceFrozen || browserMaintenanceLocked || accounts.containsKey(key)) return null;
+                    Run run = tryAcquire(key, operation);
+                    if (run != null) return run;
+                }
+                java.util.concurrent.locks.LockSupport.parkNanos(50_000_000);
+            }
+            return null;
+        } finally {
+            synchronized (this) { waiters.remove(thread); }
+        }
+    }
+
+    public boolean tryAcquireBrowserSlot(String platform) {
+        return tryAcquire(platform, Operation.LEGACY) != null;
+    }
+
+    public synchronized boolean hasActiveRuns() {
+        return !accounts.isEmpty();
+    }
+
+    public synchronized boolean isBrowserInUse() {
+        return accounts.values().stream().anyMatch(run -> run.usingBrowser);
+    }
+
+    public synchronized boolean isAccountBusy(String platform) {
+        return accounts.containsKey(account(platform));
     }
 
     /**
      * 浏览器维护锁（例如切换内核/代理安全重启或主动体检）：仅与浏览器抓取槽位互斥，不阻塞 AI 分析任务。
      */
     public synchronized boolean tryAcquireBrowserMaintenanceLock() {
-        if (maintenanceFrozen || browserMaintenanceLocked || activeBrowserPlatform.get() != null
+        if (maintenanceFrozen || browserMaintenanceLocked || isBrowserInUse() || hasDeliveries()
                 || foregroundBrowserOperations != 0) {
             return false;
         }
@@ -88,7 +243,7 @@ public class PlatformMonitorCoordinator {
     }
 
     public synchronized boolean tryFreezeMaintenance() {
-        if (maintenanceFrozen || browserMaintenanceLocked || activeBrowserPlatform.get() != null
+        if (maintenanceFrozen || browserMaintenanceLocked || hasActiveRuns() || hasDeliveries()
                 || foregroundBrowserOperations != 0 || activeAnalysisTasks != 0) return false;
         maintenanceFrozen = true;
         return true;
@@ -102,52 +257,54 @@ public class PlatformMonitorCoordinator {
         maintenanceFrozen = false;
     }
 
-    /**
-     * 更新当前占用槽位正在轮转执行的求职岗位（供首页与平台顶栏展示实时轮转进度）。
-     */
-    public void setActiveTrack(String platform, Long trackId, String trackName) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (p.equals(activeBrowserPlatform.get())) {
-            activeTrackInfo.set(trackId != null ? new ActiveTrackInfo(p, trackId, trackName) : null);
-        }
+    // 未迁移的调用方只能修改旧入口认领的任务，不能释放带执行编号的新任务。
+    public synchronized void setActiveTrack(String platform, Long trackId, String trackName) {
+        Run run = accounts.get(account(platform));
+        if (run != null && run.operation == Operation.LEGACY) run.setTrack(trackId, trackName);
     }
 
-    public ActiveTrackInfo getActiveTrackInfo() {
-        String current = activeBrowserPlatform.get();
-        ActiveTrackInfo info = activeTrackInfo.get();
-        if (current == null || info == null || !current.equals(info.platform())) {
-            return null;
-        }
-        return info;
-    }
-
-    /**
-     * 释放当前平台占用的自动化抓取槽位。
-     */
     public synchronized void releaseBrowserSlot(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        activeTrackInfo.updateAndGet(track -> track != null && p.equals(track.platform()) ? null : track);
-        activeBrowserPlatform.compareAndSet(p, null);
+        Run run = accounts.get(account(platform));
+        if (run != null && run.operation == Operation.LEGACY) run.close();
     }
 
-    /**
-     * 返回当前正在占用自动化抓取槽位的平台名（空闲时返回 null）。
-     */
-    public String getActiveBrowserPlatform() {
-        return activeBrowserPlatform.get();
+    private Run soleBrowserRun() {
+        Run active = null;
+        for (Run run : accounts.values()) {
+            if (!run.usingBrowser) continue;
+            if (active != null) return null;
+            active = run;
+        }
+        return active;
     }
 
-    public boolean isAnotherPlatformRunning(String platform) {
-        String current = activeBrowserPlatform.get();
-        if (current == null) return false;
-        return !current.equals(ScoringModels.normalizePlatform(platform));
+    public synchronized ActiveTrackInfo getActiveTrackInfo() {
+        Run active = soleBrowserRun();
+        return active == null ? null : active.track;
     }
 
-    public Map<String, Object> getCoordinatorSnapshot() {
+    public synchronized String getActiveBrowserPlatform() {
+        Run active = soleBrowserRun();
+        return active == null ? null : active.platform;
+    }
+
+    public synchronized boolean isAnotherPlatformRunning(String platform) {
+        String key = account(platform);
+        return accounts.values().stream().anyMatch(run -> run.usingBrowser && !run.platform.equals(key));
+    }
+
+    public synchronized Map<String, Object> getCoordinatorSnapshot() {
         Map<String, Object> snap = new LinkedHashMap<>();
-        String active = activeBrowserPlatform.get();
+        String active = getActiveBrowserPlatform();
         ActiveTrackInfo track = getActiveTrackInfo();
-        snap.put("busy", active != null);
+        snap.put("busy", hasActiveRuns());
+        snap.put("browserCapacity", capacity());
+        snap.put("capacityMode", policy.mode());
+        snap.put("configuredCapacity", policy.limit());
+        snap.put("waiting", waiters.size());
+        snap.put("browserUsed", accounts.values().stream().filter(run -> run.usingBrowser).count());
+        snap.put("activities", accounts.values().stream()
+                .map(run -> new Activity(run.platform, run.id, run.operation, run.usingBrowser, run.track)).toList());
         snap.put("activePlatform", active);
         snap.put("activePlatformLabel", active != null ? ScoringModels.platformLabel(active) : null);
         snap.put("activeTrackId", track != null ? track.trackId() : null);
@@ -188,8 +345,20 @@ public class PlatformMonitorCoordinator {
     }
 
     /**
-     * 计算带 ±15% 随机抖动的下一次监控触发时间（最低 5 分钟）。
+     * 静默时段显示下一个可执行时间，不把未来的计划提前。
      */
+    public static LocalDateTime nextActiveTime(String hours, LocalDateTime now, LocalDateTime due) {
+        LocalDateTime candidate = due == null || due.isBefore(now) ? now : due;
+        if (isWithinActiveHours(hours, candidate.toLocalTime())) return candidate;
+        try {
+            LocalTime start = LocalTime.parse(hours.split("-")[0].trim(), HHMM_FMT);
+            var next = candidate.toLocalDate().atTime(start);
+            return next.isBefore(candidate) ? next.plusDays(1) : next;
+        } catch (RuntimeException invalidHours) {
+            return null;
+        }
+    }
+
     public static LocalDateTime computeNextJitteredRun(LocalDateTime now, Integer intervalMinutes) {
         int base = intervalMinutes != null && intervalMinutes >= 5 ? intervalMinutes : 30;
         double jitter = ThreadLocalRandom.current().nextDouble(0.85, 1.15);

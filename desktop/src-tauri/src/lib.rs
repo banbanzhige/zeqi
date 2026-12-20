@@ -66,6 +66,10 @@ pub fn run() {
             .on_page_load(|window, event| {
                 if matches!(event.event(), PageLoadEvent::Started) {
                     let st = window.state::<AppState>();
+                    let owner = st.exit_prompt.lock().ok().and_then(|g| g.clone());
+                    if let Some(id) = owner {
+                        let _ = tray::respond_to_exit(window.app_handle(), &id, "cancel");
+                    }
                     st.close_prompt_ready.store(false, Ordering::SeqCst);
                     st.pending_close_prompt.store(false, Ordering::SeqCst);
                 }
@@ -119,6 +123,10 @@ pub fn run() {
                         return;
                     }
                     api.prevent_close();
+                    if state.checking_exit.load(Ordering::SeqCst) {
+                        show_and_focus_main(&handle_for_close);
+                        return;
+                    }
                     match state
                         .get_close_behavior()
                         .effective_for_tray(state.is_tray_available())
@@ -168,7 +176,14 @@ pub fn run() {
         .build(app_context())
         .expect("启动择栖桌面壳失败")
         .run(|app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
+            if let tauri::RunEvent::ExitRequested { ref api, .. } = event {
+                if !app_handle.state::<AppState>().quitting.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                    initiate_app_exit(app_handle);
+                    return;
+                }
+            }
+            if let tauri::RunEvent::Exit = event {
                 app_handle
                     .state::<AppState>()
                     .quitting

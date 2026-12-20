@@ -249,6 +249,36 @@ class CrossPlatformOverviewP5CTest {
     }
 
     @Test
+    void discoveryCountUsesStableKeysAndExactFiltersWithoutStartingScoring() {
+        var old = makeJob(900L, "original", "甲公司", "行政专员", "6-8K", "未投递");
+        var incoming = makeJob(3L, "incoming", "乙公司", "行政助理", "7-8K", "未投递");
+        var other = makeJob(2L, "other", "丙公司", "客户经理", "8-9K", "未投递");
+        var adapter = stubAdapter("boss", List.of(old));
+        var prefs = mock(PreferenceProfileService.class);
+        when(prefs.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder().scoringRevision(1L).build());
+        var scores = mock(PreScreenScoringService.class);
+        var service = new BossRecommendationService(mock(BossService.class), prefs, scores, mock(JobEvaluationMapper.class));
+        service.setAdapterRegistry(new PlatformJobAdapterRegistry(List.of(adapter)));
+        java.util.function.BiFunction<String, List<String>, RecommendationPagedResult> query = (cursor, grades) ->
+                service.listWithDiscoveryCursor("boss", null, null, null, null, null, null, "行政", false, grades,
+                        "DEFAULT", false, false, false, false, false, "score", 1, 1, null, null, null,
+                        null, null, null, null, null, false, null, cursor);
+        var first = query.apply("start", null);
+        assertNotNull(first.getDiscoveryCursor());
+        when(adapter.listAllJobs()).thenReturn(List.of(CanonicalJob.fromBossEntity(old),
+                CanonicalJob.fromBossEntity(incoming), CanonicalJob.fromBossEntity(other), CanonicalJob.fromBossEntity(incoming)));
+        org.mockito.Mockito.clearInvocations(scores);
+        for (int i = 0; i < 2; i++) {
+            var delta = query.apply(first.getDiscoveryCursor(), null);
+            assertEquals(1, delta.getNewMatchingCount());
+            assertTrue(delta.getItems().isEmpty());
+        }
+        assertEquals(0, query.apply(first.getDiscoveryCursor(), List.of("S")).getNewMatchingCount());
+        assertNull(query.apply("expired", null).getNewMatchingCount());
+        org.mockito.Mockito.verify(scores, org.mockito.Mockito.never()).rescoreMissingPreScreenOnly(anyString(), any(), anyLong());
+    }
+
+    @Test
     void crossPlatformRecommendationsAttachSameRoleAndSameCompanyMatchesWithoutSelfMatch() {
         assertTrue(BossRecommendationService.isSameRoleTitle("高级Java开发工程师", "Java高级开发工程师（南宁）"));
         assertTrue(BossRecommendationService.isSameRoleTitle("Java开发工程师", "Java研发工程师"));

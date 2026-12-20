@@ -116,7 +116,13 @@ fn perform_window_close(
     state: tauri::State<'_, AppState>,
     action: String,
     remember: Option<bool>,
+    exit_id: Option<String>,
 ) -> Result<String, CloseActionError> {
+    if let Some(id) = exit_id {
+        crate::tray::respond_to_exit(&app, &id, &action)
+            .map_err(|message| CloseActionError::InvalidRequest { message })?;
+        return Ok(action);
+    }
     let normalized = validate_and_consume_close_action(&state.pending_close_prompt, &action)
         .map_err(|message| CloseActionError::InvalidRequest { message })?;
 

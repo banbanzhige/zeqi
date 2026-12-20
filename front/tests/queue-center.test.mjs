@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { test } from 'node:test'
+import path from 'node:path'
+import { stat } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../out', import.meta.url))
+const origin = 'http://zeqi.test'
+const executablePath = process.env.ZEQI_TEST_CHROMIUM
+
+// 使用构建后的静态资源。所有请求由当前浏览器上下文拦截，禁止访问真实招聘服务。
+test('任务中心七平台计划、切页、断线、隐私、停止、移出和核对', { skip: !executablePath }, async t => {
+  const { chromium } = createRequire(import.meta.url)('../../build/patchright-driver/package')
+  const browser = await chromium.launch({ executablePath, headless: true })
+  t.after(() => browser.close())
+  const context = await browser.newContext({ viewport: { width: 1400, height: 950 } })
+  await context.addInitScript(() => {
+    window.closeDecisions = []
+    document.addEventListener('zeqi-test-exit', () => {
+      const root = document.documentElement
+      window.__zeqiRequestClosePrompt(root.dataset.exitId, root.dataset.tray === 'yes')
+    })
+    window.__TAURI__ = { core: { invoke: async (cmd, args) => {
+      if (cmd === 'perform_window_close') {
+        window.closeDecisions.push(args)
+        document.documentElement.dataset.closeDecisions = JSON.stringify(window.closeDecisions)
+      }
+      return cmd === 'get_close_behavior' ? 'exit' : null
+    } } }
+  })
+  const page = await context.newPage()
+  page.setDefaultTimeout(7000)
+  const errors = []
+  const writes = []
+  page.on('pageerror', e => errors.push(e.message))
+  const platforms = ['boss', 'zhilian', 'liepin', 'job51', 'wpin', 'gxrc', 'soe']
+  const ids = platforms.map((platform, index) => ({
+    platform, snapshot: {
+      isRunning: index === 5, runId: index === 5 ? 'scan-gxrc-001' : null,
+      currentTriggerSource: 'MANUAL', currentProgressMessage: '模拟岗位方向',
+      recentRuns: [{ finishedAt: '2026-12-20 10:30:00', status: 'COMPLETED', summaryMessage: '采集结束', scannedCount: 8, newJobCount: 3 }],
+    },
+  }))
+  const plans = Object.fromEntries(platforms.map((platform, index) => [platform, {
+    platform, enabled: index !== 3, intervalMinutes: 60, activeHours: '09:00-21:00', minMinutes: 10, maxMinutes: 360,
+  }]))
+  const items = ['SENDING', 'PENDING', 'PENDING'].map((status, i) => ({
+    platform: 'boss', jobId: i + 1, requestId: 'request-' + i, runId: 'run-101', itemId: 'item-' + i,
+    jobName: '模拟岗位' + i, jobKey: 'key' + i, status, updatedAt: '2026-12-20T02:00:00Z',
+  }))
+  const issue = { ...items[0], jobId: 99, itemId: 'review-99', status: 'UNCONFIRMED', sequence: 99 }
+  const batch = { platform: 'boss', runId: 'run-101', state: 'RUNNING', total: 3, processed: 0, items }
+  const snapshot = {
+    success: true, version: 1, instanceId: 'sample', zoneId: 'Asia/Shanghai', plans, activities: ids,
+    deliveries: [{ platform: 'boss', snapshot: batch }], coordinator: { browserUsed: 1, browserCapacity: 1 },
+    notifications: { digest: { revision: 4, enabled: false, globalEnabled: true, subscribed: true, times: ['08:30'],
+      recent: [{ id: 7, status: 'SENT', eventType: 'DAILY_DIGEST', channelType: 'EMAIL_SMTP', createdAt: '2026-12-20 08:30' }] } },
+    latestDeliveries: [issue, ...items], issues: [issue], pendingCount: { runningTasks: 2, needsAction: 1 },
+  }
+  let reconnects = 0
+  await context.route('**/*', async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (url.origin !== origin) return route.abort()
+    const endpoint = url.pathname
+    if (!endpoint.startsWith('/api/')) {
+      const name = endpoint === '/' ? '/index.html' : path.extname(endpoint) ? endpoint : endpoint + '.html'
+      const filename = path.resolve(root, '.' + name)
+      if (!filename.startsWith(root + path.sep)) return route.abort()
+      const file = await stat(filename).catch(() => null)
+      return file?.isFile() ? route.fulfill({ path: filename }) : route.fulfill({ status: 404 })
+    }
+    if (endpoint === '/api/auth/status') return route.fulfill({ json: { success: true, data: { lockEnabled: false, authenticated: true, runMode: 'DESKTOP' } } })
+    if (endpoint === '/api/config/disclaimer') return route.fulfill({ json: { success: true, data: { accepted: true } } })
+    if (endpoint === '/api/queue-center/stream') {
+      reconnects++
+      // 主动结束连接，下一次由共享的退避客户端恢复。
+      return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n' })
+    }
+    if (endpoint.endsWith('/stream')) return route.fulfill({ status: 204 })
+    if (endpoint === '/api/queue-center/overview') return route.fulfill({ json: snapshot })
+    if (endpoint.endsWith('/digest/preview')) return route.fulfill({ json: { success: true, hasContent: true, newJobs: 8, highScores: 1, changes: 0, alerts: 0 } })
+    if (endpoint.endsWith('/auto-sync/config') && request.method() === 'GET') return route.fulfill({ json: {
+      success: true, config: { periodicEnabled: true, intervalMinutes: 30, activeHours: '09:00-21:00' },
+    } })
+    if (request.method() !== 'GET') {
+      const body = request.postData() ? request.postDataJSON() : null
+      writes.push({ endpoint, body })
+      if (endpoint.startsWith('/api/queue-center/plans/') && request.method() === 'PUT') Object.assign(plans[endpoint.split('/').at(-1)], body)
+      if (endpoint.endsWith('/digest')) Object.assign(snapshot.notifications.digest, body, { revision: 5 })
+      if (endpoint.endsWith('/items/item-2')) items[2].status = 'SKIPPED'
+      if (endpoint.endsWith('/scan-gxrc-001/stop')) ids[5].snapshot.stopping = true
+      if (endpoint.endsWith('/review-99/review')) {
+        snapshot.issues = []
+        issue.status = 'SKIPPED'
+        snapshot.pendingCount.needsAction = 0
+      }
+      snapshot.version++
+    }
+    return route.fulfill({ json: { success: true, items: [], tasks: [] } })
+  })
+  await page.goto(origin + '/queues')
+  await page.getByRole('button', { name: '停止本轮', exact: true }).click()
+  const byButton = name => page.getByRole('button', { name, exact: true })
+  await byButton('核对结果').waitFor()
+  assert.equal(await page.getByRole('complementary', { name: '后台任务' }).count(), 0)
+  await page.keyboard.press('Alt+p')
+  await page.waitForFunction(() => document.documentElement.classList.contains('privacy-mode'))
+  assert.notEqual(await page.getByText('模拟岗位1', { exact: true }).evaluate(el => getComputedStyle(el).filter), 'none')
+  await page.keyboard.press('Alt+p')
+  await byButton('移出').last().click()
+  await page.waitForFunction(() => document.querySelectorAll('ol li button').length === 1)
+  const firstConnectionCount = reconnects
+  await page.waitForRequest(request => request.url().endsWith('/queue-center/stream'))
+  await page.waitForTimeout(100)
+  assert.ok(reconnects > firstConnectionCount)
+  await page.goto(origin + '/notifications')
+  await page.getByRole('complementary', { name: '后台任务' }).waitFor()
+  await page.getByRole('complementary', { name: '后台任务' }).getByRole('button').first().click()
+  await byButton('停止后续').click()
+  await page.goto(origin + '/queues')
+  await byButton('核对结果').click()
+  await byButton('确认未投').click()
+  await byButton('核对结果').waitFor({ state: 'detached' })
+  await byButton('定时计划').click()
+  assert.equal(await byButton('调整').count(), 7)
+  for (const [index, key] of platforms.entries()) {
+    await byButton('调整').nth(index).click()
+    await page.getByLabel('巡检间隔（分钟）').fill(String(90 + index))
+    await byButton('保存调整').click()
+    await page.getByText('每 ' + (90 + index) + ' 分钟', { exact: true }).waitFor()
+    assert.equal(plans[key].enabled, index !== 3)
+    assert.deepEqual(writes.find(x => x.endpoint.endsWith('/plans/' + key)).body,
+      { intervalMinutes: 90 + index, activeHours: '09:00-21:00' })
+  }
+  await byButton('预览简报').click()
+  await page.getByText(/新岗位 8 个.*未发送/).waitFor()
+  await byButton('调整时间').click()
+  await page.getByLabel('第一次').fill('18:35')
+  await byButton('保存简报时间').click()
+  await page.getByText('18:35', { exact: false }).first().waitFor()
+  assert.deepEqual(writes.find(x => x.endpoint.endsWith('/digest')).body, { revision: 4, times: ['18:35'] })
+  await byButton('配置自动拉取策略').click()
+  await page.getByText('自动只读拉取策略').waitFor()
+  await byButton('配置自动拉取策略').click()
+  await byButton('执行记录').click()
+  assert.equal(await page.locator('a[href*="logId=7"]').count(), 1)
+  await page.getByText('采集结束').first().waitFor()
+  await byButton('运行概况').click()
+  await page.setViewportSize({ width: 768, height: 900 })
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
+  await page.waitForTimeout(300)
+  assert.ok(writes.some(w => w.endpoint.endsWith('/batch-deliver/stop') && w.body.runId === 'run-101'))
+  assert.ok(writes.some(w => w.endpoint.endsWith('/runs/run-101/items/item-2')))
+  assert.ok(writes.some(w => w.endpoint.endsWith('/plans/gxrc/runs/scan-gxrc-001/stop')))
+  assert.ok(!writes.some(w => w.endpoint.endsWith('/enqueue') || w.endpoint.endsWith('/deliver')))
+  assert.ok(reconnects >= 2)
+  const openExit = (id, tray) => page.evaluate(([exitId, trayAvailable]) => {
+    document.documentElement.dataset.exitId = exitId
+    document.documentElement.dataset.tray = trayAvailable ? 'yes' : 'no'
+    document.dispatchEvent(new Event('zeqi-test-exit'))
+  }, [id, tray])
+  await openExit('exit-A', true)
+  await byButton('继续后台运行').click()
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  await openExit('exit-B', false)
+  assert.equal(await byButton('继续后台运行').count(), 0)
+  await byButton('取消退出').click()
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  await openExit('exit-C', false)
+  await byButton('停止后续并安全退出').click()
+  await page.getByText('正在安全退出', { exact: true }).waitFor()
+  assert.deepEqual(await page.evaluate(() => JSON.parse(document.documentElement.dataset.closeDecisions)), [
+    { action: 'tray', remember: false, exitId: 'exit-A' },
+    { action: 'cancel', remember: false, exitId: 'exit-B' },
+    { action: 'stop_exit', remember: false, exitId: 'exit-C' },
+  ])
+  assert.deepEqual(errors, [])
+})
+
+
+
+

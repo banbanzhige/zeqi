@@ -21,7 +21,6 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
 /**
@@ -91,12 +90,13 @@ public class ZhilianMonitorScheduler {
             nextScanAt = null;
             return;
         }
-        if (pausedByRisk) {
+        if (pausedByRisk || zhilianJobService.isInRiskCooldown()) {
             return;
         }
 
         LocalDateTime now = LocalDateTime.now();
         if (!PlatformMonitorCoordinator.isWithinActiveHours(config.getMonitorActiveHours(), now.toLocalTime())) {
+            nextScanAt = PlatformMonitorCoordinator.nextActiveTime(config.getMonitorActiveHours(), now, nextScanAt);
             lastMessage = "当前处于静默时段（允许时段: " + config.getMonitorActiveHours() + "）";
             return;
         }
@@ -104,13 +104,14 @@ public class ZhilianMonitorScheduler {
         if (zhilianJobService.isRunning()) {
             return;
         }
-        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
+        if (Boolean.TRUE.equals(config.getAutoDeliver()) && monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
             lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
             return;
         }
 
         if (nextScanAt == null) {
-            nextScanAt = now.plusSeconds(15);
+            nextScanAt = com.zeqi.worker.service.ScanHistory.initialDue(now, 15, config.getMonitorIntervalMinutes(),
+                    zhilianJobService.getLastRun());
             lastMessage = "智联监控已就绪，即将开始首轮扫描";
             return;
         }
@@ -163,7 +164,7 @@ public class ZhilianMonitorScheduler {
             return;
         }
 
-        runScanAsync(null, "SCHEDULED");
+        runScanAsync(null, "SCHEDULED", Boolean.TRUE.equals(config.getAutoDeliver()) ? null : Boolean.FALSE, null);
     }
 
     public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
@@ -206,7 +207,7 @@ public class ZhilianMonitorScheduler {
             resp.put("message", "智联任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
+        if (!Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;
@@ -400,6 +401,22 @@ public class ZhilianMonitorScheduler {
         return status;
     }
 
+    public boolean stopScan(String runId) { return zhilianJobService.stopScan(runId); }
+
+    public Map<String, Object> queueStatus() {
+        var status = getCachedStatus();
+        String id = zhilianJobService.currentScanId();
+        status.put("runId", id);
+        status.put("isRunning", id != null);
+        status.put("stopping", id != null && zhilianJobService.isStopping());
+        status.put("currentTriggerSource", zhilianJobService.getCurrentTriggerSource());
+        status.put("currentTaskMode", zhilianJobService.getCurrentTaskMode());
+        status.put("recentRuns", zhilianJobService.getRecentRuns());
+        LocalDateTime next = nextScanAt;
+        status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));
+        return status;
+    }
+
     private Map<String, Object> getCachedStatus() {
         Map<String, Object> status = new LinkedHashMap<>();
         BossJobService.RunHistoryItem lastRun = zhilianJobService.getLastRun();
@@ -435,7 +452,7 @@ public class ZhilianMonitorScheduler {
             List<Long> requestedTrackIds
     ) {
         lastMessage = "正在执行智联增量快扫...";
-        CompletableFuture.runAsync(() -> {
+        Thread.startVirtualThread(() -> {
             ZhilianConfig config = configService.getZhilianConfig();
             java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
             Consumer<JobProgressMessage> callback = pm -> {

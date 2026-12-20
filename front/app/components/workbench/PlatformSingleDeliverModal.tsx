@@ -6,7 +6,6 @@ import { ExternalLink, Loader2, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
-import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { useSingleDeliver } from '@/app/components/SingleDeliverProvider'
 
 export interface SingleDeliverTargetJob {
@@ -16,6 +15,7 @@ export interface SingleDeliverTargetJob {
   salary?: string
   location?: string
   jobUrl?: string
+  trackId?: number | null
   deliveryStatus?: string
 }
 
@@ -27,7 +27,7 @@ export interface SingleDeliverFailure {
 export default function PlatformSingleDeliverModal({
   platform,
   job,
-  submitting,
+  submitting: externalSubmitting,
   errorText,
   unconfirmed,
   onClose,
@@ -43,9 +43,11 @@ export default function PlatformSingleDeliverModal({
   onConfirm: (job: SingleDeliverTargetJob) => void
   onMarkDelivered?: (job: SingleDeliverTargetJob) => void
 }) {
-  const { privacyMode } = usePrivacy()
-  const { activeTask: bgDeliverTask, isSending: bgDeliverBusy, elapsedSeconds: bgDeliverElapsed } = useSingleDeliver()
+  const { isJobSending, isSubmitting } = useSingleDeliver()
+  const bgDeliverBusy = !!job && isJobSending(platform, job.id)
+  const confirming = !!job && isSubmitting(platform, job.id)
 
+  const submitting = externalSubmitting || confirming
   useEffect(() => {
     if (!job) return
     const handleEsc = (event: KeyboardEvent) => {
@@ -62,13 +64,6 @@ export default function PlatformSingleDeliverModal({
   const desc = getPlatformDescriptor(platform)
   const isQuickChat = desc.deliveryMode === 'QUICK_CHAT'
   const isUnconfirmedHint = Boolean(unconfirmed)
-  const bgDeliverLabel = bgDeliverTask
-    ? privacyMode
-      ? `${bgDeliverTask.platformLabel}岗位`
-      : bgDeliverTask.companyName
-      ? `${bgDeliverTask.companyName} · ${bgDeliverTask.jobName}`
-      : bgDeliverTask.jobName
-    : ''
 
   // 使用 Portal + z-[9999] 确保高于岗位详情抽屉（z-[9990]），从抽屉内发起投递不会被遮挡
   return createPortal(
@@ -106,17 +101,17 @@ export default function PlatformSingleDeliverModal({
         <div className="px-5 py-4 space-y-3 text-xs">
           <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-white/[0.03] p-3 space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-sm text-foreground truncate">
+              <span className="font-semibold text-sm text-foreground truncate privacy-mask">
                 {job.jobName || '未命名岗位'}
               </span>
               {job.salary && (
-                <span className="font-bold text-emerald-600 dark:text-emerald-400 shrink-0 tabular-nums">
+                <span className="privacy-mask-strong font-bold text-emerald-600 dark:text-emerald-400 shrink-0 tabular-nums">
                   {job.salary}
                 </span>
               )}
             </div>
             <div className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5">
-              <span className="font-medium text-foreground/85">{job.companyName || '未知公司'}</span>
+              <span className="privacy-mask font-medium text-foreground/85">{job.companyName || '未知公司'}</span>
               {job.location && <span>· {job.location}</span>}
             </div>
           </div>
@@ -131,8 +126,7 @@ export default function PlatformSingleDeliverModal({
             <div className="flex items-center gap-2 rounded-lg border border-teal-500/35 bg-teal-500/10 px-3 py-2 text-[11.5px] leading-5 text-teal-800 dark:text-teal-200">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-teal-600 dark:text-teal-400" />
               <span className="min-w-0">
-                上一岗「<span className="font-medium privacy-mask">{bgDeliverLabel}</span>」正在后台发送中（已耗时{' '}
-                <span className="tabular-nums font-semibold">{bgDeliverElapsed}s</span>），完成后即可立即发出。
+                {confirming ? '正在确认是否加入队列，请稍候' : '这个岗位正在队列中，可在任务中心查看进度'}
               </span>
             </div>
           )}
@@ -145,7 +139,7 @@ export default function PlatformSingleDeliverModal({
                   : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
               }`}
             >
-              {errorText}
+              <span className="privacy-mask">{errorText}</span>
             </div>
           )}
         </div>
@@ -205,7 +199,7 @@ export default function PlatformSingleDeliverModal({
                 ) : bgDeliverBusy ? (
                   <>
                     <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
-                    等待上一岗 ({bgDeliverElapsed}s)
+                    {confirming ? '正在确认是否加入' : '已在队列中'}
                   </>
                 ) : (
                   <>

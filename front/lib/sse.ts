@@ -42,7 +42,7 @@ type SharedSSEChannel = {
   unloadHandler: (() => void) | null;
 };
 
-const INITIAL_REPLAY_EVENTS = new Set(['connected', 'snapshot']);
+const INITIAL_REPLAY_EVENTS = new Set(['connected', 'snapshot', 'ai-snapshot']);
 const ONBOARDING_TASK_UPDATE = 'onboarding-task-update';
 const AI_QUEUE_SUMMARY = 'ai-queue-summary';
 const STATEFUL_REPLAY_EVENTS = new Set(['login-status', 'task-update', ONBOARDING_TASK_UPDATE, AI_QUEUE_SUMMARY]);
@@ -102,7 +102,8 @@ function bindEventName(ch: SharedSSEChannel, eventName: string) {
       // 收到新的服务端完整快照（如重连后的 connected / snapshot）时，清空旧的增量状态缓存
       const onboardingUpdate = ch.lastStateEvents.get(ONBOARDING_TASK_UPDATE);
       const queueUpdate = ch.lastStateEvents.get(AI_QUEUE_SUMMARY);
-      ch.lastStateEvents.clear();
+      // 任务中心基础快照与 AI 明细快照独立更新，不能互相清空。
+      if (eventName !== 'snapshot' || !ch.url.endsWith('/api/queue-center/stream')) ch.lastStateEvents.clear();
       // 同一条连接的任务更新可能先于 connected 到达，回放时由任务快照版本决定新旧。
       if (onboardingUpdate) ch.lastStateEvents.set(ONBOARDING_TASK_UPDATE, onboardingUpdate);
       if (queueUpdate) ch.lastStateEvents.set(AI_QUEUE_SUMMARY, queueUpdate);
@@ -123,7 +124,7 @@ function bindEventName(ch: SharedSSEChannel, eventName: string) {
         const key =
           eventName === 'login-status' && parsed?.platform
             ? `${eventName}:${String(parsed.platform)}`
-            : eventName;
+            : eventName === "task-update" && parsed?.task?.id ? "task-update:" + parsed.task.id : eventName;
         ch.lastStateEvents.set(key, { eventName, event: msgEvent });
       } catch {
         ch.lastStateEvents.set(eventName, { eventName, event: msgEvent });

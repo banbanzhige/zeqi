@@ -286,7 +286,7 @@ class WpinPlatformTest {
         Page page = mock(Page.class);
         stubNavigation(page);
         when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_WPIN)).thenReturn(true);
-        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_WPIN), any())).thenAnswer(invocation -> {
+        when(browser.callWithScanTab(eq(ScoringModels.PLATFORM_WPIN), any(), any())).thenAnswer(invocation -> {
             Function<Page, WpinCollector.CollectionResult> action = invocation.getArgument(1);
             return action.apply(page);
         });
@@ -511,7 +511,7 @@ class WpinPlatformTest {
         Page page = mock(Page.class);
         stubNavigation(page);
         when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_WPIN)).thenReturn(true);
-        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_WPIN), any())).thenAnswer(invocation -> {
+        when(browser.callWithScanTab(eq(ScoringModels.PLATFORM_WPIN), any(), any())).thenAnswer(invocation -> {
             Function<Page, WpinCollector.CollectionResult> action = invocation.getArgument(1);
             return action.apply(page);
         });

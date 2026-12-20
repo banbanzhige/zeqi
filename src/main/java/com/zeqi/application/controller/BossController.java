@@ -37,6 +37,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class BossController {
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
+
     private static final ObjectMapper objectMapper = new ObjectMapper();
 
     private final BossJobService bossJobService;
@@ -275,9 +278,11 @@ public class BossController {
                     parseOptionalLong(selection.get("trackId")), source,
                     selection.get("imageSha256") instanceof String digest ? digest : null);
         }
-        Map<String, Object> result = expected == null
+        PreviewSelection selection = expected;
+        java.util.function.Supplier<Map<String, Object>> action = () -> selection == null
                 ? bossJobService.deliverSingleJob(id, customGreeting, sendImgResume, allowRepeatChat, resumeId, trackId)
-                : bossJobService.deliverSingleJob(id, customGreeting, sendImgResume, allowRepeatChat, resumeId, trackId, expected);
+                : bossJobService.deliverSingleJob(id, customGreeting, sendImgResume, allowRepeatChat, resumeId, trackId, selection);
+        var result = manualDeliveries == null ? action.get() : manualDeliveries.legacy("boss", id, trackId, action);
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

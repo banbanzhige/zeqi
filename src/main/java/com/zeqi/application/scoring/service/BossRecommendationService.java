@@ -436,12 +436,49 @@ public class BossRecommendationService {
             boolean unexpiredOnly,
             GeoLocationService.GeoPoint distanceOrigin
     ) {
+        return listWithDiscoveryCursor(platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
+                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly,
+                aiAnalyzedOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
+                recruitmentType, entryType, majorFilter, unexpiredOnly, distanceOrigin, null);
+    }
+
+    public RecommendationPagedResult listWithDiscoveryCursor(
+            String platform,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            List<String> grades,
+            String observationFilter,
+            boolean hideVetoed,
+            boolean activeHrOnly,
+            boolean changedOnly,
+            boolean freshOnly,
+            boolean aiAnalyzedOnly,
+            String sortBy,
+            int page,
+            int size,
+            String industry,
+            String sourceKeyword,
+            String trackerFilter,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String majorFilter,
+            boolean unexpiredOnly,
+            GeoLocationService.GeoPoint distanceOrigin, String discoveryCursor
+    ) {
         return listPlatformRecommendationsInternal(
                 platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
                 filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly,
                 aiAnalyzedOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
                 recruitmentType, entryType, majorFilter, unexpiredOnly, distanceOrigin,
-                null, null, null, null, true
+                null, null, null, null, true, discoveryCursor
         );
     }
 
@@ -462,7 +499,7 @@ public class BossRecommendationService {
                 false, null, "DEFAULT", true, false, false, false, false,
                 "score", 1, Integer.MAX_VALUE, null, null, null, trackId, null,
                 null, null, null, false, null,
-                preloadedCanonicalJobs, preloadedTracks, preloadedTrackKeywords, preloadedProfile, false
+                preloadedCanonicalJobs, preloadedTracks, preloadedTrackKeywords, preloadedProfile, false, null
         );
     }
 
@@ -500,7 +537,7 @@ public class BossRecommendationService {
             List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> preloadedTracks,
             Map<Long, List<String>> preloadedTrackKeywords,
             PreferenceProfileDto preloadedProfile,
-            boolean attachCrossPlatform
+            boolean attachCrossPlatform, String discoveryCursor
     ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         if (page <= 0) page = 1;
@@ -577,7 +614,7 @@ public class BossRecommendationService {
                 applicationTrackerService != null ? applicationTrackerService.loadTrackerMap(normPlatform) : Collections.emptyMap();
 
         // Recover stale saved revisions after a restart; never fill new rows into an older snapshot.
-        if (!scoreableJobs.isEmpty()) {
+        if ((discoveryCursor == null || "start".equals(discoveryCursor)) && !scoreableJobs.isEmpty()) {
             if (hasOutdatedPreScreen(scoreableJobs, preMap, profile)) {
                 PreScreenScoringService.RescoreSummary summary =
                         preScreenScoringService.rescoreJobsConsistent(normPlatform, profile, effectiveScoreTrackId);
@@ -656,6 +693,12 @@ public class BossRecommendationService {
         List<com.zeqi.application.scoring.dto.MarketInsightModels.NameCount> sourceKeywordCounts =
                 buildSourceKeywordCounts(baseFilteredJobs);
 
+        boolean checking = discoveryCursor != null && !"start".equals(discoveryCursor);
+        DiscoveryBaseline baseline = checking ? baselines.get(discoveryCursor) : null;
+        if (checking && (baseline == null || !baseline.platform().equals(normPlatform))) {
+            return RecommendationPagedResult.builder().items(List.of()).build();
+        }
+        int discoveries = 0;
         List<RecommendationItemDto> matched = new ArrayList<>();
         for (BossJobDataEntity job : baseFilteredJobs) {
             if (!BossService.matchesSourceKeyword(job, sourceKeyword)) {
@@ -820,6 +863,11 @@ public class BossRecommendationService {
                 continue;
             }
 
+            if (checking) {
+                if (!baseline.keys().contains(jobKey)
+                        && ((!hideVetoed && gradeSet.isEmpty()) || preSummary != null || ai != null)) discoveries++;
+                continue;
+            }
             BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
             PreScreenScoringService.CompanyPeerStats peer = job.getCompanyName() != null
                     ? peerStatsMap.get(PreScreenScoringService.normalizeCompanyKey(job.getCompanyName()))
@@ -914,6 +962,11 @@ public class BossRecommendationService {
             matched.add(dto);
         }
 
+        if (checking) {
+            return RecommendationPagedResult.builder().newMatchingCount(discoveries).items(List.of())
+                    .discoveryCursor(discoveryCursor).rescoringInProgress(preScreenScoringService.isRescoringInProgress(effectiveScoreTrackId))
+                    .pendingScoreCount(pendingScoreCount).build();
+        }
         matched.sort(buildComparator(effectiveSort));
 
         // 越界页码自动夹回最后一有效页，防止忽略末页最后一条后停留在空白页
@@ -931,6 +984,7 @@ public class BossRecommendationService {
 
         return RecommendationPagedResult.builder()
                 .items(pageItems)
+                .discoveryCursor("start".equals(discoveryCursor) ? rememberJobs(normPlatform, allJobsRaw) : null)
                 .total(total)
                 .page(effectivePage)
                 .size(size)
@@ -955,6 +1009,23 @@ public class BossRecommendationService {
                 .activeTrackId(requestedTrackId)
                 .tracks(allTrackDtos)
                 .build();
+    }
+
+    // 一些平台使用外部岗位编号，不能把最大的 ID 当作最新岗位。只缓存岗位键，不保留简历或筛选内容。
+    private record DiscoveryBaseline(String platform, Set<String> keys) {}
+    private final Map<String, DiscoveryBaseline> baselines = Collections.synchronizedMap(
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, DiscoveryBaseline> eldest) {
+                    return size() > 24;
+                }
+            });
+
+    private String rememberJobs(String platform, List<BossJobDataEntity> jobs) {
+        var keys = new HashSet<String>();
+        for (var job : jobs) keys.add(BossService.buildBossJobKey(job));
+        var id = UUID.randomUUID().toString();
+        baselines.put(id, new DiscoveryBaseline(platform, keys));
+        return id;
     }
 
     private static boolean matchesTrackerFilter(

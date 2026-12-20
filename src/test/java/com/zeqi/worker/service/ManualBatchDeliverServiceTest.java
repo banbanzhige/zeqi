@@ -15,6 +15,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.List;
 import java.util.Map;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -22,6 +24,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
+import org.sqlite.SQLiteDataSource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -29,6 +34,38 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class ManualBatchDeliverServiceTest {
+
+    @Test
+    void lateClickIsWithdrawnAndTextConfirmationSurvivesImageTimeout() throws Exception {
+        var progress = new CopyOnWriteArrayList<String>();
+        var stopped = new AtomicBoolean();
+        var attempt = new DeliveryAttempt(stopped::get, progress::add);
+        var late = attempt.execute(() -> {
+            DeliveryAttempt.opening();
+            return DeliveryAttempt.capture(() -> { DeliveryAttempt.submit("申请"); return true; });
+        });
+        assertEquals(true, attempt.expire().get("skipped"));
+        assertThrows(java.util.concurrent.CancellationException.class, late::call);
+        assertEquals(List.of("正在打开原岗位"), progress);
+
+        var image = new DeliveryAttempt(stopped::get, progress::add);
+        var manager = new com.zeqi.worker.manager.PlaywrightManager();
+        try {
+            image.execute(() -> manager.callOnPlaywright(() -> {
+                DeliveryAttempt.opening();
+                DeliveryAttempt.submit("文字");
+                DeliveryAttempt.imageChat();
+                DeliveryAttempt.upload();
+                DeliveryAttempt.receipt();
+                return null;
+            }));
+            assertEquals(true, image.expire().get("success"));
+            assertEquals("UNCONFIRMED", image.expire().get("imageResumeStatus"));
+            assertEquals("正在等待平台回执", progress.getLast());
+            manager.runOnPlaywright(() -> DeliveryAttempt.submit("不应串到下一项"));
+            assertEquals("正在等待平台回执", progress.getLast());
+        } finally { manager.destroy(); }
+    }
 
     private static BatchDeliverItemRequest bossItem(long id) {
         return new BatchDeliverItemRequest(
@@ -75,6 +112,39 @@ class ManualBatchDeliverServiceTest {
     ) {
         return new ManualBatchDeliverService(invoker, limit, sleeper, minIntervalMs, maxIntervalMs,
                 new PlatformJobAdapterRegistry(List.of(liveAdapter(platform))), mock(ApplicationTrackerService.class));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void desktopExitBlocksAdmissionAndNextClaimUntilDecision(boolean stop) throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var svc = service("job51", (p, item) -> {
+            calls.incrementAndGet();
+            entered.countDown();
+            try { release.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return Map.of("success", true);
+        }, p -> 10, ms -> {}, 0, 0);
+        String owner = "first-desktop-exit";
+        try {
+            svc.startBatch("job51", List.of(zhilianItem(1), zhilianItem(2)));
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, svc.desktopExit(owner, "prepare"));
+            assertThrows(IllegalStateException.class, () -> svc.enqueue("job51", "other-request", zhilianItem(3)));
+            assertThrows(IllegalStateException.class, () -> svc.legacy("job51", 4L, () -> Map.of("success", true)));
+            assertEquals(ManualBatchDeliverService.ExitResult.STALE, svc.desktopExit("another-exit", "cancel"));
+            release.countDown();
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (svc.getStatus("job51").processed() == 0 && System.nanoTime() < until) Thread.sleep(10);
+            assertEquals(1, calls.get());
+            assertEquals("PENDING", svc.getStatus("job51").items().getLast().status());
+            svc.desktopExit(owner, stop ? "stop" : "cancel");
+            assertEquals(stop ? "STOPPED" : "COMPLETED", awaitTerminal(svc, "job51").state());
+            assertEquals(stop ? 1 : 2, calls.get());
+            if (stop) assertEquals(ManualBatchDeliverService.ExitResult.READY, svc.desktopExit(owner, "status"));
+            assertEquals(ManualBatchDeliverService.ExitResult.STALE, svc.desktopExit("another-exit", "stop"));
+        } finally { release.countDown(); svc.shutdown(); }
     }
 
     @ParameterizedTest
@@ -132,6 +202,115 @@ class ManualBatchDeliverServiceTest {
             assertEquals(List.of(1L, 2L, 3L), executed);
         } finally {
             svc.shutdown();
+        }
+    }
+
+    @Test
+    void enqueueIsIdempotentAllowsAppendAndCancelsOnlyPendingItem() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        ManualBatchDeliverService svc = service("zhilian", (platform, item) -> {
+            entered.countDown();
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return Map.of("success", true);
+        }, p -> 10, ms -> {}, 0, 0);
+        try {
+            var first = svc.enqueue("zhilian", "request_a1", zhilianItem(1));
+            assertEquals("request_a1", first.requestId());
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            var replay = svc.enqueue("zhilian", "request_a1", zhilianItem(1));
+            assertEquals(first.runId(), replay.runId());
+            assertEquals(first.itemId(), replay.itemId());
+            assertThrows(IllegalStateException.class,
+                    () -> svc.enqueue("zhilian", "request_b2", zhilianItem(1)));
+
+            var appended = svc.enqueue("zhilian", "request_b2", zhilianItem(2));
+            assertEquals(2, appended.position());
+            var cancelled = svc.cancelItem("zhilian", appended.runId(), appended.itemId());
+            assertEquals("SKIPPED", cancelled.items().get(1).status());
+            assertTrue(cancelled.items().get(1).message().contains("移出"));
+
+            release.countDown();
+            var done = awaitTerminal(svc, "zhilian");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(1, done.successCount());
+            assertEquals(1, done.skippedCount());
+            assertTrue(svc.getRequest("request_a1").snapshot().items().getFirst().status().equals("SUCCESS"));
+        } finally {
+            release.countDown();
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void differentPlatformBatchesCanBeAcceptedIndependently() throws Exception {
+        ManualBatchDeliverService svc = new ManualBatchDeliverService(
+                (platform, item) -> Map.of("success", true),
+                platform -> 10, ms -> {}, 0, 0,
+                new PlatformJobAdapterRegistry(List.of(liveAdapter("boss"), liveAdapter("zhilian"))),
+                mock(ApplicationTrackerService.class)
+        );
+        try {
+            var boss = svc.startBatch("boss", List.of(bossItem(1)));
+            var zl = svc.startBatch("zhilian", List.of(zhilianItem(2)));
+            assertNotEquals(boss.runId(), zl.runId());
+            assertEquals("COMPLETED", awaitTerminal(svc, "boss").state());
+            assertEquals("COMPLETED", awaitTerminal(svc, "zhilian").state());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void aMessageAloneNeverAuthorizesAnotherAttempt() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        ManualBatchDeliverService svc = service("boss", (platform, item) -> {
+            int attempt = calls.incrementAndGet();
+            return attempt < 3
+                    ? Map.of("success", false, "message", "另一平台正在使用抓取浏览器，请稍候再试")
+                    : Map.of("success", true, "message", "已发送");
+        }, p -> 10, ms -> {}, 0, 0);
+        try {
+            svc.startBatch("boss", List.of(bossItem(11)));
+            var done = awaitTerminal(svc, "boss");
+            assertEquals("CIRCUIT_BROKEN", done.state());
+            assertEquals(1, calls.get());
+            assertEquals("FAILED", done.items().getFirst().status());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void restartJournalMarksPendingSkippedAndSendingUnconfirmed() throws Exception {
+        ManualBatchDeliverService svc = service("boss", (platform, item) -> Map.of("success", true),
+                p -> 10, ms -> {}, 0, 0);
+        var dataSource = new SQLiteDataSource();
+        Path dbFile = null;
+        try {
+            dbFile = Files.createTempFile("zeqi-queue-journal-", ".db");
+            dataSource.setUrl("jdbc:sqlite:" + dbFile);
+            ReflectionTestUtils.setField(svc, "dataSource", dataSource);
+            ReflectionTestUtils.invokeMethod(svc, "recoverJournal");
+            JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+            jdbc.update("""
+                    INSERT INTO manual_deliver_queue_record
+                    (request_id, run_id, item_id, platform, job_id, status, created_at, updated_at)
+                    VALUES ('r1','run1','i1','boss',1,'SENDING','now','now'),
+                           ('r2','run2','i2','boss',2,'PENDING','now','now')
+                    """);
+            ReflectionTestUtils.invokeMethod(svc, "recoverJournal");
+            assertEquals("UNCONFIRMED", jdbc.queryForObject(
+                    "SELECT status FROM manual_deliver_queue_record WHERE request_id='r1'", String.class));
+            assertEquals("SKIPPED", jdbc.queryForObject(
+                    "SELECT status FROM manual_deliver_queue_record WHERE request_id='r2'", String.class));
+        } finally {
+            svc.shutdown();
+            if (dbFile != null) try { Files.deleteIfExists(dbFile); } catch (Exception ignored) {}
         }
     }
 
@@ -479,7 +658,7 @@ class ManualBatchDeliverServiceTest {
 
     @Test
     void dismissFinishedRunPreservesSameRunIdIdempotency() throws Exception {
-        // 独立验收反例 #5：投递待核对后关闭横幅，再用同一 runId 重试绝不可再次执行；新 runId 可正常发起
+        // 关闭横幅不解除原岗位待核对，其他岗位仍能开新批。
         AtomicInteger invokerCalls = new AtomicInteger();
         ManualBatchDeliverService svc = service("zhilian",
                 (platform, item) -> {
@@ -512,9 +691,10 @@ class ManualBatchDeliverServiceTest {
             assertEquals(1, invokerCalls.get(), "关闭完成横幅后同一 runId 重试不得重复执行投递");
             assertEquals("IDLE", svc.getStatus("zhilian").state());
 
-            // 换用新的 runId 可正常启动新一轮批量任务
+            // 换批次号也不能重发待核对岗位。
             String nextRunId = "b2c3d4e5f60718293a4b5c6d7e8f9011";
-            svc.startBatch("zhilian", items, nextRunId);
+            assertThrows(IllegalStateException.class, () -> svc.startBatch("zhilian", items, nextRunId));
+            svc.startBatch("zhilian", List.of(zhilianItem(2)), nextRunId);
             awaitTerminal(svc, "zhilian");
             assertEquals(2, invokerCalls.get());
         } finally {

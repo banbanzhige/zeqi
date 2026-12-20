@@ -377,7 +377,7 @@ class GxrcAcceptanceTest {
         int searchStatus = 200;
         Scan() {
             when(browser.ensureLoggedInOrWake("gxrc")).thenReturn(true);
-            when(browser.callWithReadOnlyTab(eq("gxrc"),any())).thenAnswer(inv -> {
+            when(browser.callWithScanTab(eq("gxrc"), any(), any())).thenAnswer(inv -> {
                 Function<Page,GxrcCollector.CollectionResult> fn = inv.getArgument(1);
                 return fn.apply(page);
             });

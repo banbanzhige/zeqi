@@ -123,7 +123,7 @@ class PendingQueueWaterlineGuardTest {
         scheduler.setPendingQueueCountServiceForTest(countService);
         scheduler.setNextScanAtForTest(LocalDateTime.now().minusMinutes(1));
 
-        scheduler.tick();
+        assertTrue(assertDoesNotThrow(() -> scheduler.dispatchTick().join(java.time.Duration.ofSeconds(3))));
 
         verify(playwrightManager, never()).ensureLoggedInOrWake(anyString());
         Map<String, Object> snap = scheduler.getStatusSnapshot();

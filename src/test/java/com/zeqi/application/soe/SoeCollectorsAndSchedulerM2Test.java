@@ -46,6 +46,27 @@ import static org.mockito.Mockito.*;
  * SOE-M2 5 大纯 HTTP 采集引擎、防 SSRF、劳务派遣排雷、目录熔断与截止提醒离线单元测试。
  */
 class SoeCollectorsAndSchedulerM2Test {
+    /** 手动选择的只读实机检查，仅访问内置来源的公开第一页，仅输出去重数量。 */
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "ZEQI_PUBLIC_SOE_READ", matches = "true")
+    @Test
+    void publicNoticeFirstPageWhileBrowserIsOccupied() throws Exception {
+        var coordinator = new com.zeqi.worker.scheduler.PlatformMonitorCoordinator();
+        assertTrue(coordinator.tryAcquireBrowserSlot("boss"));
+        try {
+            var source = SourceItemView.builder().id("sydw_gxrc_recruit").engine("HTML_NOTICE")
+                    .name("广西人才网事业单位").officialDomain("sydw.gxrc.com")
+                    .listUrl("https://sydw.gxrc.com/Sydw/0").build();
+            var stop = new java.util.concurrent.atomic.AtomicInteger();
+            var items = new HtmlNoticeAndRssCollector().collect(source, null, List.of(), List.of(),
+                    () -> stop.getAndIncrement() > 0);
+            assertFalse(items.isEmpty());
+            assertTrue(items.stream().allMatch(item -> item.getJobKey() != null && !item.getJobKey().isBlank()));
+            assertEquals(items.size(), items.stream().map(CollectedSoeItem::getJobKey).distinct().count());
+            assertEquals("boss", coordinator.getActiveBrowserPlatform());
+            System.out.println("public-soe-deduplicated-rows=" + items.size());
+        } finally { coordinator.releaseBrowserSlot("boss"); }
+    }
+
 
     @Test
     void iguopinParserHandlesNegotiableFixedSalaryAndDistricts() throws Exception {

@@ -104,6 +104,8 @@ public class NotificationRhythmService {
     private ObjectProvider<Job51MonitorScheduler> job51SchedulerProvider;
     @Autowired(required = false)
     private ObjectProvider<com.zeqi.worker.gxrc.GxrcMonitorScheduler> gxrcSchedulerProvider;
+    @Autowired(required = false)
+    private ObjectProvider<com.zeqi.worker.wpin.WpinMonitorScheduler> wpinSchedulerProvider;
 
     public void setCommSnapshotMapperForTesting(PlatformCommSnapshotMapper commSnapshotMapper) {
         this.commSnapshotMapper = commSnapshotMapper;
@@ -528,6 +530,54 @@ public class NotificationRhythmService {
             return dispatchDigestMessage(preview, slotDedupKey, false);
         }
         return null;
+    }
+
+    public record DigestPlan(long revision, boolean globalEnabled, boolean enabled, List<String> times,
+                             boolean subscribed, String nextAt, boolean sending, List<DeliveryStatus> recent) {}
+    public record DeliveryStatus(Long id, String eventType, String channelType, String status, String createdAt) {}
+
+    /** 任务中心只读配置和投递计数，不在心跳中生成简报、不请求岗位或通道凭据。 */
+    public DigestPlan digestPlan(LocalDateTime now) {
+        var policy = dispatchService.readStoredPolicy();
+        var times = digestTimes(policy);
+        boolean subscribed = dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_DAILY_DIGEST);
+        String next = null;
+        if (policy.isEnabled() && policy.isDigestEnabled() && subscribed) {
+            next = times.stream().map(time -> {
+                var slot = now.toLocalDate().atTime(time);
+                if (now.isAfter(slot.plusMinutes(15)) || dispatchService.hasProcessedDedupKey(digestSlotKey(slot))) {
+                    slot = slot.plusDays(1);
+                }
+                return slot;
+            }).min(Comparator.naturalOrder()).map(LocalDateTime::toString).orElse(null);
+        }
+        var recent = dispatchService.listRecentLogs(20).stream()
+                .map(log -> new DeliveryStatus(log.getId(), log.getEventType(), log.getChannelType(),
+                        log.getStatus(), log.getCreatedAt())).toList();
+        return new DigestPlan(policy.getRevision() == null ? 0L : policy.getRevision(), policy.isEnabled(),
+                policy.isDigestEnabled(), times.stream().map(LocalTime::toString).toList(),
+                subscribed, next, digestInFlight.get(), recent);
+    }
+
+    public void changeDigestPlan(Long revision, Boolean enabled, List<String> times) {
+        var current = dispatchService.readStoredPolicy();
+        if (revision == null || !revision.equals(current.getRevision())) {
+            throw new IllegalStateException("提醒规则已变化，请刷新后再修改");
+        }
+        if (enabled == null && times == null) throw new IllegalArgumentException("请选择要修改的简报设置");
+        if (enabled != null) current.setDigestEnabled(enabled);
+        if (times != null) {
+            if (times.isEmpty() || times.size() > 2 || new HashSet<>(times).size() != times.size()
+                    || times.stream().anyMatch(t -> t == null || !t.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]"))) {
+                throw new IllegalArgumentException("请选择一到两个不同的简报时间");
+            }
+            current.setDigestTimes(List.copyOf(times));
+        }
+        try {
+            dispatchService.updatePolicy(current);
+        } catch (NotificationDispatchService.PolicyConflictException changed) {
+            throw new IllegalStateException("提醒规则已变化，请刷新后再修改");
+        }
     }
 
     public DigestPreviewDto previewDailyDigest() {
@@ -1126,6 +1176,7 @@ public class NotificationRhythmService {
         checkSchedulerStatus(alerts, "猎聘", liepinSchedulerProvider != null ? liepinSchedulerProvider.getIfAvailable() : null);
         checkSchedulerStatus(alerts, "51job", job51SchedulerProvider != null ? job51SchedulerProvider.getIfAvailable() : null);
         checkSchedulerStatus(alerts, "广西人才网", gxrcSchedulerProvider != null ? gxrcSchedulerProvider.getIfAvailable() : null);
+        checkSchedulerStatus(alerts, "外聘网", wpinSchedulerProvider != null ? wpinSchedulerProvider.getIfAvailable() : null);
         return alerts;
     }
 
@@ -1138,6 +1189,7 @@ public class NotificationRhythmService {
             else if (scheduler instanceof LiepinMonitorScheduler s) snap = s.getStatusSnapshot();
             else if (scheduler instanceof Job51MonitorScheduler s) snap = s.getStatusSnapshot();
             else if (scheduler instanceof com.zeqi.worker.gxrc.GxrcMonitorScheduler s) snap = s.getStatusSnapshot();
+            else if (scheduler instanceof com.zeqi.worker.wpin.WpinMonitorScheduler s) snap = s.getStatusSnapshot();
             else return;
 
             boolean pausedByRisk = Boolean.TRUE.equals(snap.get("pausedByRisk"));
@@ -1148,7 +1200,7 @@ public class NotificationRhythmService {
             if (pausedByRisk) {
                 String reason = snap.get("pauseReason") != null ? String.valueOf(snap.get("pauseReason")) : "触发安全验证暂停监控";
                 alerts.add("**" + label + "**：" + reason);
-            } else if (monitorEnabled && loginChecked && !isLoggedIn) {
+            } else if (monitorEnabled && loginChecked && !isLoggedIn && !Boolean.TRUE.equals(snap.get("savedSession"))) {
                 alerts.add("**" + label + "**：定时监控已开启但登录态已失效，请重新扫码登录");
             }
         } catch (Exception ignore) {}

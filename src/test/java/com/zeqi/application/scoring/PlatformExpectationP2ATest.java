@@ -385,8 +385,8 @@ class PlatformExpectationP2ATest {
         service.setExpectationProvidersForTesting(List.of(provider));
         service.setFavoriteSyncersForTesting(List.of(syncer));
 
-        var coordinator = mock(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.class);
-        when(coordinator.getActiveBrowserPlatform()).thenReturn("liepin");
+        var coordinator = new com.zeqi.worker.scheduler.PlatformMonitorCoordinator();
+        assertTrue(coordinator.tryAcquireBrowserSlot("liepin"));
         ReflectionTestUtils.setField(service, "monitorCoordinator", coordinator);
 
         var overview = service.detectAndSync("boss", false);

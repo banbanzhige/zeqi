@@ -1,6 +1,7 @@
 package com.zeqi.worker.wpin;
 
 import com.microsoft.playwright.Page;
+import com.zeqi.worker.manager.BackgroundReads;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
 
@@ -18,14 +19,17 @@ public record WpinReadPage(boolean ok, int statusCode, String finalUrl, String t
     public static WpinReadPage navigate(Page page, String url, int waitMs) {
         if (!isSameOrigin(url)) return unavailable();
         try {
-            Response response = page.navigate(url, new Page.NavigateOptions()
-                    .setTimeout(25_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            if (waitMs > 0) page.waitForTimeout(waitMs);
-            String landing = page.url();
-            int status = response != null ? response.status() : 0;
-            if (!isSameOrigin(landing)) return new WpinReadPage(false, status, landing, "", "");
-            return new WpinReadPage(response != null && response.ok(), status, landing, page.title(), page.content());
+            int status = BackgroundReads.active() ? BackgroundReads.navigate(page, url, 25) : BackgroundReads.read(() -> {
+                Response response = page.navigate(url, new Page.NavigateOptions()
+                        .setTimeout(25_000).setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                return response == null ? 0 : response.status();
+            });
+            if (waitMs > 0) BackgroundReads.pause(page, waitMs);
+            return BackgroundReads.read(() -> {
+                String landing = page.url();
+                if (!isSameOrigin(landing)) return new WpinReadPage(false, status, landing, "", "");
+                return new WpinReadPage(status >= 200 && status < 300, status, landing, page.title(), page.content());
+            });
         } catch (Exception e) {
             return unavailable();
         }
@@ -34,7 +38,7 @@ public record WpinReadPage(boolean ok, int statusCode, String finalUrl, String t
     public static WpinReadPage fetchInPage(Page page, String url) {
         if (!isSameOrigin(url)) return unavailable();
         try {
-            Object raw = page.evaluate("""
+            Object raw = BackgroundReads.evaluate(page, """
                     async (url) => {
                       const controller = new AbortController();
                       const timer = setTimeout(() => controller.abort(), 12000);

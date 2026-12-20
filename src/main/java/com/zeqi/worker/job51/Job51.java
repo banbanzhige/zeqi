@@ -1,5 +1,7 @@
 package com.zeqi.worker.job51;
 
+import com.zeqi.worker.manager.BackgroundReads;
+import com.zeqi.worker.service.DeliveryAttempt;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
@@ -228,6 +230,17 @@ public class Job51 {
     @Setter
     private Page page;
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.manager.PlaywrightManager workPageManager;
+
+    private Page openWorkPage() {
+        // 独立构造的离线页面未装配容器。实际运行只允许创建后台页。
+        if (workPageManager == null) return page.context().newPage();
+        var tab = workPageManager.openBackgroundReadOnlySubTab("51job", "岗位核对工作页");
+        if (tab == null) throw new IllegalStateException("暂时无法打开后台工作页");
+        return tab;
+    }
+
     @Setter
     private Job51Config config;
 
@@ -377,7 +390,7 @@ public class Job51 {
         }
 
         Consumer<Response> responseListener = this::handleSearchApiResponse;
-        page.onResponse(responseListener);
+        if (!BackgroundReads.active()) page.onResponse(responseListener);
         try {
             // 通道 1（优先）：平台自选求职意向推荐流（共享预算与风控熔断）
             if (runExpectFeed) {
@@ -471,7 +484,7 @@ public class Job51 {
             sendProgress(com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 任务执行失败"), null, null);
         } finally {
             try {
-                page.offResponse(responseListener);
+                if (!BackgroundReads.active()) page.offResponse(responseListener);
             } catch (Exception ignored) {}
         }
 
@@ -544,7 +557,6 @@ public class Job51 {
         Consumer<Response> applyApiListener = createLightApplyApiListener(entity.getJobId(), apiOutcome);
         try {
             recordApplyPhase("JOB51_DETAIL_OPEN");
-            page.bringToFront();
             page.navigate(url, new Page.NavigateOptions()
                     .setTimeout(30_000)
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
@@ -640,8 +652,10 @@ public class Job51 {
             ApplyOutcome outcome = clickAndCheck(page, primaryActionScope, button,
                     () -> verifyDetailPageMatchesJob(page, entity.getJobId()),
                     applyApiListener, apiOutcome, () -> {
+                        DeliveryAttempt.submit("正在提交申请");
                         if (button != null) button.click(new ElementHandle.ClickOptions().setTimeout(10_000));
                         else applyBtn.click(new Locator.ClickOptions().setTimeout(10_000));
+                        DeliveryAttempt.receipt();
                     });
             if (outcome.state() == ApplyState.UNCONFIRMED && !shouldStop()
                     && Job51ApplicationPages.isReceipt(safeUrl(page))) {
@@ -687,7 +701,7 @@ public class Job51 {
     /** 结果页可能先于接口正文到达。只查一次投递记录首页，未命中仍待核对，绝不再次申请。 */
     private SingleDeliverResult checkApplicationHistory(Long jobId) {
         if (jobId == null || jobId <= 0 || shouldStop()) return null;
-        try (Page history = page.context().newPage()) {
+        try (Page history = openWorkPage()) {
             if (shouldStop()) return null;
             AtomicReference<DeliveryBlock> observedNavBlock = new AtomicReference<>(DeliveryBlock.NONE);
             Consumer<Request> navRequestListener = req -> {
@@ -1748,6 +1762,19 @@ public class Job51 {
     }
 
     private void collectByKeyword(String keyword, ExecutionMode mode, boolean effectiveAutoDeliver) {
+        if (BackgroundReads.active()) {
+            if (effectiveAutoDeliver) throw new IllegalStateException("只读巡检禁止自动联系");
+            String term = keyword == null ? "" : keyword.replace("\"", "").trim();
+            if (term.isEmpty()) return;
+            String searchUrl = buildSearchUrl(term);
+            BackgroundReads.search(page, searchUrl, () -> { lastPageApiEntities.clear(); }, this::handleSearchApiResponse,
+                    () -> collectSearchResults(keyword, mode, effectiveAutoDeliver, true));
+        } else {
+            collectSearchResults(keyword, mode, effectiveAutoDeliver, false);
+        }
+    }
+
+    private void collectSearchResults(String keyword, ExecutionMode mode, boolean effectiveAutoDeliver, boolean loaded) {
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
         if (cleanKeyword.isEmpty()) return;
 
@@ -1763,14 +1790,15 @@ public class Job51 {
         int scannedForKeyword = 0;
 
         try {
-            lastPageApiEntities.clear();
+            if (!loaded) lastPageApiEntities.clear();
             String searchUrl = buildSearchUrl(cleanKeyword);
             log.info("开始采集 51job 关键词: {} (mode={}, maxScan={}, autoDeliver={})",
                     cleanKeyword, mode, maxScanForKeyword, effectiveAutoDeliver);
-            page.navigate(searchUrl, new Page.NavigateOptions()
-                    .setTimeout(30_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            PlaywrightUtil.sleep(2);
+            if (!loaded) {
+                page.navigate(searchUrl, new Page.NavigateOptions().setTimeout(30_000)
+                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                PlaywrightUtil.sleep(2);
+            }
 
             if (checkAndRecordBlock(page)) {
                 log.warn("51job 导航搜索页命中{}: {}", hitLoginExpired ? "登录失效" : "访问验证", safeUrl(page));
@@ -2375,7 +2403,7 @@ public class Job51 {
             boolean updated = false;
             Page detailPage = null;
             try {
-                detailPage = page.context().newPage();
+                detailPage = openWorkPage();
                 detailPage.navigate(link, new Page.NavigateOptions()
                         .setTimeout(20_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));

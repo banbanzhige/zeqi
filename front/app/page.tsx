@@ -326,6 +326,7 @@ export default function HomeOverviewPage() {
   const [busyPlatform, setBusyPlatform] = useState<string | null>(null)
   const [deliveringKey, setDeliveringKey] = useState<string | null>(null)
   const {
+    snapshot: taskCenter,
     activeTask: bgDeliverTask,
     isJobSending: isBgJobSending,
     startBossDeliver,
@@ -804,10 +805,10 @@ export default function HomeOverviewPage() {
   useEffect(() => {
     if (!shouldSubscribeAiStream) return
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
-    const client = createSSEWithBackoff(`${API_BASE}/api/scoring/analysis/tasks/stream`, {
+    const client = createSSEWithBackoff(`${API_BASE}/api/queue-center/stream`, {
       listeners: [
         {
-          name: 'snapshot',
+          name: 'ai-snapshot',
           handler: (event) => {
             try {
               const payload = JSON.parse(event.data)
@@ -868,7 +869,7 @@ export default function HomeOverviewPage() {
   ) => {
     if (deliveringKey != null) return '已有发送请求正在处理'
     if (!options?.expectedResume) return '简历预览尚未就绪，请稍候重试'
-    const started = startBossDeliver(job, {
+    const started = await startBossDeliver(job, {
       customGreeting: options.customGreeting ?? '',
       sendImgResume: Boolean(options.sendImgResume),
       allowRepeatChat: Boolean(options.allowRepeatChat),
@@ -886,7 +887,7 @@ export default function HomeOverviewPage() {
   const executeNonBossDeliverSingle = async (platform: PlatformId, job: SingleDeliverTargetJob) => {
     if (deliveringKey != null) return
     setSingleDeliverError(null)
-    const started = startPlatformDeliver(platform, job)
+    const started = await startPlatformDeliver(platform, job)
     if (started.accepted) {
       setSingleDeliverTarget(null)
       setSingleDeliverError(null)
@@ -924,7 +925,7 @@ export default function HomeOverviewPage() {
       setGreetingModalJob(job)
     } else {
       setSingleDeliverError(null)
-      setSingleDeliverTarget({ platform: norm, job })
+      setSingleDeliverTarget({ platform: norm, job: { ...job, trackId: explicitTrackId ?? selectedTrackId ?? job.bestTrackId ?? null } })
     }
   }
 
@@ -1308,7 +1309,13 @@ export default function HomeOverviewPage() {
         ))}
 
         {/* 登录后后台自动同步自选方向时显示过渡态 */}
-        {syncingPlatforms.length > 0 && (
+        {taskCenter && (taskCenter.pendingCount.needsAction > 0 || taskCenter.pendingCount.runningTasks > 0) && (
+        <Link href="/queues" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-4 py-3 text-sm hover:border-primary/40">
+          <span className="font-medium">后台任务 · {taskCenter.pendingCount.runningTasks} 项运行中</span>
+          <span className="text-primary">{taskCenter.pendingCount.needsAction ? taskCenter.pendingCount.needsAction + ' 项需要处理' : '查看进度'} →</span>
+        </Link>
+      )}
+      {syncingPlatforms.length > 0 && (
           <div
             role="status"
             aria-live="polite"

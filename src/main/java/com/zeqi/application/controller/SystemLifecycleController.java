@@ -1,6 +1,9 @@
 package com.zeqi.application.controller;
 
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
+import com.zeqi.application.scoring.controller.QueueCenterController;
+import com.zeqi.worker.service.ManualBatchDeliverService;
+import org.springframework.web.bind.annotation.PathVariable;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -50,11 +53,7 @@ public class SystemLifecycleController {
         this.shutdownAction = shutdownAction;
     }
 
-    @PostMapping("/shutdown")
-    public ResponseEntity<Map<String, Object>> shutdown(
-            @RequestHeader(value = TOKEN_HEADER, required = false) String providedToken,
-            HttpServletRequest request
-    ) {
+    private ResponseEntity<Map<String, Object>> authorize(String providedToken, HttpServletRequest request) {
         if (expectedToken.isEmpty()) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
                     "success", false,
@@ -79,6 +78,42 @@ public class SystemLifecycleController {
             ));
         }
 
+        return null;
+    }
+
+    @PostMapping("/shutdown/{action}")
+    public ResponseEntity<Map<String, Object>> exitCheck(
+            @RequestHeader(value = TOKEN_HEADER, required = false) String providedToken,
+            @RequestHeader(value = "X-ZeQi-Exit-Id", required = false) String owner,
+            @PathVariable String action, HttpServletRequest request) {
+        var denied = authorize(providedToken, request);
+        if (denied != null) return denied;
+        var result = applicationContext.getBean(ManualBatchDeliverService.class).desktopExit(owner, action);
+        return switch (result) {
+            case READY -> ResponseEntity.ok(Map.of("success", true, "busy", false));
+            case BUSY -> ResponseEntity.accepted().body(Map.of("success", true, "busy", true));
+            case STALE -> ResponseEntity.status(409).body(Map.of("success", false, "message", "退出请求已失效"));
+        };
+    }
+
+    @PostMapping("/shutdown")
+    public ResponseEntity<Map<String, Object>> shutdown(
+            @RequestHeader(value = TOKEN_HEADER, required = false) String providedToken,
+            HttpServletRequest request
+    ) {
+        var denied = authorize(providedToken, request);
+        if (denied != null) return denied;
+        if (applicationContext != null) {
+            var deliveries = applicationContext.getBean(ManualBatchDeliverService.class);
+            String owner = request.getHeader("X-ZeQi-Exit-Id");
+            boolean direct = owner == null;
+            if (direct) owner = "direct-shutdown";
+            var state = deliveries.desktopExit(owner, direct ? "prepare" : "status");
+            if (state != ManualBatchDeliverService.ExitResult.READY) {
+                if (direct) deliveries.desktopExit(owner, "cancel");
+                return ResponseEntity.status(409).body(Map.of("success", false, "message", "请先确认投递任务已结束"));
+            }
+        }
         log.info("收到桌面壳优雅停机指令，准备释放浏览器引擎与数据库连接并退出...");
         if (shutdownAction != null) {
             shutdownAction.run();
@@ -121,6 +156,11 @@ public class SystemLifecycleController {
     static void closeActiveSseStreams(ConfigurableApplicationContext ctx) {
         if (ctx == null || !ctx.isActive()) {
             return;
+        }
+        try {
+            ctx.getBeansOfType(QueueCenterController.class, false, false).values().forEach(QueueCenterController::close);
+        } catch (Exception e) {
+            log.debug("停机关闭任务中心推送失败");
         }
         try {
             ctx.getBeansOfType(JobController.class, false, false).values()

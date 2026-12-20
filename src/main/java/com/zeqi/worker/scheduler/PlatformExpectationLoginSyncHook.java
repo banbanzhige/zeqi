@@ -155,8 +155,8 @@ public class PlatformExpectationLoginSyncHook {
                 }
                 return;
             }
-            if (monitorCoordinator != null && monitorCoordinator.getActiveBrowserPlatform() != null) {
-                log.info("平台 {} 正在执行采集任务，登录自动同步自选期望已自动让路", monitorCoordinator.getActiveBrowserPlatform());
+            if (monitorCoordinator != null && (monitorCoordinator.isBrowserInUse() || monitorCoordinator.isAccountBusy(canonical))) {
+                log.info("正在执行采集任务，登录自动同步自选期望已自动让路");
                 return;
             }
             if (!expectationService.shouldAutoSyncOnLogin(canonical) || !current.equals(pendingByPlatform.get(canonical))) {

@@ -45,6 +45,9 @@ import java.util.stream.Collectors;
 @RequestMapping("/api/liepin")
 @CrossOrigin(origins = "*")
 public class LiepinController {
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
+
 
     private static final Logger log = LoggerFactory.getLogger(LiepinController.class);
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
@@ -336,7 +339,8 @@ public class LiepinController {
 
     @PostMapping("/jobs/{id}/deliver")
     public ResponseEntity<Map<String, Object>> deliverSingleJob(@PathVariable Long id) {
-        Map<String, Object> result = liepinJobService.deliverSingleJob(id);
+        var result = manualDeliveries == null ? liepinJobService.deliverSingleJob(id)
+                : manualDeliveries.legacy("liepin", id, () -> liepinJobService.deliverSingleJob(id));
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

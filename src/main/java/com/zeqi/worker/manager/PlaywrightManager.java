@@ -43,6 +43,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -57,9 +58,12 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -106,8 +110,26 @@ public class PlaywrightManager {
     // 广西人才网页面（登录后按需采集）
     private Page gxrcPage;
 
+    // 仅控制线程访问。主页面与任务页的归属不能从域名或页签顺序推断。
+    @Getter(lombok.AccessLevel.PACKAGE)
+    private final Map<Page, String> scanPages = new IdentityHashMap<>();
+    @Getter(lombok.AccessLevel.NONE)
+    private final Set<Page> temporaryReads = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final List<String> LOGIN_PLATFORMS = List.of("liepin", "boss", "51job", "zhilian", "wpin", "gxrc");
+    @Getter(lombok.AccessLevel.NONE)
+    private final Set<String> pendingLoginChecks = new LinkedHashSet<>();
+    @Getter(lombok.AccessLevel.NONE)
+    private final Map<String, Long> lastLoginChecks = new HashMap<>();
+    private int loginCursor;
+
     // 登录状态追踪（平台 -> 是否已登录）
     private final Map<String, Boolean> loginStatus = new ConcurrentHashMap<>();
+    @Getter(lombok.AccessLevel.NONE)
+    private final Map<String, Long> sessionGenerations = new ConcurrentHashMap<>();
+
+    public long sessionGeneration(String platform) {
+        return sessionGenerations.getOrDefault(normalizePlatform(platform), 0L);
+    }
     private final Object loginStatusLock = new Object();
 
     // 已初始化的平台标签页集合（按需单平台创建，不再一次性弹 4 个标签页）
@@ -172,8 +194,6 @@ public class PlaywrightManager {
     // Playwright调试端口
     private static final int CDP_PORT = 7866;
 
-    // 登录状态探针的超时（毫秒）。探针失败只代表"没看到"，绝不能拖住主流程
-    private static final double LOCATOR_PROBE_TIMEOUT = 5000;
     private static final double BOSS_LOGIN_PROBE_TIMEOUT = 300;
 
     // waitForLoadState 的超时（毫秒）。
@@ -346,10 +366,12 @@ public class PlaywrightManager {
             if (activePlatform != null && !activePlatform.isBlank()) {
                 return "当前正在执行「" + com.zeqi.application.scoring.dto.ScoringModels.platformLabel(activePlatform) + "」采集或同步任务";
             }
+            if (monitorCoordinator.isBrowserInUse()) return "当前有多个平台正在采集或同步";
             if (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.isBrowserMaintenanceLocked()) {
                 return "当前正在执行系统维护或浏览器重启";
             }
         }
+        if (hasPendingBrowserEvents()) return "正在等待招聘平台返回结果";
         if (playwrightQueueDepth.get() > 0) {
             return "当前有浏览器操作任务正在排队或执行中";
         }
@@ -387,7 +409,7 @@ public class PlaywrightManager {
             if (!isInitialized()) {
                 return new RestartBrowserResult(false, false, "采集浏览器当前处于待命状态，新配置将在下次启动时自动生效");
             }
-            if (playwrightQueueDepth.get() > 0 || !initializingPlatforms.isEmpty() || !loggingOutPlatforms.isEmpty()) {
+            if (isPlaywrightBusy() || hasPendingBrowserEvents() || !initializingPlatforms.isEmpty() || !loggingOutPlatforms.isEmpty()) {
                 throw new IllegalStateException("当前有浏览器操作任务正在执行，请稍后再试");
             }
             runOnPlaywright(() -> {
@@ -452,15 +474,24 @@ public class PlaywrightManager {
     // ------------------------------------------------------------------
     private static final String PW_THREAD_NAME = "playwright-thread";
 
+    @Getter(lombok.AccessLevel.NONE)
+    private final AtomicReference<Thread> ownerThread = new AtomicReference<>();
     private final ExecutorService playwrightExecutor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, PW_THREAD_NAME);
+        ownerThread.set(thread);
         thread.setDaemon(true);
         return thread;
     });
 
     // 排队中 + 执行中的任务数，给定时监控做"忙就跳过"判断，避免任务堆积
     private final AtomicInteger playwrightQueueDepth = new AtomicInteger();
+    @Getter(lombok.AccessLevel.NONE)
+    private final AtomicInteger pendingBrowserEvents = new AtomicInteger();
     private final Object playwrightSubmissionLock = new Object();
+
+    void beginEventWait() { pendingBrowserEvents.incrementAndGet(); }
+    void endEventWait() { pendingBrowserEvents.decrementAndGet(); }
+    public boolean hasPendingBrowserEvents() { return pendingBrowserEvents.get() != 0; }
 
     private <T> Future<T> submitPlaywrightTask(Callable<T> task, boolean onlyIfIdle) {
         synchronized (playwrightSubmissionLock) {
@@ -470,13 +501,13 @@ public class PlaywrightManager {
                 playwrightQueueDepth.incrementAndGet();
             }
             try {
-                return playwrightExecutor.submit(() -> {
-                    try {
-                        return task.call();
-                    } finally {
+                var command = new FutureTask<>(task) {
+                    @Override protected void done() {
                         playwrightQueueDepth.decrementAndGet();
                     }
-                });
+                };
+                playwrightExecutor.execute(command);
+                return command;
             } catch (RejectedExecutionException e) {
                 playwrightQueueDepth.decrementAndGet();
                 throw e;
@@ -485,8 +516,8 @@ public class PlaywrightManager {
     }
 
     /** 当前是否已经在 Playwright 线程上（嵌套调用要就地执行，否则自己等自己会死锁） */
-    private boolean onPlaywrightThread() {
-        return PW_THREAD_NAME.equals(Thread.currentThread().getName());
+    boolean onPlaywrightThread() {
+        return Thread.currentThread() == ownerThread.get();
     }
 
     /**
@@ -500,13 +531,30 @@ public class PlaywrightManager {
                 throw toRuntime(e);
             }
         }
+        // 等待方中断只能撤回尚未领取的命令。已开始的命令必须拿到真实结果后再交还页面。
+        AtomicBoolean claimed = new AtomicBoolean();
+        var owned = com.zeqi.worker.service.DeliveryAttempt.capture(task);
+        Future<T> command = submitPlaywrightTask(() -> {
+            if (!claimed.compareAndSet(false, true)) throw new java.util.concurrent.CancellationException();
+            return owned.call();
+        }, false);
+        boolean interrupted = false;
         try {
-            return submitPlaywrightTask(task, false).get();
+            for (;;) {
+                try {
+                    return command.get();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    if (claimed.compareAndSet(false, true)) {
+                        command.cancel(false);
+                        throw new RuntimeException("等待Playwright任务被中断", e);
+                    }
+                }
+            }
         } catch (ExecutionException e) {
             throw toRuntime(e.getCause());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("等待Playwright任务被中断", e);
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
@@ -633,22 +681,16 @@ public class PlaywrightManager {
     /**
      * 确保持久化浏览器上下文已启动（不预开业务标签页）。
      */
-    public synchronized void ensureBrowserContextReady() {
-        if (isInitialized()) {
-            return;
-        }
+    public void ensureBrowserContextReady() {
         runOnPlaywright(this::ensureBrowserContextReadyInternal);
     }
 
-    /**
-     * 按需确保指定平台的页面已就绪：若浏览器未启动则先按优先级链拉起，再仅打开该平台的标签页。
-     */
-    public synchronized void ensurePlatformReady(String platform) {
+    /** 就绪检查与初始化在同一控制线程上串行，调用方无需持有管理器锁等待驱动。 */
+    public void ensurePlatformReady(String platform) {
         String key = normalizePlatform(platform);
-        if (isPlatformReady(key)) {
-            return;
-        }
-        runOnPlaywright(() -> ensurePlatformReadyInternal(key, false));
+        runOnPlaywright(() -> {
+            if (!isPlatformReady(key)) ensurePlatformReadyInternal(key, false);
+        });
     }
 
     /**
@@ -657,14 +699,15 @@ public class PlaywrightManager {
      *
      * @return 是否刚执行了冷启动直达登录页
      */
-    private synchronized boolean ensurePlatformReadyForLogin(String platform) {
+    private boolean ensurePlatformReadyForLogin(String platform) {
         String key = normalizePlatform(platform);
-        if (isPlatformReady(key)) {
-            return false;
-        }
-        boolean directToLogin = ("liepin".equals(key) || "51job".equals(key) || "wpin".equals(key) || "gxrc".equals(key)) && !hasSavedSession(key);
-        runOnPlaywright(() -> ensurePlatformReadyInternal(key, directToLogin));
-        return directToLogin;
+        return callOnPlaywright(() -> {
+            if (isPlatformReady(key)) return false;
+            boolean directToLogin = ("liepin".equals(key) || "51job".equals(key)
+                    || "wpin".equals(key) || "gxrc".equals(key)) && !hasSavedSession(key);
+            ensurePlatformReadyInternal(key, directToLogin);
+            return directToLogin;
+        });
     }
 
     /**
@@ -919,6 +962,10 @@ public class PlaywrightManager {
             initializedPlatforms.clear();
             initializingPlatforms.clear();
             startupBlankPages.clear();
+            scanPages.clear();
+            temporaryReads.clear();
+            pendingLoginChecks.clear();
+            lastLoginChecks.clear();
             loginWindowUntilMs.clear();
             lastZhilianDiagKey = "";
             if ("UNEXPECTED_CLOSE".equals(closeReason)) {
@@ -1306,16 +1353,10 @@ public class PlaywrightManager {
         return observeBossLogin(bossPage) == BossLoginState.SIGNED_IN;
     }
 
-    /**
-     * 带超时的可见性探测。
-     * <p>
-     * 不能直接用 Locator.isVisible()：Boss 首页会连续做客户端跳转，
-     * 期间 frame 反复重建，这个调用会一直等下去（实测把初始化线程焊死了 2 分钟以上都不返回）。
-     * 登录检测只是个探针，等不到就当作"没看到"，绝不能阻塞主流程。
-     */
+    /** 仅读取当下是否可见。确需等待的登录判定使用各平台自己的有界 waitFor。 */
     private boolean isVisibleQuick(Locator locator) {
         try {
-            return locator.isVisible(new Locator.IsVisibleOptions().setTimeout(LOCATOR_PROBE_TIMEOUT));
+            return locator.isVisible(new Locator.IsVisibleOptions());
         } catch (Exception e) {
             return false;
         }
@@ -1327,17 +1368,7 @@ public class PlaywrightManager {
      * @param page 页面实例
      */
     private void setupLoginMonitoring(Page page) {
-        // 监听页面导航事件，检测URL变化
-        page.onFrameNavigated(frame -> {
-            if (frame == page.mainFrame()) {
-                // 事件回调是在别的调用"进行中"被派发的，此时再去调 Playwright 属于重入，
-                // 会打断正在进行的导航。所以除了暂停标志，还要避开前台任务运行期。
-                if (!bossMonitoringPaused && !isPlaywrightBusy()) {
-                    checkLoginStatus(page, "boss");
-                }
-            }
-        });
-
+        observeNavigation("boss", page);
         log.info("{}平台登录状态监控已启用", "boss");
     }
 
@@ -1581,16 +1612,7 @@ public class PlaywrightManager {
      * @param page 页面实例
      */
     private void setupLiepinLoginMonitoring(Page page) {
-        // 监听页面导航事件，检测URL变化
-        page.onFrameNavigated(frame -> {
-            if (frame == page.mainFrame()) {
-                // 事件回调里再调 Playwright 属于重入，会打断前台任务正在进行的导航
-                if (!liepinMonitoringPaused && !isPlaywrightBusy()) {
-                    checkLiepinLoginStatus(page);
-                }
-            }
-        });
-
+        observeNavigation("liepin", page);
         log.info("猎聘平台登录状态监控已启用");
     }
 
@@ -1870,21 +1892,7 @@ public class PlaywrightManager {
      * @param page 页面实例
      */
     private void setup51jobLoginMonitoring(Page page) {
-        page.onFrameNavigated(frame -> {
-            if (frame == page.mainFrame()) {
-                if (!job51MonitoringPaused && !isPlaywrightBusy()) {
-                    check51jobLoginStatus(page);
-                    try {
-                        String url = readLivePageUrl(page);
-                        if (is51jobLoginPageUrl(url) || isOAuthOrThirdPartyLoginUrl(url)) {
-                            record51jobLoginPageSnapshot(page, "FRAME_NAVIGATED");
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        });
-
+        observeNavigation("51job", page);
         log.info("51job平台登录状态监控已启用");
     }
 
@@ -2423,7 +2431,8 @@ public class PlaywrightManager {
                 List<Page> pages = context.pages();
                 if (pages != null) {
                     for (Page candidate : new ArrayList<>(pages)) {
-                        if (candidate == null || candidate == primaryPage
+                        if (candidate == null || candidate == primaryPage || scanPages.containsKey(candidate)
+                                || temporaryReads.contains(candidate) || candidate == wpinPage || candidate == gxrcPage
                                 || candidate == bossPage || candidate == liepinPage || candidate == job51Page) {
                             continue;
                         }
@@ -2466,15 +2475,7 @@ public class PlaywrightManager {
      * @param page 页面实例
      */
     private void setupZhilianLoginMonitoring(Page page) {
-        // 监听页面导航事件，检测URL变化
-        page.onFrameNavigated(frame -> {
-            if (frame == page.mainFrame()) {
-                if (!zhilianMonitoringPaused && !isPlaywrightBusy()) {
-                    checkZhilianLoginStatus(page);
-                }
-            }
-        });
-
+        observeNavigation("zhilian", page);
         log.info("智联招聘平台登录状态监控已启用");
     }
 
@@ -2548,45 +2549,6 @@ public class PlaywrightManager {
         } catch (Exception ignored) {
         }
         return count;
-    }
-
-    private Page adoptOpenZhilianPageIfClosed() {
-        if (context == null || browserClosed) {
-            return null;
-        }
-        if (zhilianPage != null) {
-            try {
-                if (!zhilianPage.isClosed()) {
-                    return zhilianPage;
-                }
-            } catch (Exception ignored) {
-            }
-        }
-        try {
-            List<Page> pages = context.pages();
-            if (pages != null) {
-                for (Page candidate : new ArrayList<>(pages)) {
-                    if (candidate == null || candidate == bossPage || candidate == liepinPage || candidate == job51Page) {
-                        continue;
-                    }
-                    try {
-                        if (candidate.isClosed()) {
-                            continue;
-                        }
-                        String url = safePageUrl(candidate);
-                        if (isZhaopinHost(url)) {
-                            zhilianPage = candidate;
-                            setupZhilianLoginMonitoring(candidate);
-                            log.info("智联招聘原标签页已关闭，自动接管当前打开的智联标签页: {}", stripUrlQuery(url));
-                            return candidate;
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return null;
     }
 
     /**
@@ -3451,13 +3413,7 @@ public class PlaywrightManager {
     }
 
     private void setupWpinLoginMonitoring(Page page) {
-        page.onFrameNavigated(frame -> {
-            if (frame == page.mainFrame()) {
-                if (!wpinMonitoringPaused && !isPlaywrightBusy()) {
-                    checkWpinLoginStatus(page);
-                }
-            }
-        });
+        observeNavigation("wpin", page);
         log.info("外聘网平台登录状态监控已启用");
     }
 
@@ -3642,13 +3598,7 @@ public class PlaywrightManager {
     }
 
     private void setupGxrcLoginMonitoring(Page page) {
-        page.onFrameNavigated(frame -> {
-            if (frame == page.mainFrame()) {
-                if (!gxrcMonitoringPaused && !isPlaywrightBusy()) {
-                    checkGxrcLoginStatus(page);
-                }
-            }
-        });
+        observeNavigation("gxrc", page);
         log.info("广西人才网平台登录状态监控已启用");
     }
 
@@ -4058,6 +4008,7 @@ public class PlaywrightManager {
             if (!loggingOutPlatforms.add(key)) {
                 throw new IllegalStateException("正在退出登录，请稍后再试");
             }
+            sessionGenerations.merge(key, 1L, Long::sum);
         }
         try {
             runOnPlaywright(() -> {
@@ -4418,49 +4369,58 @@ public class PlaywrightManager {
         return Pattern.compile("(^|\\.)" + literal + "$", Pattern.CASE_INSENSITIVE);
     }
 
-    /**
-     * 定时检查登录状态（每3秒）
-     * 仅在抓岗浏览器已按需拉起后，检查已打开的平台标签页。
-     */
-    @Scheduled(fixedDelay = 3000)
+    // 导航回调可能发生在另一平台的浏览器调用中，只记待查平台，不在回调里再读页面。
+    private void observeNavigation(String key, Page page) {
+        Frame main = page.mainFrame();
+        page.onFrameNavigated(frame -> {
+            if (frame == main && getPlatformPage(key) == page) pendingLoginChecks.add(key);
+        });
+    }
+
+    private boolean monitoringPaused(String key) {
+        return switch (key) {
+            case "boss" -> bossMonitoringPaused;
+            case "liepin" -> liepinMonitoringPaused;
+            case "51job" -> job51MonitoringPaused;
+            case "zhilian" -> zhilianMonitoringPaused;
+            case "wpin" -> wpinMonitoringPaused;
+            case "gxrc" -> gxrcMonitoringPaused;
+            default -> true;
+        };
+    }
+
+    /** 每次最多检查一个平台。六平台轮转，常规探测仍按每个平台约 3 秒一次。 */
+    @Scheduled(fixedDelay = 500)
     public void scheduledLoginCheck() {
-        if (!isInitialized()) {
+        if (!isInitialized() || hasPendingBrowserEvents()) return;
+        tryRunOnPlaywright(this::probeNextLogin);
+    }
+
+    private void probeNextLogin() {
+        if (!isInitialized() || hasPendingBrowserEvents()) return;
+        long now = System.nanoTime();
+        for (int i = 0; i < LOGIN_PLATFORMS.size(); i++) {
+            String key = LOGIN_PLATFORMS.get(loginCursor);
+            loginCursor = (loginCursor + 1) % LOGIN_PLATFORMS.size();
+            if (monitoringPaused(key) || !initializedPlatforms.contains(key)) continue;
+            Long last = lastLoginChecks.get(key);
+            if (!pendingLoginChecks.contains(key) && last != null && now - last < TimeUnit.SECONDS.toNanos(3)) continue;
+            Page page = getPlatformPage(key);
+            if (page != null && page.isClosed()) page = null;
+            // 主页已关闭时只观察其他智联页的登录证据，绝不接管或导航用户页。
+            if (page == null && !"zhilian".equals(key)) continue;
+            pendingLoginChecks.remove(key);
+            lastLoginChecks.put(key, now);
+            switch (key) {
+                case "boss" -> checkLoginStatus(page, key);
+                case "liepin" -> checkLiepinLoginStatus(page);
+                case "51job" -> check51jobLoginStatus(page);
+                case "zhilian" -> checkZhilianLoginStatus(page);
+                case "wpin" -> checkWpinLoginStatus(page);
+                case "gxrc" -> checkGxrcLoginStatus(page);
+            }
             return;
         }
-        // 必须跑在 Playwright 专用线程上；线程正忙（例如正在投递）就直接跳过这一轮，
-        // 否则会打断投递流程里正在进行的导航
-        tryRunOnPlaywright(() -> {
-            if (!isInitialized()) {
-                return;
-            }
-            try {
-                if (liepinPage != null && !liepinPage.isClosed() && !liepinMonitoringPaused) {
-                    checkLiepinLoginStatus(liepinPage);
-                }
-                if (bossPage != null && !bossPage.isClosed() && !bossMonitoringPaused) {
-                    checkLoginStatus(bossPage, "boss");
-                }
-                if (job51Page != null && !job51Page.isClosed() && !job51MonitoringPaused) {
-                    check51jobLoginStatus(job51Page);
-                }
-                if (zhilianPage != null && !zhilianPage.isClosed() && !zhilianMonitoringPaused) {
-                    checkZhilianLoginStatus(zhilianPage);
-                } else if (!zhilianMonitoringPaused && initializedPlatforms.contains("zhilian")) {
-                    Page adopted = adoptOpenZhilianPageIfClosed();
-                    if (adopted != null) {
-                        checkZhilianLoginStatus(adopted);
-                    }
-                }
-                if (wpinPage != null && !wpinPage.isClosed() && !wpinMonitoringPaused) {
-                    checkWpinLoginStatus(wpinPage);
-                }
-                if (gxrcPage != null && !gxrcPage.isClosed() && !gxrcMonitoringPaused) {
-                    checkGxrcLoginStatus(gxrcPage);
-                }
-            } catch (Exception e) {
-                log.debug("定时登录检测异常: {}", e.getMessage());
-            }
-        });
     }
 
     /**
@@ -4486,7 +4446,7 @@ public class PlaywrightManager {
     @PreDestroy
     public void destroy() {
         if (playwright == null && context == null) {
-            playwrightExecutor.shutdownNow();
+            shutdownController();
             return;
         }
         log.info("开始优雅关闭Playwright管理器...");
@@ -4542,7 +4502,13 @@ public class PlaywrightManager {
         } catch (Exception e) {
             log.warn("优雅关闭Playwright管理器超时或异常（强制收尾）: {}", e.getMessage());
         } finally {
-            playwrightExecutor.shutdownNow();
+            shutdownController();
+        }
+    }
+
+    private void shutdownController() {
+        for (Runnable queued : playwrightExecutor.shutdownNow()) {
+            if (queued instanceof Future<?> command) command.cancel(false);
         }
     }
 
@@ -4571,10 +4537,30 @@ public class PlaywrightManager {
      * 在已登录的共享浏览器上下文中，以独立临时标签页执行只读任务（执行完毕自动关闭临时页，绝不干扰主采集页）。
      * 优先以 CDP 后台标签页打开，避免抢占用户当前阅读/聊天的页面焦点。
      */
+    public <T> T callReadOnlyMonitor(String platform, java.util.function.BooleanSupplier stopped,
+                                       java.util.function.Supplier<T> task, Predicate<T> loginExpired) {
+        String key = normalizePlatform(platform);
+        T result = BackgroundReads.run(this, key, stopped, task);
+        if (result != null && loginExpired.test(result)) markLoginExpired(key);
+        return result;
+    }
+
+    public <T> T callWithScanTab(String platform, java.util.function.Function<Page, T> action,
+                                 java.util.function.BooleanSupplier stopped) {
+        String key = normalizePlatform(platform);
+        ensurePlatformReady(key);
+        return BackgroundReads.run(this, key, stopped, () -> {
+            Page tab = BackgroundReads.read(() -> openBackgroundReadOnlySubTab(key, "平台采集工作页"));
+            if (tab == null) throw new IllegalStateException("暂时无法打开后台工作页，已顺延");
+            try { return action.apply(tab); }
+            finally { BackgroundReads.close(tab); }
+        });
+    }
+
     public <T> T callWithReadOnlyTab(String platform, java.util.function.Function<Page, T> action) {
         String key = normalizePlatform(platform);
         ensurePlatformReady(key);
-        return callOnPlaywright(() -> withTemporaryReadOnlyPage(key, action, true));
+        return callOnPlaywright(() -> withTemporaryReadOnlyPage(key, action, true, false));
     }
 
     /**
@@ -4728,16 +4714,13 @@ public class PlaywrightManager {
      */
     public Page preservePlatformPageIfUserBrowsing(String platform) {
         String key = normalizePlatform(platform);
-        if (!isPlatformReady(key)) {
-            return getPlatformPage(key);
-        }
-        return callOnPlaywright(() -> preservePlatformPageOnPlaywrightThread(key));
+        return callOnPlaywright(() -> isPlatformReady(key) ? preservePlatformPageOnPlaywrightThread(key) : null);
     }
 
     private Page preservePlatformPageOnPlaywrightThread(String key) {
         Page current = getPlatformPage(key);
         if (current == null || current.isClosed() || context == null || browserClosed) {
-            return current;
+            return null;
         }
         String currentUrl = safePageUrl(current);
         Page ephemeralScanPage = createBackgroundTab(key + "定时监控临时后台页", false);
@@ -4747,6 +4730,8 @@ public class PlaywrightManager {
             return null;
         }
         ephemeralScanPage.setDefaultTimeout(DEFAULT_TIMEOUT);
+        scanPages.put(ephemeralScanPage, key);
+        ephemeralScanPage.onClose(scanPages::remove);
         log.info("已保留用户当前 {} 标签页（{}），并启用独立临时后台页执行本轮定时巡检",
                 key, stripUrlQuery(currentUrl));
         return ephemeralScanPage;
@@ -4760,12 +4745,13 @@ public class PlaywrightManager {
     public void releaseScheduledBackgroundScanPage(String platform, Page scanPage, boolean keepOpenForUserAction) {
         if (scanPage == null) return;
         String key = normalizePlatform(platform);
-        if (keepOpenForUserAction) {
-            log.info("定时巡检触发安全验证，已保留 {} 后台扫描页供用户手动核对处理", key);
-            return;
-        }
         try {
             callOnPlaywright(() -> {
+                if (keepOpenForUserAction) {
+                    scanPages.remove(scanPage, key);
+                    log.info("定时巡检触发安全验证，已保留 {} 后台扫描页供用户手动核对处理", key);
+                    return null;
+                }
                 releaseScheduledBackgroundScanPageOnPlaywrightThread(key, scanPage);
                 return null;
             });
@@ -4775,7 +4761,7 @@ public class PlaywrightManager {
     }
 
     private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
-        if (scanPage == null || scanPage.isClosed()) return;
+        if (scanPage == null || !key.equals(scanPages.get(scanPage)) || scanPage.isClosed()) return;
         if (scanPage == getPlatformPage(key)) return;
         if (isInteractiveUserPageUrl(key, safePageUrl(scanPage)) || hasActiveChatDraftOnPage(scanPage)) {
             log.info("检测到 {} 临时后台页正处于用户交互页面或聊天编辑状态，保留该页不自动关闭", key);
@@ -4816,6 +4802,8 @@ public class PlaywrightManager {
         String url = rawUrl.toLowerCase(Locale.ROOT);
         return switch (platform) {
             case "boss" -> url.contains("/web/geek/chat")
+                    || url.contains("/web/user/safe/verify-slider") || url.contains("/web/passport/zp/verify")
+                    || url.contains("/web/passport/zp/security") || url.contains("security-check")
                     || url.contains("/job_detail/")
                     || url.contains("/web/geek/resume")
                     || url.contains("/web/geek/account");
@@ -4852,10 +4840,12 @@ public class PlaywrightManager {
         if (tempPage == null) {
             return null;
         }
+        temporaryReads.add(tempPage);
         try {
             return action.apply(tempPage);
         } finally {
             closeQuietly(tempPage, key + "只读进展同步临时页");
+            temporaryReads.remove(tempPage);
             if (!background || allowForegroundFallback) {
                 Page loginPage = resolvePreferredForegroundPage();
                 if (loginPage != null) {
@@ -4899,9 +4889,11 @@ public class PlaywrightManager {
     public Page openBackgroundReadOnlySubTab(String platform, String label) {
         String key = normalizePlatform(platform);
         if (context == null || browserClosed) return null;
-        Page page = createBackgroundTabOrFallback(label);
+        Page page = createBackgroundTab(label, false);
         if (page != null) {
             page.setDefaultTimeout(DEFAULT_TIMEOUT);
+            temporaryReads.add(page);
+            page.onClose(temporaryReads::remove);
             attachDiagnosticResponseListener(key, page);
         }
         return page;
@@ -5046,7 +5038,7 @@ public class PlaywrightManager {
     /**
      * 兼容旧入口：确保抓岗浏览器及 Boss 平台页可用（若已关闭则自动重新拉起）。
      */
-    public synchronized void ensureReady() {
+    public void ensureReady() {
         ensurePlatformReady("boss");
     }
 
@@ -5133,6 +5125,7 @@ public class PlaywrightManager {
                 loginWindowUntilMs.remove(key);
             }
             previousStatus = loginStatus.put(key, isLoggedIn);
+            if (!isLoggedIn && Boolean.TRUE.equals(previousStatus)) sessionGenerations.merge(key, 1L, Long::sum);
         }
 
         if ((previousStatus == null || previousStatus != isLoggedIn)

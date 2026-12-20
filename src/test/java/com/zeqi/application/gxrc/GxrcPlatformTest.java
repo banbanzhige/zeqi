@@ -698,7 +698,7 @@ class GxrcPlatformTest {
         assertTrue(disabledKwCollector.buildExecutionPlans(disabledKwSvc.getConfig(), null, 60, 30).isEmpty());
         GxrcCollector.CollectionResult skippedRes = disabledKwCollector.executeCollection(null, false, () -> false, null);
         assertEquals(0, skippedRes.getScannedCount());
-        verify(pm, never()).callWithReadOnlyTab(anyString(), any());
+        verify(pm, never()).callWithScanTab(anyString(), any(), any());
 
         // 4. 多页 maxJobsPerKeyword 上限 + CLOSED 详情不入库新岗且关闭已有岗 + 后台子标签页打开
         var browser = mock(com.zeqi.worker.manager.PlaywrightManager.class);
@@ -708,7 +708,7 @@ class GxrcPlatformTest {
         var rhythm = mock(com.zeqi.application.notification.service.NotificationRhythmService.class);
 
         when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_GXRC)).thenReturn(true);
-        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_GXRC), any())).thenAnswer(inv -> {
+        when(browser.callWithScanTab(eq(ScoringModels.PLATFORM_GXRC), any(), any())).thenAnswer(inv -> {
             java.util.function.Function<com.microsoft.playwright.Page, GxrcCollector.CollectionResult> fn = inv.getArgument(1);
             return fn.apply(searchPage);
         });
@@ -1378,7 +1378,7 @@ class GxrcPlatformTest {
         var svc2 = mock(GxrcService.class);
         var expSvc = mock(com.zeqi.application.scoring.service.PlatformExpectationService.class);
         when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_GXRC)).thenReturn(true);
-        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_GXRC), any())).thenAnswer(inv -> {
+        when(browser.callWithScanTab(eq(ScoringModels.PLATFORM_GXRC), any(), any())).thenAnswer(inv -> {
             java.util.function.Function<com.microsoft.playwright.Page, GxrcCollector.CollectionResult> fn = inv.getArgument(1);
             return fn.apply(searchPage);
         });
@@ -2020,7 +2020,7 @@ class GxrcPlatformTest {
         when(trackSvc.getProfileForTrack(37L)).thenReturn(ScoringModels.PreferenceProfileDto.builder().homeCity("南宁市").build());
         when(expSvc.listActiveBindingsForExecution(eq(ScoringModels.PLATFORM_GXRC), isNull())).thenReturn(List.of(b1));
         when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_GXRC)).thenReturn(true);
-        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_GXRC), any())).thenAnswer(inv -> {
+        when(browser.callWithScanTab(eq(ScoringModels.PLATFORM_GXRC), any(), any())).thenAnswer(inv -> {
             java.util.function.Function<com.microsoft.playwright.Page, GxrcCollector.CollectionResult> fn = inv.getArgument(1);
             return fn.apply(page);
         });
@@ -2268,7 +2268,7 @@ class GxrcPlatformTest {
         b1.setExpectLabel("电商运营经理/主管 · 南宁市");
         when(expSvc.listActiveBindingsForExecution(eq(ScoringModels.PLATFORM_GXRC), isNull())).thenReturn(List.of(b1));
         when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_GXRC)).thenReturn(true);
-        when(browser.callWithReadOnlyTab(eq(ScoringModels.PLATFORM_GXRC), any())).thenAnswer(inv -> {
+        when(browser.callWithScanTab(eq(ScoringModels.PLATFORM_GXRC), any(), any())).thenAnswer(inv -> {
             java.util.function.Function<com.microsoft.playwright.Page, GxrcCollector.CollectionResult> fn = inv.getArgument(1);
             return fn.apply(page);
         });

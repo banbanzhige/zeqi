@@ -157,7 +157,7 @@ class BossMonitorFeatureTest {
     @Test
     void manualScanRejectsAChangedGreetingSwitchBeforeStartingAWorker() {
         PlaywrightManager browser = mock(PlaywrightManager.class);
-        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(com.microsoft.playwright.Page.class));
         when(browser.isLoggedIn("boss")).thenReturn(true);
         ConfigService configService = mock(ConfigService.class);
         BossConfig config = new BossConfig();
@@ -176,7 +176,7 @@ class BossMonitorFeatureTest {
     @Test
     void forcedPureCollectionDisablesGreetingOnlyOnTheWorkerConfig() {
         PlaywrightManager browser = mock(PlaywrightManager.class);
-        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(com.microsoft.playwright.Page.class));
         when(browser.isLoggedIn("boss")).thenReturn(true);
         ConfigService configService = mock(ConfigService.class);
         when(configService.getBossConfig()).thenAnswer(call -> {
@@ -203,7 +203,7 @@ class BossMonitorFeatureTest {
     @ValueSource(booleans = {true, false})
     void serviceRecordsRiskBeforeLoginExpiryAndEmitsTerminalLoginEventAfterHistory(boolean risk) {
         PlaywrightManager browser = mock(PlaywrightManager.class);
-        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(com.microsoft.playwright.Page.class));
         when(browser.isLoggedIn("boss")).thenReturn(true);
         var summary = new Boss.RunSummary(Boss.ExecutionMode.MONITOR_SCAN,
                 3, 1, 0, 0, risk, false, List.of()).withLoginExpired(true);
@@ -399,6 +399,39 @@ class BossMonitorFeatureTest {
     }
 
     @Test
+    void duplicateTickAndManualStartDoNotRaceWakeOrRestartADisabledPlan() throws Exception {
+        var settings = new BossConfig();
+        settings.setMonitorEnabled(true);
+        settings.setMonitorActiveHours("00:00-00:00");
+        var config = mock(ConfigService.class);
+        when(config.getBossConfig()).thenReturn(settings);
+        var browser = mock(PlaywrightManager.class);
+        var service = mock(BossJobService.class);
+        var waking = new CountDownLatch(1);
+        var ready = new CountDownLatch(1);
+        when(browser.ensureLoggedInOrWake("boss")).thenAnswer(call -> {
+            waking.countDown();
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+        var scheduler = new BossMonitorScheduler(config, mock(BossService.class), service, browser);
+        scheduler.setNextScanAtForTest(LocalDateTime.now().minusMinutes(1));
+        Thread dispatched = scheduler.dispatchTick();
+        try {
+            assertTrue(dispatched.isVirtual());
+            assertTrue(waking.await(3, TimeUnit.SECONDS));
+            assertNull(scheduler.dispatchTick());
+            assertEquals(false, scheduler.triggerScanNow(null).get("success"));
+            settings.setMonitorEnabled(false);
+        } finally {
+            ready.countDown();
+        }
+        assertTrue(dispatched.join(Duration.ofSeconds(3)));
+        verify(browser).ensureLoggedInOrWake("boss");
+        verify(service, never()).executeMonitorScan(any(), anyString());
+    }
+
+    @Test
     void scheduledTickWakesSavedBossSessionInsteadOfSkippingAsLoggedOut() throws Exception {
         ConfigService configService = mock(ConfigService.class);
         BossConfig cfg = new BossConfig();
@@ -426,12 +459,12 @@ class BossMonitorFeatureTest {
 
         scheduler.tick();
 
-        verify(pm).ensureLoggedInOrWake("boss");
         assertTrue(scanStarted.await(3, TimeUnit.SECONDS), "重启后存在已保存会话时，定时监控应自动唤醒并执行扫描");
+        verify(pm).ensureLoggedInOrWake("boss");
     }
 
     @Test
-    void scheduledTickDefersWhenUserIsActiveInControlledBrowser() {
+    void scheduledTickDefersWhenUserIsActiveInControlledBrowser() throws Exception {
         ConfigService configService = mock(ConfigService.class);
         BossConfig cfg = new BossConfig();
         cfg.setMonitorEnabled(true);
@@ -449,7 +482,7 @@ class BossMonitorFeatureTest {
         BossMonitorScheduler scheduler = new BossMonitorScheduler(configService, bossService, jobService, pm);
         scheduler.setNextScanAtForTest(LocalDateTime.now().minusSeconds(5));
 
-        scheduler.tick();
+        assertTrue(scheduler.dispatchTick().join(Duration.ofSeconds(3)));
 
         verify(pm, never()).ensureLoggedInOrWake("boss");
         verify(jobService, never()).executeMonitorScan(any(), anyString());

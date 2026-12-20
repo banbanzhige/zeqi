@@ -29,7 +29,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.atomic.AtomicBoolean;
+import com.zeqi.worker.service.PlatformTaskState;
 import java.util.function.Consumer;
 
 /**
@@ -42,7 +42,7 @@ import java.util.function.Consumer;
 public class WpinMonitorScheduler {
 
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final int MAX_RECENT_RUNS = 10;
+    private static final int MAX_RECENT_RUNS = 20;
 
     private final WpinService wpinService;
     private final WpinCollector collector;
@@ -74,10 +74,17 @@ public class WpinMonitorScheduler {
     @Autowired(required = false)
     private NotificationRhythmService notificationRhythmService;
 
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicBoolean stopRequested = new AtomicBoolean(false);
+    private final PlatformTaskState scanState = new PlatformTaskState();
+    private volatile String currentTriggerSource;
     private final PendingQueueWaterlineGuard waterlineGuard = new PendingQueueWaterlineGuard();
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ConcurrentLinkedDeque<>();
+    private com.zeqi.worker.service.ScanHistory scanHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreScanHistory(com.zeqi.worker.service.ScanHistory history) {
+        scanHistory = history;
+        recentRuns.addAll(history.recent("wpin"));
+    }
 
     private volatile boolean monitorEnabledSnapshot;
     private volatile boolean pausedByRisk = false;
@@ -102,13 +109,31 @@ public class WpinMonitorScheduler {
         return lastMessage != null && !lastMessage.isBlank() ? lastMessage : fallback;
     }
 
+    public void onConfigUpdated(boolean enabled) {
+        monitorEnabledSnapshot = enabled;
+        if (!enabled) nextScanAt = null;
+        else if (!pausedByRisk && nextScanAt == null) nextScanAt = LocalDateTime.now().plusSeconds(30);
+    }
+
     public boolean isRunning() {
-        return running.get();
+        return scanState.isRunning();
+    }
+
+    public boolean stopScan(String runId) { return scanState.requestStop(runId); }
+
+    public Map<String, Object> queueStatus() {
+        var status = getStatusSnapshot(false);
+        status.put("runId", scanState.scanId());
+        status.put("stopping", scanState.isStopping());
+        status.put("currentTriggerSource", currentTriggerSource);
+        status.put("recentRuns", new ArrayList<>(recentRuns));
+        LocalDateTime next = nextScanAt;
+        status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));
+        return status;
     }
 
     public boolean requestStop() {
-        if (!running.get()) return false;
-        stopRequested.set(true);
+        if (!scanState.requestStop()) return false;
         lastMessage = "正在安全停止本轮外聘网采集…";
         return true;
     }
@@ -158,12 +183,14 @@ public class WpinMonitorScheduler {
 
         LocalDateTime now = LocalDateTime.now();
         if (!PlatformMonitorCoordinator.isWithinActiveHours(cfg.getMonitorActiveHours(), now.toLocalTime())) {
+            nextScanAt = PlatformMonitorCoordinator.nextActiveTime(cfg.getMonitorActiveHours(), now, nextScanAt);
             lastMessage = "当前处于静默时段（允许时段: " + cfg.getMonitorActiveHours() + "）";
             return;
         }
-        if (running.get()) return;
+        if (scanState.isRunning()) return;
         if (nextScanAt == null) {
-            nextScanAt = now.plusSeconds(30);
+            nextScanAt = com.zeqi.worker.service.ScanHistory.initialDue(now, 30, cfg.getMonitorIntervalMinutes(),
+                    recentRuns.peekFirst());
             return;
         }
         if (now.isBefore(nextScanAt)) return;
@@ -201,16 +228,12 @@ public class WpinMonitorScheduler {
             lastMessage = "请先登录外聘网账号后再启动采集";
             return false;
         }
-        if (!running.compareAndSet(false, true)) {
-            return false;
-        }
-        if (monitorCoordinator != null && !monitorCoordinator.tryAcquireBrowserSlot(ScoringModels.PLATFORM_WPIN)) {
-            running.set(false);
-            lastMessage = "当前已有其他平台占用抓岗浏览器，请稍后再试";
+        if (!scanState.tryStartScan()) {
             return false;
         }
 
-        stopRequested.set(false);
+
+        currentTriggerSource = trigger;
         pausedByRisk = false;
         riskVerifyUrl = null;
         startedAt = LocalDateTime.now();
@@ -218,14 +241,24 @@ public class WpinMonitorScheduler {
         currentProgressCurrent = 0;
         currentProgressTotal = 0;
 
-        CompletableFuture.runAsync(() -> {
+        Thread.startVirtualThread(() -> {
             LocalDateTime runStart = startedAt;
             WpinCollector.CollectionResult result = null;
+            PlatformMonitorCoordinator.Run run = null;
             try {
+                if (monitorCoordinator != null) {
+                    currentProgressMessage = "正在等待后台浏览器名额";
+                    run = monitorCoordinator.awaitScan(ScoringModels.PLATFORM_WPIN, PlatformMonitorCoordinator.Operation.READ_ONLY_STEP,
+                            scanState::isStopping, java.time.Duration.ofSeconds(20));
+                    if (run == null) {
+                        lastMessage = scanState.isStopping() ? "本轮已停止" : "浏览器繁忙，本轮已顺延";
+                        return;
+                    }
+                }
                 result = collector.executeCollection(
                         explicitTrackId,
                         fullMode,
-                        stopRequested::get,
+                        scanState::isStopping,
                         msg -> {
                             currentProgressMessage = msg.getMessage();
                             if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
@@ -254,9 +287,7 @@ public class WpinMonitorScheduler {
                 log.error("外聘网采集异常", e);
                 lastMessage = "外聘网采集异常: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
             } finally {
-                if (monitorCoordinator != null) {
-                    monitorCoordinator.releaseBrowserSlot(ScoringModels.PLATFORM_WPIN);
-                }
+                if (run != null) run.close();
                 LocalDateTime finished = LocalDateTime.now();
                 lastScanAt = finished;
                 try {
@@ -269,9 +300,9 @@ public class WpinMonitorScheduler {
                 } finally {
                     recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
                     currentProgressMessage = null;
-                    stopRequested.set(false);
+
                     if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_WPIN);
-                    running.set(false);
+                    scanState.finish();
                     if (result != null && result.isLoginExpired() && !result.isRiskPaused()) {
                         Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
                         if (sink != null) {
@@ -290,6 +321,10 @@ public class WpinMonitorScheduler {
      * 外聘网受控单岗一键投递（供岗位列表/抽屉单岗投递与手动确认批量投递共用）。
      */
     public Map<String, Object> deliverSingleJob(Long jobId) {
+        return deliverSingleJob(jobId, () -> false);
+    }
+
+    public Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("unconfirmed", false);
         out.put("loginExpired", false);
@@ -305,7 +340,7 @@ public class WpinMonitorScheduler {
             out.put("message", "外聘网正在等待阿里云安全验证，请先完成验证再投递");
             return out;
         }
-        if (running.get()) {
+        if (scanState.isRunning()) {
             out.put("success", false);
             out.put("message", "外聘网当前已有采集任务在运行，请等待完成或停止后再投递");
             return out;
@@ -342,7 +377,7 @@ public class WpinMonitorScheduler {
             return out;
         }
         try {
-            WpinCollector.SingleDeliverResult res = collector.deliverSingleJob(job);
+            WpinCollector.SingleDeliverResult res = collector.deliverSingleJob(job, cancelled);
             out.put("success", res.success());
             out.put("alreadyApplied", res.alreadyApplied());
             out.put("skipped", res.skipped());
@@ -402,13 +437,13 @@ public class WpinMonitorScheduler {
         WpinConfigDto cfg = detailed ? wpinService.getConfig() : null;
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("platform", ScoringModels.PLATFORM_WPIN);
-        boolean active = running.get();
+        boolean active = scanState.isRunning();
         map.put("running", active);
         map.put("isRunning", active);
         map.put("isLoggedIn", playwrightManager != null && playwrightManager.isLoggedIn(ScoringModels.PLATFORM_WPIN));
         map.put("savedSession", playwrightManager != null && playwrightManager.hasSavedSession(ScoringModels.PLATFORM_WPIN));
         map.put("loginChecked", playwrightManager == null || playwrightManager.isLoginChecked(ScoringModels.PLATFORM_WPIN));
-        map.put("stopping", active && stopRequested.get());
+        map.put("stopping", active && scanState.isStopping());
         map.put("lastRun", recentRuns.peekFirst());
         map.put("pausedByRisk", detailed ? isRiskPaused() : readCachedRiskPaused());
         map.put("riskVerifyUrl", riskVerifyUrl);
@@ -472,6 +507,7 @@ public class WpinMonitorScheduler {
                 0,
                 result != null ? result.getSummaryMessage() : lastMessage
         );
+        if (scanHistory != null) scanHistory.record("wpin", item);
         recentRuns.addFirst(item);
         while (recentRuns.size() > MAX_RECENT_RUNS) {
             recentRuns.removeLast();

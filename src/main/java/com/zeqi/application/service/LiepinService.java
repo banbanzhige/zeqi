@@ -1412,4 +1412,22 @@ public class LiepinService {
         pr.size = size;
         return pr;
     }
+    /** 任务中心只更新巡检三项。禁止读出整份平台设置再覆盖同期修改的简历、筛选或自动联系选项。 */
+    public void updateMonitorPlan(Integer enabled, Integer minutes, String hours) {
+        var existing = getFirstConfig();
+        if (existing == null) {
+            var first = new LiepinConfigEntity();
+            first.setMonitorEnabled(enabled);
+            first.setMonitorIntervalMinutes(minutes);
+            first.setMonitorActiveHours(hours);
+            saveOrUpdateFirstSelective(first);
+            return;
+        }
+        var patch = new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<LiepinConfigEntity>()
+                .eq("id", existing.getId())
+                .set(enabled != null, "monitor_enabled", enabled)
+                .set(minutes != null, "monitor_interval_minutes", minutes)
+                .set(hours != null, "monitor_active_hours", hours);
+        if (liepinConfigMapper.update(null, patch) != 1) throw new IllegalStateException("巡检计划已变化，请刷新后重试");
+    }
 }

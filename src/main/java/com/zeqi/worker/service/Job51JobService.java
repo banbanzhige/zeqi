@@ -39,7 +39,7 @@ public class Job51JobService implements JobPlatformService {
     private static final String SCORING_PLATFORM = ScoringModels.PLATFORM_JOB51;
     private static final String PLAYWRIGHT_PLATFORM = "51job";
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final int MAX_RECENT_RUNS = 10;
+    private static final int MAX_RECENT_RUNS = 20;
 
     private final PlaywrightManager playwrightManager;
     private final ObjectProvider<Job51> job51Provider;
@@ -89,6 +89,13 @@ public class Job51JobService implements JobPlatformService {
     private volatile Integer currentProgressCurrent = null;
     private volatile Integer currentProgressTotal = null;
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ArrayDeque<>();
+    private com.zeqi.worker.service.ScanHistory scanHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreScanHistory(com.zeqi.worker.service.ScanHistory history) {
+        scanHistory = history;
+        recentRuns.addAll(history.recent("job51"));
+    }
 
     public boolean isInRiskCooldown() {
         return platformRiskCooldown.isActive(SCORING_PLATFORM, Instant.now());
@@ -164,14 +171,17 @@ public class Job51JobService implements JobPlatformService {
             rawCb.accept(pm);
         };
 
-        if (!taskState.tryStart()) {
+        if (!taskState.tryStartScan()) {
             rawCb.accept(JobProgressMessage.warning(PLAYWRIGHT_PLATFORM, "51job 任务已在运行中"));
             return null;
         }
-        boolean slotAcquired = false;
+        boolean shared = mode == Job51.ExecutionMode.MONITOR_SCAN && Boolean.FALSE.equals(requestedAutoDeliver);
+        var scan = monitorCoordinator == null ? null : monitorCoordinator.awaitScan(SCORING_PLATFORM,
+                shared ? com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Operation.READ_ONLY_STEP
+                        : com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Operation.SCAN,
+                this::shouldStop, java.time.Duration.ofSeconds(20));
         if (monitorCoordinator != null) {
-            slotAcquired = monitorCoordinator.tryAcquireBrowserSlot(SCORING_PLATFORM);
-            if (!slotAcquired) {
+            if (scan == null) {
                 if (pendingQueueCountService != null) pendingQueueCountService.invalidate(SCORING_PLATFORM);
                 taskState.finish();
                 String active = monitorCoordinator.getActiveBrowserPlatform();
@@ -204,12 +214,8 @@ public class Job51JobService implements JobPlatformService {
                 cb.accept(JobProgressMessage.error(PLAYWRIGHT_PLATFORM, "请先登录 51job"));
                 return null;
             }
-            Page page = isScheduled
-                    ? playwrightManager.preservePlatformPageIfUserBrowsing(PLAYWRIGHT_PLATFORM)
-                    : playwrightManager.getJob51Page();
-            if (isScheduled) {
-                ephemeralScheduledPage = page;
-            }
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLAYWRIGHT_PLATFORM);
+            ephemeralScheduledPage = page;
             if (page == null) {
                 cb.accept(isScheduled
                         ? JobProgressMessage.warning(PLAYWRIGHT_PLATFORM, "未能创建不抢焦点的后台标签页，为避免打断当前浏览，本轮定时扫描已顺延")
@@ -307,8 +313,11 @@ public class Job51JobService implements JobPlatformService {
                 job51.setProgressCallback(job51Callback);
                 job51.setShouldStopCallback(this::shouldStop);
                 job51.prepare();
-                summary = playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
-                    () -> job51.execute(mode, requestedAutoDeliver), Job51.RunSummary::hitLoginExpired);
+                summary = shared && scan != null
+                        ? playwrightManager.callReadOnlyMonitor(PLAYWRIGHT_PLATFORM, () -> shouldStop() || !scan.ownsBrowser(),
+                                () -> job51.execute(mode, false), Job51.RunSummary::hitLoginExpired)
+                        : playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
+                                () -> job51.execute(mode, requestedAutoDeliver), Job51.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0, failedKw = 0;
                 boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
@@ -330,7 +339,7 @@ public class Job51JobService implements JobPlatformService {
                     currentActiveTrackId = track.getId();
                     currentActiveTrackName = track.getName();
                     currentActiveTrackIndex = idx + 1;
-                    if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(SCORING_PLATFORM, track.getId(), track.getName());
+                    if (scan != null) scan.setTrack(track.getId(), track.getName());
                     String prefix = multiTrackMode ? "[" + track.getName() + "] " : "";
                     if (multiTrackMode) {
                         cb.accept(JobProgressMessage.info(PLAYWRIGHT_PLATFORM, String.format("轮转至第 %d/%d 个求职岗位「%s」...",
@@ -354,8 +363,11 @@ public class Job51JobService implements JobPlatformService {
                     job51.setShouldStopCallback(this::shouldStop);
                     job51.prepare();
 
-                    Job51.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
-                            () -> job51.execute(mode, requestedAutoDeliver), Job51.RunSummary::hitLoginExpired);
+                    Job51.RunSummary sub = shared && scan != null
+                        ? playwrightManager.callReadOnlyMonitor(PLAYWRIGHT_PLATFORM, () -> shouldStop() || !scan.ownsBrowser(),
+                                () -> job51.execute(mode, false), Job51.RunSummary::hitLoginExpired)
+                        : playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
+                                () -> job51.execute(mode, requestedAutoDeliver), Job51.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -525,9 +537,7 @@ public class Job51JobService implements JobPlatformService {
             currentPlannedTrackNames = Collections.emptyList();
             currentProgressCurrent = null;
             currentProgressTotal = null;
-            if (monitorCoordinator != null) {
-                monitorCoordinator.setActiveTrack(SCORING_PLATFORM, null, null);
-            }
+            if (scan != null) scan.setTrack(null, null);
             if (ephemeralScheduledPage != null) {
                 try {
                     playwrightManager.releaseScheduledBackgroundScanPage(PLAYWRIGHT_PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
@@ -536,9 +546,7 @@ public class Job51JobService implements JobPlatformService {
             try {
                 playwrightManager.resume51jobMonitoring();
             } catch (Exception ignored) {}
-            if (slotAcquired && monitorCoordinator != null) {
-                monitorCoordinator.releaseBrowserSlot(SCORING_PLATFORM);
-            }
+            if (scan != null) scan.close();
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(SCORING_PLATFORM);
             taskState.finish();
         }
@@ -593,6 +601,7 @@ public class Job51JobService implements JobPlatformService {
             }
         }
 
+        Page deliveryPage = null;
         try {
             runningSince = System.currentTimeMillis();
             currentStartedAt = LocalDateTime.now();
@@ -600,10 +609,12 @@ public class Job51JobService implements JobPlatformService {
             currentTaskMode = "SINGLE_DELIVER";
 
             playwrightManager.ensurePlatformReady(PLAYWRIGHT_PLATFORM);
-            Page page = playwrightManager.getJob51Page();
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLAYWRIGHT_PLATFORM);
+            deliveryPage = page;
             if (page == null) {
                 result.put("success", false);
-                result.put("message", "51job 页面未初始化");
+                result.put("skipped", true);
+                result.put("message", "未能打开后台工作页，已保留原页面，未发送");
                 return result;
             }
             if (!playwrightManager.isLoggedIn(PLAYWRIGHT_PLATFORM)) {
@@ -680,6 +691,10 @@ public class Job51JobService implements JobPlatformService {
             result.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 申请失败"));
             return result;
         } finally {
+            if (deliveryPage != null) {
+                playwrightManager.releaseScheduledBackgroundScanPage(PLAYWRIGHT_PLATFORM, deliveryPage,
+                        Boolean.TRUE.equals(result.get("riskPaused")) || Boolean.TRUE.equals(result.get("unconfirmed")));
+            }
             runningSince = 0L;
             currentStartedAt = null;
             currentProgressMessage = null;
@@ -745,11 +760,12 @@ public class Job51JobService implements JobPlatformService {
         }
     }
 
-    private synchronized void recordRunHistory(BossJobService.RunHistoryItem item) {
+    private void recordRunHistory(BossJobService.RunHistoryItem item) {
         if (item == null) return;
-        recentRuns.addFirst(item);
-        while (recentRuns.size() > MAX_RECENT_RUNS) {
-            recentRuns.removeLast();
+        if (scanHistory != null) scanHistory.record("job51", item);
+        synchronized (this) {
+            recentRuns.addFirst(item);
+            while (recentRuns.size() > MAX_RECENT_RUNS) recentRuns.removeLast();
         }
     }
 
@@ -811,6 +827,10 @@ public class Job51JobService implements JobPlatformService {
         if (!taskState.isRunning() || runningSince <= 0L) return 0L;
         return Math.max(0L, System.currentTimeMillis() - runningSince);
     }
+
+    public String currentScanId() { return taskState.scanId(); }
+
+    public boolean stopScan(String runId) { return taskState.requestStop(runId); }
 
     public String getCurrentTaskMode() {
         return currentTaskMode;

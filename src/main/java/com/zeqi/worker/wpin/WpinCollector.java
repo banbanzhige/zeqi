@@ -1,5 +1,6 @@
 package com.zeqi.worker.wpin;
 
+import com.zeqi.worker.service.DeliveryAttempt;
 import com.microsoft.playwright.Page;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
@@ -39,6 +40,7 @@ import java.util.regex.Pattern;
 /**
  * M6：外聘网（https://www.wpinjobs.com）登录后受控浏览器采集器。
  * <p>
+ * 2026-12-20 本地模拟回归覆盖队列停止检查，未在招聘网站投递。
  * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 卡 + 多页 .qspage + 3 跨地区详情页交叉核验：
  * 列表容器 J_allListBox > J_jobsList、分页 /jobs/jobs_list/page/2.htm、月薪与小数年薪格式、
  * 投递接口 /ajax_personal/resume_apply.htm 均 100% 对齐）。
@@ -676,7 +678,7 @@ public class WpinCollector {
                 fullMode ? "正在启动外聘网深度全量采集..." : "正在使用已登录受控浏览器快速扫描外聘网...",
                 0, scanTasks.size());
 
-        return playwrightManager.callWithReadOnlyTab(ScoringModels.PLATFORM_WPIN, page -> {
+        return playwrightManager.callWithScanTab(ScoringModels.PLATFORM_WPIN, page -> {
             int scanned = 0;
             int newlyInserted = 0;
             int detailFetched = 0;
@@ -784,7 +786,7 @@ public class WpinCollector {
                     nextListUrl = parsedNext.isEmpty()
                             ? (isNonBlank(task.directStartUrl()) ? null : buildListUrl(task.keyword(), pageNo + 1))
                             : parsedNext;
-                    page.waitForTimeout(260);
+                    com.zeqi.worker.manager.BackgroundReads.pause(page, 260);
                 }
                 if (riskPaused || loginExpired) break;
             }
@@ -855,7 +857,7 @@ public class WpinCollector {
 
                     wpinService.upsertJob(patch, true, List.of(), null);
                     detailFetched++;
-                    page.waitForTimeout(detailFetchedPage.viaFetch() ? 320 : 900);
+                    com.zeqi.worker.manager.BackgroundReads.pause(page, detailFetchedPage.viaFetch() ? 320 : 900);
                 }
             }
 
@@ -888,7 +890,7 @@ public class WpinCollector {
                     .riskVerifyUrl(riskVerifyUrl)
                     .summaryMessage(summary)
                     .build();
-        });
+        }, () -> stopRequested != null && stopRequested.getAsBoolean());
     }
 
     private List<ScanTask> buildScanTasks(WpinConfigDto cfg, Long explicitTrackId) {
@@ -931,6 +933,10 @@ public class WpinCollector {
      * 外聘网受控单岗一键投递（调用站内原生 `/ajax_personal/resume_apply.htm?jid={extId}` 并严格核验 JSON 回执，零盲猜）。
      */
     public SingleDeliverResult deliverSingleJob(WpinJobEntity job) {
+        return deliverSingleJob(job, () -> false);
+    }
+
+    public SingleDeliverResult deliverSingleJob(WpinJobEntity job, java.util.function.BooleanSupplier cancelled) {
         if (job == null || !safe(job.getExternalJobId()).matches("[0-9]{1,18}")) {
             return new SingleDeliverResult(false, false, "未投递", "岗位信息缺失或缺少外聘网外部 ID");
         }
@@ -959,6 +965,9 @@ public class WpinCollector {
                             "该外聘网岗位已关闭或下线，已自动标记为停招并跳过", false, false, false, true, true);
                 }
 
+                if (cancelled.getAsBoolean()) return new SingleDeliverResult(false, false, "未投递",
+                        "已停止，未发送", false, false, false, true, false);
+                DeliveryAttempt.submit("正在提交申请并核对结果");
                 Object raw = page.evaluate("""
                         async (jid) => {
                           const controller = new AbortController();

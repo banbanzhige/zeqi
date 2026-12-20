@@ -13,6 +13,8 @@ import { API_BASE } from '@/lib/api'
 type AdvisorPolicy = {
   autoEnabled: boolean
   autoGrades: string[]
+  autoRule: 'GRADE' | 'SCORE'
+  autoMinScore: number
   onlyUndelivered: boolean
   /** 0 表示不限，正整数表示自定义每日研判上限 */
   dailyLimit: number
@@ -25,6 +27,8 @@ type AdvisorPolicy = {
 const DEFAULT_POLICY: AdvisorPolicy = {
   autoEnabled: false,
   autoGrades: ['S', 'A'],
+  autoRule: 'GRADE',
+  autoMinScore: 85,
   onlyUndelivered: true,
   dailyLimit: 10,
   concurrency: 1,
@@ -53,6 +57,7 @@ function parseConcurrency(raw: unknown, fallback: number): number {
 }
 
 export default function AiAdvisorPolicyCard() {
+  const [configured, setConfigured] = useState<boolean | null>(null)
   const [policy, setPolicy] = useState<AdvisorPolicy>(DEFAULT_POLICY)
   const [dailyDraft, setDailyDraft] = useState<string | null>(null)
   const [lastPositiveLimit, setLastPositiveLimit] = useState<number>(10)
@@ -66,15 +71,18 @@ export default function AiAdvisorPolicyCard() {
     const load = async () => {
       try {
         setLoading(true)
-        const res = await fetch(`${API_BASE}/api/scoring/boss/advisor/pool`, { cache: 'no-store' })
+        const res = await fetch(`${API_BASE}/api/scoring/analysis/policy`, { cache: 'no-store' })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const data = await res.json()
         if (!cancelled && data?.policy) {
+          setConfigured(Boolean(data.configured))
           const dailyLimit = parseDailyLimit(data.policy.dailyLimit, 10)
           const concurrency = parseConcurrency(data.policy.concurrency, 1)
           if (dailyLimit > 0) setLastPositiveLimit(dailyLimit)
           setPolicy({
             autoEnabled: Boolean(data.policy.autoEnabled),
+            autoRule: data.policy.autoRule === 'SCORE' ? 'SCORE' : 'GRADE',
+            autoMinScore: data.policy.autoMinScore ?? 85,
             autoGrades: Array.isArray(data.policy.autoGrades) && data.policy.autoGrades.length > 0
               ? data.policy.autoGrades
               : ['S', 'A'],
@@ -112,6 +120,8 @@ export default function AiAdvisorPolicyCard() {
         body: JSON.stringify({
           autoEnabled: next.autoEnabled,
           autoGrades: next.autoGrades,
+          autoRule: next.autoRule,
+          autoMinScore: next.autoMinScore,
           onlyUndelivered: next.onlyUndelivered,
           dailyLimit: next.dailyLimit,
           concurrency: next.concurrency,
@@ -126,6 +136,8 @@ export default function AiAdvisorPolicyCard() {
           setPolicy((prev) => ({
             ...prev,
             autoEnabled: Boolean(data.policy.autoEnabled),
+            autoRule: data.policy.autoRule === 'SCORE' ? 'SCORE' : 'GRADE',
+            autoMinScore: data.policy.autoMinScore ?? 85,
             autoGrades: Array.isArray(data.policy.autoGrades) ? data.policy.autoGrades : next.autoGrades,
             onlyUndelivered: data.policy.onlyUndelivered !== false,
             dailyLimit: savedLimit,
@@ -136,9 +148,11 @@ export default function AiAdvisorPolicyCard() {
         }
         setFeedback({ success: true, text: data.message || '已保存全局 AI 参谋入池策略' })
       } else {
+        setPolicy(policy)
         setFeedback({ success: false, text: data.message || '保存 AI 参谋入池策略失败' })
       }
     } catch {
+      setPolicy(policy)
       setFeedback({ success: false, text: '保存 AI 参谋入池策略失败，请检查后端连接' })
     } finally {
       setSaving(false)
@@ -162,7 +176,7 @@ export default function AiAdvisorPolicyCard() {
             </span>
             <InfoTip
               maxWidth={360}
-              content="控制增量快扫 / 定时监控捕获新岗位后，是否自动把命中指定初筛等级的岗位送入「AI 参谋」后台队列深度研判；今日额度由所有平台自动与手动任务共同计数，可自定义任意每日上限或设为不限。"
+              content="控制增量快扫 / 定时监控捕获新岗位后，是否自动把符合初筛条件的岗位送入「AI 参谋」后台队列深度研判；今日额度由所有平台自动与手动任务共同计数，可自定义任意每日上限或设为不限。"
             />
           </CardTitle>
 
@@ -173,7 +187,7 @@ export default function AiAdvisorPolicyCard() {
             </span>
             <Switch
               checked={policy.autoEnabled}
-              disabled={loading || saving}
+              disabled={loading || saving || configured === null || (!configured && !policy.autoEnabled)}
               onCheckedChange={(checked) => void savePolicy({ autoEnabled: checked })}
               aria-label="全局 AI 参谋自动研判入池开关"
             />
@@ -182,20 +196,22 @@ export default function AiAdvisorPolicyCard() {
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {configured === false && <p className="text-xs text-muted-foreground">尚未配置模型，自动研判不会运行。规则筛选和新岗提醒仍可使用。</p>}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5">
               <Label htmlFor="advisorAutoGrades" className="text-xs font-medium">
-                自动入池规则等级
+                自动研判条件
               </Label>
-              <InfoTip content="10 维规则初筛达到所选等级的新岗将自动排队进入 AI 参谋深度研判。" />
+              <InfoTip content="只处理新发现且符合所选条件的岗位，开启时不会补扫历史岗位。" />
             </div>
             <Select
               id="advisorAutoGrades"
-              value={gradesValue}
+              value={policy.autoRule === 'SCORE' ? 'SCORE' : gradesValue}
               disabled={loading || saving}
               onChange={(e) =>
-                void savePolicy({
+                void savePolicy(e.target.value === 'SCORE' ? { autoRule: 'SCORE' } : {
+                  autoRule: 'GRADE',
                   autoGrades: e.target.value
                     .split(',')
                     .map((s) => s.trim())
@@ -207,7 +223,17 @@ export default function AiAdvisorPolicyCard() {
               <option value="S,A">命中规则 S / A 级（推荐）</option>
               <option value="S">仅命中规则 S 级（极省额度）</option>
               <option value="S,A,B">命中规则 S / A / B 级</option>
+              <option value="SCORE">按规则分数筛选</option>
             </Select>
+            {policy.autoRule === 'SCORE' && <label className="flex items-center gap-2 text-xs">规则分至少
+              <Input key={policy.autoMinScore} className="h-8 w-20" type="number" min={0} max={100} step={1} required
+                defaultValue={policy.autoMinScore} disabled={loading || saving}
+                onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur() }}
+                onBlur={e => {
+                  if (!e.target.validity.valid) { e.target.value = String(policy.autoMinScore); return }
+                  if (e.target.valueAsNumber !== policy.autoMinScore) void savePolicy({ autoMinScore: e.target.valueAsNumber })
+                }} />分
+            </label>}
           </div>
 
           <div className="space-y-1.5">

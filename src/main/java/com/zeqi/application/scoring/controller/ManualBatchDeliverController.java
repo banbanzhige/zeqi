@@ -1,6 +1,9 @@
 package com.zeqi.application.scoring.controller;
 
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.security.LocalAccessGuard;
+import jakarta.servlet.http.HttpServletRequest;
 import com.zeqi.worker.service.ManualBatchDeliverService;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverItemRequest;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverSnapshot;
@@ -14,12 +17,22 @@ import java.util.*;
  * 支持站内投递的平台共用的后台批量投递接口。
  */
 @RestController
-@CrossOrigin(origins = "*")
 @RequestMapping("/api/scoring/{platform}/batch-deliver")
 @RequiredArgsConstructor
 public class ManualBatchDeliverController {
 
     private final ManualBatchDeliverService batchDeliverService;
+
+    @ModelAttribute
+    void requireAccess(HttpServletRequest request) {
+        LocalAccessGuard.requireLocalAccess(request, "请先解锁择栖再查看投递队列");
+    }
+
+    private ResponseEntity<Map<String, Object>> conflict(String platform, IllegalStateException e) {
+        return ResponseEntity.status(409).body(Map.of("success", false, "message", e.getMessage(),
+                "canWait", e instanceof ManualBatchDeliverService.BrowserBusy,
+                "snapshot", batchDeliverService.getStatus(platform)));
+    }
 
     @GetMapping("/status")
     public ResponseEntity<Map<String, Object>> getStatus(@PathVariable String platform) {
@@ -41,13 +54,86 @@ public class ManualBatchDeliverController {
         try {
             List<BatchDeliverItemRequest> items = parseItems(body);
             String runId = body == null ? null : parseOptionalString(body.get("runId"));
-            BatchDeliverSnapshot snapshot = batchDeliverService.startBatch(platform, items, runId);
+            BatchDeliverSnapshot snapshot = batchDeliverService.startBatch(platform, items, runId,
+                    body != null && Boolean.TRUE.equals(body.get("waitForBrowser")));
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "snapshot", snapshot,
                     "message", "已启动后台串行批量投递队列（共 " + snapshot.total() + " 岗）"
             ));
-        } catch (IllegalArgumentException | IllegalStateException e) {
+        } catch (IllegalStateException e) {
+            return conflict(platform, e);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        }
+    }
+
+    @PostMapping("/enqueue")
+    public ResponseEntity<Map<String, Object>> enqueue(
+            @PathVariable String platform,
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        if (!batchDeliverService.isSupportedPlatform(platform)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "当前平台不支持批量确认投递"));
+        }
+        try {
+            String requestId = body == null ? null : parseOptionalString(body.get("requestId"));
+            List<BatchDeliverItemRequest> items = body != null && body.containsKey("jobId")
+                    ? parseItems(Map.of("items", List.of(body))) : parseItems(body);
+            if (items.size() != 1) throw new IllegalArgumentException("一次受理只允许提交一个岗位");
+            var receipt = body != null && Boolean.TRUE.equals(body.get("waitForBrowser"))
+                    ? batchDeliverService.enqueue(platform, requestId, items.getFirst(), true)
+                    : batchDeliverService.enqueue(platform, requestId, items.getFirst());
+            return ResponseEntity.ok(Map.of("success", true, "receipt", receipt));
+        } catch (IllegalStateException e) {
+            return conflict(platform, e);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        }
+    }
+
+    @GetMapping("/requests/{requestId}")
+    public ResponseEntity<Map<String, Object>> getRequest(
+            @PathVariable String platform,
+            @PathVariable String requestId
+    ) {
+        if (!batchDeliverService.isSupportedPlatform(platform)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "当前平台不支持批量确认投递"));
+        }
+        var receipt = batchDeliverService.getRequest(requestId);
+        if (receipt == null || !ScoringModels.normalizePlatform(platform).equals(receipt.platform())) {
+            return ResponseEntity.ok(Map.of("success", true, "found", false,
+                    "message", "暂未确认是否加入，请先核对队列"));
+        }
+        return ResponseEntity.ok(Map.of("success", true, "found", true, "receipt", receipt));
+    }
+
+    @DeleteMapping("/runs/{runId}/items/{itemId}")
+    public ResponseEntity<Map<String, Object>> cancelItem(
+            @PathVariable String platform,
+            @PathVariable String runId,
+            @PathVariable String itemId
+    ) {
+        if (!batchDeliverService.isSupportedPlatform(platform)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "当前平台不支持批量确认投递"));
+        }
+        try {
+            var snapshot = batchDeliverService.cancelItem(platform, runId, itemId);
+            return ResponseEntity.ok(Map.of("success", true, "snapshot", snapshot));
+        } catch (IllegalStateException e) {
+            return conflict(platform, e);
+        }
+    }
+
+    @PostMapping("/items/{itemId}/review")
+    public ResponseEntity<Map<String, Object>> review(@PathVariable String platform, @PathVariable String itemId,
+                                                       @RequestBody Map<String, String> body) {
+        try {
+            batchDeliverService.review(platform, itemId, body.get("decision"));
+            return ResponseEntity.ok(Map.of("success", true));
+        } catch (IllegalStateException e) {
+            return conflict(platform, e);
+        } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
         }
     }
@@ -91,9 +177,9 @@ public class ManualBatchDeliverController {
         }
         List<BatchDeliverItemRequest> items = new ArrayList<>();
         for (Object elem : rawList) {
-            if (!(elem instanceof Map<?, ?> map)) continue;
+            if (!(elem instanceof Map<?, ?> map)) throw new IllegalArgumentException("无法识别所选岗位");
             Long jobId = parseOptionalLong(map.get("jobId"));
-            if (jobId == null) continue;
+            if (jobId == null) throw new IllegalArgumentException("岗位编号无效，请刷新后核对");
             String jobName = parseOptionalString(map.get("jobName"));
             String companyName = parseOptionalString(map.get("companyName"));
             String salary = parseOptionalString(map.get("salary"));

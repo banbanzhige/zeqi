@@ -350,14 +350,33 @@ public class PreScreenScoringService {
     }
 
     public int rescoreAllJobs(String platform, PreferenceProfileDto profile, long trackId) {
+        return rescoreAllJobs(platform, profile, trackId, false);
+    }
+
+    /** 采集完成后允许先用独立快照计算。已有事务和大批次保留原逐条计算写回路径。 */
+    public int rescoreAfterScan(String platform, PreferenceProfileDto profile, Long trackId) {
+        return rescoreAllJobs(platform, profile, trackId == null ? 0L : trackId, true);
+    }
+
+    private int rescoreAllJobs(String platform, PreferenceProfileDto profile, long trackId, boolean afterScan) {
         if (profile == null) return 0;
         long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
         String p = ScoringModels.normalizePlatform(platform);
+        var prepared = afterScan ? prepareScanScores(p, profile, effectiveTrackId) : null;
         int updated = runInWriteLockTransaction(() -> {
             if (!isCurrentProfile(profile)) return 0;
             int warnDays = profile.getUnseenWarnDays() != null ? profile.getUnseenWarnDays() : 7;
             refreshPlatformStaleness(p, warnDays);
             List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+            // 并非所有岗位写入都会递增评分版本。拿到 SQLite 写权并刷新观测状态后，
+            // 再核对完整方向、同公司样本、黑名单与近期变化，任何差异均使用最新输入重算。
+            if (prepared != null && prepared.version() == ScoringWriteLock.currentMutationVersion()
+                    && prepared.time().toLocalDate().equals(LocalDateTime.now().toLocalDate())
+                    && prepared.inputs().equals(scoringInputs(p, jobs))) {
+                var existing = loadPreScreenMap(p, effectiveTrackId);
+                for (var score : prepared.scores()) saveScore(score, existing);
+                return prepared.scores().size();
+            }
             return executePlatformRescoreBatch(p, jobs, jobs, profile, effectiveTrackId);
         });
         if (updated > 0 && ScoringModels.PLATFORM_BOSS.equals(p)) {
@@ -631,55 +650,74 @@ public class PreScreenScoringService {
         return false;
     }
 
+    private record ScoringInputs(List<BossJobDataEntity> jobs, Set<String> companies, Set<String> titles,
+                                 Set<String> recruiters, Map<String, List<JobChangeItemDto>> changes) {}
+
+    private record PreparedScores(long version, LocalDateTime time, ScoringInputs inputs,
+                                  List<JobEvaluationEntity> scores) {}
+
+    private ScoringInputs scoringInputs(String platform, List<BossJobDataEntity> jobs) {
+        return new ScoringInputs(jobs, loadBlackCompanies(platform), loadBlackJobs(platform),
+                loadBlackRecruiters(platform), jobChangeLogService == null ? Map.of()
+                        : jobChangeLogService.loadRecentChangesByJobKey(platform, 14));
+    }
+
+    private PreparedScores prepareScanScores(String platform, PreferenceProfileDto profile, long trackId) {
+        if (WRITE_LOCK.isHeldByCurrentThread() || TransactionSynchronizationManager.isActualTransactionActive()) return null;
+        try {
+            long version = ScoringWriteLock.currentMutationVersion();
+            if (!isCurrentProfile(profile)) return null;
+            var jobs = loadTrackScoringViews(platform, profile, trackId);
+            if (jobs.isEmpty() || jobs.size() > SYNC_RESCORE_LIMIT) return null;
+            var inputs = scoringInputs(platform, jobs);
+            var scores = new ArrayList<JobEvaluationEntity>(jobs.size());
+            LocalDateTime now = LocalDateTime.now();
+            computeBatch(platform, inputs, jobs, profile, trackId, now, scores::add);
+            return new PreparedScores(version, now, inputs, scores);
+        } catch (RuntimeException e) {
+            if (!isSqliteBusyException(e)) throw e;
+            return null; // 使用原有整事务退避重试。
+        }
+    }
+
     private int executePlatformRescoreBatch(
-            String platform,
-            List<BossJobDataEntity> allJobsForPeerStats,
-            List<BossJobDataEntity> batchJobs,
-            PreferenceProfileDto profile,
-            long trackId
+            String platform, List<BossJobDataEntity> allJobsForPeerStats, List<BossJobDataEntity> batchJobs,
+            PreferenceProfileDto profile, long trackId
     ) {
         if (batchJobs.isEmpty()) return 0;
         String p = ScoringModels.normalizePlatform(platform);
+        var inputs = scoringInputs(p, allJobsForPeerStats);
+        var existing = loadPreScreenMap(p, trackId);
+        return computeBatch(p, inputs, batchJobs, profile, trackId, LocalDateTime.now(),
+                score -> saveScore(score, existing));
+    }
 
-        Set<String> blackCompanies = loadBlackCompanies(p);
-        Set<String> blackJobs = loadBlackJobs(p);
-        Set<String> blackRecruiters = loadBlackRecruiters(p);
-
+    private int computeBatch(String platform, ScoringInputs inputs, List<BossJobDataEntity> batchJobs,
+                             PreferenceProfileDto profile, long trackId, LocalDateTime now,
+                             java.util.function.Consumer<JobEvaluationEntity> accept) {
         int demoteDays = profile.getUnseenDemoteDays() != null ? profile.getUnseenDemoteDays() : 14;
-        LocalDateTime now = LocalDateTime.now();
-        Map<String, CompanyPeerStats> peerStatsMap = buildCompanyPeerStats(allJobsForPeerStats, demoteDays, now);
-        Map<String, JobEvaluationEntity> existingByKey = loadPreScreenMap(p, trackId);
-        Map<String, List<JobChangeItemDto>> recentChangesMap = jobChangeLogService != null
-                ? jobChangeLogService.loadRecentChangesByJobKey(p, 14)
-                : Collections.emptyMap();
-
+        var peerStats = buildCompanyPeerStats(inputs.jobs(), demoteDays, now);
         int count = 0;
         for (BossJobDataEntity job : batchJobs) {
             String jobKey = BossService.buildBossJobKey(job);
             if (jobKey.isBlank()) continue;
-
-            CompanyPeerStats peer = job.getCompanyName() != null
-                    ? peerStatsMap.get(normalizeCompanyKey(job.getCompanyName()))
-                    : null;
-
-            JobEvaluationEntity computed = evaluateSingleJob(
-                    p, job, profile, blackCompanies, blackJobs, blackRecruiters, peer,
-                    recentChangesMap.getOrDefault(jobKey, Collections.emptyList()), now
-            );
+            var peer = job.getCompanyName() == null ? null : peerStats.get(normalizeCompanyKey(job.getCompanyName()));
+            var computed = evaluateSingleJob(platform, job, profile, inputs.companies(), inputs.titles(),
+                    inputs.recruiters(), peer, inputs.changes().getOrDefault(jobKey, List.of()), now);
             computed.setTrackId(trackId);
-
-            JobEvaluationEntity existing = existingByKey.get(jobKey);
-            if (existing == null) {
-                computed.setCreatedAt(now);
-                evaluationMapper.insert(computed);
-            } else {
-                computed.setId(existing.getId());
-                computed.setCreatedAt(existing.getCreatedAt());
-                evaluationMapper.updateById(computed);
-            }
+            accept.accept(computed);
             count++;
         }
         return count;
+    }
+
+    private void saveScore(JobEvaluationEntity computed, Map<String, JobEvaluationEntity> existingByKey) {
+        var existing = existingByKey.get(computed.getJobKey());
+        // SQLITE_BUSY 回滚后可能重用预计算结果，不能带入上次插入回填的主键。
+        computed.setId(existing == null ? null : existing.getId());
+        computed.setCreatedAt(existing == null ? computed.getAnalyzedAt() : existing.getCreatedAt());
+        if (existing == null) evaluationMapper.insert(computed);
+        else evaluationMapper.updateById(computed);
     }
 
     private Map<String, JobEvaluationEntity> loadPreScreenMap(String platform, long trackId) {

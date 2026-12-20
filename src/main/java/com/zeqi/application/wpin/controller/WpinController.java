@@ -32,6 +32,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @RequestMapping("/api/wpin")
 @CrossOrigin(origins = "*")
 public class WpinController {
+    @Autowired
+    private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
@@ -121,6 +123,7 @@ public class WpinController {
         WpinConfigDto saved;
         try {
             saved = wpinService.saveConfig(dto);
+            if (monitorScheduler != null) monitorScheduler.onConfigUpdated(saved.isMonitorEnabled());
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
         }
@@ -233,7 +236,8 @@ public class WpinController {
 
     @PostMapping("/jobs/{id}/deliver")
     public ResponseEntity<Map<String, Object>> deliverSingleJob(@PathVariable Long id) {
-        Map<String, Object> result = monitorScheduler.deliverSingleJob(id);
+        var result = manualDeliveries == null ? monitorScheduler.deliverSingleJob(id)
+                : manualDeliveries.legacy("wpin", id, () -> monitorScheduler.deliverSingleJob(id));
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

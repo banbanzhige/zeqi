@@ -15,7 +15,8 @@ import {
 
 declare global {
   interface Window {
-    __zeqiRequestClosePrompt?: () => void
+    __zeqiRequestClosePrompt?: (exitId?: string, trayAvailable?: boolean) => void
+    __zeqiExitCheckFailed?: () => void
     __zeqiPendingClosePrompt?: boolean
   }
 }
@@ -27,14 +28,20 @@ declare global {
  */
 export default function DesktopCloseGuard() {
   const [open, setOpen] = useState(false)
+  const [exitId, setExitId] = useState<string>()
+  const [trayAvailable, setTrayAvailable] = useState(true)
+  const [draining, setDraining] = useState(false)
   const [remember, setRemember] = useState(false)
   const [submitting, setSubmitting] = useState<DesktopCloseAction | null>(null)
-  const [closeError, setCloseError] = useState<'save' | 'request' | null>(null)
+  const [closeError, setCloseError] = useState<'save' | 'request' | 'check' | null>(null)
 
   useEffect(() => {
     if (!isTauriDesktop()) return
 
-    const openPrompt = () => {
+    const openPrompt = (id?: string, tray = true) => {
+      setExitId(id)
+      setTrayAvailable(tray)
+      setDraining(false)
       setRemember(false)
       setSubmitting(null)
       setCloseError(null)
@@ -42,6 +49,10 @@ export default function DesktopCloseGuard() {
     }
 
     window.__zeqiRequestClosePrompt = openPrompt
+    window.__zeqiExitCheckFailed = () => {
+      openPrompt()
+      setCloseError('check')
+    }
     if (window.__zeqiPendingClosePrompt) {
       window.__zeqiPendingClosePrompt = false
       openPrompt()
@@ -51,22 +62,24 @@ export default function DesktopCloseGuard() {
     return () => {
       if (window.__zeqiRequestClosePrompt === openPrompt) {
         delete window.__zeqiRequestClosePrompt
+        delete window.__zeqiExitCheckFailed
       }
     }
   }, [])
 
   const submitAction = useCallback(
     async (action: DesktopCloseAction) => {
-      if (submitting) return
-      if (action === 'cancel' && closeError === 'request') {
+      if (submitting || draining) return
+      if (action === 'cancel' && (closeError === 'request' || closeError === 'check')) {
         setOpen(false)
         return
       }
       setSubmitting(action)
       setCloseError(null)
       try {
-        await performDesktopWindowClose(action, action !== 'cancel' && remember)
-        setOpen(false)
+        await performDesktopWindowClose(action, !exitId && action !== 'cancel' && remember, exitId)
+        if (action === 'stop_exit') setDraining(true)
+        else setOpen(false)
       } catch (error) {
         if (isDesktopClosePreferenceSaveError(error)) {
           setRemember(false)
@@ -78,7 +91,7 @@ export default function DesktopCloseGuard() {
         setSubmitting(null)
       }
     },
-    [closeError, remember, submitting]
+    [closeError, remember, submitting, draining, exitId]
   )
 
   useEffect(() => {
@@ -118,11 +131,11 @@ export default function DesktopCloseGuard() {
       >
         <div className="flex items-center justify-between gap-2">
           <h2 id="zeqi-close-dialog-title" className="text-[15px] font-semibold text-foreground">
-            关闭提示
+            {draining ? '正在安全退出' : exitId ? '还有投递任务' : '关闭提示'}
           </h2>
           <button
             type="button"
-            disabled={Boolean(submitting)}
+            disabled={Boolean(submitting) || draining}
             onClick={() => void submitAction('cancel')}
             aria-label="取消关闭"
             className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground transition-colors cursor-pointer shrink-0 disabled:opacity-50"
@@ -132,18 +145,21 @@ export default function DesktopCloseGuard() {
         </div>
 
         <p className="text-xs text-muted-foreground leading-5">
-          收起到系统托盘可在后台继续运行。
+          {draining ? '已停止后续投递，正在等待平台返回结果。请保留窗口。'
+            : exitId ? '等待中的投递已暂停。已开始的操作可能无法撤回，退出前会等待处理结果。取消后将继续执行原计划。'
+            : closeError === 'check' ? '暂时无法确认后台任务是否结束，已保留工作台。'
+            : '收起到系统托盘可在后台继续运行。'}
         </p>
 
         {closeError && (
           <p id="zeqi-close-error" role="alert" className="text-xs leading-5 text-rose-700 dark:text-rose-300">
-            {closeError === 'save'
+            {closeError === 'check' ? '请到任务中心核对投递记录后再退出。' : closeError === 'save'
               ? '保存设置失败，已取消勾选，可重新点击。'
               : '操作已失效，请重新点击窗口关闭按钮。'}
           </p>
         )}
 
-        <div className="flex items-center justify-between gap-2 text-xs">
+        {!exitId && closeError !== 'check' && closeError !== 'request' && <div className="flex items-center justify-between gap-2 text-xs">
           <label className="inline-flex items-center gap-1.5 text-muted-foreground hover:text-foreground cursor-pointer select-none">
             <input
               type="checkbox"
@@ -163,21 +179,24 @@ export default function DesktopCloseGuard() {
           >
             设置
           </Link>
-        </div>
+        </div>}
 
-        <div className="flex items-center justify-end gap-2 pt-0.5">
+        {!draining && <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+          {(exitId || closeError === 'check' || closeError === 'request') && <Button type="button" size="sm" variant="outline"
+            disabled={!!submitting} onClick={() => void submitAction('cancel')}>{exitId ? '取消退出' : '知道了'}</Button>}
+          {closeError !== 'check' && closeError !== 'request' && <>
           <Button
             type="button"
             size="sm"
             variant="outline"
             disabled={Boolean(submitting)}
-            onClick={() => void submitAction('exit')}
+            onClick={() => void submitAction(exitId ? 'stop_exit' : 'exit')}
             className="h-8 rounded-lg px-3 text-xs"
           >
             {submitting === 'exit' && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
-            {submitting === 'exit' ? '退出中…' : '直接退出'}
+            {exitId ? '停止后续并安全退出' : submitting === 'exit' ? '退出中…' : '直接退出'}
           </Button>
-          <Button
+          {trayAvailable && <Button
             type="button"
             size="sm"
             autoFocus
@@ -186,9 +205,10 @@ export default function DesktopCloseGuard() {
             className="h-8 rounded-lg px-3.5 text-xs"
           >
             {submitting === 'tray' && <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />}
-            {submitting === 'tray' ? '收起中…' : '最小化到托盘'}
-          </Button>
-        </div>
+            {submitting === 'tray' ? '收起中…' : exitId ? '继续后台运行' : '最小化到托盘'}
+          </Button>}
+          </>}
+        </div>}
       </div>
     </div>,
     document.body

@@ -8,7 +8,8 @@ use tauri::tray::TrayIconBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
-use crate::backend::{open_logs_dir, stop_backend_gracefully};
+use crate::backend::{finish_backend, next_exit_id, open_logs_dir, request_exit_step};
+use crate::close_behavior::is_loopback_workbench_url;
 use crate::platform::open_path_in_os;
 use crate::state::AppState;
 
@@ -22,14 +23,136 @@ pub(crate) fn show_and_focus_main(app: &AppHandle) {
 
 /// 幂等发起应用优雅退出（供系统托盘菜单、直接退出模式与关闭确认弹窗共用）。
 pub(crate) fn initiate_app_exit(app: &AppHandle) {
-    if app.state::<AppState>().quitting.swap(true, Ordering::SeqCst) {
+    let state = app.state::<AppState>();
+    if state.quitting.load(Ordering::SeqCst)
+        || state.checking_exit.swap(true, Ordering::SeqCst) {
         return;
     }
-    let handle = app.clone();
+    let app = app.clone();
     std::thread::spawn(move || {
-        stop_backend_gracefully(&handle, true);
-        handle.exit(0);
+        let state = app.state::<AppState>();
+        let ready = state.startup.lock().map(|s| s.phase == "ready").unwrap_or(true);
+        let running = state.backend.lock().map(|b| b.is_some()).unwrap_or(true);
+        if !ready || !running {
+            state.quitting.store(true, Ordering::SeqCst);
+            finish_backend(&app, true, false);
+            app.exit(0);
+            return;
+        }
+        let id = next_exit_id();
+        match request_exit_step(&app, &id, "prepare") {
+            Some(true) => commit_exit(&app, &id),
+            Some(false) if show_delivery_prompt(&app, &id) => {
+                // 用户阅读提示时续期。原弹窗关闭后不能再影响下一次退出。
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    if !owns_prompt(&state, &id) { break; }
+                    if request_exit_step(&app, &id, "status").is_none() {
+                        if take_exit_prompt(&state, &id) { abort_exit(&app, &id, true); }
+                        break;
+                    }
+                }
+            }
+            _ => abort_exit(&app, &id, true),
+        }
     });
+}
+
+fn owns_prompt(state: &AppState, id: &str) -> bool {
+    state.exit_prompt.lock().is_ok_and(|g| g.as_deref() == Some(id))
+}
+
+fn take_exit_prompt(state: &AppState, id: &str) -> bool {
+    let Ok(mut prompt) = state.exit_prompt.lock() else { return false; };
+    if prompt.as_deref() != Some(id) { return false; }
+    *prompt = None;
+    true
+}
+
+fn show_delivery_prompt(app: &AppHandle, id: &str) -> bool {
+    let state = app.state::<AppState>();
+    let Some(win) = app.get_webview_window("main") else { return false; };
+    if !state.close_prompt_ready.load(Ordering::SeqCst)
+        || !win.url().ok().is_some_and(|u| is_loopback_workbench_url(&u)) {
+        return false;
+    }
+    let Ok(mut guard) = state.exit_prompt.lock() else { return false; };
+    *guard = Some(id.to_owned());
+    drop(guard);
+    show_and_focus_main(app);
+    let js = format!("window.__zeqiRequestClosePrompt?.('{id}', {})", state.is_tray_available());
+    if win.eval(&js).is_err() {
+        take_exit_prompt(&state, id);
+        return false;
+    }
+    true
+}
+
+fn abort_exit(app: &AppHandle, id: &str, failed: bool) {
+    let cancelled = request_exit_step(app, id, "cancel") == Some(true);
+    app.state::<AppState>().checking_exit.store(false, Ordering::SeqCst);
+    if failed || !cancelled {
+        show_and_focus_main(app);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.eval("window.__zeqiExitCheckFailed?.()");
+        }
+    }
+}
+
+fn commit_exit(app: &AppHandle, id: &str) {
+    if request_exit_step(app, id, "commit") != Some(true) {
+        abort_exit(app, id, true);
+        return;
+    }
+    app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
+    finish_backend(app, true, true);
+    app.exit(0);
+}
+
+pub(crate) fn respond_to_exit(app: &AppHandle, id: &str, action: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if !matches!(action, "cancel" | "tray" | "stop_exit")
+        || (action == "tray" && !state.is_tray_available())
+        || !take_exit_prompt(&state, id) {
+        return Err("退出请求已失效，请重新确认".into());
+    }
+    let app = app.clone();
+    let owner = id.to_string();
+    let stop = action == "stop_exit";
+    let tray = action == "tray";
+    std::thread::spawn(move || {
+        if !stop {
+            if tray {
+                if let Some(win) = app.get_webview_window("main") { let _ = win.hide(); }
+            }
+            abort_exit(&app, &owner, false);
+            return;
+        }
+        let mut result = request_exit_step(&app, &owner, "stop");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(195);
+        while result == Some(false) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            result = request_exit_step(&app, &owner, "status");
+        }
+        if result == Some(true) { commit_exit(&app, &owner); }
+        else { abort_exit(&app, &owner, true); }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+
+    #[test]
+    fn exit_prompt_is_single_use_and_old_decision_cannot_cancel_new_one() {
+        let state = AppState::new();
+        *state.exit_prompt.lock().unwrap() = Some("current".into());
+        assert!(!take_exit_prompt(&state, "previous"));
+        assert!(owns_prompt(&state, "current"));
+        assert!(take_exit_prompt(&state, "current"));
+        assert!(!take_exit_prompt(&state, "current"));
+    }
 }
 
 pub(crate) fn setup_tray(app: &AppHandle) -> tauri::Result<()> {

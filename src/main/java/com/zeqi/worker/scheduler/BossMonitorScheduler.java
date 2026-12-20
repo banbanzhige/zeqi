@@ -21,7 +21,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Consumer;
 
@@ -60,6 +60,7 @@ public class BossMonitorScheduler {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
 
+    private final AtomicBoolean scanClaimed = new AtomicBoolean();
     private volatile boolean monitorEnabledSnapshot;
 
     private final com.zeqi.worker.utils.PendingQueueWaterlineGuard waterlineGuard =
@@ -94,6 +95,33 @@ public class BossMonitorScheduler {
      */
     @Scheduled(fixedDelay = 60_000, initialDelay = 20_000)
     public void tick() {
+        dispatchTick();
+    }
+
+    Thread dispatchTick() {
+        if (!scanClaimed.compareAndSet(false, true)) return null;
+        return dispatchClaimed(this::checkSchedule);
+    }
+
+    private Thread dispatchClaimed(Runnable operation) {
+        try {
+            return Thread.ofVirtual().name("boss-monitor").start(() -> {
+                try {
+                    operation.run();
+                } catch (Exception e) {
+                    log.warn("Boss 监控任务执行异常", e);
+                    lastMessage = "本次扫描未完成，请稍后重试";
+                } finally {
+                    scanClaimed.set(false);
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            scanClaimed.set(false);
+            throw failure;
+        }
+    }
+
+    private void checkSchedule() {
         BossConfig config;
         try {
             config = configService.getBossConfig();
@@ -108,27 +136,29 @@ public class BossMonitorScheduler {
             return;
         }
 
-        if (pausedByRisk) {
+        if (pausedByRisk || bossJobService.isInRiskCooldown()) {
             return;
         }
 
         LocalDateTime now = LocalDateTime.now();
         if (!isWithinActiveHours(config.getMonitorActiveHours(), now.toLocalTime())) {
+            nextScanAt = PlatformMonitorCoordinator.nextActiveTime(config.getMonitorActiveHours(), now, nextScanAt);
             lastMessage = "当前处于静默时段（允许时段: " + config.getMonitorActiveHours() + "）";
             return;
         }
 
-        if (bossJobService.isRunning()) {
+        if (bossJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy("boss"))) {
             return;
         }
-        if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")) {
+        if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss") && !BossJobService.supportsReadSteps(config)) {
             lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
             return;
         }
 
         if (nextScanAt == null) {
             // 首次开启监控后安排 15 秒内执行第一轮，便于即时看到效果
-            nextScanAt = now.plusSeconds(15);
+            nextScanAt = com.zeqi.worker.service.ScanHistory.initialDue(now, 15, config.getMonitorIntervalMinutes(),
+                    bossJobService.getLastRun());
             lastMessage = "监控已就绪，即将开始首轮扫描";
             return;
         }
@@ -177,26 +207,26 @@ public class BossMonitorScheduler {
             return;
         }
 
-        runScanAsync(null, "SCHEDULED");
+        runScan(null, "SCHEDULED", null, null, false);
     }
 
     /**
      * 手动触发一次增量监控扫描（会清除风控暂停标记）
      */
-    public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
+    public Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
         return triggerScanNow(progressListener, null);
     }
 
-    public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener, Long requestedTrackId) {
+    public Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener, Long requestedTrackId) {
         return triggerScanNow(progressListener, requestedTrackId, null);
     }
 
-    public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener,
+    public Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener,
                                                             Long requestedTrackId, Boolean expectedAutoGreet) {
         return triggerScanNow(progressListener, requestedTrackId, expectedAutoGreet, false);
     }
 
-    public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener,
+    public Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener,
                                                             Long requestedTrackId, Boolean expectedAutoGreet,
                                                             boolean forcePureCollect) {
         return triggerScanNowForTracks(progressListener,
@@ -204,7 +234,7 @@ public class BossMonitorScheduler {
                 expectedAutoGreet, forcePureCollect);
     }
 
-    public synchronized Map<String, Object> triggerScanNowForTracks(Consumer<JobProgressMessage> progressListener,
+    public Map<String, Object> triggerScanNowForTracks(Consumer<JobProgressMessage> progressListener,
                                                                      List<Long> requestedTrackIds, Boolean expectedAutoGreet,
                                                                      boolean forcePureCollect) {
         if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
@@ -220,7 +250,7 @@ public class BossMonitorScheduler {
             resp.put("message", "请先在「采集方向设置」为 Boss直聘启用要采集的方向");
             return resp;
         }
-        if (bossJobService.isRunning()) {
+        if (bossJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy("boss"))) {
             resp.put("success", false);
             resp.put("message", "Boss任务正在运行中，请稍候或先停止当前任务");
             return resp;
@@ -230,16 +260,26 @@ public class BossMonitorScheduler {
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;
         }
-        if (!playwrightManager.ensureLoggedInOrWake("boss")) {
-            resp.put("success", false);
-            resp.put("message", playwrightManager.isPlatformReady("boss")
-                    ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
-                    : "请先点击「去登录 Boss」扫码登录");
-            return resp;
+        if (!scanClaimed.compareAndSet(false, true)) {
+            return Map.of("success", false, "message", "Boss任务正在运行中，请稍候或先停止当前任务");
         }
-        pausedByRisk = false;
-        pauseReason = null;
-        runScanAsync(progressListener, "MANUAL", requestedTrackIds, expectedAutoGreet, forcePureCollect);
+        boolean dispatched = false;
+        try {
+            if (!playwrightManager.ensureLoggedInOrWake("boss")) {
+                resp.put("success", false);
+                resp.put("message", playwrightManager.isPlatformReady("boss")
+                        ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
+                        : "请先点击「去登录 Boss」扫码登录");
+                return resp;
+            }
+            pausedByRisk = false;
+            pauseReason = null;
+            List<Long> ids = requestedTrackIds == null ? null : List.copyOf(requestedTrackIds);
+            dispatched = true;
+            dispatchClaimed(() -> runScan(progressListener, "MANUAL", ids, expectedAutoGreet, forcePureCollect));
+        } finally {
+            if (!dispatched) scanClaimed.set(false);
+        }
         resp.put("success", true);
         resp.put("message", hasMultiIds
                 ? "已启动 Boss 指定 " + requestedTrackIds.size() + " 个方向增量快扫"
@@ -419,6 +459,22 @@ public class BossMonitorScheduler {
         return status;
     }
 
+    public boolean stopScan(String runId) { return bossJobService.stopScan(runId); }
+
+    public Map<String, Object> queueStatus() {
+        var status = getCachedStatus();
+        String id = bossJobService.currentScanId();
+        status.put("runId", id);
+        status.put("isRunning", id != null);
+        status.put("stopping", id != null && bossJobService.isStopping());
+        status.put("currentTriggerSource", bossJobService.getCurrentTriggerSource());
+        status.put("currentTaskMode", bossJobService.getCurrentTaskMode());
+        status.put("recentRuns", bossJobService.getRecentRuns());
+        LocalDateTime next = nextScanAt;
+        status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));
+        return status;
+    }
+
     private Map<String, Object> getCachedStatus() {
         Map<String, Object> status = new LinkedHashMap<>();
         BossJobService.RunHistoryItem lastRun = bossJobService.getLastRun();
@@ -443,96 +499,96 @@ public class BossMonitorScheduler {
         return status;
     }
 
-    private void runScanAsync(Consumer<JobProgressMessage> progressListener, String triggerSource) {
-        runScanAsync(progressListener, triggerSource, null, null, false);
-    }
-
-    private void runScanAsync(Consumer<JobProgressMessage> progressListener, String triggerSource,
-                              List<Long> requestedTrackIds, Boolean expectedAutoGreet, boolean forcePureCollect) {
+    private void runScan(Consumer<JobProgressMessage> progressListener, String triggerSource,
+                         List<Long> requestedTrackIds, Boolean expectedAutoGreet, boolean forcePureCollect) {
+        BossConfig config = configService.getBossConfig();
+        // 唤醒浏览器可能耗时，用户在此期间关闭了计划时不再启动本轮。
+        if ("SCHEDULED".equals(triggerSource) && !Boolean.TRUE.equals(config.getMonitorEnabled())) {
+            nextScanAt = null;
+            lastMessage = "定时监控已关闭";
+            return;
+        }
         lastMessage = "正在执行增量快扫...";
-        CompletableFuture.runAsync(() -> {
-            BossConfig config = configService.getBossConfig();
-            java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
-            Consumer<JobProgressMessage> callback = pm -> {
-                if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
-                    deferredSkipMsg.set(pm.getMessage());
-                }
-                if (progressListener != null) {
-                    progressListener.accept(pm);
-                } else if (defaultProgressBroadcaster != null) {
-                    defaultProgressBroadcaster.accept(pm);
-                }
-                log.info("[boss-monitor] {}", pm.getMessage());
-            };
-            Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
-            boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
-            Boss.RunSummary summary = hasMultiIds
-                    ? bossJobService.executeMonitorScanForTracks(callback, triggerSource, requestedTrackIds, expectedAutoGreet, forcePureCollect)
-                    : forcePureCollect
-                    ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId, expectedAutoGreet, true)
-                    : expectedAutoGreet != null
-                    ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId, expectedAutoGreet)
-                    : singleTrackId != null ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId)
-                    : bossJobService.executeMonitorScan(callback, triggerSource);
-            lastScanAt = LocalDateTime.now();
-            if (summary != null) {
-                lastScannedCount = summary.scannedCount();
-                lastNewJobCount = summary.newJobCount();
-                lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
-                lastDeliveredCount = summary.deliveredCount();
-                if (summary.hitSecurityVerify()) {
-                    pausedByRisk = true;
-                    pauseReason = "触发 Boss 安全验证，已自动暂停监控，请完成滑块验证后点击「立即扫描」或重新保存配置恢复";
-                    lastMessage = pauseReason;
-                    nextScanAt = null;
-                    return;
-                }
-                if (summary.hitLoginExpired()) {
-                    lastMessage = "Boss直聘登录态已失效，请重新扫码登录";
-                    if ("SCHEDULED".equalsIgnoreCase(triggerSource)) {
-                        maybeSendOfflineAlert();
-                    }
-                    if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
-                        scheduleNext(config.getMonitorIntervalMinutes());
-                    } else {
-                        nextScanAt = null;
-                    }
-                    return;
-                }
-                lastMessage = String.format("扫描 %d 条，新发现 %d 条（符合 %d 条），打招呼 %d 条",
-                        summary.scannedCount(), summary.newJobCount(),
-                        summary.qualifiedNewJobCount(), summary.deliveredCount());
-                // 自动研判接收本轮新入库或首次命中该求职方向的岗位。
-                if (aiAdvisorService != null && !summary.newJobIds().isEmpty()) {
-                    try {
-                        Map<Long, java.util.List<Long>> byTrack = summary.newJobIdsByTrack();
-                        if (byTrack != null && !byTrack.isEmpty()) {
-                            for (var entry : byTrack.entrySet()) {
-                                if (entry.getValue() != null && !entry.getValue().isEmpty()) {
-                                    aiAdvisorService.enqueueNewJobsFromScan("boss", entry.getValue(), entry.getKey());
-                                }
-                            }
-                        } else {
-                            aiAdvisorService.enqueueNewJobsFromScan(summary.newJobIds());
-                        }
-                    } catch (Exception ex) {
-                        log.warn("扫描结束后触发 AI 参谋自动入池异常（不影响主监控流程）: {}", ex.getMessage());
-                    }
-                }
-                if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
-                    commAutoSyncScheduler.notifyScanCompleted("boss");
-                }
-            } else {
-                String deferred = deferredSkipMsg.get();
-                lastMessage = deferred != null ? deferred : "本轮扫描未返回结果（可能未登录或被跳过）";
+        java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
+        Consumer<JobProgressMessage> callback = pm -> {
+            if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
+                deferredSkipMsg.set(pm.getMessage());
             }
-
-            if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
-                scheduleNext(config.getMonitorIntervalMinutes());
-            } else {
+            if (progressListener != null) {
+                progressListener.accept(pm);
+            } else if (defaultProgressBroadcaster != null) {
+                defaultProgressBroadcaster.accept(pm);
+            }
+            log.info("[boss-monitor] {}", pm.getMessage());
+        };
+        Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
+        boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
+        Boss.RunSummary summary = hasMultiIds
+                ? bossJobService.executeMonitorScanForTracks(callback, triggerSource, requestedTrackIds, expectedAutoGreet, forcePureCollect)
+                : forcePureCollect
+                ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId, expectedAutoGreet, true)
+                : expectedAutoGreet != null
+                ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId, expectedAutoGreet)
+                : singleTrackId != null ? bossJobService.executeMonitorScan(callback, triggerSource, singleTrackId)
+                : bossJobService.executeMonitorScan(callback, triggerSource);
+        lastScanAt = LocalDateTime.now();
+        if (summary != null) {
+            lastScannedCount = summary.scannedCount();
+            lastNewJobCount = summary.newJobCount();
+            lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
+            lastDeliveredCount = summary.deliveredCount();
+            if (summary.hitSecurityVerify()) {
+                pausedByRisk = true;
+                pauseReason = "触发 Boss 安全验证，已自动暂停监控，请完成滑块验证后点击「立即扫描」或重新保存配置恢复";
+                lastMessage = pauseReason;
                 nextScanAt = null;
+                return;
             }
-        });
+            if (summary.hitLoginExpired()) {
+                lastMessage = "Boss直聘登录态已失效，请重新扫码登录";
+                if ("SCHEDULED".equalsIgnoreCase(triggerSource)) {
+                    maybeSendOfflineAlert();
+                }
+                if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+                    scheduleNext(config.getMonitorIntervalMinutes());
+                } else {
+                    nextScanAt = null;
+                }
+                return;
+            }
+            lastMessage = String.format("扫描 %d 条，新发现 %d 条（符合 %d 条），打招呼 %d 条",
+                    summary.scannedCount(), summary.newJobCount(),
+                    summary.qualifiedNewJobCount(), summary.deliveredCount());
+            // 自动研判接收本轮新入库或首次命中该求职方向的岗位。
+            if (aiAdvisorService != null && !summary.newJobIds().isEmpty()) {
+                try {
+                    Map<Long, java.util.List<Long>> byTrack = summary.newJobIdsByTrack();
+                    if (byTrack != null && !byTrack.isEmpty()) {
+                        for (var entry : byTrack.entrySet()) {
+                            if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                                aiAdvisorService.enqueueNewJobsFromScan("boss", entry.getValue(), entry.getKey());
+                            }
+                        }
+                    } else {
+                        aiAdvisorService.enqueueNewJobsFromScan(summary.newJobIds());
+                    }
+                } catch (Exception ex) {
+                    log.warn("扫描结束后触发 AI 参谋自动入池异常（不影响主监控流程）: {}", ex.getMessage());
+                }
+            }
+            if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
+                commAutoSyncScheduler.notifyScanCompleted("boss");
+            }
+        } else {
+            String deferred = deferredSkipMsg.get();
+            lastMessage = deferred != null ? deferred : "本轮扫描未返回结果（可能未登录或被跳过）";
+        }
+
+        if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+            scheduleNext(config.getMonitorIntervalMinutes());
+        } else {
+            nextScanAt = null;
+        }
     }
 
     private void scheduleNext(Integer intervalMinutes) {

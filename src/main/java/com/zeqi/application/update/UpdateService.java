@@ -1302,8 +1302,11 @@ public class UpdateService {
         PlatformMonitorCoordinator coordinator = monitorCoordinatorProvider != null
                 ? monitorCoordinatorProvider.getIfAvailable()
                 : null;
-        if (coordinator != null && coordinator.getActiveBrowserPlatform() != null) {
-            return "当前正在执行招聘平台采集任务（" + coordinator.getActiveBrowserPlatform() + "），请等待完成或先停止后再应用更新";
+        if (coordinator != null && coordinator.hasDeliveries()) {
+            return "仍有投递在排队或核对结果，请等待收尾后再更新";
+        }
+        if (coordinator != null && coordinator.hasActiveRuns()) {
+            return "招聘平台任务正在运行或保存结果，请等待完成后再应用更新";
         }
         BossJobService boss = bossJobServiceProvider != null ? bossJobServiceProvider.getIfAvailable() : null;
         if (boss != null && boss.isRunning()) return "Boss 直聘采集任务正在运行中，请先停止或等待完成后再更新";

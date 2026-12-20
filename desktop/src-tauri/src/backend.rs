@@ -84,7 +84,25 @@ fn read_log_tail(log_path: &Path, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
+pub(crate) fn next_exit_id() -> String {
+    generate_shutdown_token()
+}
+
+pub(crate) fn request_exit_step(app: &AppHandle, id: &str, step: &str) -> Option<bool> {
+    let state = app.state::<AppState>();
+    let (port, token) = {
+        let backend = state.backend.lock().ok()?;
+        let handle = backend.as_ref()?;
+        (handle.port, handle.shutdown_token.clone())
+    };
+    probe::exit_step(port, &token, id, step)
+}
+
 pub(crate) fn stop_backend_gracefully(app: &AppHandle, detach_webview: bool) {
+    finish_backend(app, detach_webview, false);
+}
+
+pub(crate) fn finish_backend(app: &AppHandle, detach_webview: bool, acknowledged: bool) {
     let handle_opt = app.state::<AppState>().backend.lock().ok().and_then(|mut g| g.take());
     let Some(mut handle) = handle_opt else {
         return;
@@ -114,7 +132,9 @@ pub(crate) fn stop_backend_gracefully(app: &AppHandle, detach_webview: bool) {
         }
     }
 
-    let _ = http_post_shutdown(handle.port, &handle.shutdown_token);
+    if !acknowledged {
+        let _ = http_post_shutdown(handle.port, &handle.shutdown_token);
+    }
 
     if let Some(mut child) = handle.child.take() {
         let deadline = Instant::now() + Duration::from_millis(GRACEFUL_SHUTDOWN_TIMEOUT_MS);

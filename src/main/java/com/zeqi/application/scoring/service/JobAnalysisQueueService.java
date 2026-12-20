@@ -88,6 +88,10 @@ public class JobAnalysisQueueService {
     @Autowired(required = false)
     private ApplicationEventPublisher eventPublisher;
 
+    @Autowired
+    @org.springframework.context.annotation.Lazy
+    private AiAdvisorService advisor;
+
     private long resolveTrackId(Long requestedTrackId) {
         if (requestedTrackId != null && requestedTrackId > 0) return requestedTrackId;
         return jobTrackService != null
@@ -119,6 +123,7 @@ public class JobAnalysisQueueService {
     private volatile int configuredConcurrency = AiAdvisorService.DEFAULT_CONCURRENCY;
     private final Set<Long> cancelledTaskIds = ConcurrentHashMap.newKeySet();
     private final List<SseEmitter> sseEmitters = new CopyOnWriteArrayList<>();
+    private final List<java.util.function.BiConsumer<String, String>> queueListeners = new CopyOnWriteArrayList<>();
     private final Object broadcastLock = new Object();
     private long queueSummaryVersion;
     private volatile boolean autoDispatchEnabled = true;
@@ -249,6 +254,15 @@ public class JobAnalysisQueueService {
     }
 
     private EnqueueResult enqueueJobs(String platform, List<Long> jobIds, boolean forceRefreshCompany, Integer dailyLimit, int batchLimit, Long requestedTrackId) {
+        return enqueueJobs(platform, jobIds, forceRefreshCompany, dailyLimit, batchLimit, requestedTrackId, false);
+    }
+
+    EnqueueResult enqueueAdvisorJobs(String platform, List<Long> jobIds, int dailyLimit, int batchLimit, Long trackId, boolean automatic) {
+        return enqueueJobs(platform, jobIds, false, dailyLimit, batchLimit, trackId, automatic);
+    }
+
+    private EnqueueResult enqueueJobs(String platform, List<Long> jobIds, boolean forceRefreshCompany, Integer dailyLimit,
+                                      int batchLimit, Long requestedTrackId, boolean automatic) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         long effectiveTrackId = resolveTrackId(requestedTrackId);
         if (jobIds == null || jobIds.isEmpty()) {
@@ -314,6 +328,7 @@ public class JobAnalysisQueueService {
                         entity.setCompanyName(job.getCompanyName());
                         entity.setJobName(job.getJobName());
                         entity.setStatus(STATUS_QUEUED);
+                        entity.setTaskSource(automatic ? "AUTO" : "MANUAL");
                         entity.setPriority(0);
                         entity.setForceRefreshCompany(forceRefreshCompany ? 1 : 0);
                         entity.setErrorMessage(null);
@@ -338,7 +353,7 @@ public class JobAnalysisQueueService {
             broadcastTaskUpdate(result.queuedTasks().getFirst(), null, null);
         } else if (result.queuedTasks().size() > 1) {
             synchronized (broadcastLock) {
-                if (!sseEmitters.isEmpty()) {
+                if (!sseEmitters.isEmpty() || !queueListeners.isEmpty()) {
                     try {
                         Map<String, Object> snapshot = queueSnapshot();
                         snapshot.put("batchEnqueued", true);
@@ -370,6 +385,10 @@ public class JobAnalysisQueueService {
      * 重试已失败或已取消的任务。
      */
     public AnalysisTaskDto retryTask(Long taskId) {
+        return retryTask(taskId, false);
+    }
+
+    private AnalysisTaskDto retryTask(Long taskId, boolean failedOnly) {
         if (taskId == null) return null;
         AnalysisTaskDto updated = ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
@@ -378,10 +397,33 @@ public class JobAnalysisQueueService {
                 () -> {
                     JobAnalysisTaskEntity entity = taskMapper.selectById(taskId);
                     if (entity == null) return null;
+                    if (failedOnly && !STATUS_FAILED.equals(entity.getStatus())) return null;
                     if (!STATUS_FAILED.equals(entity.getStatus()) && !STATUS_CANCELLED.equals(entity.getStatus())) {
                         return toDto(entity);
                     }
                     long taskTrackId = resolveTrackId(entity.getTrackId());
+                    if (failedOnly) {
+                        if (!aiDeepAnalysisService.isAiConfigured()) throw new IllegalStateException("未配置模型");
+                        var job = loadPlatformJobById(entity.getPlatform(), entity.getSourceRowId());
+                        if (job == null || !Objects.equals(BossService.buildBossJobKey(job), entity.getJobKey())
+                                || BossService.isPlatformClosed(job) || BossService.isUserIgnored(job)) {
+                            throw new IllegalStateException("岗位已变化");
+                        }
+                        if (jobTrackService != null) {
+                            var track = jobTrackService.getTrackEntityById(taskTrackId);
+                            if (track == null || !jobTrackService.hasExecutableTrack(entity.getPlatform(), taskTrackId)
+                                    || !JobTrackService.jobBelongsToTrack(job, taskTrackId, resolveTrackId(null),
+                                    JobTrackService.resolveTrackKeywords(track, jobTrackService.getProfileForTrack(taskTrackId)))) {
+                                throw new IllegalStateException("求职方向已变化");
+                            }
+                        }
+                        int limit = AiAdvisorService.parseDailyLimit(configService == null ? null
+                                : configService.getConfigValue(AiAdvisorService.CFG_DAILY_LIMIT));
+                        var now = LocalDateTime.now();
+                        if (limit > 0 && (entity.getLastAttemptAt() == null
+                                || !entity.getLastAttemptAt().toLocalDate().equals(now.toLocalDate()))
+                                && advisorQuotaUsed(now) >= limit) throw new IllegalStateException("今日额度已用完");
+                    }
                     if (jobTrackService != null) jobTrackService.requireTrackEntity(taskTrackId);
                     boolean duplicate = taskMapper.selectCount(new QueryWrapper<JobAnalysisTaskEntity>()
                             .eq("platform", entity.getPlatform()).eq("job_key", entity.getJobKey())
@@ -390,13 +432,14 @@ public class JobAnalysisQueueService {
                     if (duplicate) {
                         throw new IllegalStateException("该岗位已有活动分析任务，无需重试");
                     }
+                    entity.setTaskSource("MANUAL");
                     entity.setStatus(STATUS_QUEUED);
                     entity.setErrorMessage(null);
                     entity.setStartedAt(null);
                     entity.setFinishedAt(null);
                     entity.setRetryCount((entity.getRetryCount() != null ? entity.getRetryCount() : 0) + 1);
                     taskMapper.update(null, new UpdateWrapper<JobAnalysisTaskEntity>().eq("id", taskId)
-                            .set("status", STATUS_QUEUED).set("retry_count", entity.getRetryCount())
+                            .set("task_source", "MANUAL").set("status", STATUS_QUEUED).set("retry_count", entity.getRetryCount())
                             .set("error_message", null).set("started_at", null).set("finished_at", null));
                     cancelledTaskIds.remove(taskId);
                     return toDto(entity);
@@ -413,6 +456,36 @@ public class JobAnalysisQueueService {
      * 取消排队中或运行中的任务。
      */
     public AnalysisTaskDto cancelTask(Long taskId) {
+        return cancelTask(taskId, false);
+    }
+
+    public record BatchDecision(int changed, Map<String, Integer> skipped) {}
+
+    public BatchDecision changeSelected(List<Long> ids, String action) {
+        if (ids == null || ids.isEmpty() || ids.size() > 100 || ids.stream().anyMatch(id -> id == null || id <= 0)
+                || !("CANCEL".equals(action) || "RETRY".equals(action))) {
+            throw new IllegalArgumentException("请选择 1～100 项等待中或失败的研判任务");
+        }
+        int changed = 0;
+        Map<String, Integer> skipped = new LinkedHashMap<>();
+        for (var id : new LinkedHashSet<>(ids)) {
+            try {
+                var updated = "CANCEL".equals(action) ? cancelTask(id, true) : retryTask(id, true);
+                if (updated == null) skipped.merge("状态已变化", 1, Integer::sum);
+                else changed++;
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                String reason = switch (Objects.toString(e.getMessage(), "")) {
+                    case "今日额度已用完", "求职方向已变化", "岗位已变化", "未配置模型" -> e.getMessage();
+                    case "该岗位已有活动分析任务，无需重试" -> "已有活动任务";
+                    default -> "当前无法处理";
+                };
+                skipped.merge(reason, 1, Integer::sum);
+            }
+        }
+        return new BatchDecision(changed, skipped);
+    }
+
+    private AnalysisTaskDto cancelTask(Long taskId, boolean queuedOnly) {
         if (taskId == null) return null;
         AnalysisTaskDto updated = ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
@@ -421,6 +494,7 @@ public class JobAnalysisQueueService {
                 () -> {
                     JobAnalysisTaskEntity entity = taskMapper.selectById(taskId);
                     if (entity == null) return null;
+                    if (queuedOnly && !STATUS_QUEUED.equals(entity.getStatus())) return null;
                     if (STATUS_QUEUED.equals(entity.getStatus())) {
                         entity.setStatus(STATUS_CANCELLED);
                         entity.setErrorMessage("用户已取消");
@@ -562,6 +636,19 @@ public class JobAnalysisQueueService {
         return emitter;
     }
 
+    /** 先交付快照再接收增量。监听器仅入队，禁止在广播锁中等待客户端。 */
+    public Runnable subscribeQueue(java.util.function.BiConsumer<String, String> listener) {
+        synchronized (broadcastLock) {
+            try {
+                listener.accept("ai-snapshot", MAPPER.writeValueAsString(queueSnapshot()));
+            } catch (IOException e) {
+                throw new IllegalStateException("无法生成研判进度", e);
+            }
+            queueListeners.add(listener);
+        }
+        return () -> queueListeners.remove(listener);
+    }
+
     private Map<String, Object> queueSnapshot() {
         Map<String, Object> snapshot = new LinkedHashMap<>();
         snapshot.put("summary", getQueueSummary());
@@ -659,6 +746,17 @@ public class JobAnalysisQueueService {
                 return true;
             }
 
+            if (!Objects.equals(task.getJobKey(), BossService.buildBossJobKey(job))) {
+                markTaskTerminal(task, STATUS_CANCELLED, "岗位已变化，请重新确认");
+                return true;
+            }
+            if (!authorized(task, trackId)) {
+                markTaskTerminal(task, STATUS_CANCELLED, "自动研判已关闭或岗位不再符合条件");
+                return true;
+            }
+            task.setLastAttemptAt(LocalDateTime.now());
+            if (taskMapper.update(null, new UpdateWrapper<JobAnalysisTaskEntity>().eq("id", taskId)
+                    .eq("status", STATUS_COLLECTING).set("last_attempt_at", task.getLastAttemptAt())) != 1) return true;
             boolean forceRefresh = Integer.valueOf(1).equals(task.getForceRefreshCompany());
             CompanyResearchService.CompanyResearchContext research = forceRefresh
                     ? companyResearchService.getOrResearchCompany(
@@ -674,6 +772,10 @@ public class JobAnalysisQueueService {
             if (analyzingDto == null) return true;
             broadcastTaskUpdate(analyzingDto, null, null);
 
+            if (!authorized(task, trackId)) {
+                markTaskTerminal(task, STATUS_CANCELLED, "自动研判授权已变化");
+                return true;
+            }
             JobEvaluationEntity eval = aiDeepAnalysisService.analyzeJob(taskPlatform, job, research, () -> {
                 if (cancelledTaskIds.contains(taskId)) {
                     throw new CancellationException("用户已取消");
@@ -689,14 +791,17 @@ public class JobAnalysisQueueService {
             markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");
             return true;
         } catch (Exception e) {
-            log.error("AI 深度分析任务失败 (taskId={}, jobId={})", taskId, task.getSourceRowId(), e);
-            String msg = e.getMessage() != null && !e.getMessage().isBlank() ? e.getMessage() : e.getClass().getSimpleName();
-            if (msg.length() > 300) msg = msg.substring(0, 300) + "...";
-            markTaskTerminal(task, STATUS_FAILED, msg);
+            log.warn("AI 深度分析任务失败，任务编号 {}，错误类型 {}", taskId, e.getClass().getSimpleName());
+            markTaskTerminal(task, STATUS_FAILED, "研判未完成，请检查模型配置或稍后重试");
             return true;
         } finally {
             cancelledTaskIds.remove(taskId);
         }
+    }
+
+    private boolean authorized(JobAnalysisTaskEntity task, long trackId) {
+        return !"AUTO".equals(task.getTaskSource()) || (advisor != null
+                && advisor.stillAuthorized(task.getPlatform(), trackId, task.getSourceRowId(), task.getJobKey()));
     }
 
     private JobAnalysisTaskEntity claimNextQueuedTask() {
@@ -715,7 +820,6 @@ public class JobAnalysisQueueService {
                     if (next == null) return null;
                     next.setStatus(STATUS_COLLECTING);
                     next.setStartedAt(LocalDateTime.now());
-                    next.setLastAttemptAt(next.getStartedAt());
                     next.setErrorMessage(null);
                     taskMapper.updateById(next);
                     return next;
@@ -778,7 +882,7 @@ public class JobAnalysisQueueService {
     private void broadcastTaskUpdate(AnalysisTaskDto task, Double totalScore, String grade) {
         if (task == null) return;
         synchronized (broadcastLock) {
-            if (!sseEmitters.isEmpty()) {
+            if (!sseEmitters.isEmpty() || !queueListeners.isEmpty()) {
                 try {
                     Map<String, Object> payload = new LinkedHashMap<>();
                     payload.put("task", task);
@@ -796,6 +900,10 @@ public class JobAnalysisQueueService {
     }
 
     private void broadcastRawEvent(String eventName, String jsonData) {
+        if (!"ping".equals(eventName)) {
+            String name = "snapshot".equals(eventName) ? "ai-snapshot" : eventName;
+            queueListeners.forEach(listener -> listener.accept(name, jsonData));
+        }
         List<SseEmitter> dead = new ArrayList<>();
         for (SseEmitter emitter : sseEmitters) {
             try {
@@ -827,8 +935,10 @@ public class JobAnalysisQueueService {
                 .jobName(e.getJobName())
                 .status(e.getStatus())
                 .priority(e.getPriority())
+                .taskSource(e.getTaskSource())
                 .forceRefreshCompany(Integer.valueOf(1).equals(e.getForceRefreshCompany()))
-                .errorMessage(e.getErrorMessage())
+                .errorMessage(STATUS_FAILED.equals(e.getStatus()) && e.getErrorMessage() != null
+                        ? "研判未完成，请检查模型配置或稍后重试" : e.getErrorMessage())
                 .retryCount(e.getRetryCount() != null ? e.getRetryCount() : 0)
                 .createdAt(e.getCreatedAt())
                 .startedAt(e.getStartedAt())

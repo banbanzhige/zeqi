@@ -43,6 +43,9 @@ import java.util.stream.Collectors;
 @RequestMapping("/api/zhilian")
 @CrossOrigin(origins = "*")
 public class ZhilianController {
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
+
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
     @Autowired
@@ -568,7 +571,8 @@ public class ZhilianController {
 
     @PostMapping("/jobs/{id}/deliver")
     public ResponseEntity<Map<String, Object>> deliverSingleJob(@PathVariable Long id) {
-        Map<String, Object> result = zhilianJobService.deliverSingleJob(id);
+        var result = manualDeliveries == null ? zhilianJobService.deliverSingleJob(id)
+                : manualDeliveries.legacy("zhilian", id, () -> zhilianJobService.deliverSingleJob(id));
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

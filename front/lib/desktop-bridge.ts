@@ -1,5 +1,5 @@
 export type DesktopCloseBehavior = 'ask' | 'tray' | 'exit'
-export type DesktopCloseAction = 'tray' | 'exit' | 'cancel'
+export type DesktopCloseAction = 'tray' | 'exit' | 'cancel' | 'stop_exit'
 
 export const CLOSE_BEHAVIOR_CHANGED_EVENT = 'zeqi:close-behavior-changed'
 
@@ -45,13 +45,14 @@ export async function setDesktopCloseBehavior(behavior: DesktopCloseBehavior): P
 
 export async function performDesktopWindowClose(
   action: DesktopCloseAction,
-  remember = false
+  remember = false,
+  exitId?: string
 ): Promise<void> {
   const invoke = getTauriInvoke()
   if (!invoke) {
     throw new Error('当前未在桌面客户端中运行')
   }
-  await invoke('perform_window_close', { action, remember })
+  await invoke('perform_window_close', { action, remember, exitId })
   if (remember && (action === 'tray' || action === 'exit')) {
     notifyDesktopCloseBehaviorChanged(action)
   }

@@ -58,6 +58,9 @@ import java.util.stream.Collectors;
 @CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class JobController {
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
+
     private static final ObjectMapper objectMapper = new ObjectMapper();
 
     // Services / Managers
@@ -718,7 +721,8 @@ public class JobController {
 
     @PostMapping("/51job/jobs/{id}/deliver")
     public ResponseEntity<Map<String, Object>> deliverSingle51job(@PathVariable Long id) {
-        Map<String, Object> result = job51JobService.deliverSingleJob(id);
+        var result = manualDeliveries == null ? job51JobService.deliverSingleJob(id)
+                : manualDeliveries.legacy("job51", id, () -> job51JobService.deliverSingleJob(id));
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

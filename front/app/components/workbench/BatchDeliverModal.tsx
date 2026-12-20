@@ -32,6 +32,15 @@ export const MAX_MANUAL_BATCH_LIMIT = COLLECTION_LIMIT_BOUNDS.manualBatchDeliver
 const SOFT_WARN_MANUAL_BATCH_LIMIT = COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.softWarn
 
 export type BatchDeliverItemStatusDto = {
+  requestId: string
+  itemId: string
+  jobKey: string
+  trackId?: number | null
+  jobClosed?: boolean
+  loginExpired?: boolean
+  riskPaused?: boolean
+  resultCode?: string
+  updatedAt: string
   jobId: number
   jobName?: string | null
   companyName?: string | null
@@ -472,13 +481,18 @@ function BatchDeliverDialogContent({
           expectedResume: meta.resumePreview?.selection,
         }
       })
-      const res = await fetch(`${API_BASE}/api/scoring/${platform}/batch-deliver/start`, {
+      const submit = (waitForBrowser: boolean) => fetch(`${API_BASE}/api/scoring/${platform}/batch-deliver/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items, runId }),
+        body: JSON.stringify({ items, runId, waitForBrowser }),
         signal: startTimeout.signal,
       })
-      const data = await res.json().catch(() => null)
+      let res = await submit(false)
+      let data = await res.json().catch(() => null)
+      if (res.status === 409 && data?.canWait && window.confirm("浏览器正在忙。是否最多排队 20 秒？过期的岗位不会发送。")) {
+        res = await submit(true)
+        data = await res.json().catch(() => null)
+      }
       if (res.status >= 400 && res.status < 500) {
         setStartError(data?.message || "启动后台批量投递失败，请检查所选岗位")
         return
@@ -487,14 +501,14 @@ function BatchDeliverDialogContent({
         throw new Error("未收到本批次的启动结果")
       }
       onStarted(data.snapshot)
-      setViewMode("monitor")
+      onClose()
     } catch {
       const statusTimeout = createTimeoutSignal(new AbortController().signal, 4000)
       try {
         const status = await fetchBatchDeliverStatus(platform, statusTimeout.signal)
         if (status.runId === runId) {
           onStarted(status)
-          setViewMode("monitor")
+          onClose()
         } else {
           setStartError("未查到本批次的启动记录，请确认后再重新发起")
         }

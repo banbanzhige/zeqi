@@ -468,6 +468,8 @@ public final class ScoringModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class RecommendationPagedResult {
+        private String discoveryCursor;
+        private Integer newMatchingCount;
         private List<RecommendationItemDto> items;
         private long total;
         private int page;

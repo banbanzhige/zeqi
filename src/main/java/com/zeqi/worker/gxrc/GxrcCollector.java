@@ -1,6 +1,7 @@
 package com.zeqi.worker.gxrc;
 
 import com.microsoft.playwright.Page;
+import com.zeqi.worker.manager.BackgroundReads;
 import com.zeqi.application.gxrc.GxrcJobKey;
 import com.zeqi.application.gxrc.dto.GxrcModels.GxrcConfigDto;
 import com.zeqi.application.gxrc.entity.GxrcJobEntity;
@@ -1023,9 +1024,9 @@ public class GxrcCollector {
         int plannedSearchTotal = plans.stream().mapToInt(TrackExecutionPlan::scanBudget).sum();
         int estimatedTotalScan = Math.max(1, plannedSearchTotal + effectiveRecScanBudget);
 
-        return playwrightManager.callWithReadOnlyTab(ScoringModels.PLATFORM_GXRC, page ->
+        return playwrightManager.callWithScanTab(ScoringModels.PLATFORM_GXRC, page ->
                 new ScanRun(cfg, shouldStop, emit, estimatedTotalScan, totalDetailBudget)
-                        .execute(page, plans, fullMode, expectBindings, effectiveRecScanBudget, effectiveRecDetailBudget));
+                        .execute(page, plans, fullMode, expectBindings, effectiveRecScanBudget, effectiveRecDetailBudget), shouldStop);
     }
 
     private enum StopReason { USER, LOGIN, RISK, ACCOUNT, ERROR }
@@ -1113,7 +1114,7 @@ public class GxrcCollector {
         private void identify(Page page) {
             checkpoint();
             if (page == null) failed("浏览器页面不可用");
-            if (!GxrcReadPage.isSameOriginHost(safeUrl(page), GxrcReadPage.HOST_SEARCH)) {
+            if (!GxrcReadPage.isSameOriginHost(BackgroundReads.read(() -> safeUrl(page)), GxrcReadPage.HOST_SEARCH)) {
                 checkResponse(GxrcReadPage.navigateSameOrigin(page, "https://s.gxrc.com/", GxrcReadPage.HOST_SEARCH, 600));
             }
             var response = GxrcReadPage.getJsonSameOrigin(page, IDENTITY_API_URL, GxrcReadPage.HOST_SEARCH);
@@ -1149,8 +1150,8 @@ public class GxrcCollector {
                     platformRiskCooldown.recordPause(ScoringModels.PLATFORM_GXRC, Instant.now());
                 }
             } finally {
-                if (recommendPage != null) try { recommendPage.close(); } catch (Exception ignored) {}
-                if (detailPage != null) try { detailPage.close(); } catch (Exception ignored) {}
+                if (recommendPage != null) try { BackgroundReads.close(recommendPage); } catch (Exception ignored) {}
+                if (detailPage != null) try { BackgroundReads.close(detailPage); } catch (Exception ignored) {}
                 if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(ScoringModels.PLATFORM_GXRC, null, null);
                 scoreSavedRows();
             }
@@ -1361,7 +1362,7 @@ public class GxrcCollector {
                 groups.put(0, List.of());
             }
             checkpoint();
-            recommendPage = playwrightManager.openBackgroundReadOnlySubTab(ScoringModels.PLATFORM_GXRC, "广西人才网推荐流只读页");
+            recommendPage = BackgroundReads.read(() -> playwrightManager.openBackgroundReadOnlySubTab(ScoringModels.PLATFORM_GXRC, "广西人才网推荐流只读页"));
             if (recommendPage == null) failed("推荐页不可用，已暂停本轮采集");
             var nav = GxrcReadPage.navigateSameOrigin(recommendPage, GxrcPlatformFeedProvider.MY_HOME_URL, GxrcReadPage.HOST_MY, 500);
             checkResponse(nav);
@@ -1505,11 +1506,11 @@ public class GxrcCollector {
         private GxrcDetailDraft detail(GxrcCardDraft card, GxrcJobEntity existing) {
             sleepJitter(650, 1200, stop);
             checkpoint();
-            if (detailPage == null || detailPage.isClosed()) {
-                detailPage = playwrightManager.openBackgroundReadOnlySubTab(ScoringModels.PLATFORM_GXRC, "广西人才网详情只读临时页");
+            if (detailPage == null || BackgroundReads.read(() -> detailPage.isClosed())) {
+                detailPage = BackgroundReads.read(() -> playwrightManager.openBackgroundReadOnlySubTab(ScoringModels.PLATFORM_GXRC, "广西人才网详情只读临时页"));
             }
             checkpoint();
-            if (detailPage == null || detailPage.isClosed() || !gxrcService.reserveDetailAttempt(cfg.getDailyDetailBudget())) return null;
+            if (detailPage == null || BackgroundReads.read(() -> detailPage.isClosed()) || !gxrcService.reserveDetailAttempt(cfg.getDailyDetailBudget())) return null;
             used++;
             var response = GxrcReadPage.fetchHtmlSameOrigin(detailPage, card.getSourceUrl(), GxrcReadPage.HOST_WWW);
             checkpoint();

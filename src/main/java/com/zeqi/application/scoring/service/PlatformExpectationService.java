@@ -314,8 +314,7 @@ public class PlatformExpectationService {
         if (autoTriggered && !shouldAutoSyncOnLogin(platform)) {
             return buildOverview(platform, false, "6 小时内已同步过平台自选期望，沿用本地缓存");
         }
-        String activeScanPlatform = monitorCoordinator != null ? monitorCoordinator.getActiveBrowserPlatform() : null;
-        if (activeScanPlatform != null && !activeScanPlatform.isBlank()) {
+        if (monitorCoordinator != null && (monitorCoordinator.isBrowserInUse() || monitorCoordinator.isAccountBusy(platform))) {
             return buildOverview(platform, false, "当前正在执行采集任务，请待本轮扫描结束或先停止任务后再同步平台期望", true);
         }
         AtomicBoolean guard = detectingByPlatform.computeIfAbsent(platform, k -> new AtomicBoolean(false));
@@ -861,8 +860,7 @@ public class PlatformExpectationService {
         if (syncer == null) {
             return new FavoriteSyncResponse(false, platform, STATUS_UNSUPPORTED, "该平台暂未接入收藏同步", 0, 0, 0, 0, 0, 0);
         }
-        String activeScanPlatform = monitorCoordinator != null ? monitorCoordinator.getActiveBrowserPlatform() : null;
-        if (activeScanPlatform != null && !activeScanPlatform.isBlank()) {
+        if (monitorCoordinator != null && (monitorCoordinator.isBrowserInUse() || monitorCoordinator.isAccountBusy(platform))) {
             return new FavoriteSyncResponse(false, platform, STATUS_ERROR,
                     "当前正在执行采集任务，请待本轮扫描结束或先停止任务后再同步收藏", 0, 0, 0, 0, 0, 0);
         }

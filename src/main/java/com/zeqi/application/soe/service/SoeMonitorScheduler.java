@@ -17,7 +17,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.atomic.AtomicBoolean;
+import com.zeqi.worker.service.PlatformTaskState;
 import java.util.function.Consumer;
 
 /**
@@ -32,7 +32,7 @@ import java.util.function.Consumer;
 public class SoeMonitorScheduler {
 
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final int MAX_RECENT_RUNS = 10;
+    private static final int MAX_RECENT_RUNS = 20;
 
     private final SoeService soeService;
     private final SoeSourceCatalogService catalogService;
@@ -41,9 +41,16 @@ public class SoeMonitorScheduler {
     @Autowired(required = false)
     private PlatformMonitorCoordinator monitorCoordinator;
 
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicBoolean stopRequested = new AtomicBoolean(false);
+    private final PlatformTaskState scanState = new PlatformTaskState();
+    private volatile String currentTriggerSource;
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ConcurrentLinkedDeque<>();
+    private com.zeqi.worker.service.ScanHistory scanHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreScanHistory(com.zeqi.worker.service.ScanHistory history) {
+        scanHistory = history;
+        recentRuns.addAll(history.recent("soe"));
+    }
 
     private volatile LocalDateTime startedAt;
     private volatile LocalDateTime lastScanAt;
@@ -60,13 +67,30 @@ public class SoeMonitorScheduler {
         this.defaultProgressBroadcaster = broadcaster;
     }
 
+    public void onConfigUpdated(boolean enabled) {
+        if (!enabled) nextScanAt = null;
+        else if (nextScanAt == null) nextScanAt = LocalDateTime.now().plusSeconds(20);
+    }
+
     public boolean isRunning() {
-        return running.get();
+        return scanState.isRunning();
+    }
+
+    public boolean stopScan(String runId) { return scanState.requestStop(runId); }
+
+    public Map<String, Object> queueStatus() {
+        var status = getStatusSnapshot(false);
+        status.put("runId", scanState.scanId());
+        status.put("stopping", scanState.isStopping());
+        status.put("currentTriggerSource", currentTriggerSource);
+        status.put("recentRuns", new ArrayList<>(recentRuns));
+        LocalDateTime next = nextScanAt;
+        status.put("nextScanAt", next == null ? null : next.format(DT_FMT));
+        return status;
     }
 
     public boolean requestStop() {
-        if (!running.get()) return false;
-        stopRequested.set(true);
+        if (!scanState.requestStop()) return false;
         lastMessage = "正在安全停止本轮央国企巡检…";
         return true;
     }
@@ -89,12 +113,14 @@ public class SoeMonitorScheduler {
         }
         LocalDateTime now = LocalDateTime.now();
         if (!PlatformMonitorCoordinator.isWithinActiveHours(config.getMonitorActiveHours(), now.toLocalTime())) {
+            nextScanAt = PlatformMonitorCoordinator.nextActiveTime(config.getMonitorActiveHours(), now, nextScanAt);
             lastMessage = "当前处于静默时段（允许时段: " + config.getMonitorActiveHours() + "）";
             return;
         }
-        if (running.get()) return;
+        if (scanState.isRunning()) return;
         if (nextScanAt == null) {
-            nextScanAt = now.plusSeconds(20);
+            nextScanAt = com.zeqi.worker.service.ScanHistory.initialDue(now, 20, config.getMonitorIntervalMinutes(),
+                    recentRuns.peekFirst());
             lastMessage = "央国企定时巡检已就绪，即将开始首轮拉取";
             return;
         }
@@ -109,10 +135,10 @@ public class SoeMonitorScheduler {
             return false;
         }
         collectionService.validateTrackSelection(explicitTrackId);
-        if (!running.compareAndSet(false, true)) {
+        if (!scanState.tryStartScan()) {
             return false;
         }
-        stopRequested.set(false);
+        currentTriggerSource = trigger;
         startedAt = LocalDateTime.now();
         currentProgressMessage = "正在初始化央国企公开数据源巡检…";
         currentProgressCurrent = 0;
@@ -125,7 +151,7 @@ public class SoeMonitorScheduler {
                 result = collectionService.executeRun(
                         explicitSourceId,
                         explicitTrackId,
-                        stopRequested::get,
+                        scanState::isStopping,
                         msg -> {
                             currentProgressMessage = msg.getMessage();
                             if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
@@ -156,8 +182,8 @@ public class SoeMonitorScheduler {
                         recordHistory(runStart, finished, trigger, result);
                     } finally {
                         currentProgressMessage = null;
-                        stopRequested.set(false);
-                        running.set(false);
+
+                        scanState.finish();
                     }
                 }
             }
@@ -201,6 +227,7 @@ public class SoeMonitorScheduler {
                 0,
                 summary
         );
+        if (scanHistory != null) scanHistory.record("soe", item);
         recentRuns.addFirst(item);
         while (recentRuns.size() > MAX_RECENT_RUNS) {
             recentRuns.removeLast();
@@ -214,7 +241,7 @@ public class SoeMonitorScheduler {
     public Map<String, Object> getStatusSnapshot(boolean detailed) {
         if (!detailed) {
             Map<String, Object> summary = new LinkedHashMap<>();
-            summary.put("isRunning", running.get());
+            summary.put("isRunning", scanState.isRunning());
             summary.put("lastScanAt", lastScanAt != null ? lastScanAt.format(DT_FMT) : null);
             summary.put("pausedByRisk", false);
             summary.put("lastMessage", lastMessage);
@@ -227,7 +254,7 @@ public class SoeMonitorScheduler {
         List<SourceItemView> sources = catalogService.listAllSources();
         long subscribed = sources.stream().filter(SourceItemView::isEnabled).count();
         long paused = sources.stream().filter(s -> s.isEnabled() && s.isAutoPaused()).count();
-        boolean isRun = running.get();
+        boolean isRun = scanState.isRunning();
 
         Map<String, Object> snap = new LinkedHashMap<>();
         snap.put("success", true);
@@ -241,7 +268,7 @@ public class SoeMonitorScheduler {
         snap.put("autoDeliver", false);
         snap.put("autoGreet", false);
         snap.put("isRunning", isRun);
-        snap.put("stopping", isRun && stopRequested.get());
+        snap.put("stopping", isRun && scanState.isStopping());
         snap.put("pausedByRisk", false);
         snap.put("pauseReason", null);
         snap.put("todayDeliveredCount", soeService.countTodayDeliveredJobs());

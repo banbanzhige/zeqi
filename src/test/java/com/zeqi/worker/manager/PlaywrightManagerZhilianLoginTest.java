@@ -8,6 +8,7 @@ import com.microsoft.playwright.options.Cookie;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.List;
 
@@ -281,11 +282,67 @@ class PlaywrightManagerZhilianLoginTest {
         when(ctx.pages()).thenReturn(List.of(external));
         pm.setContextForTest(ctx);
 
-        assertNull(org.springframework.test.util.ReflectionTestUtils.invokeMethod(pm, "adoptOpenZhilianPageIfClosed"));
+        pm.checkZhilianLoginStatus(null);
+        assertNull(pm.getZhilianPage());
         pm.setLoginStatus("zhilian", true);
         pm.checkZhilianLoginStatus(external);
         assertTrue(pm.isLoggedIn("zhilian"));
         verify(external, never()).onFrameNavigated(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void navigationOnlyMarksDirtyAndLoginChecksYieldToPendingEvents() {
+        var pm = spy(new PlaywrightManager());
+        doReturn(true).when(pm).isInitialized();
+        var home = mock(Page.class);
+        var main = mock(com.microsoft.playwright.Frame.class);
+        when(home.mainFrame()).thenReturn(main);
+        pm.setZhilianPageForTest(home);
+        pm.getInitializedPlatforms().add("zhilian");
+        doNothing().when(pm).checkZhilianLoginStatus(home);
+        ReflectionTestUtils.invokeMethod(pm, "setupZhilianLoginMonitoring", home);
+        var callback = org.mockito.ArgumentCaptor.forClass(java.util.function.Consumer.class);
+        verify(home).onFrameNavigated(callback.capture());
+        callback.getValue().accept(main);
+        callback.getValue().accept(main);
+        verify(pm, never()).checkZhilianLoginStatus(any());
+        pm.beginEventWait();
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
+        verify(pm, never()).checkZhilianLoginStatus(any());
+        pm.endEventWait();
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
+        verify(pm).checkZhilianLoginStatus(home);
+    }
+
+    @Test
+    void closedHomeObservesUserLoginButSkipsScanPageAndNeverAdoptsEither() {
+        var pm = spy(new PlaywrightManager());
+        var context = mock(BrowserContext.class);
+        var home = mock(Page.class);
+        var user = mock(Page.class);
+        var scan = mock(Page.class);
+        when(home.isClosed()).thenReturn(true);
+        when(context.pages()).thenReturn(List.of(home, scan, user));
+        when(context.cookies()).thenReturn(List.of(cookie("at", "fixture", ".zhaopin.com",
+                System.currentTimeMillis() / 1000L + 3600L)));
+        when(user.url()).thenReturn("https://i.zhaopin.com/");
+        var empty = emptyLocator();
+        when(user.locator(anyString())).thenReturn(empty);
+        pm.setContextForTest(context);
+        pm.setZhilianPageForTest(home);
+        pm.getInitializedPlatforms().add("zhilian");
+        pm.getScanPages().put(scan, "zhilian");
+        doReturn(true).when(pm).isInitialized();
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
+        assertTrue(pm.isLoggedIn("zhilian"));
+        assertNotSame(user, pm.getZhilianPage());
+        assertNotSame(scan, pm.getZhilianPage());
+        verifyNoInteractions(scan);
+        verify(user, never()).onFrameNavigated(any());
+        verify(user, never()).bringToFront();
+        verify(user, never()).close();
     }
 
     @Test

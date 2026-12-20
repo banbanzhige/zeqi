@@ -35,6 +35,8 @@ public class ScoringSchemaInitializer {
             try { stmt.execute("PRAGMA busy_timeout = 5000"); } catch (SQLException ignore) {}
             ensureBossObservationColumns(stmt);
             ensureMultiPlatformTablesAndColumns(stmt);
+            ensureDeliveryJournal(stmt);
+            ensureScanHistory(stmt);
             stmt.executeUpdate("CREATE TABLE IF NOT EXISTS boss_detail_budget (day TEXT PRIMARY KEY, attempts INTEGER NOT NULL)");
             stmt.executeUpdate("CREATE TABLE IF NOT EXISTS boss_detail_cursor (scope TEXT PRIMARY KEY, next_index INTEGER NOT NULL)");
             stmt.executeUpdate("""
@@ -76,6 +78,50 @@ public class ScoringSchemaInitializer {
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
+    }
+
+    /** 仅存投递核对凭据，不存招呼语、图片、简历或平台返回正文。 */
+    public static void ensureScanHistory(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS monitor_run_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL, mode TEXT NOT NULL,
+                    trigger_source TEXT NOT NULL, status TEXT NOT NULL, started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL, duration_seconds INTEGER NOT NULL, scanned INTEGER NOT NULL,
+                    new_jobs INTEGER NOT NULL, qualified INTEGER NOT NULL, delivered INTEGER NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_monitor_run_history ON monitor_run_history(platform, id DESC)");
+        stmt.executeUpdate("""
+                CREATE TRIGGER IF NOT EXISTS trim_monitor_run_history AFTER INSERT ON monitor_run_history
+                BEGIN
+                    DELETE FROM monitor_run_history WHERE platform = NEW.platform AND id <= (
+                        SELECT id FROM monitor_run_history WHERE platform = NEW.platform ORDER BY id DESC LIMIT 1 OFFSET 20
+                    );
+                END
+                """);
+    }
+
+    public static void ensureDeliveryJournal(Statement stmt) throws SQLException {
+        String table = "manual_deliver_queue_record";
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS manual_deliver_queue_record (
+                  request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, item_id TEXT NOT NULL,
+                  platform TEXT NOT NULL, job_id INTEGER NOT NULL, status TEXT NOT NULL,
+                  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                )
+                """);
+        var columns = loadTableColumns(stmt, table);
+        addColumnIfMissing(stmt, columns, table, "job_key", "TEXT");
+        addColumnIfMissing(stmt, columns, table, "track_id", "INTEGER");
+        addColumnIfMissing(stmt, columns, table, "position", "INTEGER NOT NULL DEFAULT 1");
+        addColumnIfMissing(stmt, columns, table, "confirmation", "TEXT");
+        addColumnIfMissing(stmt, columns, table, "image_status", "TEXT");
+        addColumnIfMissing(stmt, columns, table, "result_code", "TEXT");
+        addColumnIfMissing(stmt, columns, table, "acknowledged", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, columns, table, "job_closed", "INTEGER NOT NULL DEFAULT 0");
+        stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_manual_delivery_item ON manual_deliver_queue_record(item_id)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_manual_delivery_run ON manual_deliver_queue_record(platform,run_id,position)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_manual_delivery_target ON manual_deliver_queue_record(platform,status,job_key)");
     }
 
     public static void ensureBossObservationColumns(Statement stmt) throws SQLException {
@@ -723,16 +769,21 @@ public class ScoringSchemaInitializer {
                 """);
         boolean hasLastAttemptAt = false;
         boolean hasTaskTrackId = false;
+        boolean hasTaskSource = false;
         try (ResultSet rs = stmt.executeQuery("PRAGMA table_info('job_analysis_task')")) {
             while (rs.next()) {
                 String col = rs.getString("name");
                 if ("last_attempt_at".equals(col)) hasLastAttemptAt = true;
                 if ("track_id".equals(col)) hasTaskTrackId = true;
+                if ("task_source".equals(col)) hasTaskSource = true;
             }
         }
         if (!hasLastAttemptAt) {
             stmt.executeUpdate("ALTER TABLE job_analysis_task ADD COLUMN last_attempt_at TEXT");
             stmt.executeUpdate("UPDATE job_analysis_task SET last_attempt_at = started_at WHERE started_at IS NOT NULL");
+        }
+        if (!hasTaskSource) {
+            stmt.executeUpdate("ALTER TABLE job_analysis_task ADD COLUMN task_source TEXT NOT NULL DEFAULT 'LEGACY'");
         }
         if (!hasTaskTrackId) {
             stmt.executeUpdate("ALTER TABLE job_analysis_task ADD COLUMN track_id INTEGER NOT NULL DEFAULT 1");

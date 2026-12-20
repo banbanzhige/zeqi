@@ -38,7 +38,7 @@ import java.util.function.Consumer;
 public class ZhilianJobService implements JobPlatformService {
     private static final String PLATFORM = ScoringModels.PLATFORM_ZHILIAN;
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final int MAX_RECENT_RUNS = 10;
+    private static final int MAX_RECENT_RUNS = 20;
 
     private final PlaywrightManager playwrightManager;
     private final ObjectProvider<ZhiLian> zhilianProvider;
@@ -88,6 +88,13 @@ public class ZhilianJobService implements JobPlatformService {
     private volatile Integer currentProgressCurrent = null;
     private volatile Integer currentProgressTotal = null;
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ArrayDeque<>();
+    private com.zeqi.worker.service.ScanHistory scanHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreScanHistory(com.zeqi.worker.service.ScanHistory history) {
+        scanHistory = history;
+        recentRuns.addAll(history.recent("zhilian"));
+    }
 
     public boolean isInRiskCooldown() {
         return platformRiskCooldown.isActive(PLATFORM, Instant.now());
@@ -164,14 +171,17 @@ public class ZhilianJobService implements JobPlatformService {
         };
 
         // 原子化同时锁定本平台运行态与全局浏览器槽位，杜绝同平台/跨平台并发双占
-        if (!taskState.tryStart()) {
+        if (!taskState.tryStartScan()) {
             rawCb.accept(JobProgressMessage.warning(PLATFORM, "智联任务已在运行中"));
             return null;
         }
-        boolean slotAcquired = false;
+        boolean shared = mode == ZhiLian.ExecutionMode.MONITOR_SCAN && Boolean.FALSE.equals(requestedAutoDeliver);
+        var scan = monitorCoordinator == null ? null : monitorCoordinator.awaitScan(PLATFORM,
+                shared ? com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Operation.READ_ONLY_STEP
+                        : com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Operation.SCAN,
+                this::shouldStop, java.time.Duration.ofSeconds(20));
         if (monitorCoordinator != null) {
-            slotAcquired = monitorCoordinator.tryAcquireBrowserSlot(PLATFORM);
-            if (!slotAcquired) {
+            if (scan == null) {
                 if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
                 taskState.finish();
                 String active = monitorCoordinator.getActiveBrowserPlatform();
@@ -204,12 +214,8 @@ public class ZhilianJobService implements JobPlatformService {
                 cb.accept(JobProgressMessage.error(PLATFORM, "请先登录智联招聘"));
                 return null;
             }
-            Page page = isScheduled
-                    ? playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM)
-                    : playwrightManager.getZhilianPage();
-            if (isScheduled) {
-                ephemeralScheduledPage = page;
-            }
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM);
+            ephemeralScheduledPage = page;
             if (page == null) {
                 cb.accept(isScheduled
                         ? JobProgressMessage.warning(PLATFORM, "未能创建不抢焦点的后台标签页，为避免打断当前浏览，本轮定时扫描已顺延")
@@ -308,8 +314,11 @@ public class ZhilianJobService implements JobPlatformService {
                 zhilian.setProgressCallback(zhilianCallback);
                 zhilian.setShouldStopCallback(this::shouldStop);
                 zhilian.prepare();
-                summary = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                    () -> zhilian.execute(mode, requestedAutoDeliver), ZhiLian.RunSummary::hitLoginExpired);
+                summary = shared && scan != null
+                        ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> shouldStop() || !scan.ownsBrowser(),
+                                () -> zhilian.execute(mode, false), ZhiLian.RunSummary::hitLoginExpired)
+                        : playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                                () -> zhilian.execute(mode, requestedAutoDeliver), ZhiLian.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0;
                 boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
@@ -330,7 +339,7 @@ public class ZhilianJobService implements JobPlatformService {
                     currentActiveTrackId = track.getId();
                     currentActiveTrackName = track.getName();
                     currentActiveTrackIndex = idx + 1;
-                    if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(PLATFORM, track.getId(), track.getName());
+                    if (scan != null) scan.setTrack(track.getId(), track.getName());
                     String prefix = multiTrackMode ? "[" + track.getName() + "] " : "";
                     if (multiTrackMode) {
                         cb.accept(JobProgressMessage.info(PLATFORM, String.format("轮转至第 %d/%d 个求职岗位「%s」...",
@@ -354,8 +363,11 @@ public class ZhilianJobService implements JobPlatformService {
                     zhilian.setShouldStopCallback(this::shouldStop);
                     zhilian.prepare();
 
-                    ZhiLian.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                            () -> zhilian.execute(mode, requestedAutoDeliver), ZhiLian.RunSummary::hitLoginExpired);
+                    ZhiLian.RunSummary sub = shared && scan != null
+                        ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> shouldStop() || !scan.ownsBrowser(),
+                                () -> zhilian.execute(mode, false), ZhiLian.RunSummary::hitLoginExpired)
+                        : playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                                () -> zhilian.execute(mode, requestedAutoDeliver), ZhiLian.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -505,9 +517,7 @@ public class ZhilianJobService implements JobPlatformService {
             currentPlannedTrackNames = Collections.emptyList();
             currentProgressCurrent = null;
             currentProgressTotal = null;
-            if (monitorCoordinator != null) {
-                monitorCoordinator.setActiveTrack(PLATFORM, null, null);
-            }
+            if (scan != null) scan.setTrack(null, null);
             if (ephemeralScheduledPage != null) {
                 try {
                     playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
@@ -516,9 +526,7 @@ public class ZhilianJobService implements JobPlatformService {
             try {
                 playwrightManager.resumeZhilianMonitoring();
             } catch (Exception ignored) {}
-            if (slotAcquired && monitorCoordinator != null) {
-                monitorCoordinator.releaseBrowserSlot(PLATFORM);
-            }
+            if (scan != null) scan.close();
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
         }
@@ -573,15 +581,18 @@ public class ZhilianJobService implements JobPlatformService {
             }
         }
 
+        Page deliveryPage = null;
         try {
             runningSince = System.currentTimeMillis();
             currentTaskMode = "SINGLE_DELIVER";
 
             playwrightManager.ensurePlatformReady(PLATFORM);
-            Page page = playwrightManager.getZhilianPage();
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM);
+            deliveryPage = page;
             if (page == null) {
                 result.put("success", false);
-                result.put("message", "智联招聘页面未初始化");
+                result.put("skipped", true);
+                result.put("message", "未能打开后台工作页，已保留原页面，未发送");
                 return result;
             }
             if (!playwrightManager.isLoggedIn(PLATFORM)) {
@@ -656,6 +667,10 @@ public class ZhilianJobService implements JobPlatformService {
             result.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "智联申请失败"));
             return result;
         } finally {
+            if (deliveryPage != null) {
+                playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, deliveryPage,
+                        Boolean.TRUE.equals(result.get("riskPaused")) || Boolean.TRUE.equals(result.get("unconfirmed")));
+            }
             runningSince = 0L;
             currentTaskMode = "IDLE";
             try {
@@ -719,11 +734,12 @@ public class ZhilianJobService implements JobPlatformService {
         }
     }
 
-    private synchronized void recordRunHistory(BossJobService.RunHistoryItem item) {
+    private void recordRunHistory(BossJobService.RunHistoryItem item) {
         if (item == null) return;
-        recentRuns.addFirst(item);
-        while (recentRuns.size() > MAX_RECENT_RUNS) {
-            recentRuns.removeLast();
+        if (scanHistory != null) scanHistory.record("zhilian", item);
+        synchronized (this) {
+            recentRuns.addFirst(item);
+            while (recentRuns.size() > MAX_RECENT_RUNS) recentRuns.removeLast();
         }
     }
 
@@ -784,6 +800,10 @@ public class ZhilianJobService implements JobPlatformService {
         if (!taskState.isRunning() || runningSince <= 0L) return 0L;
         return Math.max(0L, System.currentTimeMillis() - runningSince);
     }
+
+    public String currentScanId() { return taskState.scanId(); }
+
+    public boolean stopScan(String runId) { return taskState.requestStop(runId); }
 
     public String getCurrentTaskMode() {
         return currentTaskMode;
