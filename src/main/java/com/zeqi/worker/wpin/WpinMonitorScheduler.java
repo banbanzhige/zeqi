@@ -112,7 +112,11 @@ public class WpinMonitorScheduler {
     public void onConfigUpdated(boolean enabled) {
         monitorEnabledSnapshot = enabled;
         if (!enabled) nextScanAt = null;
-        else if (!pausedByRisk && nextScanAt == null) nextScanAt = LocalDateTime.now().plusSeconds(30);
+        else if (!pausedByRisk) {
+            var cfg = wpinService.getConfig();
+            nextScanAt = com.zeqi.worker.service.ScanHistory.afterEdit(LocalDateTime.now(), 30,
+                    cfg.getMonitorIntervalMinutes(), cfg.getMonitorActiveHours(), recentRuns.peekFirst());
+        }
     }
 
     public boolean isRunning() {

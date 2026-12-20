@@ -270,6 +270,7 @@ public class BossJobService implements JobPlatformService {
             cb.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensurePlatformReady(PLATFORM);
 
+            long scanSession = playwrightManager.sessionGeneration(PLATFORM);
             boolean isScheduled = "SCHEDULED".equalsIgnoreCase(triggerSource);
             if (isScheduled && !playwrightManager.isLoggedIn(PLATFORM)) {
                 cb.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
@@ -395,7 +396,7 @@ public class BossJobService implements JobPlatformService {
                 boss.setProgressCallback(bossCallback);
                 boss.setShouldStopCallback(this::shouldStop);
                 boss.prepare();
-                summary = executeScanWorker(boss, baseConfig, isScheduled && isMonitorMode, run, securityVerifyHitsInRun);
+                summary = executeScanWorker(boss, baseConfig, isScheduled && isMonitorMode, run, securityVerifyHitsInRun, scanSession);
                 deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
             } else {
                 Map<Long, Integer> detailBudgets = allocateTrackDetailBudgets(executionTracks, effectivePerRunDetail);
@@ -461,7 +462,7 @@ public class BossJobService implements JobPlatformService {
                     boss.prepare();
 
                     Boss.RunSummary sub = executeScanWorker(boss, runtimeConfig, isScheduled && isMonitorMode,
-                            run, securityVerifyHitsInRun);
+                            run, securityVerifyHitsInRun, scanSession);
                     deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
                     executedTracks.add(track);
                     // 无详情配额的轨道仍执行快扫，下轮优先获得完整的首卡点击预算。
@@ -527,7 +528,11 @@ public class BossJobService implements JobPlatformService {
             if (run != null && isMonitorMode && !Boolean.TRUE.equals(baseConfig.getAutoGreet())
                     && summary != null && !summary.hitSecurityVerify() && !summary.hitLoginExpired()
                     && !wasStopped && summary.deliveredCount() == 0) {
-                playwrightManager.runOnPlaywright(() -> playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed"));
+                playwrightManager.runOnPlaywright(() -> {
+                    if (playwrightManager.sessionGeneration(PLATFORM) == scanSession) {
+                        playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
+                    }
+                });
                 finishScanBrowser(ephemeralScheduledPage, false);
                 browserFinished = true;
                 run.releaseBrowser();
@@ -738,14 +743,17 @@ public class BossJobService implements JobPlatformService {
     }
 
     private Boss.RunSummary executeScanWorker(Boss worker, BossConfig config, boolean scheduledMonitor,
-                                               PlatformMonitorCoordinator.Run run, AtomicInteger verifyHits) {
+                                               PlatformMonitorCoordinator.Run run, AtomicInteger verifyHits, long session) {
+        if (playwrightManager.sessionGeneration(PLATFORM) != session) {
+            throw new java.util.concurrent.CancellationException("账号已变化，已停止旧巡检");
+        }
         if (run != null && run.sharedRead() && !supportsReadSteps(config)) {
             throw new IllegalStateException("巡检条件已变化，本轮已顺延");
         }
         if (scheduledMonitor && run != null && supportsReadSteps(config)) {
-            var steps = new ReadOnlyBrowserSteps(playwrightManager, run, this::shouldStop);
+            var steps = new ReadOnlyBrowserSteps(playwrightManager, run, this::shouldStop, session);
             var result = worker.executeReadOnlyMonitor(verifyHits, steps);
-            if (result != null && result.hitLoginExpired()) playwrightManager.markLoginExpired(PLATFORM);
+            if (result != null && result.hitLoginExpired()) playwrightManager.markLoginExpired(PLATFORM, session);
             return result;
         }
         return playwrightManager.callTrackingLoginExpiry(PLATFORM,

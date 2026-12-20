@@ -124,8 +124,9 @@ public class GxrcMonitorScheduler {
             monitorEnabledSnapshot = cfg.isMonitorEnabled();
             if (!monitorEnabledSnapshot) {
                 nextScanAt = null;
-            } else if (!pausedByRisk && nextScanAt == null) {
-                nextScanAt = LocalDateTime.now().plusSeconds(30);
+            } else if (!pausedByRisk) {
+                nextScanAt = com.zeqi.worker.service.ScanHistory.afterEdit(LocalDateTime.now(), 30,
+                        cfg.getMonitorIntervalMinutes(), cfg.getMonitorActiveHours(), recentRuns.peekFirst());
             }
         } catch (Exception ignored) {
         }

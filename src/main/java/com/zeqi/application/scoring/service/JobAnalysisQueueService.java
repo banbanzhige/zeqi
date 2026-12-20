@@ -754,9 +754,10 @@ public class JobAnalysisQueueService {
                 markTaskTerminal(task, STATUS_CANCELLED, "自动研判已关闭或岗位不再符合条件");
                 return true;
             }
-            task.setLastAttemptAt(LocalDateTime.now());
-            if (taskMapper.update(null, new UpdateWrapper<JobAnalysisTaskEntity>().eq("id", taskId)
-                    .eq("status", STATUS_COLLECTING).set("last_attempt_at", task.getLastAttemptAt())) != 1) return true;
+            if (!reserveAttempt(task)) {
+                markTaskTerminal(task, STATUS_CANCELLED, "今日研判额度已用完，未发起分析");
+                return true;
+            }
             boolean forceRefresh = Integer.valueOf(1).equals(task.getForceRefreshCompany());
             CompanyResearchService.CompanyResearchContext research = forceRefresh
                     ? companyResearchService.getOrResearchCompany(
@@ -797,6 +798,37 @@ public class JobAnalysisQueueService {
         } finally {
             cancelledTaskIds.remove(taskId);
         }
+    }
+
+    /** 领取后才消耗当天名额。与策略保存共用短事务，降额或跨天后按当前值重新核准。 */
+    private boolean reserveAttempt(JobAnalysisTaskEntity task) {
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager,
+                () -> taskMapper.update(null, new UpdateWrapper<JobAnalysisTaskEntity>().setSql("id = id").apply("1 = 0")),
+                () -> {
+                    var now = LocalDateTime.now();
+                    var day = now.toLocalDate();
+                    if ("AUTO".equals(task.getTaskSource())) {
+                        int limit = AiAdvisorService.parseDailyLimit(configService == null ? null
+                                : configService.getConfigValue(AiAdvisorService.CFG_DAILY_LIMIT));
+                        if (limit > 0) {
+                            String today = day.toString();
+                            String tomorrow = day.plusDays(1).toString();
+                            long attempted = taskMapper.selectCount(new QueryWrapper<JobAnalysisTaskEntity>()
+                                    .ne("id", task.getId())
+                                    .and(q -> q.ge("last_attempt_at", today).lt("last_attempt_at", tomorrow)
+                                            .or(done -> done.eq("status", STATUS_DONE)
+                                                    .ge("finished_at", today).lt("finished_at", tomorrow))));
+                            if (attempted >= limit) return false;
+                        }
+                    }
+                    if (cancelledTaskIds.contains(task.getId())) throw new CancellationException("用户已取消");
+                    if (taskMapper.update(null, new UpdateWrapper<JobAnalysisTaskEntity>().eq("id", task.getId())
+                            .eq("status", STATUS_COLLECTING).set("last_attempt_at", now)) != 1) {
+                        throw new CancellationException("任务已变化");
+                    }
+                    task.setLastAttemptAt(now);
+                    return true;
+                });
     }
 
     private boolean authorized(JobAnalysisTaskEntity task, long trackId) {

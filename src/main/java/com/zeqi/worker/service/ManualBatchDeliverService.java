@@ -88,7 +88,13 @@ public class ManualBatchDeliverService {
             Long resumeId,
             Long trackId,
             PreviewSelection expectedResume
-    ) {}
+    ) {
+        public BatchDeliverItemRequest {
+            // 排队后配置可能变化，未授权图简和再次沟通的请求始终保持关闭。
+            sendImgResume = Boolean.TRUE.equals(sendImgResume);
+            allowRepeatChat = Boolean.TRUE.equals(allowRepeatChat);
+        }
+    }
 
     public record BatchDeliverItemStatus(
             Long jobId, String jobName, String companyName, String salary, String status, String message,
@@ -218,7 +224,7 @@ public class ManualBatchDeliverService {
         final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock();
         final java.util.concurrent.locks.Condition changed = lock.newCondition();
         ActiveRun current;
-        boolean legacy;
+        DeliveryAttempt legacy;
         volatile String inFlight;
         long nextAttempt;
     }
@@ -384,7 +390,8 @@ public class ManualBatchDeliverService {
             exitLease = new ExitLease(owner, System.nanoTime() + TimeUnit.SECONDS.toNanos(90));
             boolean busy = false;
             for (var lane : all) {
-                if (lane.legacy || lane.inFlight != null) busy = true;
+                if (lane.legacy != null || lane.inFlight != null) busy = true;
+                if (lane.legacy != null && "stop".equals(action)) lane.legacy.revoke();
                 if (lane.current != null && lane.current.running()) {
                     busy = true;
                     if ("stop".equals(action)) {
@@ -680,7 +687,7 @@ public class ManualBatchDeliverService {
             requireAvailable();
             var existing = lane.current;
             boolean append = existing != null && existing.running();
-            if (lane.legacy || (!append && lane.inFlight != null)) throw new IllegalStateException("上一条申请仍在收尾，请稍后核对");
+            if (lane.legacy != null || (!append && lane.inFlight != null)) throw new IllegalStateException("上一条申请仍在收尾，请稍后核对");
             if (append && (!single || existing.stopRequested.get() || existing.circuitBreakReason != null)) {
                 throw new IllegalStateException("这批任务正在运行或停止，请稍后再试");
             }
@@ -822,11 +829,14 @@ public class ManualBatchDeliverService {
     public Map<String, Object> legacy(String raw, Long jobId, Long trackId, java.util.function.Supplier<Map<String, Object>> action) {
         MutableItem entry;
         String platform = canonical(raw);
+        long session = browser == null ? 0 : browser.sessionGeneration(platform);
+        var attempt = new DeliveryAttempt(() -> closing.get() ||
+                (browser != null && session != browser.sessionGeneration(platform)), ignored -> {});
         Lane lane = lane(platform);
         lane.lock.lock();
         try {
             requireAvailable();
-            if (lane.legacy || lane.inFlight != null || (lane.current != null && lane.current.running())
+            if (lane.legacy != null || lane.inFlight != null || (lane.current != null && lane.current.running())
                     || System.nanoTime() - lane.nextAttempt < 0) {
                 return Map.of("success", false, "skipped", true, "message", "该平台有任务正在处理，请稍后再试");
             }
@@ -844,7 +854,7 @@ public class ManualBatchDeliverService {
                 if (journal != null) journal.accept(List.of(row));
                 else localRecords.put(row.requestId(), row);
                 transition(entry, "SENDING", null, null, false, "正在处理");
-                lane.legacy = true;
+                lane.legacy = attempt;
             } catch (RuntimeException failure) {
                 if (coordinator != null) coordinator.endDeliveryBatch();
                 throw new IllegalStateException("未能保存投递记录，本次未发送", failure);
@@ -852,7 +862,15 @@ public class ManualBatchDeliverService {
         } finally { lane.lock.unlock(); }
         Map<String, Object> result = null;
         try {
-            result = action.get();
+            try {
+                result = attempt.execute(() -> {
+                    DeliveryAttempt.opening();
+                    return action.get();
+                });
+            } catch (RuntimeException failure) {
+                if (!attempt.stoppedBeforeSubmit()) throw failure;
+            }
+            if (attempt.stoppedBeforeSubmit()) result = attempt.expire();
             return result;
         } finally {
             lane.lock.lock();
@@ -863,7 +881,7 @@ public class ManualBatchDeliverService {
                     journalFailed = true;
                     log.error("旧入口投递回执无法保存，暂停受理，平台 {}", platform);
                 }
-                lane.legacy = false;
+                lane.legacy = null;
                 lane.nextAttempt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(nextIntervalMillis());
                 if (coordinator != null) coordinator.endDeliveryBatch();
             } finally { lane.lock.unlock(); }

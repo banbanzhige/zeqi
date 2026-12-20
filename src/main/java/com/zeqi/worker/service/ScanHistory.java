@@ -61,6 +61,13 @@ public class ScanHistory {
                         "查看 " + rs.getInt("scanned") + " 个岗位，新增 " + rs.getInt("new_jobs") + " 个"), platform);
     }
 
+    /** 修改间隔后沿用最近一轮的完成时间，静默时段内只顺延到下一个可用窗口。 */
+    public static LocalDateTime afterEdit(LocalDateTime now, int warmupSeconds, Integer minutes, String hours,
+                                          RunHistoryItem last) {
+        return com.zeqi.worker.scheduler.PlatformMonitorCoordinator.nextActiveTime(
+                hours, now, initialDue(now, warmupSeconds, minutes, last));
+    }
+
     /** 重启后保留本轮间隔。错过多轮也只安排一次，不回放历史操作。 */
     public static LocalDateTime initialDue(LocalDateTime now, int initialDelay, Integer minutes, RunHistoryItem last) {
         var first = now.plusSeconds(initialDelay);

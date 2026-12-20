@@ -185,6 +185,9 @@ public class ManualBatchDeliverController {
             String salary = parseOptionalString(map.get("salary"));
             String customGreeting = parseOptionalString(map.get("customGreeting"));
             Boolean sendImgResume = parseOptionalBoolean(map.get("sendImgResume"));
+            if (map.get("sendImgResume") != null && sendImgResume == null) {
+                throw new IllegalArgumentException("请重新确认是否发送图片简历");
+            }
             Boolean allowRepeatChat = parseOptionalBoolean(map.get("allowRepeatChat"));
             Long resumeId = parseOptionalLong(map.get("resumeId"));
             Long trackId = parseOptionalLong(map.get("trackId"));

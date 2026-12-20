@@ -19,6 +19,7 @@ public final class ReadOnlyBrowserSteps {
     private final PlatformMonitorCoordinator.Run run;
     private final BooleanSupplier stopped;
     private final LongSupplier clock;
+    private final long session;
 
     public ReadOnlyBrowserSteps(PlaywrightManager manager, PlatformMonitorCoordinator.Run run, BooleanSupplier stopped) {
         this(manager, run, stopped, System::nanoTime);
@@ -26,21 +27,36 @@ public final class ReadOnlyBrowserSteps {
 
     ReadOnlyBrowserSteps(PlaywrightManager manager, PlatformMonitorCoordinator.Run run,
                          BooleanSupplier stopped, LongSupplier clock) {
+        this(manager, run, stopped, clock, manager.sessionGeneration(run.platform()));
+    }
+
+    public ReadOnlyBrowserSteps(PlaywrightManager manager, PlatformMonitorCoordinator.Run run,
+                                BooleanSupplier stopped, long session) {
+        this(manager, run, stopped, System::nanoTime, session);
+    }
+
+    private ReadOnlyBrowserSteps(PlaywrightManager manager, PlatformMonitorCoordinator.Run run,
+                                 BooleanSupplier stopped, LongSupplier clock, long session) {
+        this.session = session;
         this.manager = manager;
         this.run = run;
         this.stopped = stopped;
         this.clock = clock;
     }
 
+    private boolean cancelled() {
+        return !run.ownsBrowser() || stopped.getAsBoolean() || manager.sessionGeneration(run.platform()) != session;
+    }
+
     private void checkActive() {
-        if (!run.ownsBrowser() || stopped.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+        if (cancelled() || Thread.currentThread().isInterrupted()) {
             throw new CancellationException("本轮采集已停止");
         }
     }
 
     public void navigate(Page page, String url) {
         checkActive();
-        BackgroundReads.run(manager, "boss", () -> !run.ownsBrowser() || stopped.getAsBoolean(),
+        BackgroundReads.run(manager, run.platform(), this::cancelled,
                 () -> BackgroundReads.navigate(page, url, 45));
     }
 

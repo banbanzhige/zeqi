@@ -315,9 +315,10 @@ public class BossMonitorScheduler {
                     pausedByRisk = false;
                     pauseReason = null;
                 }
-                if (!pausedByRisk && nextScanAt == null) {
-                    nextScanAt = LocalDateTime.now().plusSeconds(15);
-                    lastMessage = "定时监控已开启，即将开始扫描";
+                if (!pausedByRisk) {
+                    nextScanAt = com.zeqi.worker.service.ScanHistory.afterEdit(LocalDateTime.now(), 15,
+                            config.getMonitorIntervalMinutes(), config.getMonitorActiveHours(), bossJobService.getLastRun());
+                    lastMessage = "已按最新巡检计划排期";
                 }
             }
         } catch (Exception e) {

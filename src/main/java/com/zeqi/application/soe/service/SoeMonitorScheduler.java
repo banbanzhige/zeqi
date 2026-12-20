@@ -69,7 +69,11 @@ public class SoeMonitorScheduler {
 
     public void onConfigUpdated(boolean enabled) {
         if (!enabled) nextScanAt = null;
-        else if (nextScanAt == null) nextScanAt = LocalDateTime.now().plusSeconds(20);
+        else {
+            var cfg = soeService.getConfig();
+            nextScanAt = com.zeqi.worker.service.ScanHistory.afterEdit(LocalDateTime.now(), 20,
+                    cfg.getMonitorIntervalMinutes(), cfg.getMonitorActiveHours(), recentRuns.peekFirst());
+        }
     }
 
     public boolean isRunning() {

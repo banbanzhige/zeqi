@@ -34,6 +34,23 @@ class ReadOnlyBrowserStepsTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void accountSwitchPreventsOldClicksNavigationAndLoginExpiry() {
+        var generations = (java.util.Map<String, Long>) org.springframework.test.util.ReflectionTestUtils
+                .getField(manager, "sessionGenerations");
+        var login = (java.util.Map<String, Boolean>) org.springframework.test.util.ReflectionTestUtils
+                .getField(manager, "loginStatus");
+        assertEquals(1, steps.call(() -> 1));
+        generations.put("boss", 1L);
+        login.put("boss", true);
+        assertThrows(java.util.concurrent.CancellationException.class, () -> steps.call(() -> fail("旧任务不能点击")));
+        assertThrows(java.util.concurrent.CancellationException.class, () -> steps.navigate(null, "about:blank"));
+        manager.markLoginExpired("boss", 0L);
+        assertEquals(true, login.get("boss"));
+        assertTrue(run.ownsBrowser());
+    }
+
+    @Test
     void identityNotThreadNameControlsReentry() throws Exception {
         Thread owner = manager.callOnPlaywright(Thread::currentThread);
         var result = new FutureTask<>(() -> steps.call(() -> manager.callOnPlaywright(Thread::currentThread)));

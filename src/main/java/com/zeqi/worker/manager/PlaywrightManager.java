@@ -4043,8 +4043,13 @@ public class PlaywrightManager {
 
     /** 服务端明确要求重新登录时，在本次任务释放浏览器前记录被拒绝的凭证。 */
     public void markLoginExpired(String platform) {
+        markLoginExpired(platform, sessionGeneration(platform));
+    }
+
+    public void markLoginExpired(String platform, long expectedSession) {
         String key = normalizePlatform(platform);
         runOnPlaywright(() -> {
+            if (sessionGeneration(key) != expectedSession) return;
             domRejectedOnlyPlatforms.remove(key);
             rememberRejectedAuth(key);
             clearSavedAuthCookieHash(key);
@@ -4540,8 +4545,9 @@ public class PlaywrightManager {
     public <T> T callReadOnlyMonitor(String platform, java.util.function.BooleanSupplier stopped,
                                        java.util.function.Supplier<T> task, Predicate<T> loginExpired) {
         String key = normalizePlatform(platform);
-        T result = BackgroundReads.run(this, key, stopped, task);
-        if (result != null && loginExpired.test(result)) markLoginExpired(key);
+        long session = sessionGeneration(key);
+        T result = BackgroundReads.run(this, key, () -> stopped.getAsBoolean() || sessionGeneration(key) != session, task);
+        if (result != null && loginExpired.test(result)) markLoginExpired(key, session);
         return result;
     }
 

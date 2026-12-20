@@ -697,6 +697,42 @@ class AiDeepAnalysisPhase3Test {
     }
 
     @Test
+    void loweringDailyLimitRechecksQueuedAutomaticTasksBeforeExternalWork() throws Exception {
+        var h = createHarness("reduced_daily_limit.db", WebSearchService.PROVIDER_NONE, "");
+        h.queueService.setAutoDispatchForTesting(false);
+        var advisor = new AiAdvisorService(h.configService, h.bossService, h.evaluationMapper, h.queueService,
+                h.aiDeepService, h.webSearchService);
+        ReflectionTestUtils.setField(h.queueService, "advisor", advisor);
+        ReflectionTestUtils.setField(h.queueService, "configService", h.configService);
+        when(h.configService.getConfigValue(AiAdvisorService.CFG_AUTO_ENABLED)).thenReturn("1");
+        when(h.configService.getConfigValue(AiAdvisorService.CFG_DAILY_LIMIT)).thenReturn("2");
+        for (long id : List.of(51L, 52L)) {
+            var job = sampleJob(id, "key" + id, "hr", "样本" + id, "运营", "6-8K");
+            when(h.bossService.getBossJobById(id)).thenReturn(job);
+            var pre = new JobEvaluationEntity();
+            pre.setPlatform("boss");
+            pre.setSourceRowId(id);
+            pre.setJobKey(BossService.buildBossJobKey(job));
+            pre.setTrackId(1L);
+            pre.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+            pre.setTotalScore(90.0);
+            pre.setGrade("S");
+            pre.setVetoTriggered(0);
+            h.evaluationMapper.insert(pre);
+        }
+        assertEquals(2, advisor.enqueueNewJobsFromScan("boss", List.of(51L, 52L), 1L).get("queuedCount"));
+        when(h.configService.getConfigValue(AiAdvisorService.CFG_DAILY_LIMIT)).thenReturn("1");
+        h.aiDeepService.setLlmCallerForTesting((a, b, c, d) -> { throw new IllegalStateException("离线模拟失败"); });
+        assertTrue(h.queueService.processNextQueuedTaskOnce());
+        assertTrue(h.queueService.processNextQueuedTaskOnce());
+        var tasks = h.taskMapper.selectList(null);
+        assertEquals(1, tasks.stream().filter(t -> t.getLastAttemptAt() != null).count());
+        assertEquals(1, tasks.stream().filter(t -> "CANCELLED".equals(t.getStatus())
+                && t.getErrorMessage().contains("额度")).count());
+        assertEquals(1, h.queueService.advisorQuotaUsed(LocalDateTime.now()));
+    }
+
+    @Test
     void advisorQuotaReservesQueueSlotsAndFailedAttemptsUnderConcurrency() throws Exception {
         TestHarness h = createHarness("advisor_quota.db", WebSearchService.PROVIDER_NONE, "");
         h.queueService.setAutoDispatchForTesting(false);

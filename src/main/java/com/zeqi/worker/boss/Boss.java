@@ -3262,6 +3262,9 @@ public class Boss {
                 block = detectDeliveryBlock(detailPage);
                 if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
                 if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
+                var baseline = ownTextReceipt(detailPage, message);
+                if (baseline == null) return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
+                        "聊天页面暂时无法核对，未发送", true, false, ImageResumeOutcome.NOT_REQUESTED);
                 try {
                     DeliveryAttempt.submit("正在发送招呼语");
                     sendText.first().click();
@@ -3274,6 +3277,12 @@ public class Boss {
                 }
                 block = detectDeliveryBlock(detailPage);
                 if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
+                if (!awaitTextReceipt(detailPage, message, baseline)) {
+                    block = detectDeliveryBlock(detailPage);
+                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
+                    return new SingleDeliverResult(false, true, DeliveryBlock.NONE,
+                            "未取得本次招呼语的送达回执，请在原会话核对，未继续发送图简");
+                }
                 sendSuccess = true;
             } else {
                 log.warn("未找到发送按钮，自动跳过！岗位：{}", job.getJobName());
@@ -3328,6 +3337,52 @@ public class Boss {
                     ? new SingleDeliverResult(true, false, DeliveryBlock.NONE, null, false, false, imageOutcome)
                     : NOT_SENT;
         }
+    }
+
+    /** 只比较当前会话内本人消息的数量和状态；正文不回传、不写入日志。 */
+    private record TextReceipt(String url, int count, boolean delivered) {}
+
+    private static TextReceipt ownTextReceipt(Page page, String text) {
+        try {
+            Object raw = page.evaluate("""
+                    message => {
+                      const normalize = value => (value || '').replace(/\\s+/g, ' ').trim();
+                      const root = document.querySelector('.chat-message .im-list, .chat-record, .chat-message');
+                      if (!root) return {count: 0, delivered: false};
+                      const own = [...root.querySelectorAll('li.message-item.item-myself')];
+                      const contentOf = row => row.querySelector('.message-content, .message-text, .text');
+                      const matched = own.filter(row => {
+                        const node = contentOf(row);
+                        if (!node) return false;
+                        const copy = node.cloneNode(true);
+                        copy.querySelectorAll('.message-status,.status-delivery,.read-status,.status,.message-time,.time').forEach(el => el.remove());
+                        return normalize(copy.textContent) === normalize(message);
+                      });
+                      const last = matched.at(-1);
+                      const delivered = last && last === own.at(-1) && last.getClientRects().length > 0
+                        && !last.querySelector('.sending,.send-fail,.send-failed,.failed,.retry')
+                        && [...last.querySelectorAll('.message-status,.status-delivery,.read-status,.status')]
+                          .some(el => el.getClientRects().length > 0 && /^(已?送达|已读|已发送)$/.test(normalize(el.textContent)));
+                      return {count: matched.length, delivered: !!delivered};
+                    }
+                    """, text);
+            if (raw instanceof Map<?, ?> state && state.get("count") instanceof Number count) {
+                return new TextReceipt(page.url(), count.intValue(), Boolean.TRUE.equals(state.get("delivered")));
+            }
+        } catch (RuntimeException ignored) { /* 页面已关闭或切换，不能推断送达。 */ }
+        return null;
+    }
+
+    static boolean awaitTextReceipt(Page page, String message, TextReceipt baseline) {
+        for (int check = 0; check < 12; check++) {
+            var current = ownTextReceipt(page, message);
+            if (current == null || !Objects.equals(current.url(), baseline.url())) return false;
+            if (current.count() > baseline.count() && current.delivered()) return true;
+            if (check < 11) {
+                try { page.waitForTimeout(250); } catch (RuntimeException closed) { return false; }
+            }
+        }
+        return false;
     }
 
     static boolean isClosedJobText(String text) {

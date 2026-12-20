@@ -251,9 +251,10 @@ public class Job51MonitorScheduler {
                     pausedByRisk = false;
                     pauseReason = null;
                 }
-                if (!pausedByRisk && nextScanAt == null) {
-                    nextScanAt = LocalDateTime.now().plusSeconds(15);
-                    lastMessage = "51job 定时监控已开启，即将开始扫描";
+                if (!pausedByRisk) {
+                    nextScanAt = com.zeqi.worker.service.ScanHistory.afterEdit(LocalDateTime.now(), 15,
+                            config.getMonitorIntervalMinutes(), config.getMonitorActiveHours(), job51JobService.getLastRun());
+                    lastMessage = "已按最新巡检计划排期";
                 }
             }
         } catch (Exception e) {

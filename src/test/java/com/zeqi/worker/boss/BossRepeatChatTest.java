@@ -19,6 +19,7 @@ class BossRepeatChatTest {
     @ParameterizedTest
     @CsvSource({
             "立即沟通,false,true,false,NONE",
+            "无回执,false,true,false,NONE",
             "立即沟通,true,true,false,NONE",
             "继续沟通,false,false,false,NONE",
             "继续沟通,true,true,false,NONE",
@@ -56,7 +57,10 @@ class BossRepeatChatTest {
         when(detail.locator("a.btn-startchat, a.op-btn-chat")).thenReturn(button);
         when(button.count()).thenReturn(1);
         when(button.first()).thenReturn(button);
-        when(button.textContent()).thenReturn(text);
+        boolean missingReceipt = "无回执".equals(text);
+        when(button.textContent()).thenReturn(missingReceipt ? "立即沟通" : text);
+        when(detail.evaluate(contains("const matched = own.filter"), anyString())).thenAnswer(invocation ->
+                java.util.Map.of("count", clicked.get() && !missingReceipt ? 2 : 1, "delivered", true));
         when(detail.locator("div#chat-input.chat-input[contenteditable='true'], textarea.input-area")).thenReturn(input);
         when(input.count()).thenReturn(1);
         when(input.first()).thenReturn(input);
@@ -91,16 +95,16 @@ class BossRepeatChatTest {
                  });
              })) {
             Boss.SingleDeliverResult result = boss.deliverSingleJobWithResult(job, null, null, null, null, null, null);
-            assertEquals(clicksSend && block == DeliveryBlock.NONE, result.success());
+            assertEquals(clicksSend && !missingReceipt && block == DeliveryBlock.NONE, result.success());
             assertEquals(block, result.block());
-            assertEquals(block == DeliveryBlock.VERIFICATION_REQUIRED || block == DeliveryBlock.LOGIN_REQUIRED,
+            assertEquals(missingReceipt || block == DeliveryBlock.VERIFICATION_REQUIRED || block == DeliveryBlock.LOGIN_REQUIRED,
                     result.unconfirmed());
             verify(navigators.constructed().getFirst()).close();
         }
         verify(button, times(clicksSend ? 1 : 0)).click();
         verify(input, times(clicksSend ? 1 : 0)).fill("继续沟通".equals(text) ? "自定义跟进消息" : config.getSayHi());
         verify(send, times(clicksSend ? 1 : 0)).click();
-        verify(service, times(clicksSend && block == DeliveryBlock.NONE ? 1 : 0))
+        verify(service, times(clicksSend && !missingReceipt && block == DeliveryBlock.NONE ? 1 : 0))
                 .updateDeliveryStatus(eq("test"), isNull(), eq("已投递"));
         if (block == DeliveryBlock.NONE) verify(detail).close();
     }

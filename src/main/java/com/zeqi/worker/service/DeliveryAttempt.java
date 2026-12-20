@@ -95,6 +95,12 @@ public final class DeliveryAttempt {
         if (attempt != null) attempt.progress.accept("正在等待平台回执");
     }
 
+    synchronized void revoke() { expired = true; }
+
+    synchronized boolean stoppedBeforeSubmit() {
+        return !submitted && (expired || cancelled.getAsBoolean());
+    }
+
     synchronized Map<String, Object> expire() {
         expired = true;
         if (textConfirmed) return Map.of("success", true, "imageResumeStatus", uploading ? "UNCONFIRMED" : "FAILED",

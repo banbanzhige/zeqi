@@ -80,6 +80,7 @@ public final class BackgroundReads {
         Consumer<Page> dom = ignored -> { if (navigated.get()) ready.set(true); };
         scope.manager().beginEventWait();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        boolean completed = false;
         try {
             read(() -> {
                 reset.run();
@@ -103,10 +104,9 @@ public final class BackgroundReads {
             read(() -> {
                 if (failed.get()) throw new IllegalStateException("本轮搜索响应无法确认");
                 if (page.isClosed()) throw new IllegalStateException("后台采集页已关闭");
-                loaded.run();
                 return null;
             });
-            return status.get();
+            completed = true;
         } finally {
             boolean interrupted = Thread.interrupted();
             try {
@@ -123,6 +123,8 @@ public final class BackgroundReads {
                 if (interrupted) Thread.currentThread().interrupt();
             }
         }
+        if (completed) loaded.run();
+        return status.get();
     }
 
     public static <T> T read(Supplier<T> command) {

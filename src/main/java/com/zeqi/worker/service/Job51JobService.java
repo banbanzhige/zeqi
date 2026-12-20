@@ -175,7 +175,8 @@ public class Job51JobService implements JobPlatformService {
             rawCb.accept(JobProgressMessage.warning(PLAYWRIGHT_PLATFORM, "51job 任务已在运行中"));
             return null;
         }
-        boolean shared = mode == Job51.ExecutionMode.MONITOR_SCAN && Boolean.FALSE.equals(requestedAutoDeliver);
+        // 整轮关键词循环仍包含直接页面解析和翻页。拆成逐步浏览器命令前保持独占，避免把 Page 引用带回平台线程。
+        boolean shared = false;
         var scan = monitorCoordinator == null ? null : monitorCoordinator.awaitScan(SCORING_PLATFORM,
                 shared ? com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Operation.READ_ONLY_STEP
                         : com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Operation.SCAN,

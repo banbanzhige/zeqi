@@ -106,6 +106,8 @@ public class PlatformMonitorCoordinator {
             this.id = ++sequence;
         }
 
+        public String platform() { return platform; }
+
         public boolean sharedRead() { return operation == Operation.READ_ONLY_STEP; }
 
         public boolean ownsBrowser() {

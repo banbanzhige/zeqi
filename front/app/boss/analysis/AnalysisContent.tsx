@@ -1351,10 +1351,40 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
-  // Phase 3：订阅 AI 深度分析队列 SSE 实时流（完成时自动刷新列表与抽屉报告）
+  const visibleJobsRef = useRef(items)
+  visibleJobsRef.current = items
+
+  // 后台标签页会断流。重连时只补读离开活跃集合的可见岗位，不重排列表或切换抽屉标签。
   useEffect(() => {
     if (!showJobs || typeof window === "undefined" || typeof EventSource === "undefined") return
     let disposed = false
+    const activeById = new Map<number, AnalysisTask>()
+    const refreshEnded = (ended: AnalysisTask[]) => {
+      const { drawerJobId, externalDrawerJobId, selectedTrackId } = latestViewRef.current
+      const drawer = drawerJobId ?? externalDrawerJobId
+      const ids = new Set<number>()
+      for (const task of ended) {
+        if (!task.sourceRowId || getPlatformDescriptor(task.platform).platform !== platform) continue
+        if (selectedTrackId && task.trackId && selectedTrackId !== task.trackId) continue
+        if (task.sourceRowId === drawer || visibleJobsRef.current.some(row => row.id === task.sourceRowId)) ids.add(task.sourceRowId)
+      }
+      if (drawer && ids.has(drawer)) setAiReportRefreshKey(k => k + 1)
+      const sequence = listReqSeqRef.current
+      for (const id of ids) {
+        const query = selectedTrackId ? "?trackId=" + selectedTrackId : ""
+        void fetch(API_BASE + "/api/scoring/" + platform + "/recommendations/" + id + query, { cache: "no-store" })
+          .then(res => res.ok ? res.json() : null)
+          .then(data => {
+            if (disposed || sequence !== listReqSeqRef.current || latestViewRef.current.selectedTrackId !== selectedTrackId
+              || !data?.success || data.item?.id !== id) return
+            const patch = (row: BossJob) => row.id !== id || (row.jobKey && data.item.jobKey && row.jobKey !== data.item.jobKey)
+              ? row : { ...row, ...data.item, distanceKm: data.item.distanceKm ?? row.distanceKm }
+            setItems(prev => prev.map(patch))
+            setExternalDrawerJob(prev => prev ? patch(prev) : prev)
+          }).catch(() => {})
+      }
+      if (ids.size) onDataMutated?.()
+    }
     const client = createSSEWithBackoff(`${API_BASE}/api/queue-center/stream`, {
       listeners: [
         {
@@ -1363,7 +1393,14 @@ const AnalysisContent = memo(function AnalysisContent({
             if (disposed) return
             try {
               const payload = JSON.parse(event.data)
-              if (Array.isArray(payload.tasks)) setAiTasks(mergeAnalysisTasks([], payload.tasks, 30))
+              if (Array.isArray(payload.tasks)) {
+                const tasks = payload.tasks as AnalysisTask[]
+                const previous = [...activeById.values()]
+                activeById.clear()
+                for (const task of tasks) if (isActiveAnalysisTask(task)) activeById.set(task.id, task)
+                refreshEnded(previous.filter(task => !activeById.has(task.id)))
+                setAiTasks(mergeAnalysisTasks([], tasks, 30))
+              }
               if (payload.summary) setAiSummary(payload.summary)
             } catch {}
           },
@@ -1377,11 +1414,13 @@ const AnalysisContent = memo(function AnalysisContent({
               const updated: AnalysisTask | undefined = payload.task
               if (updated) {
                 setAiTasks((prev) => mergeAnalysisTasks(prev, [updated], 30))
-                if (updated.status === "DONE" && getPlatformDescriptor(updated.platform).platform === platform) {
-                  setAiReportRefreshKey((k) => k + 1)
-                  if (updated.taskSource === "AUTO") setCheckSignal(v => v + 1)
-                  else void latestListLoader.current()
-                  onDataMutated?.()
+                if (isActiveAnalysisTask(updated)) activeById.set(updated.id, updated)
+                else {
+                  const wasActive = activeById.delete(updated.id)
+                  if (wasActive || updated.status === "DONE") refreshEnded([updated])
+                  if (updated.status === "DONE" && getPlatformDescriptor(updated.platform).platform === platform) {
+                    setCheckSignal(v => v + 1)
+                  }
                 }
               }
               if (payload.summary) setAiSummary(payload.summary)

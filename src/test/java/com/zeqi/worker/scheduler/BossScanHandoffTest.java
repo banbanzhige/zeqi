@@ -105,7 +105,7 @@ class BossScanHandoffTest {
         settings.setAutoGreet(false);
         when(worker.executeReadOnlyMonitor(any(), any())).thenReturn(result.withLoginExpired(true));
         assertTrue(service.executeMonitorScan(null, "SCHEDULED").hitLoginExpired());
-        verify(browser).markLoginExpired("boss");
+        verify(browser).markLoginExpired("boss", 0L);
         verify(browser, never()).callTrackingLoginExpiry(any(), any(), any());
         verify(browser).releaseScheduledBackgroundScanPage("boss", page, false);
         assertTrue(coordinator.tryFreezeMaintenance());

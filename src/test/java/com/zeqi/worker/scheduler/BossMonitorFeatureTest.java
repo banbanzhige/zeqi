@@ -295,6 +295,18 @@ class BossMonitorFeatureTest {
     }
 
     @Test
+    void editingScheduleUsesLatestIntervalAndRespectsOvernightWindow() {
+        var now = java.time.LocalDateTime.of(2026, 12, 20, 21, 45);
+        var last = new BossJobService.RunHistoryItem("MONITOR_SCAN", "SCHEDULED", "COMPLETED",
+                "2026-12-20 21:39:00", "2026-12-20 21:40:00", 60, 1, 1, 1, 0, "");
+        assertEquals(now.plusMinutes(5), com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 10, "08:00-23:00", last));
+        assertEquals(now.plusMinutes(15), com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 10, "22:00-06:00", last));
+        assertEquals(now.plusMinutes(355), com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 360, "22:00-06:00", last));
+        assertEquals(now.plusDays(1).withHour(9).withMinute(0),
+                com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 90, "09:00-18:00", last));
+    }
+
+    @Test
     void activeHoursSupportsDaytimeCrossMidnightAndFallback() {
         assertTrue(BossMonitorScheduler.isWithinActiveHours("09:00-21:00", LocalTime.of(9, 0)));
         assertTrue(BossMonitorScheduler.isWithinActiveHours("09:00-21:00", LocalTime.of(15, 30)));

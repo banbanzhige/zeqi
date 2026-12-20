@@ -67,6 +67,44 @@ class DeliveryJournalTest {
     }
 
     @Test
+    void desktopStopRevokesLegacyClickAlreadyWaitingForTheBrowser() throws Exception {
+        var queue = open((p, r) -> fail("旧入口不应重新入队"));
+        var browser = new com.zeqi.worker.manager.PlaywrightManager();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var clicks = new AtomicInteger();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var result = executor.submit(() -> queue.legacy("job51", 6L, () -> browser.callOnPlaywright(() -> {
+                entered.countDown();
+                await(release);
+                DeliveryAttempt.submit("提交申请");
+                clicks.incrementAndGet();
+                return Map.of("success", true);
+            })));
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                assertEquals(ManualBatchDeliverService.ExitResult.BUSY, queue.desktopExit("exit-owner", "prepare"));
+                assertEquals(ManualBatchDeliverService.ExitResult.BUSY, queue.desktopExit("exit-owner", "stop"));
+            } finally { release.countDown(); }
+            assertEquals(true, result.get(4, TimeUnit.SECONDS).get("skipped"));
+            assertEquals(0, clicks.get());
+            assertEquals("SKIPPED", queue.records(0, 5, false).getFirst().status());
+            assertEquals(ManualBatchDeliverService.ExitResult.READY, queue.desktopExit("exit-owner", "status"));
+        } finally { release.countDown(); browser.destroy(); queue.shutdown(); }
+    }
+
+    @Test
+    void revokedDeliveryAttemptCannotSubmitAfterDesktopStop() {
+        var attempt = new DeliveryAttempt(() -> false, ignored -> {});
+        attempt.execute(() -> { DeliveryAttempt.opening(); return null; });
+        attempt.revoke();
+        assertThrows(java.util.concurrent.CancellationException.class,
+                () -> attempt.execute(() -> { DeliveryAttempt.submit("提交申请"); return null; }));
+        assertTrue(attempt.stoppedBeforeSubmit());
+        assertEquals(Boolean.TRUE, attempt.expire().get("skipped"));
+    }
+
+    @Test
     void legacyReceiptIsRecordedAndAnUnknownOutcomeAlsoBlocksTheNewEntry() {
         var queue = open((p, r) -> { throw new AssertionError("不得重新发送"); });
         try {

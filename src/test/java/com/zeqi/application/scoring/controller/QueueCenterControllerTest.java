@@ -43,6 +43,22 @@ class QueueCenterControllerTest {
     }
 
     @Test
+    void missingImageConsentIsFalseAndMalformedConsentIsRejected() {
+        var service = mock(ManualBatchDeliverService.class);
+        var controller = new ManualBatchDeliverController(service);
+        when(service.isSupportedPlatform("boss")).thenReturn(true);
+        when(service.enqueue(eq("boss"), eq("consent_01"), any())).thenReturn(
+                new ManualBatchDeliverService.QueueReceipt("consent_01", "run-1", "item-1", "boss", 12L, 1,
+                        "PENDING", ManualBatchDeliverService.BatchDeliverSnapshot.idle("boss")));
+        var ok = controller.enqueue("boss", Map.of("requestId", "consent_01", "jobId", 12L));
+        assertEquals(200, ok.getStatusCode().value());
+        verify(service).enqueue(eq("boss"), eq("consent_01"), argThat(item -> Boolean.FALSE.equals(item.sendImgResume())));
+        var invalid = controller.enqueue("boss", Map.of("requestId", "consent_02", "jobId", 12L, "sendImgResume", "maybe"));
+        assertEquals(400, invalid.getStatusCode().value());
+        verify(service, never()).enqueue(eq("boss"), eq("consent_02"), any());
+    }
+
+    @Test
     void unknownRequestNeverPretendsItWasAccepted() {
         var service = mock(ManualBatchDeliverService.class);
         var controller = new ManualBatchDeliverController(service);
