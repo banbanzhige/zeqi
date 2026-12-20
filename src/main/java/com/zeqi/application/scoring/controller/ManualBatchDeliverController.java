@@ -108,6 +108,20 @@ public class ManualBatchDeliverController {
         return ResponseEntity.ok(Map.of("success", true, "found", true, "receipt", receipt));
     }
 
+    @PostMapping("/runs/{runId}/items/{itemId}/wait")
+    public ResponseEntity<Map<String, Object>> allowWait(
+            @PathVariable String platform, @PathVariable String runId, @PathVariable String itemId) {
+        if (!batchDeliverService.isSupportedPlatform(platform)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "当前平台不支持站内投递"));
+        }
+        try {
+            batchDeliverService.allowWait(platform, runId, itemId);
+            return ResponseEntity.ok(Map.of("success", true));
+        } catch (IllegalStateException e) {
+            return conflict(platform, e);
+        }
+    }
+
     @DeleteMapping("/runs/{runId}/items/{itemId}")
     public ResponseEntity<Map<String, Object>> cancelItem(
             @PathVariable String platform,

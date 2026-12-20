@@ -492,16 +492,11 @@ export default function AiAdvisorPanel({
   const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const {
-    activeTask: bgDeliverTask,
     isJobSending: isBgJobSending,
     startBossDeliver,
     startPlatformDeliver,
   } = useSingleDeliver()
-  const bgDeliveringId =
-    bgDeliverTask?.status === "sending" && bgDeliverTask.platform === platform
-      ? bgDeliverTask.jobId
-      : null
-  const activeDeliveringId = deliveringId ?? bgDeliveringId
+  const deliveringJob = (id: number) => deliveringId === id || isBgJobSending(platform, id)
 
   const reportSeqRef = useRef(0)
   const poolSeqRef = useRef(0)
@@ -1157,6 +1152,7 @@ export default function AiAdvisorPanel({
       setSingleDeliverError(null)
       setSingleDeliverModalJob({
         id: targetId,
+        trackId: explicitTrackId ?? overrideJob?.bestTrackId ?? effectiveTrackId,
         jobName: base.jobName,
         companyName: base.companyName,
         salary: base.salary,
@@ -2768,7 +2764,7 @@ export default function AiAdvisorPanel({
                               size="sm"
                               disabled={
                                 deliveringId != null ||
-                                activeDeliveringId === selectedPoolItem.jobId ||
+                                deliveringJob(selectedPoolItem.jobId) ||
                                 isDelivered ||
                                 isClosed ||
                                 (platformDesc.deliveryMode === "CHAT_GREETING" && !draftGreeting.trim())
@@ -2777,7 +2773,7 @@ export default function AiAdvisorPanel({
                               className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                             >
                               <Send className="mr-1.5 h-3.5 w-3.5" />
-                              {activeDeliveringId === selectedPoolItem.jobId
+                              {deliveringJob(selectedPoolItem.jobId)
                                 ? `${platformDesc.deliverActionLabel}中...`
                                 : isDelivered
                                 ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
@@ -3607,7 +3603,7 @@ export default function AiAdvisorPanel({
         }}
         onClose={() => setDrawerOpen(false)}
         prefHint={prefHint}
-        deliveringId={jobDetail && activeDeliveringId === jobDetail.id ? jobDetail.id : deliveringId}
+        deliveringId={jobDetail && deliveringJob(jobDetail.id) ? jobDetail.id : deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         ignoreDisabledReason={selectedIgnoreBlocked ? IGNORE_RUNNING_HINT : undefined}

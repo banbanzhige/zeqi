@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import { Loader2, X } from 'lucide-react'
@@ -16,7 +16,9 @@ import {
 declare global {
   interface Window {
     __zeqiRequestClosePrompt?: (exitId?: string, trayAvailable?: boolean) => void
-    __zeqiExitCheckFailed?: () => void
+    __zeqiExitCheckFailed?: (id?: string) => void
+    __zeqiExitExpired?: (id: string) => void
+    __zeqiPendingDeliveryExit?: [string, boolean]
     __zeqiPendingClosePrompt?: boolean
   }
 }
@@ -28,6 +30,9 @@ declare global {
  */
 export default function DesktopCloseGuard() {
   const [open, setOpen] = useState(false)
+  const generation = useRef(0)
+  const currentExit = useRef<string | undefined>(undefined)
+  const [confirmForce, setConfirmForce] = useState(false)
   const [exitId, setExitId] = useState<string>()
   const [trayAvailable, setTrayAvailable] = useState(true)
   const [draining, setDraining] = useState(false)
@@ -39,6 +44,9 @@ export default function DesktopCloseGuard() {
     if (!isTauriDesktop()) return
 
     const openPrompt = (id?: string, tray = true) => {
+      generation.current++
+      currentExit.current = id
+      setConfirmForce(false)
       setExitId(id)
       setTrayAvailable(tray)
       setDraining(false)
@@ -49,11 +57,23 @@ export default function DesktopCloseGuard() {
     }
 
     window.__zeqiRequestClosePrompt = openPrompt
-    window.__zeqiExitCheckFailed = () => {
-      openPrompt()
+    window.__zeqiExitCheckFailed = id => {
+      openPrompt(id, false)
       setCloseError('check')
     }
-    if (window.__zeqiPendingClosePrompt) {
+    window.__zeqiExitExpired = id => {
+      if (currentExit.current === id) {
+        generation.current++
+        currentExit.current = undefined
+        setOpen(false)
+      }
+      if (window.__zeqiPendingDeliveryExit?.[0] === id) delete window.__zeqiPendingDeliveryExit
+    }
+    if (window.__zeqiPendingDeliveryExit) {
+      openPrompt(...window.__zeqiPendingDeliveryExit)
+      delete window.__zeqiPendingDeliveryExit
+      window.__zeqiPendingClosePrompt = false
+    } else if (window.__zeqiPendingClosePrompt) {
       window.__zeqiPendingClosePrompt = false
       openPrompt()
     }
@@ -63,6 +83,7 @@ export default function DesktopCloseGuard() {
       if (window.__zeqiRequestClosePrompt === openPrompt) {
         delete window.__zeqiRequestClosePrompt
         delete window.__zeqiExitCheckFailed
+        delete window.__zeqiExitExpired
       }
     }
   }, [])
@@ -70,17 +91,20 @@ export default function DesktopCloseGuard() {
   const submitAction = useCallback(
     async (action: DesktopCloseAction) => {
       if (submitting || draining) return
-      if (action === 'cancel' && (closeError === 'request' || closeError === 'check')) {
+      if (action === 'cancel' && (closeError === 'request' || (closeError === 'check' && !exitId))) {
         setOpen(false)
         return
       }
+      const decision = generation.current
       setSubmitting(action)
       setCloseError(null)
       try {
         await performDesktopWindowClose(action, !exitId && action !== 'cancel' && remember, exitId)
-        if (action === 'stop_exit') setDraining(true)
+        if (generation.current !== decision) return
+        if (action === 'stop_exit' || action === 'force_exit') setDraining(true)
         else setOpen(false)
       } catch (error) {
+        if (generation.current !== decision) return
         if (isDesktopClosePreferenceSaveError(error)) {
           setRemember(false)
           setCloseError('save')
@@ -88,7 +112,7 @@ export default function DesktopCloseGuard() {
           setCloseError('request')
         }
       } finally {
-        setSubmitting(null)
+        if (generation.current === decision) setSubmitting(null)
       }
     },
     [closeError, remember, submitting, draining, exitId]
@@ -131,7 +155,7 @@ export default function DesktopCloseGuard() {
       >
         <div className="flex items-center justify-between gap-2">
           <h2 id="zeqi-close-dialog-title" className="text-[15px] font-semibold text-foreground">
-            {draining ? '正在安全退出' : exitId ? '还有投递任务' : '关闭提示'}
+            {draining ? '正在安全退出' : closeError === 'check' ? '无法确认后台状态' : exitId ? '还有投递任务' : '关闭提示'}
           </h2>
           <button
             type="button"
@@ -146,14 +170,14 @@ export default function DesktopCloseGuard() {
 
         <p className="text-xs text-muted-foreground leading-5">
           {draining ? '已停止后续投递，正在等待平台返回结果。请保留窗口。'
-            : exitId ? '等待中的投递已暂停。已开始的操作可能无法撤回，退出前会等待处理结果。取消后将继续执行原计划。'
             : closeError === 'check' ? '暂时无法确认后台任务是否结束，已保留工作台。'
+            : exitId ? '等待中的投递已暂停。已开始的操作可能无法撤回。取消退出或超过 85 秒未选择，将恢复原计划。'
             : '收起到系统托盘可在后台继续运行。'}
         </p>
 
         {closeError && (
           <p id="zeqi-close-error" role="alert" className="text-xs leading-5 text-rose-700 dark:text-rose-300">
-            {closeError === 'check' ? '请到任务中心核对投递记录后再退出。' : closeError === 'save'
+            {closeError === 'check' ? confirmForce ? '强制退出会中断任务，已发出的申请无法撤回。重启后请先核对投递记录，避免重复发送。' : '请先到任务中心核对投递记录。' : closeError === 'save'
               ? '保存设置失败，已取消勾选，可重新点击。'
               : '操作已失效，请重新点击窗口关闭按钮。'}
           </p>
@@ -184,6 +208,10 @@ export default function DesktopCloseGuard() {
         {!draining && <div className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
           {(exitId || closeError === 'check' || closeError === 'request') && <Button type="button" size="sm" variant="outline"
             disabled={!!submitting} onClick={() => void submitAction('cancel')}>{exitId ? '取消退出' : '知道了'}</Button>}
+          {closeError === 'check' && exitId?.startsWith('failed-') && <Button type="button" size="sm" variant="destructive"
+            disabled={!!submitting} onClick={() => confirmForce ? void submitAction('force_exit') : setConfirmForce(true)}>
+            {confirmForce ? '确认强制退出' : '强制退出'}
+          </Button>}
           {closeError !== 'check' && closeError !== 'request' && <>
           <Button
             type="button"

@@ -26,7 +26,7 @@ public class PlatformMonitorCoordinator {
     private long sequence;
 
     public PlatformMonitorCoordinator() {
-        policy = new Capacity("AUTO", 6);
+        policy = new Capacity("AUTO", 1);
     }
 
     // 兼容操作继续独占。只有逐步派发的读取可以共用浏览器。
@@ -49,21 +49,14 @@ public class PlatformMonitorCoordinator {
             throw new IllegalArgumentException("请选择自动、全部并行或 1～6 个平台");
         }
         boolean manual = "CUSTOM".equals(request.mode());
-        var next = new Capacity(request.mode(), manual ? request.limit() : 6);
+        var next = new Capacity(request.mode(), manual ? request.limit() : "ALL".equals(request.mode()) ? 6 : 1);
         if (settings == null) policy = next;
         else settings.batchUpdateConfigs(Map.of(CAPACITY_KEY, manual ? Integer.toString(next.limit()) : next.mode()),
                 () -> policy = next);
     }
 
     private int capacity() {
-        var current = policy;
-        if (!"AUTO".equals(current.mode())) return current.limit();
-        // 只限制后来的工作页，不收回在用名额。读取系统压力失败时按单平台保守运行。
-        var os = java.lang.management.ManagementFactory.getOperatingSystemMXBean();
-        if (!(os instanceof com.sun.management.OperatingSystemMXBean machine)) return 1;
-        long available = machine.getFreeMemorySize();
-        if (available <= 0) return 1;
-        return Math.clamp(available / (512L * 1024 * 1024), 1, 6);
+        return policy.limit();
     }
 
     private boolean maintenanceFrozen;
@@ -88,7 +81,23 @@ public class PlatformMonitorCoordinator {
 
     public record ActiveTrackInfo(String platform, Long trackId, String trackName) {}
 
-    public enum Operation { LEGACY, SCAN, READ_ONLY_STEP }
+    public enum Operation { LEGACY, SCAN, READ_ONLY_STEP, DELIVERY }
+
+    private final ThreadLocal<Run> deliveryOwner = new ThreadLocal<>();
+
+    /** 领取前预留账号和浏览器。仅当前执行线程可以沿用该名额，实际调用返回后才释放。 */
+    public <T> T withDeliverySlot(Run run, java.util.function.Supplier<T> action) {
+        if (run == null || run.operation != Operation.DELIVERY || !run.ownsBrowser() || deliveryOwner.get() != null) {
+            throw new IllegalStateException("本次投递名额已失效");
+        }
+        deliveryOwner.set(run);
+        try { return action.get(); }
+        finally { deliveryOwner.remove(); }
+    }
+
+    public synchronized boolean deliveryBusy(String platform) {
+        return !waiters.isEmpty() || isAccountBusy(platform) || isBrowserInUse();
+    }
 
     public record Activity(String platform, long runId, Operation operation, boolean usingBrowser,
                            ActiveTrackInfo track) {}
@@ -186,6 +195,8 @@ public class PlatformMonitorCoordinator {
     }
 
     public boolean tryAcquireBrowserSlot(String platform) {
+        var reserved = deliveryOwner.get();
+        if (reserved != null) return reserved.platform.equals(account(platform)) && reserved.ownsBrowser();
         return tryAcquire(platform, Operation.LEGACY) != null;
     }
 

@@ -1,5 +1,5 @@
 export type DesktopCloseBehavior = 'ask' | 'tray' | 'exit'
-export type DesktopCloseAction = 'tray' | 'exit' | 'cancel' | 'stop_exit'
+export type DesktopCloseAction = 'tray' | 'exit' | 'cancel' | 'stop_exit' | 'force_exit'
 
 export const CLOSE_BEHAVIOR_CHANGED_EVENT = 'zeqi:close-behavior-changed'
 

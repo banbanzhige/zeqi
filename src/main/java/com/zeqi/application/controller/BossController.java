@@ -269,7 +269,11 @@ public class BossController {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请重新确认是否发送图片简历"));
         }
         Boolean requestedSendImgResume = Boolean.TRUE.equals(sendImgResume);
-        Boolean allowRepeatChat = parseOptionalBoolean(body != null ? body.get("allowRepeatChat") : null);
+        Boolean repeat = parseOptionalBoolean(body != null ? body.get("allowRepeatChat") : null);
+        if (body != null && body.containsKey("allowRepeatChat") && repeat == null) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请重新确认是否允许再次沟通"));
+        }
+        boolean allowRepeatChat = Boolean.TRUE.equals(repeat);
         Long resumeId = parseOptionalLong(body != null ? body.get("resumeId") : null);
         Long trackId = parseOptionalLong(body != null ? body.get("trackId") : null);
         PreviewSelection expected = null;
@@ -285,7 +289,7 @@ public class BossController {
         PreviewSelection selection = expected;
         java.util.function.Supplier<Map<String, Object>> action = () -> selection == null
                 ? bossJobService.deliverSingleJob(id, customGreeting, requestedSendImgResume, allowRepeatChat, resumeId, trackId)
-                : bossJobService.deliverSingleJob(id, customGreeting, sendImgResume, allowRepeatChat, resumeId, trackId, selection);
+                : bossJobService.deliverSingleJob(id, customGreeting, requestedSendImgResume, allowRepeatChat, resumeId, trackId, selection);
         var result = manualDeliveries == null ? action.get() : manualDeliveries.legacy("boss", id, trackId, action);
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);

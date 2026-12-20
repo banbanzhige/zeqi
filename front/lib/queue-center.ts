@@ -144,11 +144,23 @@ export async function enqueue(platform: PlatformId, item: { jobId: number } & Re
     const body = await queueRequest<Acceptance>(url + '/requests/' + encodeURIComponent(requestId), {
       signal: AbortSignal.timeout(5000),
     }).catch(() => null)
-    if (!matches(body)) throw new Error('暂未确认是否加入。请先在任务中心核对，再点确认只会查询原请求。')
+    if (body?.found === false) return null
+    if (!matches(body)) throw new Error('暂时无法核对。请检查服务连接后再点确认，系统会先核对原请求。')
     remember(false)
     return body!.receipt!
   }
-  if (original) return check()
+  if (original) {
+    const receipt = await check()
+    if (receipt) return receipt
+    if (!window.confirm('后台暂未查到上次请求。是否用原编号再次确认当前内容？同一个编号只会受理一次。')) {
+      throw new Error('已保留原请求编号，未再次提交')
+    }
+  }
+  const reconcile = async () => {
+    const receipt = await check()
+    if (receipt) return receipt
+    throw new Error('尚未查到受理记录。再次确认会先核对原请求，不会自动重发。')
+  }
   remember(true)
   for (const waitForBrowser of [false, true]) {
     const result = await fetch(url + '/enqueue', {
@@ -156,17 +168,17 @@ export async function enqueue(platform: PlatformId, item: { jobId: number } & Re
       body: JSON.stringify({ requestId, items: [item], waitForBrowser }),
       signal: AbortSignal.timeout(8000),
     }).catch(() => null)
-    if (!result || result.status >= 500) return check()
+    if (!result || result.status >= 500) return reconcile()
     const body: Acceptance | null = await result.json().catch(() => null)
     if (result.ok && matches(body)) {
       remember(false)
       return body!.receipt!
     }
-    if (result.ok || !body) return check()
+    if (result.ok || !body) return reconcile()
     if (!waitForBrowser && result.status === 409 && body.canWait
       && window.confirm('浏览器正在处理其他任务。是否排队等待最多 20 秒？超时后不会发送。')) continue
     remember(false)
     throw new Error(body.canWait ? '未加入队列，未发送' : body.message || '没有加入队列，请核对岗位')
   }
-  return check()
+  return reconcile()
 }

@@ -190,6 +190,54 @@ class DeliveryJournalTest {
     }
 
     @Test
+    void previousJobTimeDoesNotUseLaterJobsWaitBudgetAndReservationIsOwned() {
+        var clock = new java.util.concurrent.atomic.AtomicLong(10);
+        var queue = open((platform, request) -> {
+            assertTrue(coordinator.tryAcquireBrowserSlot("51job"));
+            assertFalse(coordinator.tryAcquireBrowserSlot("liepin"));
+            coordinator.releaseBrowserSlot("job51");
+            assertTrue(coordinator.isAccountBusy("51job"), "旧释放入口不能释放领取时预留的名额");
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(40));
+            return Map.of("success", true);
+        });
+        ReflectionTestUtils.setField(queue, "waitClock", (java.util.function.LongSupplier) clock::get);
+        try {
+            assertEquals(1, coordinator.getCoordinatorSnapshot().get("browserCapacity"));
+            queue.startBatch("job51", List.of(item(1), item(2), item(3)), "long_run_1", true);
+            done(queue);
+            assertEquals(3, queue.getStatus("job51").successCount());
+            assertFalse(coordinator.hasActiveRuns());
+        } finally { queue.shutdown(); }
+    }
+
+    @Test
+    void consentIsBoundToTheWaitingItemAndDoesNotCarryOverToNextJob() {
+        var queue = open((p, r) -> Map.of("success", true));
+        var clock = new java.util.concurrent.atomic.AtomicLong(10);
+        ReflectionTestUtils.setField(queue, "waitClock", (java.util.function.LongSupplier) clock::get);
+        try (var scan = coordinator.tryAcquire("job51", PlatformMonitorCoordinator.Operation.SCAN)) {
+            scan.releaseBrowser();
+            assertThrows(ManualBatchDeliverService.BrowserBusy.class, () -> queue.enqueue("job51", "no_wait_11", item(1)));
+            var first = queue.enqueue("job51", "consent_11", item(1), true);
+            var next = queue.enqueue("job51", "consent_22", item(2));
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                while (!queue.getStatus("job51").items().getFirst().message().contains("等待浏览器")) Thread.sleep(10);
+                clock.addAndGet(TimeUnit.SECONDS.toNanos(21));
+                while (!"WAIT_CONFIRM".equals(queue.getStatus("job51").items().getLast().resultCode())) Thread.sleep(10);
+            });
+            assertThrows(IllegalStateException.class, () -> queue.allowWait("job51", next.runId(), first.itemId()));
+            scan.close();
+            assertEquals(0, calls.get());
+            queue.allowWait("job51", next.runId(), next.itemId());
+            done(queue);
+            assertEquals(1, calls.get());
+            assertEquals("SKIPPED", queue.getRequest(first.requestId()).state());
+            assertEquals("SUCCESS", queue.getRequest(next.requestId()).state());
+            assertThrows(IllegalStateException.class, () -> queue.allowWait("job51", next.runId(), next.itemId()));
+        } finally { queue.shutdown(); }
+    }
+
+    @Test
     void waitsOnlyAfterConsentAndChecksCanonicalKeysOnClaim() {
         var queue = open((platform, request) -> Map.of("success", true));
         try {

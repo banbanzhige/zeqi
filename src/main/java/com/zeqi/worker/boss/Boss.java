@@ -3263,8 +3263,11 @@ public class Boss {
                 if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
                 if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
                 var baseline = ownTextReceipt(detailPage, message);
-                if (baseline == null) return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
-                        "聊天页面暂时无法核对，未发送", true, false, ImageResumeOutcome.NOT_REQUESTED);
+                if (baseline == null) {
+                    try { detailPage.close(); } catch (Exception ignored) {}
+                    return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
+                            "聊天页面暂时无法核对，未发送", true, false, ImageResumeOutcome.NOT_REQUESTED);
+                }
                 try {
                     DeliveryAttempt.submit("正在发送招呼语");
                     sendText.first().click();
@@ -3280,6 +3283,7 @@ public class Boss {
                 if (!awaitTextReceipt(detailPage, message, baseline)) {
                     block = detectDeliveryBlock(detailPage);
                     if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
+                    try { detailPage.close(); } catch (Exception ignored) {}
                     return new SingleDeliverResult(false, true, DeliveryBlock.NONE,
                             "未取得本次招呼语的送达回执，请在原会话核对，未继续发送图简");
                 }

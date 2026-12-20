@@ -90,6 +90,21 @@ function closeUnderlying(ch: SharedSSEChannel) {
   ch.lastStateEvents.clear();
 }
 
+// 新订阅者只接收合并后的状态。完成事件只实时派发一次，切页不重放整段历史。
+function mergeQueueUpdate(ch: SharedSSEChannel, update: MessageEvent) {
+  try {
+    const { task, summary } = JSON.parse(update.data)
+    if (!task?.id) return
+    const initial = ch.lastInitialEvents.get('ai-snapshot')
+    const state = initial ? JSON.parse(initial.data) : { tasks: [] }
+    const tasks = [task, ...state.tasks.filter((row: { id: number }) => row.id !== task.id)]
+    let finished = 0
+    state.tasks = tasks.filter(row => ['QUEUED', 'COLLECTING', 'ANALYZING'].includes(row.status) || ++finished <= 50)
+    if (summary) state.summary = summary
+    ch.lastInitialEvents.set('ai-snapshot', new MessageEvent('ai-snapshot', { data: JSON.stringify(state) }))
+  } catch { /* 损坏的增量不替换最后一次有效快照。 */ }
+}
+
 function bindEventName(ch: SharedSSEChannel, eventName: string) {
   if (!ch.es || ch.boundEventNames.has(eventName)) return;
   ch.boundEventNames.add(eventName);
@@ -118,6 +133,8 @@ function bindEventName(ch: SharedSSEChannel, eventName: string) {
           ch.lastStateEvents.set(`${EXPECTATIONS_SYNCING}:${platform}`, { eventName: EXPECTATIONS_SYNCING, event });
         }
       } catch {}
+    } else if (eventName === 'task-update' && ch.url.endsWith('/api/queue-center/stream')) {
+      mergeQueueUpdate(ch, msgEvent)
     } else if (STATEFUL_REPLAY_EVENTS.has(eventName)) {
       try {
         const parsed = JSON.parse(String(msgEvent.data || '{}'));

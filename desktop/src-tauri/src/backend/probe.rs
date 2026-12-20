@@ -141,10 +141,10 @@ pub(super) fn exit_step(port: u16, token: &str, owner: &str, step: &str) -> Opti
     }
 }
 
-pub(super) fn http_post_shutdown(port: u16, token: &str) -> bool {
+pub(super) fn http_post_shutdown(port: u16, token: &str) -> Option<bool> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
-        return false;
+        return None;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -152,13 +152,11 @@ pub(super) fn http_post_shutdown(port: u16, token: &str) -> bool {
         "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZeQi-Shutdown-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+        return None;
     }
-    let mut buf = [0u8; 256];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).contains(" 200 "),
-        _ => false,
-    }
+    let mut header = [0u8; 13];
+    stream.read_exact(&mut header).ok()?;
+    Some(&header == b"HTTP/1.1 200 ")
 }
 
 #[cfg(test)]

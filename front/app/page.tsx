@@ -327,16 +327,10 @@ export default function HomeOverviewPage() {
   const [deliveringKey, setDeliveringKey] = useState<string | null>(null)
   const {
     snapshot: taskCenter,
-    activeTask: bgDeliverTask,
     isJobSending: isBgJobSending,
     startBossDeliver,
     startPlatformDeliver,
   } = useSingleDeliver()
-  const bgDeliveringKey =
-    bgDeliverTask?.status === 'sending'
-      ? `${bgDeliverTask.platform}:${bgDeliverTask.jobId}`
-      : null
-  const activeDeliveringKey = deliveringKey ?? bgDeliveringKey
   const [updatingObsKey, setUpdatingObsKey] = useState<string | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   // 实时 SSE 同步各平台登录状态（解决启动时 Playwright 滞后检测、以及扫码登录后首页状态不同步问题）
@@ -1827,7 +1821,7 @@ export default function HomeOverviewPage() {
                   const isActiveRow =
                     drawerTarget?.platform === itemPlatform && drawerTarget?.jobId === job.id
                   const isDelivered = job.deliveryStatus === '已投递'
-                  const isDelivering = activeDeliveringKey === itemKey
+                  const isDelivering = deliveringKey === itemKey || isBgJobSending(itemPlatform, job.id)
                   const sameRolePeer = (job.crossPlatformMatches || []).find((m) => m.sameRole)
                   const peerDeliveredSameRole = Boolean(
                     (job.crossPlatformMatches || []).some((m) => m.sameRole && m.deliveryStatus === '已投递')
@@ -2338,7 +2332,7 @@ export default function HomeOverviewPage() {
         onClose={() => setDrawerTarget(null)}
         prefHint={prefHint}
         deliveringId={
-          drawerJob && activeDeliveringKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null
+          drawerJob && (deliveringKey === `${drawerPlatform}:${drawerJob.id}` || isBgJobSending(drawerPlatform, drawerJob.id)) ? drawerJob.id : null
         }
         updatingObsId={
           drawerJob && updatingObsKey === `${drawerPlatform}:${drawerJob.id}` ? drawerJob.id : null

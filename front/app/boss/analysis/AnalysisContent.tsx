@@ -437,7 +437,6 @@ const AnalysisContent = memo(function AnalysisContent({
   const [autoFetchSkipHint, setAutoFetchSkipHint] = useState<{ jobId: number; platform: string; text: string } | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const {
-    activeTask: bgDeliverTask,
     snapshot: taskCenter,
     offline: batchStatusDelayed,
     refresh: refreshQueue,
@@ -445,11 +444,7 @@ const AnalysisContent = memo(function AnalysisContent({
     startBossDeliver,
     startPlatformDeliver,
   } = useSingleDeliver()
-  const bgDeliveringId =
-    bgDeliverTask?.status === "sending" && bgDeliverTask.platform === platform
-      ? bgDeliverTask.jobId
-      : null
-  const activeDeliveringId = deliveringId ?? bgDeliveringId
+  const deliveringJob = (id: number) => deliveringId === id || isBgJobSending(platform, id)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [batchProcessing, setBatchProcessing] = useState(false)
@@ -5172,7 +5167,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                   type="button"
                                   size="sm"
                                   variant={isDelivered ? "outline" : "default"}
-                                  disabled={isDelivered || isClosed || deliveringId !== null || bgDeliveringId === it.id}
+                                  disabled={isDelivered || isClosed || deliveringId !== null || isBgJobSending(platform, it.id)}
                                   onClick={() => handleDeliverSingle(it)}
                                   className={`h-7 w-[68px] px-0 justify-center text-xs ${
                                     isDelivered
@@ -5180,7 +5175,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                       : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
                                   }`}
                                 >
-                                  {activeDeliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
+                                  {deliveringJob(it.id) ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
                                 </Button>
                               )}
 
@@ -5843,7 +5838,7 @@ const AnalysisContent = memo(function AnalysisContent({
           setAutoFetchSkipHint(null)
         }}
         prefHint={prefHint}
-        deliveringId={drawerJob && activeDeliveringId === drawerJob.id ? drawerJob.id : deliveringId}
+        deliveringId={drawerJob && deliveringJob(drawerJob.id) ? drawerJob.id : deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         onDeliver={platformDesc.supportsSingleDeliver ? handleDeliverSingle : undefined}

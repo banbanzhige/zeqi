@@ -88,6 +88,9 @@ public class SystemLifecycleController {
             @PathVariable String action, HttpServletRequest request) {
         var denied = authorize(providedToken, request);
         if (denied != null) return denied;
+        if (!java.util.Set.of("prepare", "stop", "status", "cancel").contains(action)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "无效的退出操作"));
+        }
         var result = applicationContext.getBean(ManualBatchDeliverService.class).desktopExit(owner, action);
         return switch (result) {
             case READY -> ResponseEntity.ok(Map.of("success", true, "busy", false));
@@ -108,9 +111,11 @@ public class SystemLifecycleController {
             String owner = request.getHeader("X-ZeQi-Exit-Id");
             boolean direct = owner == null;
             if (direct) owner = "direct-shutdown";
-            var state = deliveries.desktopExit(owner, direct ? "prepare" : "status");
+            var state = deliveries.desktopExit(owner, direct ? "direct" : "commit");
             if (state != ManualBatchDeliverService.ExitResult.READY) {
-                if (direct) deliveries.desktopExit(owner, "cancel");
+                if (!direct && state == ManualBatchDeliverService.ExitResult.BUSY) {
+                    return ResponseEntity.accepted().body(Map.of("success", false, "busy", true));
+                }
                 return ResponseEntity.status(409).body(Map.of("success", false, "message", "请先确认投递任务已结束"));
             }
         }

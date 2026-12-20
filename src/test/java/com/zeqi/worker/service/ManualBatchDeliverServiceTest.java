@@ -114,6 +114,27 @@ class ManualBatchDeliverServiceTest {
                 new PlatformJobAdapterRegistry(List.of(liveAdapter(platform))), mock(ApplicationTrackerService.class));
     }
 
+    @Test
+    void exitInquiryExpiresWithoutRenewalAndCommitCannotBeUndone() {
+        var clock = new java.util.concurrent.atomic.AtomicLong(100L);
+        var svc = service("job51", (p, item) -> Map.of("success", true), p -> 10, ms -> {}, 0, 0);
+        ReflectionTestUtils.setField(svc, "waitClock", (java.util.function.LongSupplier) clock::get);
+        var ready = ManualBatchDeliverService.ExitResult.READY;
+        var stale = ManualBatchDeliverService.ExitResult.STALE;
+        try {
+            assertEquals(ready, svc.desktopExit("old-exit", "prepare"));
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(80));
+            assertEquals(ready, svc.desktopExit("old-exit", "status"));
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(11));
+            assertEquals(stale, svc.desktopExit("old-exit", "commit"));
+            assertEquals(ready, svc.desktopExit("new-exit", "prepare"));
+            assertEquals(stale, svc.desktopExit("old-exit", "cancel"));
+            assertEquals(ready, svc.desktopExit("new-exit", "commit"));
+            assertEquals(stale, svc.desktopExit("new-exit", "cancel"));
+            assertThrows(IllegalStateException.class, () -> svc.enqueue("job51", "after-exit", zhilianItem(9)));
+        } finally { svc.shutdown(); }
+    }
+
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
     void desktopExitBlocksAdmissionAndNextClaimUntilDecision(boolean stop) throws Exception {

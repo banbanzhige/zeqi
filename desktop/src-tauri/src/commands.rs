@@ -152,7 +152,9 @@ fn perform_window_close(
 #[tauri::command]
 fn retry_backend(app: AppHandle) -> Result<(), String> {
     // 重试时保留启动页窗口，不能隐藏或跳转 about:blank，确保用户能持续看到进度/错误与重试按钮
-    stop_backend_gracefully(&app, false);
+    if !stop_backend_gracefully(&app, false) {
+        return Err("后台任务尚未结束，请稍后重试".into());
+    }
     spawn_backend_worker(app);
     Ok(())
 }

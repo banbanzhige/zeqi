@@ -239,12 +239,13 @@ export function DeliveryList({ platform, run }: { platform: PlatformId; run: Bat
   const { refresh } = useQueueCenter()
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
-  const action = async (itemId?: string) => {
+  const action = async (itemId?: string, wait = false) => {
     if (!run.runId || busy) return
     setBusy(itemId || 'stop')
     setError('')
     try {
-      if (itemId) await queueRequest(batchApi(platform) + '/runs/' + run.runId + '/items/' + itemId, { method: 'DELETE' })
+      if (itemId && wait) await postQueueAction(batchApi(platform) + '/runs/' + run.runId + '/items/' + itemId + '/wait')
+      else if (itemId) await queueRequest(batchApi(platform) + '/runs/' + run.runId + '/items/' + itemId, { method: 'DELETE' })
       else await postQueueAction(batchApi(platform) + '/stop', { runId: run.runId })
     } catch (e) { setError(e instanceof Error ? e.message : '操作未完成') }
     finally { await refresh(); setBusy('') }
@@ -263,7 +264,10 @@ export function DeliveryList({ platform, run }: { platform: PlatformId; run: Bat
           <p className="privacy-mask truncate font-medium">{item.jobName || '所选岗位'}{item.companyName ? ' · ' + item.companyName : ''}</p>
           {item.message && <p className="privacy-mask mt-0.5 break-words text-muted-foreground">{item.message}</p>}
         </div>
-        <span className="shrink-0">{outcomeLabel(item)}</span>
+        {item.status === 'PENDING' && item.resultCode === 'WAIT_CONFIRM' && !run.stopRequested
+          ? <button className="shrink-0 rounded-lg border px-2 py-1 text-primary" disabled={!!busy}
+              onClick={() => void action(item.itemId, true)}>同意等 20 秒</button>
+          : <span className="shrink-0">{outcomeLabel(item)}</span>}
         {item.status === 'PENDING' && !run.stopRequested && <button className="shrink-0 text-primary hover:underline"
           disabled={!!busy} onClick={() => void action(item.itemId)}>移出</button>}
       </li>)}

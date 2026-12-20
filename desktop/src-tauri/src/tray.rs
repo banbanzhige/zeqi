@@ -28,28 +28,32 @@ pub(crate) fn initiate_app_exit(app: &AppHandle) {
         || state.checking_exit.swap(true, Ordering::SeqCst) {
         return;
     }
+    if let Ok(mut prompt) = state.exit_prompt.lock() { *prompt = None; }
     let app = app.clone();
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
         let ready = state.startup.lock().map(|s| s.phase == "ready").unwrap_or(true);
-        let running = state.backend.lock().map(|b| b.is_some()).unwrap_or(true);
+        let running = backend_running(&state);
         if !ready || !running {
-            state.quitting.store(true, Ordering::SeqCst);
-            finish_backend(&app, true, false);
-            app.exit(0);
+            if finish_backend(&app, true, !running) {
+                state.quitting.store(true, Ordering::SeqCst);
+                app.exit(0);
+            } else {
+                state.checking_exit.store(false, Ordering::SeqCst);
+                show_and_focus_main(&app);
+            }
             return;
         }
         let id = next_exit_id();
         match request_exit_step(&app, &id, "prepare") {
             Some(true) => commit_exit(&app, &id),
             Some(false) if show_delivery_prompt(&app, &id) => {
-                // 用户阅读提示时续期。原弹窗关闭后不能再影响下一次退出。
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(20));
-                    if !owns_prompt(&state, &id) { break; }
-                    if request_exit_step(&app, &id, "status").is_none() {
-                        if take_exit_prompt(&state, &id) { abort_exit(&app, &id, true); }
-                        break;
+                // 等待用户时不发心跳。只收回仍属于本次询问的窗口，服务端另有 90 秒上限。
+                std::thread::sleep(std::time::Duration::from_secs(85));
+                if take_exit_prompt(&state, &id) {
+                    abort_exit(&app, &id, false);
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.eval(format!("window.__zeqiExitExpired?.('{id}')"));
                     }
                 }
             }
@@ -58,8 +62,13 @@ pub(crate) fn initiate_app_exit(app: &AppHandle) {
     });
 }
 
-fn owns_prompt(state: &AppState, id: &str) -> bool {
-    state.exit_prompt.lock().is_ok_and(|g| g.as_deref() == Some(id))
+fn backend_running(state: &AppState) -> bool {
+    let Ok(mut backend) = state.backend.lock() else { return true; };
+    let Some(handle) = backend.as_mut() else { return false; };
+    match handle.child.as_mut() {
+        Some(child) => !matches!(child.try_wait(), Ok(Some(_))),
+        None => true,
+    }
 }
 
 fn take_exit_prompt(state: &AppState, id: &str) -> bool {
@@ -80,7 +89,7 @@ fn show_delivery_prompt(app: &AppHandle, id: &str) -> bool {
     *guard = Some(id.to_owned());
     drop(guard);
     show_and_focus_main(app);
-    let js = format!("window.__zeqiRequestClosePrompt?.('{id}', {})", state.is_tray_available());
+    let js = format!("window.__zeqiRequestClosePrompt ? window.__zeqiRequestClosePrompt('{id}', {0}) : (window.__zeqiPendingDeliveryExit = ['{id}', {0}])", state.is_tray_available());
     if win.eval(&js).is_err() {
         take_exit_prompt(&state, id);
         return false;
@@ -88,29 +97,63 @@ fn show_delivery_prompt(app: &AppHandle, id: &str) -> bool {
     true
 }
 
-fn abort_exit(app: &AppHandle, id: &str, failed: bool) {
-    let cancelled = request_exit_step(app, id, "cancel") == Some(true);
-    app.state::<AppState>().checking_exit.store(false, Ordering::SeqCst);
-    if failed || !cancelled {
-        show_and_focus_main(app);
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.eval("window.__zeqiExitCheckFailed?.()");
-        }
-    }
-}
-
-fn commit_exit(app: &AppHandle, id: &str) {
-    if request_exit_step(app, id, "commit") != Some(true) {
-        abort_exit(app, id, true);
-        return;
-    }
+fn finish_exit(app: &AppHandle) {
     app.state::<AppState>().quitting.store(true, Ordering::SeqCst);
     finish_backend(app, true, true);
     app.exit(0);
 }
 
+fn abort_exit(app: &AppHandle, id: &str, failed: bool) {
+    let state = app.state::<AppState>();
+    if !backend_running(&state) {
+        finish_exit(app);
+        return;
+    }
+    let cancelled = request_exit_step(app, id, "cancel") == Some(true);
+    if failed || !cancelled {
+        show_and_focus_main(app);
+        if let Some(win) = app.get_webview_window("main") {
+            if !cancelled && state.close_prompt_ready.load(Ordering::SeqCst)
+                && win.url().ok().is_some_and(|u| is_loopback_workbench_url(&u)) {
+                // 仅本机服务异常时签发一次性强退确认，正常投递询问不能调用强退。
+                let force_id = format!("failed-{}", next_exit_id());
+                if let Ok(mut prompt) = state.exit_prompt.lock() {
+                    *prompt = Some(force_id.clone());
+                }
+                let _ = win.eval(format!("window.__zeqiExitCheckFailed?.('{force_id}')"));
+            } else {
+                let _ = win.eval("window.__zeqiExitCheckFailed?.()");
+            }
+        }
+    }
+    state.checking_exit.store(false, Ordering::SeqCst);
+}
+
+fn commit_exit(app: &AppHandle, id: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(195);
+    loop {
+        match request_exit_step(app, id, "commit") {
+            Some(true) => { finish_exit(app); return; }
+            Some(false) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+            }
+            _ => { abort_exit(app, id, true); return; }
+        }
+    }
+}
+
 pub(crate) fn respond_to_exit(app: &AppHandle, id: &str, action: &str) -> Result<(), String> {
     let state = app.state::<AppState>();
+    if id.starts_with("failed-") {
+        if !matches!(action, "cancel" | "force_exit") || !take_exit_prompt(&state, id) {
+            return Err("退出请求已失效，请重新确认".into());
+        }
+        if action == "force_exit" && !state.checking_exit.swap(true, Ordering::SeqCst) {
+            let app = app.clone();
+            std::thread::spawn(move || finish_exit(&app));
+        }
+        return Ok(());
+    }
     if !matches!(action, "cancel" | "tray" | "stop_exit")
         || (action == "tray" && !state.is_tray_available())
         || !take_exit_prompt(&state, id) {
@@ -128,13 +171,7 @@ pub(crate) fn respond_to_exit(app: &AppHandle, id: &str, action: &str) -> Result
             abort_exit(&app, &owner, false);
             return;
         }
-        let mut result = request_exit_step(&app, &owner, "stop");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(195);
-        while result == Some(false) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            result = request_exit_step(&app, &owner, "status");
-        }
-        if result == Some(true) { commit_exit(&app, &owner); }
+        if request_exit_step(&app, &owner, "stop").is_some() { commit_exit(&app, &owner); }
         else { abort_exit(&app, &owner, true); }
     });
     Ok(())
@@ -149,7 +186,7 @@ mod exit_tests {
         let state = AppState::new();
         *state.exit_prompt.lock().unwrap() = Some("current".into());
         assert!(!take_exit_prompt(&state, "previous"));
-        assert!(owns_prompt(&state, "current"));
+        assert_eq!(state.exit_prompt.lock().unwrap().as_deref(), Some("current"));
         assert!(take_exit_prompt(&state, "current"));
         assert!(!take_exit_prompt(&state, "current"));
     }

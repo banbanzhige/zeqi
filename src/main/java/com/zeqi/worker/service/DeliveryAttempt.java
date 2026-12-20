@@ -14,6 +14,7 @@ public final class DeliveryAttempt {
     private final Consumer<String> progress;
     private boolean expired;
     private boolean guarded;
+    private boolean refused;
     private boolean submitted;
     private boolean textConfirmed;
     private boolean uploading;
@@ -58,7 +59,10 @@ public final class DeliveryAttempt {
     }
 
     private void check() {
-        if (expired || cancelled.getAsBoolean()) throw new CancellationException("本次操作已停止");
+        if (expired || cancelled.getAsBoolean()) {
+            refused = true;
+            throw new CancellationException("本次操作已停止");
+        }
     }
 
     public static void submit(String stage) {
@@ -96,6 +100,10 @@ public final class DeliveryAttempt {
     }
 
     synchronized void revoke() { expired = true; }
+
+    synchronized boolean cancelledBeforeClick() {
+        return refused && guarded && !submitted;
+    }
 
     synchronized boolean stoppedBeforeSubmit() {
         return !submitted && (expired || cancelled.getAsBoolean());

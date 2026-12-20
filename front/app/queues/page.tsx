@@ -460,7 +460,7 @@ export default function QueuesPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 py-4 text-sm">
           <div className="min-w-48 flex-1">
             <p>同时运行的平台数</p>
-            <p className="mt-1 text-xs text-muted-foreground">自动模式按可用内存调整。需要独占浏览器的操作仍会依次执行，央国企不占名额。调低上限不会中断正在执行的任务。</p>
+            <p className="mt-1 text-xs text-muted-foreground">默认每次运行一个平台。提高上限后，仅支持并行的采集会同时运行。央国企不占浏览器名额。</p>
           </div>
           <select aria-label="同时运行的平台数" disabled={!!busy} className="rounded-lg border bg-background p-2 text-sm"
             value={resource?.capacityMode === 'CUSTOM' ? String(resource.configuredCapacity) : resource?.capacityMode ?? 'AUTO'}
@@ -470,8 +470,8 @@ export default function QueuesPage() {
               void act('capacity', () => queueRequest(QUEUE_API + '/capacity', { method: 'PUT',
                 headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), '已保存并行设置')
             }}>
-            <option value="AUTO">自动（当前 {resource?.browserCapacity}）</option>
-            <option value="ALL">全部并行</option>
+            <option value="AUTO">默认 · 1 个平台</option>
+            <option value="ALL">尽量并行（试验）</option>
             {[1, 2, 3, 4, 5, 6].map(n => <option key={n} value={n}>自定义 · {n} 个平台</option>)}
           </select>
         </div>
