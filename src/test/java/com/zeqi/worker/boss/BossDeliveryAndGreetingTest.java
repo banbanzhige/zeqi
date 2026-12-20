@@ -826,4 +826,141 @@ class BossDeliveryAndGreetingTest {
         assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(
                 com.zeqi.application.scoring.service.BossRecommendationService.class, "matchesTrackerFilter", resumeSent, "RESUME_SENT"));
     }
+
+    @Test
+    void syncUploadCheckNeverCallsAllHeadersAndReceiptRequiresDeliveryOrRead(@TempDir Path tempDir) throws Exception {
+        // 1. onRequest 专用同步识别绝不调用会触发驱动 RPC 的 req.allHeaders()
+        com.microsoft.playwright.Request quicklyUploadReq = mock(com.microsoft.playwright.Request.class);
+        when(quicklyUploadReq.method()).thenReturn("POST");
+        when(quicklyUploadReq.url()).thenReturn("https://www.zhipin.com/wapi/zpupload/quicklyUpload");
+        when(quicklyUploadReq.headers()).thenReturn(Map.of("content-type", "application/x-www-form-urlencoded"));
+        when(quicklyUploadReq.allHeaders()).thenThrow(new AssertionError("onRequest 同步判定绝不能调用阻塞 RPC allHeaders()"));
+        assertTrue(Boss.isLikelyImageUploadRequestSync(quicklyUploadReq),
+                "同步判定应仅靠本地 URL/headers 准确命中 /wapi/zpupload/quicklyUpload");
+        verify(quicklyUploadReq, never()).allHeaders();
+
+        com.microsoft.playwright.Request nonUploadReq = mock(com.microsoft.playwright.Request.class);
+        when(nonUploadReq.method()).thenReturn("POST");
+        when(nonUploadReq.url()).thenReturn("https://www.zhipin.com/wapi/zprelation/friend/getGeekFriendList.json");
+        when(nonUploadReq.headers()).thenReturn(Map.of("content-type", "application/x-www-form-urlencoded"));
+        when(nonUploadReq.allHeaders()).thenThrow(new AssertionError("非上传请求的 onRequest 同步判定也绝不能调用 allHeaders()"));
+        assertFalse(Boss.isLikelyImageUploadRequestSync(nonUploadReq));
+        verify(nonUploadReq, never()).allHeaders();
+
+        // 2. 复现「中国人寿 seq 201」：quicklyUpload 返回 200 且渲染了 https:// 图片气泡，但始终无「送达/已读」回执 -> 绝不能误判 SENT
+        java.nio.file.Path fakePng = tempDir.resolve("resume-beta.png");
+        java.nio.file.Files.write(fakePng, new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A});
+        BossService bossService = mock(BossService.class);
+        BossResumeImageService imgService = mock(BossResumeImageService.class);
+        when(imgService.getCurrentImagePath()).thenReturn(Optional.of(fakePng));
+
+        java.util.Properties betaProps = new java.util.Properties();
+        betaProps.setProperty("version", "1.2.6-beta.1");
+        var betaDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                Optional.of(new org.springframework.boot.info.BuildProperties(betaProps)));
+        assertTrue(betaDiag.isDetailedEnabled(), "1.2.6-beta.1 必须默认开启详细诊断模式");
+
+        Boss boss = new Boss(bossService, null, null);
+        ReflectionTestUtils.setField(boss, "bossResumeImageService", imgService);
+        boss.setDiagnosticsService(betaDiag);
+
+        Page chatPage = mock(Page.class);
+        com.microsoft.playwright.Frame frame = mock(com.microsoft.playwright.Frame.class);
+        Locator uploadInput = mock(Locator.class);
+        when(chatPage.isClosed()).thenReturn(false);
+        when(chatPage.url()).thenReturn("https://www.zhipin.com/web/geek/chat");
+        when(chatPage.frames()).thenReturn(List.of(frame));
+        when(frame.isDetached()).thenReturn(false);
+        when(frame.locator(anyString())).thenReturn(uploadInput);
+        when(chatPage.locator(anyString())).thenReturn(uploadInput);
+        when(uploadInput.count()).thenReturn(1);
+        when(uploadInput.first()).thenReturn(uploadInput);
+
+        List<java.util.function.Consumer<com.microsoft.playwright.Request>> reqListeners = new java.util.ArrayList<>();
+        List<java.util.function.Consumer<com.microsoft.playwright.Response>> respListeners = new java.util.ArrayList<>();
+        doAnswer(inv -> { reqListeners.add(inv.getArgument(0)); return null; }).when(chatPage).onRequest(any());
+        doAnswer(inv -> { respListeners.add(inv.getArgument(0)); return null; }).when(chatPage).onResponse(any());
+        doAnswer(inv -> { reqListeners.remove(inv.getArgument(0)); return null; }).when(chatPage).offRequest(any());
+        doAnswer(inv -> { respListeners.remove(inv.getArgument(0)); return null; }).when(chatPage).offResponse(any());
+
+        String emptyBaseline = "{\"imageCount\":0,\"totalOwnCount\":1,\"totalMessageCount\":1,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":false,\"lastImageKey\":\"\",\"lastImageHistorical\":false,\"imageKeys\":[]}";
+        java.util.concurrent.atomic.AtomicBoolean submitted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        AtomicReference<String> afterSubmitState = new AtomicReference<>(emptyBaseline);
+        when(frame.evaluate(anyString())).thenAnswer(inv -> {
+            String script = inv.getArgument(0);
+            if (script.contains("visibleNoticeCount")) {
+                return "{\"lastImgLoaded\":true,\"lastImgWidth\":800,\"bubbleClasses\":\"message-item|item-myself|message-content\",\"visibleNoticeCount\":0,\"toastCategory\":\"none\"}";
+            }
+            return submitted.get() ? afterSubmitState.get() : emptyBaseline;
+        });
+
+        // 模拟真实重入/乱序：onResponse 甚至早于 onRequest 触发，验证 completedUploads 防重入，inFlightAtEnd 必为 0
+        doAnswer(inv -> {
+            submitted.set(true);
+            com.microsoft.playwright.Response fakeResp = mock(com.microsoft.playwright.Response.class);
+            when(fakeResp.request()).thenReturn(quicklyUploadReq);
+            when(fakeResp.status()).thenReturn(200);
+            for (var l : List.copyOf(respListeners)) l.accept(fakeResp);
+            for (var l : List.copyOf(reqListeners)) l.accept(quicklyUploadReq);
+            return null;
+        }).when(uploadInput).setInputFiles(any(java.nio.file.Path.class));
+
+        // 2a. 无送达回执（status=""）-> 必须返回 UNCONFIRMED，且 inFlightAtEnd=0、statusBucket="empty"
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:cdn-1:40\",\"lastImageMsgId\":\"id:msg-201\",\"lastImageDomId\":\"dom:201\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"lastSrcScheme\":\"https\",\"imageKeys\":[\"h:cdn-1:40\"]}");
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome noReceiptOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.UNCONFIRMED, noReceiptOutcome,
+                    "仅 HTTP quicklyUpload 200 与 https 乐观气泡但无送达/已读回执时，绝不能误判为 SENT");
+            var ev = betaDiag.getRecentEvents(1).getFirst();
+            assertEquals("BOSS_IMAGE_RECEIPT", ev.code());
+            assertEquals("UNCONFIRMED", ev.meta().get("outcome"));
+            assertEquals(0, ((Number) ev.meta().get("inFlightAtEnd")).intValue(),
+                    "即使 onResponse 先于 onRequest 到达，completedUploads 也必须确保 inFlightAtEnd 归零");
+            assertEquals("empty", ev.meta().get("statusBucket"));
+            assertEquals(Boolean.TRUE, ev.meta().get("observedUploadOk"));
+            assertTrue(String.valueOf(ev.meta().get("uploadSamples")).contains("quicklyUpload"));
+            assertEquals("message-item|item-myself|message-content", ev.meta().get("lastBubbleClasses"));
+        }
+
+        // 2b. 同一流程有明确「送达」回执 -> 必须快速返回 SENT，且 inFlightAtEnd=0、statusBucket="delivered"
+        submitted.set(false);
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"送达\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:cdn-2:40\",\"lastImageMsgId\":\"id:msg-205\",\"lastImageDomId\":\"dom:205\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"lastSrcScheme\":\"https\",\"imageKeys\":[\"h:cdn-2:40\"]}");
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome deliveredOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.SENT, deliveredOutcome,
+                    "上传成功且读到「送达」且 inFlight 清零后，必须确认为 SENT");
+            var ev = betaDiag.getRecentEvents(1).getFirst();
+            assertEquals("SENT", ev.meta().get("outcome"));
+            assertEquals(0, ((Number) ev.meta().get("inFlightAtEnd")).intValue());
+            assertEquals("delivered", ev.meta().get("statusBucket"));
+        }
+
+        // 2c. HR 秒读直接变为「已读」+ 上传成功 -> 也必须正常确认为 SENT
+        submitted.set(false);
+        afterSubmitState.set("{\"imageCount\":1,\"totalOwnCount\":2,\"totalMessageCount\":2,\"sending\":false,\"failed\":false,\"status\":\"已读\",\"rootFound\":true,\"lastOwnIsImage\":true,\"lastImageKey\":\"h:cdn-3:40\",\"lastImageMsgId\":\"id:msg-206\",\"lastImageDomId\":\"dom:206\",\"lastImageHistorical\":false,\"lastImageLocalPreview\":false,\"lastImageRemoteUrl\":true,\"lastSrcScheme\":\"https\",\"imageKeys\":[\"h:cdn-3:40\"]}");
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome readOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.SENT, readOutcome,
+                    "上传成功且 HR 秒读显示「已读」时也必须正常确认为 SENT");
+            var ev = betaDiag.getRecentEvents(1).getFirst();
+            assertEquals("SENT", ev.meta().get("outcome"));
+            assertEquals("read", ev.meta().get("statusBucket"));
+        }
+
+        // 3. 找不到上传控件（target == null）时，在 Beta 详诊模式下必须记录 locateStage=not_found 的 FAILED 事件
+        when(uploadInput.count()).thenReturn(0);
+        try (var ignored = mockStatic(PlaywrightUtil.class)) {
+            Boss.ImageResumeOutcome noInputOutcome = ReflectionTestUtils.invokeMethod(
+                    boss, "sendImageResume", chatPage, null, null, null);
+            assertEquals(Boss.ImageResumeOutcome.FAILED, noInputOutcome);
+            var ev = betaDiag.getRecentEvents(1).getFirst();
+            assertEquals("BOSS_IMAGE_RECEIPT", ev.code());
+            assertEquals("FAILED", ev.meta().get("outcome"));
+            assertEquals("not_found", ev.meta().get("locateStage"));
+        }
+    }
 }

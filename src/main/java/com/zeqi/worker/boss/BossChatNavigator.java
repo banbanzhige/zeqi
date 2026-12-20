@@ -27,11 +27,35 @@ final class BossChatNavigator implements AutoCloseable {
     private final Page origin;
     private final List<Page> trackedOrigins = new ArrayList<>();
     private final List<Page> popups = new ArrayList<>();
-    private final Consumer<Page> popupListener = popups::add;
+    private Consumer<Page> popupCreatedObserver;
+    private final Consumer<Page> popupListener = popup -> {
+        popups.add(popup);
+        Consumer<Page> observer = popupCreatedObserver;
+        if (observer != null && popup != null) {
+            try {
+                observer.accept(popup);
+            } catch (Throwable ignored) {
+            }
+        }
+    };
 
     BossChatNavigator(Page origin) {
         this.origin = origin;
         trackPopups(origin);
+    }
+
+    void setPopupCreatedObserver(Consumer<Page> observer) {
+        this.popupCreatedObserver = observer;
+        if (observer != null) {
+            for (Page popup : List.copyOf(popups)) {
+                if (popup != null && !popup.isClosed()) {
+                    try {
+                        observer.accept(popup);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
     }
 
     void trackPopups(Page target) {

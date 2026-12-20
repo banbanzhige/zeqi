@@ -515,7 +515,9 @@ function SingleDeliverFloatToast({
         badge: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
         bar: 'bg-amber-500',
         title: task.imageResumeWarning
-          ? '招呼已发 · 图简待核对'
+          ? task.imageResumeStatus === 'FAILED'
+            ? '招呼已发 · 图简发送失败'
+            : '招呼已发 · 图简待核对'
           : task.jobClosed
           ? '岗位已停招 · 已跳过'
           : task.unconfirmed

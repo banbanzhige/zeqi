@@ -1106,4 +1106,168 @@ class BossRealBrowserIntegrationTest {
             context.close();
         }
     }
+
+    /**
+     * 真实 Chromium + 本机回环 HTTP（严禁挂 context.route 拦截）：
+     * 精确复现真实网络下 Playwright onRequest -> rawRequestHeaders 与 onResponse 的事件时序，
+     * 验证去掉 onRequest 阻塞 allHeaders() 后，POST /wapi/zpupload/quicklyUpload 能在 ~4s 确认 SENT 且 inFlightAtEnd=0，
+     * 同时验证「其他 /web/geek/chat 标签页计数」「秒读已读」及「可见失败图标快速识别 FAILED」。
+     */
+    @Test
+    void bossRealNetworkLoopbackWithoutRouteInterceptionClearsInFlightAndDetectsReceipt(@TempDir Path tempDir) throws Exception {
+        byte[] tinyPng = Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        Path pngFile = tempDir.resolve("resume-loopback.png");
+        Files.write(pngFile, tinyPng);
+
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+        String baseUrl = "http://127.0.0.1:" + port;
+        server.createContext("/img/resume.png", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "image/png");
+            ex.sendResponseHeaders(200, tinyPng.length);
+            try (var os = ex.getResponseBody()) { os.write(tinyPng); }
+        });
+        server.createContext("/wapi/zpupload/quicklyUpload", ex -> {
+            ex.getRequestBody().readAllBytes();
+            byte[] body = ("{\"code\":0,\"zpData\":{\"url\":\"" + baseUrl + "/img/resume.png\"}}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        java.util.function.Function<String, String> chatHtml = (mode) -> """
+                <html><body>
+                  <div class="chat-conversation"><div class="top-info">测试企业 运营专员</div></div>
+                  <div class="chat-message"><ul class="im-list">
+                    <li class="message-item item-myself" data-mid="greet-1">
+                      <div class="message-content"><p class="text">您好，简历方便看看吗？</p></div>
+                      <span class="status-delivery">送达</span>
+                    </li>
+                  </ul></div>
+                  <div class="btn-sendimg" aria-label="发送图片">
+                    <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                  </div>
+                  <script>
+                    document.getElementById('imgInput').addEventListener('change', (e) => {
+                      if (!e.target.files || !e.target.files.length) return;
+                      fetch('/wapi/zpupload/quicklyUpload', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                        body: 'md5=deadbeef&fileName=resume.png'
+                      }).then(r => r.json()).then(d => {
+                        const li = document.createElement('li');
+                        li.className = 'message-item item-myself';
+                        li.setAttribute('data-mid', 'img-live-1');
+                        const mode = '%s';
+                        if (mode === 'delivered') {
+                          li.innerHTML = '<div class="message-content"><i class="status-delivery">送达</i><img src="' + d.zpData.url + '" /></div>';
+                        } else if (mode === 'read') {
+                          li.innerHTML = '<div class="message-content"><i class="status-read">已读</i><img src="' + d.zpData.url + '" /></div>';
+                        } else if (mode === 'icon-fail') {
+                          li.innerHTML = '<div class="message-content"><img src="' + d.zpData.url + '" /></div><i class="icon-fail">!</i>';
+                        }
+                        document.querySelector('.chat-message .im-list').appendChild(li);
+                      });
+                    });
+                  </script>
+                </body></html>
+                """.formatted(mode);
+        server.createContext("/web/geek/chat", ex -> {
+            String query = Objects.toString(ex.getRequestURI().getQuery(), "");
+            String mode = query.contains("mode=read") ? "read"
+                    : (query.contains("mode=icon-fail") ? "icon-fail" : "delivered");
+            byte[] body = chatHtml.apply(mode).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "text/html; charset=utf-8");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.start();
+
+        BrowserContext context = launchRealPersistentContext(tempDir.resolve("profile-loopback-noroute"), true);
+        try {
+            // 故意保持一个用户常驻的 /web/geek/chat 页签，验证 otherBossChatTabsOpen 探针准确计数
+            Page existingChatTab = context.pages().isEmpty() ? context.newPage() : context.pages().getFirst();
+            existingChatTab.navigate(baseUrl + "/web/geek/chat?mode=delivered");
+            existingChatTab.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                    .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+
+            BossService bossService = mock(BossService.class);
+            BossResumeImageService imgService = mock(BossResumeImageService.class);
+            when(imgService.getCurrentImagePath()).thenReturn(Optional.of(pngFile));
+            Boss boss = new Boss(bossService, null, imgService);
+
+            java.util.Properties betaProps = new java.util.Properties();
+            betaProps.setProperty("version", "1.2.6-beta.1");
+            var diagSvc = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                    new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                    Optional.of(new org.springframework.boot.info.BuildProperties(betaProps)));
+            boss.setDiagnosticsService(diagSvc);
+
+            // 1. 无 context.route 真实回环 POST /wapi/zpupload/quicklyUpload + 送达 -> 必须 ~4s 内判 SENT 且 inFlightAtEnd=0
+            Page liveDelivered = context.newPage();
+            try {
+                liveDelivered.navigate(baseUrl + "/web/geek/chat?mode=delivered");
+                liveDelivered.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                long startNs = System.nanoTime();
+                Boss.ImageResumeOutcome res = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", liveDelivered, null, null, null);
+                long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                assertEquals(Boss.ImageResumeOutcome.SENT, res,
+                        "真实网络回环（无 context.route）下，quicklyUpload 200 + 送达必须正常返回 SENT，不能卡满 45 秒");
+                assertTrue(elapsedMs >= 2_900L && elapsedMs < 15_000L,
+                        "应满足 3 秒稳定窗口且绝不能卡满 45 秒超时，实际耗时 " + elapsedMs + "ms");
+                var ev = diagSvc.getRecentEvents(1).getFirst();
+                assertEquals("BOSS_IMAGE_RECEIPT", ev.code());
+                assertEquals("SENT", ev.meta().get("outcome"));
+                assertEquals(0, ((Number) ev.meta().get("inFlightAtEnd")).intValue(),
+                        "真实网络下 inFlightAtEnd 必须归零（严防 onRequest allHeaders 重入泄漏）");
+                assertEquals(1, ((Number) ev.meta().get("otherBossChatTabsOpen")).intValue(),
+                        "详细探针应准确识别同浏览器中另开 1 个 /web/geek/chat 标签页");
+                assertEquals("delivered", ev.meta().get("statusBucket"));
+                assertTrue(String.valueOf(ev.meta().get("uploadSamples")).contains("quicklyUpload"));
+            } finally {
+                liveDelivered.close();
+            }
+
+            // 2. 真实回环 + HR 秒读「已读」 -> 必须正常返回 SENT 且 inFlightAtEnd=0
+            Page liveRead = context.newPage();
+            try {
+                liveRead.navigate(baseUrl + "/web/geek/chat?mode=read");
+                liveRead.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome res = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", liveRead, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.SENT, res);
+                var ev = diagSvc.getRecentEvents(1).getFirst();
+                assertEquals(0, ((Number) ev.meta().get("inFlightAtEnd")).intValue());
+                assertEquals("read", ev.meta().get("statusBucket"));
+            } finally {
+                liveRead.close();
+            }
+
+            // 3. 真实回环 + 可见失败图标 icon-fail -> 必须立即识别为 FAILED 并记录脱敏 bubbleClasses
+            Page liveFail = context.newPage();
+            try {
+                liveFail.navigate(baseUrl + "/web/geek/chat?mode=icon-fail");
+                liveFail.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome res = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", liveFail, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.FAILED, res,
+                        "可见 icon-fail 失败图标必须快速识别为 FAILED，不能白等 45 秒");
+                var ev = diagSvc.getRecentEvents(1).getFirst();
+                assertEquals("FAILED", ev.meta().get("outcome"));
+                assertEquals("failed", ev.meta().get("statusBucket"));
+                assertTrue(String.valueOf(ev.meta().get("lastBubbleClasses")).contains("icon-fail"));
+            } finally {
+                liveFail.close();
+            }
+        } finally {
+            context.close();
+            server.stop(0);
+        }
+    }
 }
