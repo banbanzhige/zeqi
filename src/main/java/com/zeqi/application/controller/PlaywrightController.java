@@ -58,7 +58,8 @@ public class PlaywrightController {
     }
 
     /**
-     * [T-52] 仅限受控浏览器内滑块/安全验证恢复采集使用（普通职位原页与聊天页已收口至用户默认浏览器、零 Cookie 共享）；
+     * [T-52] 在择栖受控浏览器内打开招聘平台原页、聊天页或滑块/安全验证页。
+     * // [PIT-08] Boss 直聘与智联招聘服务端实施 PC 网页端账号级单会话互踢，商业平台原页与验证页统一收口至受控窗口，失败或忙碌时严禁引导前端回退系统浏览器（2026-12-21 真机实证）
      * 仅允许本机请求与招聘平台官方域名。
      */
     @PostMapping("/open-url")
@@ -77,7 +78,7 @@ public class PlaywrightController {
             resp.put("mode", result.mode());
             resp.put("message", result.message());
             if (!result.opened()) {
-                // [T-52] 安全验证必须在受控采集窗口内完成，禁止引导前端回退系统浏览器
+                // [T-52][PIT-08] 商业平台原页与安全验证均禁止引导前端自动回退系统浏览器，避免在另一电脑浏览器重复登录顶掉登录态
                 resp.put("fallbackToSystemBrowser", false);
             }
             return ResponseEntity.ok(resp);
@@ -87,12 +88,12 @@ public class PlaywrightController {
                     "message", e.getMessage()
             ));
         } catch (Exception e) {
-            log.warn("在受控浏览器中打开验证页失败: {}", e.getMessage());
+            log.warn("在受控浏览器中打开目标页失败: {}", e.getMessage());
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", false);
             resp.put("fallbackToSystemBrowser", false);
             resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(
-                    e, "未能自动打开择栖专用采集窗口，请手动切到该窗口完成验证（请勿在日常浏览器中验证）"));
+                    e, "未能自动打开择栖专用窗口，请稍候重试或手动切到该窗口操作（请勿在另一电脑浏览器重复登录）"));
             return ResponseEntity.ok(resp);
         }
     }

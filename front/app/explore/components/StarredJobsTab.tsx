@@ -515,7 +515,7 @@ export default function StarredJobsTab({
                           rel="noopener noreferrer"
                           onClick={(e) => handleControlledJobLinkClick(e, item.jobUrl!, item.platform)}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 dark:border-white/15 text-muted-foreground hover:text-primary hover:border-primary/40 transition-colors"
-                          title={`在自己的默认浏览器中打开${desc.shortLabel}原页`}
+                          title={`在择栖专用窗口中打开${desc.shortLabel}原页`}
                         >
                           <ExternalLink className="h-3 w-3" />
                         </a>

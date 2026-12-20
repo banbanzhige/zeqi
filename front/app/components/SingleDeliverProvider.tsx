@@ -654,7 +654,7 @@ function SingleDeliverFloatToast({
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={(e) => handleControlledJobLinkClick(e, task.jobUrl, task.platform)}
-                    title={`在自己的默认浏览器中打开${task.platformLabel}原页核对（日常核对与聊天也推荐手机 APP，不占用受控采集窗口）`}
+                    title={`在择栖专用窗口打开${task.platformLabel}原页核对（日常聊天也推荐手机 APP，请勿在另一电脑浏览器重复登录）`}
                     className="inline-flex items-center gap-1 text-[11.5px] font-medium text-primary hover:underline underline-offset-2"
                   >
                     <Send className="h-3 w-3" />

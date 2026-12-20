@@ -52,6 +52,8 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         assertEquals("zhilian", PlaywrightManager.validatePlatformJobUrl("https://jobs.zhaopin.com/CC123.htm").platform());
         assertEquals("liepin", PlaywrightManager.validatePlatformJobUrl("https://www.liepin.com/job/1968.shtml").platform());
         assertEquals("51job", PlaywrightManager.validatePlatformJobUrl("https://we.51job.com/pc/search?keyword=test").platform());
+        assertEquals("wpin", PlaywrightManager.validatePlatformJobUrl("https://www.wpinjobs.com/home/jobs/jobs_list.htm").platform());
+        assertEquals("gxrc", PlaywrightManager.validatePlatformJobUrl("https://s.gxrc.com/").platform());
 
         for (String bad : new String[]{
                 null,
@@ -331,7 +333,9 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         assertNotNull(html);
         assertTrue(html.contains("<title>" + ControlledBrowserGuideController.GUIDE_TITLE + "</title>"));
         assertTrue(html.contains("color-scheme"));
-        assertTrue(html.contains("独立登录一次"));
+        assertTrue(html.contains("勿在另一电脑浏览器重复登录"), "提醒页应明确说明 PC 网页端单会话互踢，避免用户在另一电脑浏览器重复扫码");
+        assertTrue(html.contains("手机 APP"), "提醒页应引导日常随时沟通优先使用手机 APP");
+        assertFalse(html.contains("独立登录一次"), "R-06 已实证跨浏览器独立登录会顶掉 Boss/智联登录态，严禁再引导在另一电脑浏览器独立登录");
         assertFalse(html.contains("Cookie"), "面向普通求职者的提醒页应避免 Cookie 等技术术语");
         assertFalse(html.contains("WebSocket"), "面向普通求职者的提醒页应避免 WebSocket 等技术术语");
         assertFalse(html.toLowerCase().contains("<script"), "常驻提醒页严禁包含任何脚本");

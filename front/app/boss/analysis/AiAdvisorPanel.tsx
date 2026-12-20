@@ -10,7 +10,7 @@ import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { InlineConfirm } from "@/components/ui/inline-confirm"
 import { API_BASE } from "@/lib/api"
-import { handleControlledJobLinkClick, openInUserBrowser } from "@/lib/controlled-browser"
+import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
@@ -1166,7 +1166,7 @@ export default function AiAdvisorPanel({
     }
     const targetUrl = ("jobUrl" in base ? base.jobUrl : undefined) ?? jobDetail?.jobUrl
     if (targetUrl) {
-      openInUserBrowser(targetUrl)
+      void openInControlledBrowser(targetUrl, platform)
     } else {
       setNotice({ success: false, text: `该${platformDesc.shortLabel}岗位暂无原页链接，请核对详情` })
     }
@@ -2019,7 +2019,7 @@ export default function AiAdvisorPanel({
                           target="_blank"
                           rel="noopener noreferrer"
                           onClick={(e) => handleControlledJobLinkClick(e, jobDetail.jobUrl, platform)}
-                          title={`在自己的默认浏览器中打开${platformDesc.shortLabel}原页（与受控采集窗口隔离）`}
+                          title={`在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`}
                           className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 text-[11.5px] font-medium text-blue-600 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-white/5"
                         >
                           {platformDesc.shortLabel} 原页 <ExternalLink className="h-3 w-3" />

@@ -2224,7 +2224,7 @@ export default function PreferencesPage() {
             <CardContent className="space-y-4">
               <InlineChipInput
                 label="目标岗位方向 / 搜索关键词"
-                tip="输入关键词后按回车添加，也可用顿号、逗号或分号分隔多个词，支持批量粘贴；本方向采集时将按这些词搜索职位。"
+                tip="每个词块按完整词匹配；输入关键词后按回车添加，多个词请用顿号、逗号或分号拆开，支持批量粘贴；本方向采集时将按这些词搜索职位。"
                 required
                 allowBatchSplit
                 resetKey={selectedTrackId}
@@ -2855,7 +2855,7 @@ export default function PreferencesPage() {
             <CardContent className="space-y-3">
               <InlineChipInput
                 label="排雷关键词"
-                tip="输入关键词后按回车添加，也可用顿号、逗号或分号分隔多个词，支持批量粘贴；命中后自动扣分并在推荐理由最前方标红提醒。"
+                tip="每个词块按完整词匹配（如“高压”和“低压”需拆成两个词块）；输入后按回车或用顿号/逗号分隔添加，命中后自动扣分并在推荐理由最前方标红提醒。"
                 allowBatchSplit
                 resetKey={selectedTrackId}
                 onDraftChange={(val) => {

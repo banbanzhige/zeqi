@@ -90,7 +90,7 @@ import {
 import { API_BASE } from "@/lib/api"
 import { useCommuteOriginStore, type CommuteOriginSummary } from "@/lib/commute-origin"
 import { CommuteOriginQuickDialog } from "@/app/components/CommuteOriginField"
-import { handleControlledJobLinkClick, openInUserBrowser } from "@/lib/controlled-browser"
+import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { notifyStarsChanged } from "@/lib/explore-search"
 import { createSSEWithBackoff } from "@/lib/sse"
@@ -1855,7 +1855,7 @@ const AnalysisContent = memo(function AnalysisContent({
       return
     }
     if (job.jobUrl) {
-      openInUserBrowser(job.jobUrl)
+      void openInControlledBrowser(job.jobUrl, platform)
     } else {
       setActionNotice({ success: false, text: `该${platformDesc.shortLabel}岗位暂无原页链接，请核对详情` })
     }
@@ -4570,7 +4570,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                 </span>
                               </Tooltip>
                               {it.jobUrl && (
-                                <Tooltip content={`在自己的默认浏览器打开${platformDesc.displayName}原岗位页`} className="shrink-0">
+                                <Tooltip content={`在择栖专用窗口打开${platformDesc.displayName}原岗位页`} className="shrink-0">
                                   <a
                                     href={it.jobUrl}
                                     target="_blank"

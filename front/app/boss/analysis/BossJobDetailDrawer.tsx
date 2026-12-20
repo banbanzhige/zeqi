@@ -681,7 +681,7 @@ export default function BossJobDetailDrawer({
               </Link>
             </Tooltip>
             {originalJobUrl && (
-              <Tooltip content={`在自己的默认浏览器中打开${platformDesc.shortLabel}原页（与受控采集窗口隔离）`}>
+              <Tooltip content={`在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`}>
                 <a
                   href={originalJobUrl}
                   target="_blank"
@@ -1927,7 +1927,7 @@ export default function BossJobDetailDrawer({
                           target="_blank"
                           rel="noopener noreferrer"
                           onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
-                          title={`在自己的默认浏览器中打开${platformDesc.shortLabel}原页（与受控采集窗口隔离）`}
+                          title={`在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`}
                         >
                           去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
                         </a>

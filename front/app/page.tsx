@@ -7,7 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
-import { handleControlledJobLinkClick, openInUserBrowser } from '@/lib/controlled-browser'
+import { handleControlledJobLinkClick, openInControlledBrowser } from '@/lib/controlled-browser'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { maskVetoReasonForPrivacy } from '@/lib/veto-display'
 import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
@@ -912,7 +912,7 @@ export default function HomeOverviewPage() {
     const desc = getPlatformDescriptor(norm)
     if (!desc.supportsSingleDeliver) {
       if (job.jobUrl) {
-        openInUserBrowser(job.jobUrl)
+        void openInControlledBrowser(job.jobUrl, norm)
       } else {
         setActionNotice({ success: false, text: `该${desc.shortLabel}岗位暂无原页链接，请打开详情核对` })
       }

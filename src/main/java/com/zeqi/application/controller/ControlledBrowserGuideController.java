@@ -12,7 +12,8 @@ import org.springframework.web.bind.annotation.GetMapping;
 import java.nio.charset.StandardCharsets;
 
 /**
- * [T-52] 择栖受控采集浏览器常驻最左侧本地提醒页（仅限本机回环访问，零 JS、零敏感数据）。
+ * [T-52] 择栖受控求职浏览器常驻最左侧本地提醒页（仅限本机回环访问，零 JS、零敏感数据）。
+ * // [PIT-08] Boss 直聘与智联招聘服务端实施 PC 网页端账号级单会话互踢，不可拆分到另一电脑浏览器独立登录（2026-12-21 真机实证）
  * <p>
  * 架构红线：
  * <ul>
@@ -24,7 +25,7 @@ import java.nio.charset.StandardCharsets;
 public class ControlledBrowserGuideController {
 
     public static final String GUIDE_PATH = "/controlled-browser-guide";
-    public static final String GUIDE_TITLE = "择栖采集专用 · 勿在此聊天";
+    public static final String GUIDE_TITLE = "择栖专用求职窗口 · 勿在另一电脑浏览器重复登录";
 
     private static final MediaType HTML_UTF8 = new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8);
 
@@ -35,7 +36,7 @@ public class ControlledBrowserGuideController {
               <meta charset="utf-8">
               <meta name="viewport" content="width=device-width, initial-scale=1.0">
               <meta name="color-scheme" content="light dark">
-              <title>择栖采集专用 · 勿在此聊天</title>
+              <title>择栖专用求职窗口 · 勿在另一电脑浏览器重复登录</title>
               <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%231a737a'/%3E%3Cpath d='M18 20h28v6H34v6h10v6H34v10h-7V26h-9z' fill='%23f4faf9'/%3E%3C/svg%3E">
               <style>
                 :root {
@@ -214,39 +215,36 @@ public class ControlledBrowserGuideController {
               <main>
                 <div class="badge">
                   <span class="dot" aria-hidden="true"></span>
-                  <span>择栖 ZeQi · 专用采集工作窗口</span>
+                  <span>择栖 ZeQi · 专用求职工作窗口</span>
                 </div>
-                <h1>此窗口由择栖专用于自动采集与发送，请勿在此日常聊天</h1>
+                <h1>这是您的择栖专用求职窗口，请勿在另一电脑浏览器重复登录</h1>
                 <p class="lead">
-                  本窗口顶栏带宋瓷天青色并标有「择栖专用」，方便和您平时用的浏览器区分。平时最小化放后台就好。
+                  本窗口顶栏带宋瓷天青色并标有「择栖专用」，方便和您日常浏览网页的浏览器区分。平时不用看时直接最小化放后台即可。
                 </p>
 
                 <ul class="rules">
                   <li>
-                    <h2>1. 浏览职位原页与回复 HR，请用手机 APP 或自己的浏览器</h2>
+                    <h2>1. 为什么职位原页和聊天页都在本窗口打开</h2>
                     <p>
-                      在择栖里点击「打开原页 / 去原平台回复」时，会自动在您平时用的浏览器中打开；
-                      首次打开请在您自己的浏览器独立登录一次，两边各登各的、不共用登录信息，减少互相干扰。
+                      Boss直聘、智联招聘等平台在同一时间只允许电脑网页端登录一处。如果在 Chrome、Edge 等其他电脑浏览器再次扫码登录，会直接把择栖这边的登录态顶下线，导致自动采集和打招呼中断。
                     </p>
                   </li>
                   <li>
-                    <h2>2. 什么时候需要手动操作这个窗口</h2>
+                    <h2>2. 日常与 HR 聊天怎么最省心</h2>
                     <p>
-                      只有首次扫码登录各招聘平台，或平台弹出滑块 / 安全验证时，才需要在这个窗口里手动操作一次；
-                      完成后最小化即可，不需要关闭整个窗口。
+                      随时回复 HR 推荐使用招聘平台手机 APP（手机端与电脑网页端互不顶号）；在电脑上查看原岗位或顺手回复时，直接在本窗口打开即可，无需二次扫码。
                     </p>
                   </li>
                   <li>
-                    <h2>3. 保持本标签页在最左侧，不要在这里常驻聊天</h2>
+                    <h2>3. 自动采集与发送图片简历期间的小提醒</h2>
                     <p>
-                      本窗口专供择栖后台自动采集、同步状态与发打招呼使用；
-                      避免在这里手动另开或频繁切换聊天窗口，可减少误操作和发送中断。
+                      择栖正在发送带图片简历的招呼时，请稍等几秒完成送达回执，期间不要切走正在发送的聊天页签；遇到滑块或安全验证时也请在本窗口内完成，平时请保留本提醒页在最左侧。
                     </p>
                   </li>
                 </ul>
 
                 <aside class="notice" aria-label="关闭窗口提醒">
-                  提示：平时不需要看画面时，请点右上角「最小化」而不是「关闭」。关闭整个窗口会暂停当前自动采集，下次启动采集时择栖会自动重新打开。
+                  提示：平时不需要看画面时，请点右上角「最小化」而不是「关闭」。关闭整个窗口会暂停当前自动采集，下次启动采集或查看原页时择栖会自动重新打开。
                 </aside>
 
                 <footer>

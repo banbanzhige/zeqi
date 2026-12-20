@@ -3203,10 +3203,11 @@ public class PlaywrightManager {
     }
 
     /**
-     * [T-52] 仅限「安全验证 / 滑块验证恢复采集」等必须在受控会话内人工处理的场景使用：
-     * 常规职位原页与聊天页已在前端统一收口至用户默认浏览器（零 Cookie 共享），请勿再通过此接口往受控浏览器塞人工页签。
+     * [T-52] 在择栖受控浏览器中打开招聘平台职位原页、聊天页或滑块/安全验证页。
+     * // [PIT-08] Boss 直聘与智联招聘服务端实施 PC 网页端单会话互踢，电脑端不可拆到用户日常浏览器独立登录，商业平台原页与验证页统一收口至受控窗口（2026-12-21 真机实证）
      * 1. 若受控浏览器已运行，优先通过同 profile 的 Chromium 单实例 IPC 唤起新标签页并置前；
-     * 2. 若受控浏览器未启动，按需拉起持久化上下文并补注缺失凭证后打开目标验证页。
+     * 2. 若受控浏览器未启动，按需拉起持久化上下文并补注缺失凭证后打开目标页面；
+     * 3. 若受控窗口忙碌返回 BUSY，严禁声称或引导回退到系统浏览器。
      */
     public OpenUrlResult openUrlInControlledBrowser(String rawUrl, String platformHint) {
         return withForegroundBrowserOperation(() -> openControlledUrl(rawUrl));
@@ -3229,14 +3230,14 @@ public class PlaywrightManager {
                 }
             }
             if (openViaRunningBrowserProcess(url)) {
-                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_HANDOFF", "已在择栖专用采集窗口新标签页打开验证页");
+                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_HANDOFF", "已在择栖专用窗口新标签页打开原页");
             }
             if (!isPlaywrightBusy()) {
                 runOnPlaywright(() -> openNewTabOnPlaywrightThread(url));
-                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_TAB", "已在择栖专用采集窗口新标签页打开验证页");
+                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_TAB", "已在择栖专用窗口新标签页打开原页");
             }
             return new OpenUrlResult(false, targetPlatform, "BUSY",
-                    "择栖专用采集窗口当前正在执行任务，请等待空闲后重试或直接切到该窗口完成验证（请勿在日常浏览器中验证）");
+                    "择栖专用窗口正忙，请等待当前任务空闲后重试，或直接切到该窗口操作（请勿在另一电脑浏览器重复登录）");
         }
 
         ensureBrowserContextReady();
@@ -3248,7 +3249,7 @@ public class PlaywrightManager {
             injectSavedCookiesIfPresent(targetPlatform);
             openNewTabOnPlaywrightThread(url);
         });
-        return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起择栖专用采集窗口并打开验证页");
+        return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起择栖专用窗口并打开原页");
     }
 
     private boolean openViaRunningBrowserProcess(String url) {
