@@ -16,6 +16,8 @@ export const BRAND = {
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
   bilibiliVideoUrl: 'https://www.bilibili.com/video/BV1L3CVzsEFK/',
+  afdianUrl: 'https://ifdian.net/a/banbanzhige',
+  wechatSponsorNickname: 'QB',
   licenseName: 'PolyForm Noncommercial 1.0.0',
 } as const
 

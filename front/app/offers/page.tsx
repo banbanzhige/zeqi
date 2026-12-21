@@ -23,6 +23,7 @@ import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { OFFERS_BADGE_REFRESH_EVENT, notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
 import CommReplyAdvisorModal, { type CommReplySnapshotRef } from './components/CommReplyAdvisorModal'
+import SponsorModal from '@/app/env-config/components/SponsorModal'
 import {
   isChatFirstPlatform,
   RESUME_SENT_OPTIONS,
@@ -52,6 +53,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Coffee,
   ExternalLink,
   FileText,
   Inbox,
@@ -311,6 +313,8 @@ const STAGE_FILTERS = [
   { key: 'CLOSED', label: '已结束' },
 ] as const
 
+const OFFER_CELEBRATION_SEEN_KEY = 'zeqi_offer_celebration_seen_v1'
+
 const COMM_CLAIM_FILTERS: { key: CommClaimFilter; label: string }[] = [
   { key: 'PENDING', label: '待认领' },
   { key: 'LINKED', label: '已入跟进' },
@@ -435,6 +439,8 @@ function OffersWorkbenchInner() {
   const [detailSubTab, setDetailSubTab] = useState<'intel' | 'negotiation'>('intel')
   const [detailRefreshTick, setDetailRefreshTick] = useState(0)
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
+  const [offerCelebration, setOfferCelebration] = useState<{ companyName: string; jobName: string } | null>(null)
+  const [sponsorModalOpen, setSponsorModalOpen] = useState(false)
   const stageFilterRef = useRef('ALL')
   const workspaceReqSeq = useRef(0)
   const deepLinkConsumed = useRef<string | null>(null)
@@ -774,6 +780,18 @@ function OffersWorkbenchInner() {
       }
       setEditingSchedule(false)
       setNotice({ ok: true, text: customSuccessMsg || data.message || '已更新跟进' })
+      const wasOffer = (item.tracker?.stage || '').toUpperCase() === 'OFFER'
+      const becameOffer = typeof changes.stage === 'string' && changes.stage.toUpperCase() === 'OFFER' && !wasOffer
+      if (becameOffer) {
+        try {
+          if (window.localStorage.getItem(OFFER_CELEBRATION_SEEN_KEY) !== '1') {
+            window.localStorage.setItem(OFFER_CELEBRATION_SEEN_KEY, '1')
+            setOfferCelebration({ companyName: item.companyName, jobName: item.jobName })
+          }
+        } catch {
+          // 忽略受限环境下的 localStorage 读取异常
+        }
+      }
       await loadWorkspace()
       notifyOffersBadgeRefresh()
       return true
@@ -1793,6 +1811,39 @@ function OffersWorkbenchInner() {
           <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100" aria-label="关闭提示">
             <X className="h-3.5 w-3.5" />
           </button>
+        </div>
+      )}
+
+      {offerCelebration && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.06] dark:bg-primary/[0.12] px-4 py-2.5 text-xs text-slate-700 dark:text-slate-200 animate-in fade-in slide-in-from-top-2 duration-200"
+        >
+          <div className="min-w-0 flex-1 leading-5">
+            <span className="font-semibold text-primary">恭喜拿到心仪 Offer</span>
+            <span className={privacyMode ? 'privacy-mask ml-1.5 text-slate-600 dark:text-slate-300' : 'ml-1.5 text-slate-600 dark:text-slate-300'}>
+              （{offerCelebration.companyName} · {offerCelebration.jobName}）
+            </span>
+            <span>！愿新旅程顺遂。如果择栖曾帮你省下一点精力，有余力时欢迎随缘请作者喝杯茶（全部功能永久免费）。</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSponsorModalOpen(true)}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full border border-primary/35 bg-white/90 dark:bg-white/[0.08] px-3 text-[11.5px] font-medium text-primary hover:bg-primary/[0.12] transition-colors cursor-pointer"
+            >
+              <Coffee className="h-3.5 w-3.5" />
+              <span>请喝杯茶</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOfferCelebration(null)}
+              className="opacity-70 hover:opacity-100 p-1 cursor-pointer"
+              aria-label="关闭上岸祝贺提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -4402,6 +4453,10 @@ function OffersWorkbenchInner() {
         open={offersLoopTour.open}
         steps={offersLoopTourSteps}
         onClose={offersLoopTour.dismiss}
+      />
+      <SponsorModal
+        open={sponsorModalOpen}
+        onClose={() => setSponsorModalOpen(false)}
       />
       {aiConfirmDialog}
     </div>
