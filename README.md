@@ -28,8 +28,8 @@
   <a href="#sponsor">支持择栖</a>
 </p>
 
-<img src="doc/screenshots/01-overview.png" alt="择栖总览工作台" width="100%" /><br/>
-<sub>总览工作台 · 多平台在招岗位、优先推荐、投后进度与市场风向一屏掌控 · <a href="https://www.bilibili.com/video/BV1L3CVzsEFK/">前往 B 站观看项目介绍视频</a></sub>
+<img src="doc/screenshots/00-hero-showcase.webp" alt="择栖实机界面演示：市场行情与技能热榜、写字楼商圈热力地图、10 维打星与多 Offer 对比" width="100%" /><br/>
+<sub>实机演示（宋瓷天青主题 · 示例数据）· 市场行情与技能热榜 TOP20、写字楼商圈热力地图、10 维打星权重与多 Offer 有效时薪对比 · <a href="https://www.bilibili.com/video/BV1L3CVzsEFK/">前往 B 站观看完整视频</a></sub>
 
 </div>
 
