@@ -13,7 +13,6 @@ import {
   BiBrain,
   BiChevronDown,
   BiCheck,
-  BiBuilding,
   BiSlider,
   BiPalette,
   BiBookOpen,
@@ -33,7 +32,6 @@ import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
 import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
 import UnrestrictedPlatformLimitsCard from '@/app/components/UnrestrictedPlatformLimitsCard'
-import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
 import SkillCatalogPanel from './components/SkillCatalogPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
 import AboutPanel from './components/AboutPanel'
@@ -41,7 +39,6 @@ import { API_BASE } from '@/lib/api'
 import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
 
 type EnvTab = 'ai' | 'ai-policy' | 'rules' | 'appearance' | 'about'
-type RulesSubTab = 'skills' | 'blacklist'
 
 const initialEnvConfig = {
   hookUrl: '',
@@ -90,7 +87,6 @@ async function saveConfig(path: string, changes: Record<string, string>) {
 export default function EnvConfig() {
   const { privacyMode } = usePrivacy()
   const [activeTab, setActiveTab] = useState<EnvTab>('ai')
-  const [rulesSubTab, setRulesSubTab] = useState<RulesSubTab>('skills')
   const [scrollToAmap, setScrollToAmap] = useState(false)
 
   const [envConfig, setEnvConfig] = useState(initialEnvConfig)
@@ -109,7 +105,6 @@ export default function EnvConfig() {
   const [bossConfigLoaded, setBossConfigLoaded] = useState(false)
   const [enableAutoAiGreeting, setEnableAutoAiGreeting] = useState<number>(0)
   const [togglingEnableAi, setTogglingEnableAi] = useState(false)
-  const [blacklistCount, setBlacklistCount] = useState<number | null>(null)
   const [skillCatalogCount, setSkillCatalogCount] = useState<number | null>(null)
   const [skillInitialDiscover, setSkillInitialDiscover] = useState(false)
   const [skillInitialPlatform, setSkillInitialPlatform] = useState<string>('all')
@@ -168,11 +163,10 @@ export default function EnvConfig() {
     } else if (t === 'ai-policy' || t === 'policy' || t === 'prompts') {
       setActiveTab('ai-policy')
     } else if (t === 'blacklist') {
-      setActiveTab('rules')
-      setRulesSubTab('blacklist')
+      window.location.replace('/preferences?tab=redlines')
+      return
     } else if (t === 'skills' || t === 'catalog' || t === 'skill-catalog' || t === 'rules') {
       setActiveTab('rules')
-      setRulesSubTab('skills')
       if (params.get('discover') === '1' || params.get('discover') === 'true') {
         setSkillInitialDiscover(true)
       }
@@ -291,9 +285,6 @@ export default function EnvConfig() {
         const val = String(raw ?? '').trim().toLowerCase()
         setEnableAutoAiGreeting(val === '1' || val === 'true' || val === 'on' || Number(raw) === 1 ? 1 : 0)
         setBossConfigLoaded(true)
-      }
-      if (boss.status === 'fulfilled' && Array.isArray(boss.value?.blacklist)) {
-        setBlacklistCount(boss.value.blacklist.length)
       }
     } finally {
       setLoading(false)
@@ -712,7 +703,7 @@ export default function EnvConfig() {
               <InfoTip
                 maxWidth={360}
                 label="保存与安全脱敏说明"
-                content="「模型与服务」中的大模型 API、高德 Key 与打招呼模板修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；「词库与黑名单」、AI 入池策略与「外观与隐私」均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息发往大模型前自动脱敏。"
+                content="「模型与服务」中的大模型 API、高德 Key 与打招呼模板修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；「行业技能词库」、AI 入池策略与「外观与隐私」均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息发往大模型前自动脱敏。"
               />
             </div>
           </>
@@ -755,7 +746,12 @@ export default function EnvConfig() {
               className={floatingTabButtonClass(activeTab === 'rules', 'teal', true)}
             >
               <BiBookOpen className="text-[15px] shrink-0" />
-              <span>词库与黑名单</span>
+              <span>行业技能词库</span>
+              {skillCatalogCount != null && (
+                <span className="rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 px-1.5 py-0.2 text-[10px] font-semibold tabular-nums">
+                  {skillCatalogCount}
+                </span>
+              )}
             </button>
 
             <button
@@ -796,7 +792,7 @@ export default function EnvConfig() {
               </span>
             )
           ) : (
-            <Tooltip content="保存「模型与服务」中的大模型/高德 Key 及「AI 策略」中的打招呼模板修改（词库、黑名单、入池策略与外观切换均即改即存）">
+            <Tooltip content="保存「模型与服务」中的大模型/高德 Key 及「AI 策略」中的打招呼模板修改（行业词库、入池策略与外观切换均即改即存）">
               <Button
                 onClick={() => void handleSave()}
                 disabled={loading || saving || !hasChanges || needsKeyConfirmation}
@@ -1395,82 +1391,15 @@ export default function EnvConfig() {
         </div>
       )}
 
-      {/* ==================== Tab 3：词库与黑名单（页内二级切换，全即改即存） ==================== */}
+      {/* ==================== Tab 3：行业技能词库（即改即存） ==================== */}
       {activeTab === 'rules' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div
-              role="tablist"
-              aria-label="词库与黑名单切换"
-              className="inline-flex items-center gap-1 rounded-xl border border-border/70 bg-white/85 dark:bg-[#1a2232]/85 p-1 shadow-xs"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rulesSubTab === 'skills'}
-                onClick={() => setRulesSubTab('skills')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  rulesSubTab === 'skills'
-                    ? 'bg-teal-600 text-white shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/[0.06]'
-                }`}
-              >
-                <BiBookOpen className="text-sm shrink-0" />
-                <span>行业技能词库</span>
-                {skillCatalogCount != null && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
-                      rulesSubTab === 'skills'
-                        ? 'bg-white/20 text-white'
-                        : 'bg-teal-500/12 text-teal-700 dark:text-teal-300'
-                    }`}
-                  >
-                    {skillCatalogCount}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rulesSubTab === 'blacklist'}
-                onClick={() => setRulesSubTab('blacklist')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  rulesSubTab === 'blacklist'
-                    ? 'bg-orange-600 text-white shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground hover:bg-slate-100/80 dark:hover:bg-white/[0.06]'
-                }`}
-              >
-                <BiBuilding className="text-sm shrink-0" />
-                <span>全局黑名单</span>
-                {blacklistCount != null && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
-                      rulesSubTab === 'blacklist'
-                        ? 'bg-white/20 text-white'
-                        : 'bg-orange-500/12 text-orange-700 dark:text-orange-300'
-                    }`}
-                  >
-                    {blacklistCount}
-                  </span>
-                )}
-              </button>
-            </div>
-            <span className="text-[11.5px] text-muted-foreground">
-              全平台与评分/行情引擎共享，修改后自动落库生效
-            </span>
-          </div>
-
-          {rulesSubTab === 'skills' ? (
-            <SkillCatalogPanel
-              onCountChange={setSkillCatalogCount}
-              initialDiscoverOpen={skillInitialDiscover}
-              initialPlatform={skillInitialPlatform}
-              initialTrackId={skillInitialTrackId}
-            />
-          ) : (
-            <GlobalBlacklistPanel onCountChange={setBlacklistCount} />
-          )}
+          <SkillCatalogPanel
+            onCountChange={setSkillCatalogCount}
+            initialDiscoverOpen={skillInitialDiscover}
+            initialPlatform={skillInitialPlatform}
+            initialTrackId={skillInitialTrackId}
+          />
         </div>
       )}
 

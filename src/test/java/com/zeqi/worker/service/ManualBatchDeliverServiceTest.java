@@ -521,4 +521,50 @@ class ManualBatchDeliverServiceTest {
             svc.shutdown();
         }
     }
+
+    @Test
+    void skipsJobContentAndRecruiterNameBlacklistWhileKeepingSafeTitleJobs() throws Exception {
+        PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.platform()).thenReturn("zhilian");
+        when(adapter.getBlackCompanies()).thenReturn(Set.of());
+        when(adapter.getBlackJobs()).thenReturn(Set.of("销售"));
+        when(adapter.getBlackJobContents()).thenReturn(Set.of("招转培"));
+        when(adapter.getBlackRecruiters()).thenReturn(Set.of("王代招"));
+
+        // 岗位 1：标题正常但正文含「招转培」 -> 命中正文黑名单跳过
+        when(adapter.getJobById(1L)).thenReturn(CanonicalJob.builder()
+                .platform("zhilian").id(1L).jobKey("z1").companyName("某科技").jobName("Java开发")
+                .jobDescription("入职前需参加招转培课程").deliveryStatus("未投递").build());
+        // 岗位 2：HR 姓名命中招聘者黑名单 -> 跳过
+        when(adapter.getJobById(2L)).thenReturn(CanonicalJob.builder()
+                .platform("zhilian").id(2L).jobKey("z2").companyName("某公司").jobName("后端开发")
+                .hrName("王代招").hrPosition("人事专员").deliveryStatus("未投递").build());
+        // 岗位 3：正文提“销售数据分析”且无销售任务 -> 标题黑名单「销售」绝不误杀，正常发送
+        when(adapter.getJobById(3L)).thenReturn(CanonicalJob.builder()
+                .platform("zhilian").id(3L).jobKey("z3").companyName("某自研").jobName("数据分析师")
+                .jobDescription("负责销售数据分析，非招转培").hrName("陈女士").hrPosition("HRBP").deliveryStatus("未投递").build());
+
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(adapter));
+        ApplicationTrackerService tracker = mock(ApplicationTrackerService.class);
+        List<Long> executed = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        ManualBatchDeliverService svc = new ManualBatchDeliverService(
+                (platform, item) -> {
+                    executed.add(item.jobId());
+                    return Map.of("success", true, "message", "已提交申请");
+                },
+                platform -> 10, ms -> {}, 0, 0,
+                registry, tracker
+        );
+        try {
+            svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "zhilian");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(1, done.successCount());
+            assertEquals(2, done.skippedCount());
+            assertEquals(List.of(3L), executed);
+        } finally {
+            svc.shutdown();
+        }
+    }
 }

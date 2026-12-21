@@ -263,6 +263,7 @@ public class ScoringSchemaInitializer {
             addColumnIfMissing(stmt, cols, table, "company_scale", "TEXT");
             addColumnIfMissing(stmt, cols, table, "hr_name", "TEXT");
             addColumnIfMissing(stmt, cols, table, "hr_title", "TEXT");
+            addColumnIfMissing(stmt, cols, table, "jd_complete", "INTEGER");
         }
         addColumnIfMissing(stmt, cols, table, "delivery_status", "TEXT DEFAULT '未投递'");
         if (hasDeliveredFlag && cols.contains("delivered")) {

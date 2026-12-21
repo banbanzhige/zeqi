@@ -342,8 +342,8 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   // Step 4: 15 秒偏好问卷
   const [presets, setPresets] = useState<ScoringPresetOption[]>(FALLBACK_PRESETS)
   const [presetMode, setPresetMode] = useState<string>('BALANCED')
-  const [vetoOutsource, setVetoOutsource] = useState(true)
-  const [vetoSingleRest, setVetoSingleRest] = useState(true)
+  const [vetoOutsource, setVetoOutsource] = useState(false)
+  const [vetoSingleRest, setVetoSingleRest] = useState(false)
   const [vetoHeadhunter, setVetoHeadhunter] = useState(false)
   const [vetoBelowFloorSalary, setVetoBelowFloorSalary] = useState(true)
   const [filterDeadHr, setFilterDeadHr] = useState(true)
@@ -2321,9 +2321,9 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
             <div className="text-xs font-semibold text-foreground">Q2. 哪些情况直接排除？（多选）</div>
             <div className="flex flex-wrap gap-2">
               {[
-                { label: '不要外包 / 驻场', active: vetoOutsource, key: 'vetoOutsource', toggle: () => setVetoOutsource((v) => !v) },
+                { label: '不要外包 / 驻场 / 派遣', active: vetoOutsource, key: 'vetoOutsource', toggle: () => setVetoOutsource((v) => !v) },
                 { label: '不要单休', active: vetoSingleRest, key: 'vetoSingleRest', toggle: () => setVetoSingleRest((v) => !v) },
-                { label: '拒绝猎头代招', active: vetoHeadhunter, key: 'vetoHeadhunter', toggle: () => setVetoHeadhunter((v) => !v) },
+                { label: '拒绝猎头 / 代招', active: vetoHeadhunter, key: 'vetoHeadhunter', toggle: () => setVetoHeadhunter((v) => !v) },
                 { label: '低于心理底薪直接淘汰', active: vetoBelowFloorSalary, key: 'vetoBelowFloorSalary', toggle: () => setVetoBelowFloorSalary((v) => !v) },
                 { label: '过滤长期不活跃 HR', active: filterDeadHr, key: 'filterDeadHr', toggle: () => setFilterDeadHr((v) => !v) },
               ].map((opt) => (

@@ -1166,10 +1166,8 @@ public class NotificationRhythmService {
     private Predicate<BossJobDataEntity> loadBlacklist(String platform) {
         PlatformJobAdapter adapter = adapterRegistry != null ? adapterRegistry.find(platform).orElse(null) : null;
         if (adapter == null) return job -> false;
-        Set<String> companies = adapter.getBlackCompanies();
-        Set<String> jobs = adapter.getBlackJobs();
-        Set<String> recruiters = adapter.getBlackRecruiters();
-        return job -> !BossRecommendationService.liveBlacklistHits(job, companies, jobs, recruiters).isEmpty();
+        BossService.BlacklistSnapshot blacklist = PlatformJobAdapter.blacklistSnapshotOf(adapter);
+        return job -> !BossRecommendationService.liveBlacklistHits(job, blacklist).isEmpty();
     }
 
     private BossJobDataEntity changeJobView(String platform, JobChangeItemDto change) {

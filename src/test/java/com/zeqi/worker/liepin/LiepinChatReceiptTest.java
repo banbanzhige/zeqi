@@ -869,4 +869,105 @@ class LiepinChatReceiptTest {
         verify(svc, never()).reserveDeliverAttempt(anyLong());
         verify(splitBtnHandle, never()).click(any());
     }
+
+    @Test
+    void liepinBlacklistFailsClosedRefreshesLiveAndDefersMissingJd() {
+        com.zeqi.application.service.BossService failingBoss = mock(com.zeqi.application.service.BossService.class);
+        when(failingBoss.getBlackCompanies()).thenReturn(java.util.Set.of("现东家"));
+        when(failingBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackJobContents()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackRecruiters()).thenThrow(new RuntimeException("sqlite busy"));
+
+        java.util.List<String> notices = new java.util.ArrayList<>();
+        Liepin failingWorker = new Liepin();
+        failingWorker.setBossService(failingBoss);
+        failingWorker.setProgressCallback((msg, cur, tot) -> notices.add(msg));
+        failingWorker.prepare();
+
+        LiepinEntity job = new LiepinEntity();
+        job.setCompName("现东家科技");
+        job.setJobTitle("后端开发");
+        job.setJobDescription("正常岗位");
+        assertTrue(failingWorker.isBlacklistUnavailable());
+        assertEquals(1, notices.size());
+        assertTrue(failingWorker.evaluateAutoDeliverBlockReasons(job).stream()
+                .anyMatch(r -> r.contains("全局黑名单读取失败")));
+
+        AtomicBoolean added = new AtomicBoolean(false);
+        com.zeqi.application.service.BossService liveBoss = mock(com.zeqi.application.service.BossService.class);
+        when(liveBoss.getBlackCompanies()).thenAnswer(inv -> added.get() ? java.util.Set.of("现东家") : java.util.Set.of());
+        when(liveBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(liveBoss.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(liveBoss.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        Liepin liveWorker = new Liepin();
+        liveWorker.setBossService(liveBoss);
+        liveWorker.prepare();
+        assertTrue(liveWorker.evaluateAutoDeliverBlockReasons(job).isEmpty());
+        added.set(true);
+        assertTrue(liveWorker.evaluateAutoDeliverBlockReasons(job).stream()
+                .anyMatch(r -> r.contains("命中公司黑名单")));
+
+        LiepinEntity noJdJob = new LiepinEntity();
+        noJdJob.setCompName("正规科技");
+        noJdJob.setJobTitle("后端开发");
+        noJdJob.setJobDescription("");
+        assertTrue(liveWorker.evaluateAutoDeliverBlockReasons(noJdJob).stream()
+                .anyMatch(r -> r.contains("岗位正文尚未获取")));
+    }
+
+    @Test
+    void liepinBatchSingleDeliverRechecksGlobalBlacklistAfterDetailEnrich() {
+        LiepinService svc = mock(LiepinService.class);
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlackCompanies()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(bossSvc.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://www.liepin.com/job/1999101.shtml");
+
+        Locator primaryScope = mock(Locator.class);
+        when(primaryScope.first()).thenReturn(primaryScope);
+        when(primaryScope.count()).thenReturn(1);
+        when(primaryScope.locator(anyString())).thenReturn(empty);
+        Locator primaryChatBtn = visibleLocator("聊一聊", "ant-btn ant-btn-primary");
+        ElementHandle original = mock(ElementHandle.class);
+        when(primaryChatBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(original);
+        when(primaryScope.locator(Liepin.CHAT_ACTIONS)).thenReturn(primaryChatBtn);
+        when(page.locator("section.job-apply-container")).thenReturn(primaryScope);
+
+        Locator jdLoc = mock(Locator.class);
+        when(jdLoc.count()).thenReturn(1);
+        when(jdLoc.first()).thenReturn(jdLoc);
+        when(jdLoc.textContent()).thenReturn("负责日常后端研发，岗位入职须签署招转培协议并参加三个月实训。");
+        when(page.locator(".job-intro-container dd")).thenReturn(jdLoc);
+
+        LiepinEntity entity = new LiepinEntity();
+        entity.setJobId(1999101L);
+        entity.setJobTitle("Java实习生");
+        entity.setCompName("某普通公司");
+        entity.setJobLink("https://www.liepin.com/job/1999101.shtml");
+        entity.setDelivered(0);
+        entity.setDeliveryStatus("未投递");
+        entity.setJobDescription("");
+
+        Liepin worker = new Liepin();
+        worker.setLiepinService(svc);
+        worker.setBossService(bossSvc);
+        worker.setPage(page);
+        worker.setConfig(new LiepinConfig());
+        worker.prepare();
+
+        Liepin.SingleDeliverResult res = worker.deliverSingleJob(entity, true);
+        assertFalse(res.success());
+        assertTrue(res.skipped());
+        assertTrue(res.message().contains("招转培"));
+        verify(svc, times(1)).updateDetailFields(eq(1999101L), contains("招转培"), any(), any(), any());
+        verify(svc, never()).recordDeliverAttempt();
+        verify(original, never()).click(any());
+    }
 }

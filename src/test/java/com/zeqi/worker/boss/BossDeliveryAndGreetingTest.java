@@ -1152,4 +1152,88 @@ class BossDeliveryAndGreetingTest {
             tracker.close();
         }
     }
+
+    @Test
+    void bossAutoGreetBlacklistFailsClosedAndRefreshesLiveMidScan() {
+        // 1. 读库失败 -> fail-closed 降级为纯采集，暂停自动打招呼
+        BossService failingBoss = mock(BossService.class);
+        when(failingBoss.getBlackCompanies()).thenReturn(java.util.Set.of("现东家"));
+        when(failingBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackJobContents()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackRecruiters()).thenThrow(new RuntimeException("db locked"));
+
+        java.util.List<String> notices = new java.util.ArrayList<>();
+        Boss failingWorker = new Boss(failingBoss, mock(com.zeqi.application.service.AiService.class), mock(BossResumeImageService.class));
+        failingWorker.setProgressCallback((msg, cur, tot) -> notices.add(msg));
+        failingWorker.prepare();
+
+        BossJobDataEntity employer = new BossJobDataEntity();
+        employer.setCompanyName("现东家科技有限公司");
+        employer.setJobName("Java开发");
+        employer.setJobDescription("正常研发岗位");
+        assertTrue(failingWorker.isBlacklistUnavailable());
+        assertEquals(1, notices.size());
+        assertTrue(failingWorker.evaluateBossAutoGreetBlockReasons(employer).stream()
+                .anyMatch(r -> r.contains("全局黑名单读取失败")));
+        assertTrue(failingWorker.evaluateBossBlacklistHits(employer).isEmpty(),
+                "纯采集侧遇到黑名单不可用时不应抛异常中断扫描");
+
+        // 2. 扫描中途新增黑名单 -> 无需重新 prepare，立即生效
+        java.util.concurrent.atomic.AtomicBoolean midScanAdded = new java.util.concurrent.atomic.AtomicBoolean(false);
+        BossService liveBoss = mock(BossService.class);
+        when(liveBoss.getBlackCompanies()).thenAnswer(inv -> midScanAdded.get() ? java.util.Set.of("现东家") : java.util.Set.of());
+        when(liveBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(liveBoss.getBlackJobContents()).thenReturn(java.util.Set.of());
+        when(liveBoss.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        Boss liveWorker = new Boss(liveBoss, mock(com.zeqi.application.service.AiService.class), mock(BossResumeImageService.class));
+        liveWorker.prepare();
+        assertTrue(liveWorker.evaluateBossAutoGreetBlockReasons(employer).isEmpty());
+        midScanAdded.set(true);
+        assertTrue(liveWorker.evaluateBossAutoGreetBlockReasons(employer).stream()
+                .anyMatch(r -> r.contains("命中公司黑名单")));
+    }
+
+    @Test
+    void bossRecheckCatchesUpdatedDetailWhenBlacklistVersionUnchangedAndIgnoresForeignDetailJson() {
+        BossService bossSvc = mock(BossService.class);
+        when(bossSvc.getBlacklistVersion()).thenReturn(1L);
+        when(bossSvc.loadLiveBlacklistSnapshot()).thenReturn(new BossService.BlacklistSnapshot(
+                java.util.Set.of(),
+                java.util.Set.of(),
+                java.util.Set.of("招转培"),
+                java.util.Set.of(),
+                1L
+        ));
+
+        Boss worker = new Boss(bossSvc, mock(com.zeqi.application.service.AiService.class), mock(BossResumeImageService.class));
+        worker.prepare();
+
+        BossJobDataEntity candidate = new BossJobDataEntity();
+        candidate.setEncryptId("enc_target_001");
+        candidate.setCompanyName("正规自研公司");
+        candidate.setJobName("Java开发工程师");
+        candidate.setJobDescription("负责核心后端业务研发与架构演进。");
+
+        assertTrue(worker.recheckAutoGreetBlocksBeforeClick(candidate).isEmpty(), "原正文正常时应放行");
+
+        // 1. 匹配本岗的 detail.json 更新了正文含「招转培」：即使黑名单版本号仍为 1L 未变化，复检也必须命中拦截
+        String targetDetailJson = """
+                {"zpData":{"jobInfo":{"encryptId":"enc_target_001","jobName":"Java开发工程师","postDescription":"入职前需参加招转培实训课程。"}}}
+                """;
+        assertTrue(Boss.mergeBossDetailJsonIntoEntity(targetDetailJson, candidate, "enc_target_001"));
+        assertTrue(worker.recheckAutoGreetBlocksBeforeClick(candidate).stream()
+                        .anyMatch(r -> r.contains("招转培")),
+                "黑名单版本未变化但岗位正文发生变化时，发送前复检绝不能短路放行");
+
+        // 2. 其他岗位的 detail.json（encryptId 不一致）严禁覆盖目标岗位正文
+        String foreignDetailJson = """
+                {"zpData":{"jobInfo":{"encryptId":"enc_other_999","jobName":"前端开发","postDescription":"企业直招，无任何培训要求。"}}}
+                """;
+        assertFalse(Boss.mergeBossDetailJsonIntoEntity(foreignDetailJson, candidate, "enc_target_001"),
+                "encryptId 不匹配的详情响应必须直接丢弃");
+        assertTrue(candidate.getJobDescription().contains("招转培"), "目标岗位正文绝不能被其他岗位响应覆盖");
+        assertTrue(worker.recheckAutoGreetBlocksBeforeClick(candidate).stream()
+                .anyMatch(r -> r.contains("招转培")));
+    }
 }

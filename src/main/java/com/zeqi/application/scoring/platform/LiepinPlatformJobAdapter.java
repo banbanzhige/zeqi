@@ -150,6 +150,11 @@ public class LiepinPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public Set<String> getBlackJobContents() {
+        return bossService != null ? bossService.getBlackJobContents() : Set.of();
+    }
+
+    @Override
     public Set<String> getBlackRecruiters() {
         return bossService != null ? bossService.getBlackRecruiters() : Set.of();
     }

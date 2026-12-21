@@ -91,34 +91,12 @@ public class BossRecommendationService {
                 ? bossService.getBossJobById(id) : null;
     }
 
-    private Set<String> loadBlackCompanies(String platform) {
+    private BossService.BlacklistSnapshot loadBlacklistSnapshot(String platform) {
         String p = ScoringModels.normalizePlatform(platform);
         if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            Set<String> s = adapterRegistry.getRequired(p).getBlackCompanies();
-            return s != null ? s : Collections.emptySet();
+            return com.zeqi.application.scoring.platform.PlatformJobAdapter.blacklistSnapshotOf(adapterRegistry.getRequired(p));
         }
-        return bossService != null && bossService.getBlackCompanies() != null
-                ? bossService.getBlackCompanies() : Collections.emptySet();
-    }
-
-    private Set<String> loadBlackJobs(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            Set<String> s = adapterRegistry.getRequired(p).getBlackJobs();
-            return s != null ? s : Collections.emptySet();
-        }
-        return bossService != null && bossService.getBlackJobs() != null
-                ? bossService.getBlackJobs() : Collections.emptySet();
-    }
-
-    private Set<String> loadBlackRecruiters(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            Set<String> s = adapterRegistry.getRequired(p).getBlackRecruiters();
-            return s != null ? s : Collections.emptySet();
-        }
-        return bossService != null && bossService.getBlackRecruiters() != null
-                ? bossService.getBlackRecruiters() : Collections.emptySet();
+        return BossService.fetchLiveBlacklistSnapshot(bossService);
     }
 
     public RecommendationPagedResult listRecommendations(
@@ -605,11 +583,8 @@ public class BossRecommendationService {
                 ? starredJobService.loadStarredTimeMap(normPlatform)
                 : Collections.emptyMap();
 
-        // 实时黑名单兜底：无论快照是否刚重算完毕，实时黑名单均立即生效，确保「隐藏红线岗」绝不放行
-        boolean vetoBlacklistEnabled = profile.getHardVetoRules() == null || profile.getHardVetoRules().isVetoBlacklist();
-        Set<String> liveBlackCompanies = vetoBlacklistEnabled ? loadBlackCompanies(normPlatform) : Collections.emptySet();
-        Set<String> liveBlackJobs = vetoBlacklistEnabled ? loadBlackJobs(normPlatform) : Collections.emptySet();
-        Set<String> liveBlackRecruiters = vetoBlacklistEnabled ? loadBlackRecruiters(normPlatform) : Collections.emptySet();
+        // 实时黑名单兜底：全局黑名单全平台无条件立即生效，确保「隐藏红线岗」绝不放行
+        BossService.BlacklistSnapshot liveBlacklist = loadBlacklistSnapshot(normPlatform);
 
         long pendingScoreCount = countPendingPreScreen(scoreableJobs, preMap, profile);
         boolean rescoringInProgress = preScreenScoringService.isRescoringInProgress(effectiveScoreTrackId);
@@ -685,7 +660,7 @@ public class BossRecommendationService {
             var bestTrackDto = trackDtoById.get(bestTrackId);
             EvaluationSummaryDto preSummary = applyLiveBlacklistGuard(
                     toSummaryDto(pre), job, pre != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(pre.getPromptVersion()),
-                    vetoBlacklistEnabled, liveBlackCompanies, liveBlackJobs, liveBlackRecruiters
+                    true, liveBlacklist
             );
             if (requestedTrackId != null && mixedScores && preSummary != null && !preSummary.isVetoTriggered()) {
                 preSummary = null;
@@ -1064,10 +1039,7 @@ public class BossRecommendationService {
         Map<String, PreScreenScoringService.CompanyPeerStats> peerStatsMap =
                 PreScreenScoringService.buildCompanyPeerStats(allJobs, demoteDays, now);
 
-        boolean vetoBlacklistEnabled = profile.getHardVetoRules() == null || profile.getHardVetoRules().isVetoBlacklist();
-        Set<String> liveBlackCompanies = vetoBlacklistEnabled ? loadBlackCompanies(normPlatform) : Collections.emptySet();
-        Set<String> liveBlackJobs = vetoBlacklistEnabled ? loadBlackJobs(normPlatform) : Collections.emptySet();
-        Set<String> liveBlackRecruiters = vetoBlacklistEnabled ? loadBlackRecruiters(normPlatform) : Collections.emptySet();
+        BossService.BlacklistSnapshot liveBlacklist = loadBlacklistSnapshot(normPlatform);
 
         String jobKey = BossService.buildBossJobKey(job);
         List<JobEvaluationEntity> jobTrackPres = allTrackPre.getOrDefault(jobKey, Collections.emptyList());
@@ -1086,10 +1058,8 @@ public class BossRecommendationService {
                 toSummaryDto(pre),
                 job,
                 pre != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(pre.getPromptVersion()),
-                vetoBlacklistEnabled,
-                liveBlackCompanies,
-                liveBlackJobs,
-                liveBlackRecruiters
+                true,
+                liveBlacklist
         );
 
         boolean platformClosed = BossService.isPlatformClosed(job);
@@ -1907,10 +1877,11 @@ public class BossRecommendationService {
 
     private static final int MAX_BLACKLIST_TERM_LABEL_LEN = 20;
 
-    static boolean isBlacklistVetoReason(String reason) {
+    public static boolean isBlacklistVetoReason(String reason) {
         if (reason == null || reason.isBlank()) return false;
         return reason.startsWith("命中公司黑名单")
                 || reason.startsWith("命中职位黑名单")
+                || reason.startsWith("命中岗位正文黑名单")
                 || reason.startsWith("命中招聘者黑名单");
     }
 
@@ -1928,7 +1899,7 @@ public class BossRecommendationService {
             prefix = "红线:";
             body = body.substring(3);
         }
-        for (String label : List.of("命中公司黑名单", "命中职位黑名单", "命中招聘者黑名单")) {
+        for (String label : List.of("命中公司黑名单", "命中职位黑名单", "命中岗位正文黑名单", "命中招聘者黑名单")) {
             if (body.startsWith(label)) {
                 return prefix + label;
             }
@@ -1950,8 +1921,20 @@ public class BossRecommendationService {
     /**
      * 双向实时黑名单校验：
      * - 新增黑名单时立即拦截并标 D / 红线避坑；
-     * - 解除黑名单（或关闭黑名单红线开关）后立即撤销旧快照里的黑名单红线并重新聚合真实等级。
+     * - 解除黑名单后立即撤销旧快照里的黑名单红线并重新聚合真实等级。
      */
+    static EvaluationSummaryDto applyLiveBlacklistGuard(
+            EvaluationSummaryDto summary,
+            BossJobDataEntity job,
+            boolean hasCurrentRules,
+            boolean vetoBlacklistEnabled,
+            BossService.BlacklistSnapshot blacklist
+    ) {
+        BossService.BlacklistSnapshot snap = blacklist != null ? blacklist : BossService.BlacklistSnapshot.EMPTY;
+        return applyLiveBlacklistGuard(summary, job, hasCurrentRules, vetoBlacklistEnabled,
+                snap.companies(), snap.jobs(), snap.jobContents(), snap.recruiters());
+    }
+
     static EvaluationSummaryDto applyLiveBlacklistGuard(
             EvaluationSummaryDto summary,
             BossJobDataEntity job,
@@ -1961,7 +1944,23 @@ public class BossRecommendationService {
             Set<String> blackJobs,
             Set<String> blackRecruiters
     ) {
-        List<String> liveHits = vetoBlacklistEnabled ? liveBlacklistHits(job, blackCompanies, blackJobs, blackRecruiters) : List.of();
+        return applyLiveBlacklistGuard(summary, job, hasCurrentRules, vetoBlacklistEnabled,
+                blackCompanies, blackJobs, Set.of(), blackRecruiters);
+    }
+
+    static EvaluationSummaryDto applyLiveBlacklistGuard(
+            EvaluationSummaryDto summary,
+            BossJobDataEntity job,
+            boolean hasCurrentRules,
+            boolean vetoBlacklistEnabled,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackJobContents,
+            Set<String> blackRecruiters
+    ) {
+        List<String> liveHits = vetoBlacklistEnabled
+                ? liveBlacklistHits(job, blackCompanies, blackJobs, blackJobContents, blackRecruiters)
+                : List.of();
 
         if (summary == null) {
             if (liveHits.isEmpty()) return null;
@@ -1990,7 +1989,10 @@ public class BossRecommendationService {
 
         List<String> cleanedReasons = (summary.getRecommendReasons() != null ? summary.getRecommendReasons() : Collections.<String>emptyList())
                 .stream()
-                .filter(r -> !r.startsWith("红线：命中公司黑名单") && !r.startsWith("红线：命中职位黑名单") && !r.startsWith("红线：命中招聘者黑名单"))
+                .filter(r -> !r.startsWith("红线：命中公司黑名单")
+                        && !r.startsWith("红线：命中职位黑名单")
+                        && !r.startsWith("红线：命中岗位正文黑名单")
+                        && !r.startsWith("红线：命中招聘者黑名单"))
                 .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
 
         if (!mergedVetos.isEmpty()) {
@@ -2023,27 +2025,103 @@ public class BossRecommendationService {
         return summary;
     }
 
+    public static List<String> liveBlacklistHits(BossJobDataEntity job, BossService.BlacklistSnapshot blacklist) {
+        if (job == null || blacklist == null || blacklist.isEmpty()) return List.of();
+        return liveBlacklistHits(job, blacklist.companies(), blacklist.jobs(), blacklist.jobContents(), blacklist.recruiters());
+    }
+
     public static List<String> liveBlacklistHits(BossJobDataEntity job, Set<String> companies, Set<String> jobs, Set<String> recruiters) {
+        return liveBlacklistHits(job, companies, jobs, Set.of(), recruiters);
+    }
+
+    public static List<String> liveBlacklistHits(
+            BossJobDataEntity job,
+            Set<String> companies,
+            Set<String> jobs,
+            Set<String> jobContents,
+            Set<String> recruiters
+    ) {
         if (job == null) return List.of();
-        List<String> hits = new ArrayList<>(3);
+        List<String> hits = new ArrayList<>(4);
         String matchedCompany = findFirstMatchingTerm(job.getCompanyName(), companies);
         if (matchedCompany != null) hits.add(formatBlacklistVetoReason("命中公司黑名单", matchedCompany));
-        String matchedJob = findFirstMatchingTerm(job.getJobName(), jobs);
+
+        String titleAndLabels = buildJobBlacklistHaystack(job.getJobName(), job.getJobLabels(), null);
+        String matchedJob = findFirstMatchingKeywordWithGuard(titleAndLabels, jobs);
         if (matchedJob != null) hits.add(formatBlacklistVetoReason("命中职位黑名单", matchedJob));
-        String matchedRecruiter = findFirstMatchingTerm(job.getHrPosition(), recruiters);
+
+        if (jobContents != null && !jobContents.isEmpty()) {
+            String fullJobHaystack = buildJobBlacklistHaystack(job.getJobName(), job.getJobLabels(), job.getJobDescription());
+            String matchedContent = findFirstMatchingKeywordWithGuard(fullJobHaystack, jobContents);
+            if (matchedContent != null) hits.add(formatBlacklistVetoReason("命中岗位正文黑名单", matchedContent));
+        }
+
+        String matchedRecruiter = findFirstMatchingTermAcross(recruiters, job.getHrPosition(), job.getHrName());
         if (matchedRecruiter != null) hits.add(formatBlacklistVetoReason("命中招聘者黑名单", matchedRecruiter));
         return hits;
     }
 
-    static String findFirstMatchingTerm(String text, Set<String> terms) {
-        if (text == null || text.isBlank() || terms == null || terms.isEmpty()) return null;
+    private static String buildJobBlacklistHaystack(String jobName, String jobLabelsRaw, String jobDescription) {
+        StringBuilder sb = new StringBuilder();
+        if (jobName != null && !jobName.isBlank()) {
+            sb.append(jobName.trim());
+        }
+        List<String> labels = PreScreenScoringService.parseStringList(jobLabelsRaw);
+        if (labels != null && !labels.isEmpty()) {
+            for (String label : labels) {
+                if (label != null && !label.isBlank()) {
+                    if (!sb.isEmpty()) sb.append('\n');
+                    sb.append(label.trim());
+                }
+            }
+        }
+        if (jobDescription != null && !jobDescription.isBlank()) {
+            if (!sb.isEmpty()) sb.append('\n');
+            sb.append(jobDescription.trim());
+        }
+        return sb.toString().toLowerCase(Locale.ROOT);
+    }
+
+    private static String findFirstMatchingKeywordWithGuard(String haystackLower, Set<String> terms) {
+        if (haystackLower == null || haystackLower.isBlank() || terms == null || terms.isEmpty()) return null;
         String best = null;
         for (String raw : terms) {
             if (raw == null || raw.isBlank()) continue;
-            if (!text.contains(raw)) continue;
-            if (best == null || raw.length() > best.length()
-                    || (raw.length() == best.length() && raw.compareTo(best) < 0)) {
-                best = raw;
+            String trimmed = raw.trim();
+            if (!PreScreenScoringService.matchesExcludeKeyword(haystackLower, trimmed)) continue;
+            if (best == null || trimmed.length() > best.length()
+                    || (trimmed.length() == best.length() && trimmed.compareTo(best) < 0)) {
+                best = trimmed;
+            }
+        }
+        return best;
+    }
+
+    private static String findFirstMatchingTermAcross(Set<String> terms, String... candidates) {
+        if (terms == null || terms.isEmpty() || candidates == null) return null;
+        String best = null;
+        for (String candidate : candidates) {
+            String matched = findFirstMatchingTerm(candidate, terms);
+            if (matched == null) continue;
+            if (best == null || matched.length() > best.length()
+                    || (matched.length() == best.length() && matched.compareTo(best) < 0)) {
+                best = matched;
+            }
+        }
+        return best;
+    }
+
+    static String findFirstMatchingTerm(String text, Set<String> terms) {
+        if (text == null || text.isBlank() || terms == null || terms.isEmpty()) return null;
+        String lowerText = text.toLowerCase(Locale.ROOT);
+        String best = null;
+        for (String raw : terms) {
+            if (raw == null || raw.isBlank()) continue;
+            String trimmed = raw.trim();
+            if (!lowerText.contains(trimmed.toLowerCase(Locale.ROOT))) continue;
+            if (best == null || trimmed.length() > best.length()
+                    || (trimmed.length() == best.length() && trimmed.compareTo(best) < 0)) {
+                best = trimmed;
             }
         }
         return best;

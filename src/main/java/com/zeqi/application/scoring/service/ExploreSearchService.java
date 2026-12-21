@@ -840,20 +840,16 @@ public class ExploreSearchService {
             view.setFirstSeenAt(LocalDateTime.now());
             view.setLastSeenAt(LocalDateTime.now());
 
-            Set<String> blackCompanies = Set.of();
-            Set<String> blackJobs = Set.of();
-            Set<String> blackRecruiters = Set.of();
+            BossService.BlacklistSnapshot blacklist = BossService.BlacklistSnapshot.EMPTY;
             if (adapterRegistry != null) {
                 var opt = adapterRegistry.find(item.getPlatform());
                 if (opt.isPresent()) {
-                    blackCompanies = opt.get().getBlackCompanies();
-                    blackJobs = opt.get().getBlackJobs();
-                    blackRecruiters = opt.get().getBlackRecruiters();
+                    blacklist = PlatformJobAdapter.blacklistSnapshotOf(opt.get());
                 }
             }
 
             JobEvaluationEntity eval = preScreenScoringService.evaluateSingleJob(
-                    item.getPlatform(), view, profile, blackCompanies, blackJobs, blackRecruiters,
+                    item.getPlatform(), view, profile, blacklist,
                     null, Collections.emptyList(), LocalDateTime.now()
             );
             if (eval != null) {

@@ -699,11 +699,10 @@ public class ManualBatchDeliverService {
             return "岗位已进入投后跟进，未重复发送";
         }
 
-        Set<String> blackRecruiters = adapter.getBlackRecruiters();
-        if (PlatformJobAdapter.matchesAnyBlacklist(job.getCompanyName(), adapter.getBlackCompanies())
-                || PlatformJobAdapter.matchesAnyBlacklist(job.getJobName(), adapter.getBlackJobs())
-                || PlatformJobAdapter.matchesAnyBlacklist(job.getHrPosition(), blackRecruiters)
-                || PlatformJobAdapter.matchesAnyBlacklist(job.getHrName(), blackRecruiters)) {
+        if (!com.zeqi.application.scoring.service.BossRecommendationService.liveBlacklistHits(
+                current,
+                PlatformJobAdapter.blacklistSnapshotOf(adapter)
+        ).isEmpty()) {
             return "岗位命中黑名单，未发送";
         }
         return null;
@@ -740,7 +739,7 @@ public class ManualBatchDeliverService {
         return switch (platform) {
             case ScoringModels.PLATFORM_BOSS -> {
                 if (bossJobService == null) yield Map.of("success", false, "message", "Boss 投递服务未就绪");
-                yield bossJobService.deliverSingleJob(
+                yield bossJobService.deliverSingleJobForBatch(
                         item.jobId(),
                         item.customGreeting(),
                         item.sendImgResume(),
@@ -752,15 +751,15 @@ public class ManualBatchDeliverService {
             }
             case ScoringModels.PLATFORM_ZHILIAN -> {
                 if (zhilianJobService == null) yield Map.of("success", false, "message", "智联投递服务未就绪");
-                yield zhilianJobService.deliverSingleJob(item.jobId());
+                yield zhilianJobService.deliverSingleJob(item.jobId(), () -> false, true);
             }
             case ScoringModels.PLATFORM_LIEPIN -> {
                 if (liepinJobService == null) yield Map.of("success", false, "message", "猎聘沟通服务未就绪");
-                yield liepinJobService.deliverSingleJob(item.jobId());
+                yield liepinJobService.deliverSingleJob(item.jobId(), () -> false, true);
             }
             case ScoringModels.PLATFORM_JOB51 -> {
                 if (job51JobService == null) yield Map.of("success", false, "message", "51job 申请服务未就绪");
-                yield job51JobService.deliverSingleJob(item.jobId());
+                yield job51JobService.deliverSingleJob(item.jobId(), () -> false, true);
             }
             case ScoringModels.PLATFORM_WPIN -> {
                 if (wpinMonitorScheduler == null) yield Map.of("success", false, "message", "外聘网投递服务未就绪");

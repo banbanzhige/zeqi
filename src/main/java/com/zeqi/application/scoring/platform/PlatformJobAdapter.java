@@ -155,8 +155,24 @@ public interface PlatformJobAdapter {
         return Set.of();
     }
 
+    default Set<String> getBlackJobContents() {
+        return Set.of();
+    }
+
     default Set<String> getBlackRecruiters() {
         return Set.of();
+    }
+
+    /** 统一四类黑名单快照读取工具（兼容 Mockito 接口 Mock 与全部平台适配器实现） */
+    static BossService.BlacklistSnapshot blacklistSnapshotOf(PlatformJobAdapter adapter) {
+        if (adapter == null) return BossService.BlacklistSnapshot.EMPTY;
+        return new BossService.BlacklistSnapshot(
+                adapter.getBlackCompanies(),
+                adapter.getBlackJobs(),
+                adapter.getBlackJobContents(),
+                adapter.getBlackRecruiters(),
+                0L
+        );
     }
 
     /**
@@ -172,9 +188,7 @@ public interface PlatformJobAdapter {
     default int countPendingUndeliveredJobs(Set<String> activeTrackedJobKeys) {
         List<CanonicalJob> jobs = listAllJobs();
         if (jobs == null || jobs.isEmpty()) return 0;
-        Set<String> blackCompanies = getBlackCompanies();
-        Set<String> blackJobs = getBlackJobs();
-        Set<String> blackRecruiters = getBlackRecruiters();
+        BossService.BlacklistSnapshot blacklist = blacklistSnapshotOf(this);
         Set<String> tracked = activeTrackedJobKeys != null ? activeTrackedJobKeys : Set.of();
         List<CanonicalJob> latest = CanonicalJob.deduplicateByJobKey(jobs, this::pendingJobKey,
                 job -> CanonicalJob.latestObservation(job.getLastSeenAt(), job.getFirstSeenAt(), job.getCreatedAt()),
@@ -195,11 +209,8 @@ public interface PlatformJobAdapter {
                     || tracked.contains(pendingJobKey(job))) {
                 continue;
             }
-            String recruiter = job.getHrPosition() != null && !job.getHrPosition().isBlank()
-                    ? job.getHrPosition() : job.getHrName();
-            if (!matchesAnyBlacklist(job.getCompanyName(), blackCompanies)
-                    && !matchesAnyBlacklist(job.getJobName(), blackJobs)
-                    && !matchesAnyBlacklist(recruiter, blackRecruiters)) {
+            if (com.zeqi.application.scoring.service.BossRecommendationService.liveBlacklistHits(
+                    job.toScoringView(), blacklist).isEmpty()) {
                 count++;
             }
         }

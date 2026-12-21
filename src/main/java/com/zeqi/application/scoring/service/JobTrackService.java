@@ -1873,7 +1873,8 @@ public class JobTrackService {
         boolean defaultScoring = defaults.getCode().equals(profile.getPresetMode())
                 && defaults.getStars().equals(profile.getDimensionStars())
                 && defaults.getWeights().equals(profile.getWeights())
-                && new HardVetoRules().equals(profile.getHardVetoRules());
+                && (new HardVetoRules().equals(profile.getHardVetoRules())
+                || HardVetoRules.builder().vetoOutsource(true).build().equals(profile.getHardVetoRules()));
         boolean defaultSettings = "ANY".equals(profile.getRemotePreference())
                 && ("全职".equals(profile.getJobType()) || "不限".equals(profile.getJobType()))
                 && Integer.valueOf(7).equals(profile.getUnseenWarnDays())

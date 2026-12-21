@@ -187,7 +187,7 @@ public final class ScoringModels {
         @Builder.Default
         private boolean vetoBlacklist = true;
         @Builder.Default
-        private boolean vetoOutsource = true;
+        private boolean vetoOutsource = false;
         @Builder.Default
         private boolean vetoHeadhunter = false;
         @Builder.Default

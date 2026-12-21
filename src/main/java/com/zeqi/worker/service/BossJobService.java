@@ -377,6 +377,10 @@ public class BossJobService implements JobPlatformService {
                 if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
                     boss.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
                 }
+                var prefSvc = preferenceProfileServiceProvider != null ? preferenceProfileServiceProvider.getIfAvailable() : null;
+                if (prefSvc != null) {
+                    boss.setActiveTrackProfile(prefSvc.getOrCreateActiveProfile());
+                }
                 boss.setProgressCallback(bossCallback);
                 boss.setShouldStopCallback(this::shouldStop);
                 boss.prepare();
@@ -435,6 +439,7 @@ public class BossJobService implements JobPlatformService {
                     boss.setExecutionMode(mode);
                     boss.setActiveTrackId(track.getId());
                     boss.setActiveTrackName(track.getName());
+                    boss.setActiveTrackProfile(trackProfile);
                     boss.setInitialTodayDeliveredCount(runningDelivered);
                     boss.setPerRunDetailClickLimit(trackDetailLimit);
                     boss.setDailyDetailClickLimit(configuredDailyDetail);
@@ -750,6 +755,33 @@ public class BossJobService implements JobPlatformService {
             Long trackId,
             PreviewSelection expectedResume
     ) {
+        return deliverSingleJobInternal(jobId, customGreeting, sendImgResume, allowRepeatChat,
+                resumeId, trackId, expectedResume, false);
+    }
+
+    Map<String, Object> deliverSingleJobForBatch(
+            Long jobId,
+            String customGreeting,
+            Boolean sendImgResume,
+            Boolean allowRepeatChat,
+            Long resumeId,
+            Long trackId,
+            PreviewSelection expectedResume
+    ) {
+        return deliverSingleJobInternal(jobId, customGreeting, sendImgResume, allowRepeatChat,
+                resumeId, trackId, expectedResume, true);
+    }
+
+    private Map<String, Object> deliverSingleJobInternal(
+            Long jobId,
+            String customGreeting,
+            Boolean sendImgResume,
+            Boolean allowRepeatChat,
+            Long resumeId,
+            Long trackId,
+            PreviewSelection expectedResume,
+            boolean enforceGlobalBlacklistGuard
+    ) {
         Map<String, Object> result = new HashMap<>();
         if (jobId == null) {
             result.put("success", false);
@@ -811,8 +843,12 @@ public class BossJobService implements JobPlatformService {
             boss.prepare();
 
             Boss.SingleDeliverResult delivery = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                    () -> boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
-                            resumeId, trackId, expectedResume), resultValue -> resultValue.block().loginExpired());
+                    () -> enforceGlobalBlacklistGuard
+                            ? boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
+                                    resumeId, trackId, expectedResume, true)
+                            : boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
+                                    resumeId, trackId, expectedResume),
+                    resultValue -> resultValue.block().loginExpired());
             boolean ok = delivery.success();
             Boss.ImageResumeOutcome imageOutcome = delivery.imageResumeOutcome() != null
                     ? delivery.imageResumeOutcome() : Boss.ImageResumeOutcome.NOT_REQUESTED;

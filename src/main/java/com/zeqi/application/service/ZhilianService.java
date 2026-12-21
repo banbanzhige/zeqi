@@ -706,8 +706,32 @@ public class ZhilianService {
         }
         String cleanIncomingJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(incoming.getJobDescription());
         String cleanExistingJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(existing.getJobDescription());
-        if (nonBlank(cleanIncomingJd) && (!nonBlank(cleanExistingJd) || cleanIncomingJd.length() > cleanExistingJd.length())) {
-            update.setJobDescription(incoming.getJobDescription().trim());
+        boolean existingComplete = Integer.valueOf(1).equals(existing.getJdComplete());
+        boolean existingIncomplete = Integer.valueOf(0).equals(existing.getJdComplete());
+        boolean incomingComplete = Integer.valueOf(1).equals(incoming.getJdComplete());
+        boolean incomingIncomplete = Integer.valueOf(0).equals(incoming.getJdComplete());
+        if (nonBlank(cleanIncomingJd)) {
+            if (!nonBlank(cleanExistingJd)) {
+                update.setJobDescription(incoming.getJobDescription().trim());
+                if (incoming.getJdComplete() != null) {
+                    update.setJdComplete(incoming.getJdComplete());
+                }
+            } else if (incomingComplete) {
+                // 完整正文无条件优先于旧摘要（哪怕更短），避免长摘要覆盖含红线的完整正文
+                if (existingIncomplete
+                        || (!existingComplete && existing.getLastDetailFetchedAt() == null)
+                        || cleanIncomingJd.length() > cleanExistingJd.length()) {
+                    update.setJobDescription(incoming.getJobDescription().trim());
+                }
+                update.setJdComplete(1);
+            } else if (incomingIncomplete) {
+                // 摘要绝不覆盖已确认完整正文；仅当旧记录也是摘要且新摘要更长时更新摘要并维持 jd_complete=0
+                if (existingIncomplete && cleanIncomingJd.length() > cleanExistingJd.length()) {
+                    update.setJobDescription(incoming.getJobDescription().trim());
+                }
+            } else if (!existingIncomplete && cleanIncomingJd.length() > cleanExistingJd.length()) {
+                update.setJobDescription(incoming.getJobDescription().trim());
+            }
         }
         if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
             update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
@@ -776,7 +800,11 @@ public class ZhilianService {
         upd.setId(id);
         boolean hasDetailPayload = false;
         boolean hasValidJobDescription = nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(jobDescription));
-        if (hasValidJobDescription) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
+        if (hasValidJobDescription) {
+            upd.setJobDescription(jobDescription.trim());
+            upd.setJdComplete(1);
+            hasDetailPayload = true;
+        }
         if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
         if (nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(introduce))) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
         if (nonBlank(hrName)) { upd.setHrName(hrName.trim()); hasDetailPayload = true; }
@@ -962,9 +990,12 @@ public class ZhilianService {
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setId(rowId);
         boolean changed = false;
+        boolean hasExistingJd = nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(existing.getJobDescription()));
+        boolean existingSummaryOnly = Integer.valueOf(0).equals(existing.getJdComplete());
         if (nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(detail.jobDescription()))
-                && !nonBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(existing.getJobDescription()))) {
+                && (!hasExistingJd || existingSummaryOnly)) {
             upd.setJobDescription(detail.jobDescription().trim());
+            upd.setJdComplete(1);
             upd.setLastDetailFetchedAt(now);
             changed = true;
         }

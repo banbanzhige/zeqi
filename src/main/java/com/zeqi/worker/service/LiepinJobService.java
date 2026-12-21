@@ -305,6 +305,10 @@ public class LiepinJobService implements JobPlatformService {
                 if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
                     liepin.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
                 }
+                var prefSvc = preferenceProfileServiceProvider != null ? preferenceProfileServiceProvider.getIfAvailable() : null;
+                if (prefSvc != null) {
+                    liepin.setActiveTrackProfile(prefSvc.getOrCreateActiveProfile());
+                }
                 liepin.setProgressCallback(liepinCallback);
                 liepin.setShouldStopCallback(this::shouldStop);
                 liepin.prepare();
@@ -347,6 +351,7 @@ public class LiepinJobService implements JobPlatformService {
                     liepin.setConfig(runtimeConfig);
                     liepin.setActiveTrackId(track.getId());
                     liepin.setActiveTrackName(track.getName());
+                    liepin.setActiveTrackProfile(trackProfile);
                     if (expectSvc != null && Boolean.TRUE.equals(runtimeConfig.getEnableExpectFeed())) {
                         liepin.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
                     }
@@ -528,10 +533,14 @@ public class LiepinJobService implements JobPlatformService {
      * 对指定已入库猎聘岗位执行单条「聊一聊」并同步投后漏斗。
      */
     public Map<String, Object> deliverSingleJob(Long jobId) {
-        return deliverSingleJob(jobId, () -> false);
+        return deliverSingleJob(jobId, () -> false, false);
     }
 
     Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled) {
+        return deliverSingleJob(jobId, cancelled, true);
+    }
+
+    Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled, boolean enforceGlobalBlacklistGuard) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (jobId == null) {
             result.put("success", false);
@@ -600,7 +609,7 @@ public class LiepinJobService implements JobPlatformService {
             liepin.prepare();
 
             Liepin.SingleDeliverResult deliverRes = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                    () -> liepin.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
+                    () -> liepin.deliverSingleJob(entity, enforceGlobalBlacklistGuard), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
             if (ok && applicationTrackerServiceProvider != null) {
