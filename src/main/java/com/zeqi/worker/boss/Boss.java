@@ -58,7 +58,7 @@ import static com.zeqi.worker.boss.Locators.*;
 
 /**
  * Boss直聘自动投递与采集执行器。
- * 2026-12-20 离线回归：定时关键词纯采集的列表、详情、登录过期和监听清理，未复测官网。
+ * 2026-12-21 只读适配：手动及定时关键词纯采集共用分步派发，官网结构沿用下述实测基线。
  * <p>
  * 现网 DOM 实测基线：2026-12-15（登录前/登录后 4 卡 + 期望 Tab + 2 独立详情页交叉核验：
  * https://www.zhipin.com/web/geek/jobs 与 https://www.zhipin.com/job_detail/*.html；
@@ -458,10 +458,19 @@ public class Boss {
         return executeWithSummary(new AtomicInteger());
     }
 
-    /** 仅供独立后台页的关键词纯采集使用。期望流、排序切换和投递仍走整轮独占。 */
+    /** 期望切换和最新排序须同步验证选中项、刷新请求归属及缓存替换，未拆开前保留独占。
+     * 深度建库不切换最新排序。关键词可能来自方向，派发前不能只看平台的关键词列表。 */
+    public static boolean supportsReadOnlyKeywords(BossConfig settings, ExecutionMode mode, boolean forcePureCollect) {
+        return settings != null && mode != null
+                && (forcePureCollect || !Boolean.TRUE.equals(settings.getAutoGreet()))
+                && !Boolean.FALSE.equals(settings.getEnableKeywordSearch())
+                && !Boolean.TRUE.equals(settings.getEnableExpectFeed())
+                && (mode != ExecutionMode.MONITOR_SCAN || !Boolean.TRUE.equals(settings.getMonitorPreferLatestSort()));
+    }
+
+    /** 仅供独立后台页的关键词纯采集使用。 */
     public RunSummary executeReadOnlyMonitor(AtomicInteger verifyHits, ReadOnlyBrowserSteps steps) {
-        if (executionMode != ExecutionMode.MONITOR_SCAN || Boolean.TRUE.equals(config.getAutoGreet())
-                || Boolean.TRUE.equals(config.getEnableExpectFeed()) || Boolean.TRUE.equals(config.getMonitorPreferLatestSort())) {
+        if (!supportsReadOnlyKeywords(config, executionMode, false)) {
             throw new IllegalStateException("当前任务不能使用只读采集路径");
         }
         readSteps = Objects.requireNonNull(steps);
@@ -1393,7 +1402,8 @@ public class Boss {
                         if (clicksNeeded == 2) {
                             // 首卡默认展开时，切到第二张后再返回首卡，两次点击均计入预算。
                             warnIfSecurityCheck(keyword);
-                            browserAction(() -> clickDetailCard(page.locator(SCAN_CARDS).nth(1)));
+                            reserveDetailClick();
+                            browserAction(() -> clickReservedCard(page.locator(SCAN_CARDS).nth(1)));
                             PlaywrightUtil.sleep(1);
                             warnIfSecurityCheck(keyword);
                         }
@@ -1401,16 +1411,17 @@ public class Boss {
                             Locator card = page.locator(SCAN_CARDS).nth(i);
                             Response response = page.waitForResponse(Boss::isJobDetailResponse, () -> {
                                 warnIfSecurityCheck(keyword);
-                                clickDetailCard(card);
+                                reserveDetailClick();
+                                clickReservedCard(card);
                             });
                             if (isSuccessfulHttpResponse(response)) detailBody = response.text();
                         } else {
+                            warnIfSecurityCheck(keyword);
+                            reserveDetailClick();
                             detailBody = readSteps.readAfterAction(page,
                                     target -> target.contains("/wapi/zpgeek/job/detail.json"),
-                                    () -> {
-                                        warnIfSecurityCheck(keyword);
-                                        clickDetailCard(page.locator(SCAN_CARDS).nth(i));
-                                    }, Duration.ofSeconds(30), () -> hitLoginExpired
+                                    () -> clickReservedCard(page.locator(SCAN_CARDS).nth(i)),
+                                    Duration.ofSeconds(30), () -> hitLoginExpired
                                             || isBossLoginRedirectUrl(page.url()) || isSecurityVerifyUrl(page.url()));
                         }
                     } catch (CancellationException e) {
@@ -1759,7 +1770,8 @@ public class Boss {
         return used + attempts <= runLimit && today + attempts <= dayLimit;
     }
 
-    private void clickDetailCard(Locator card) {
+    /** 配额写入在平台线程上完成。先预留再派发，已取消的排队点击不重试。 */
+    private void reserveDetailClick() {
         if (readSteps != null && shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
             throw new CancellationException("本轮采集已停止");
         }
@@ -1768,6 +1780,21 @@ public class Boss {
             throw new IllegalStateException("详情点击额度已用完");
         }
         detailClickedCount++;
+    }
+
+    private void clickReservedCard(Locator card) {
+        if (readSteps != null) {
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                throw new CancellationException("本轮采集已停止");
+            }
+            // 验证页由平台线程等待人工处理，不能在控制线程阻塞其他页签。
+            String url = page.url();
+            if (hitLoginExpired || isBossLoginRedirectUrl(url) || isSecurityVerifyUrl(url)) {
+                throw new IllegalStateException("当前页面需要处理");
+            }
+            card.click(new Locator.ClickOptions().setTimeout(2_000));
+            return;
+        }
         card.click();
     }
 
@@ -2775,6 +2802,11 @@ public class Boss {
      * 外面包 try/catch 完全没用（实测把线程挂了两分钟以上还在等）。
      */
     private void waitForPageSettled() {
+        if (readSteps != null) {
+            // 分步导航本身已等待 DOMContentLoaded。预留 SPA 跳转的稳定时间，不在控制线程再等一次。
+            PlaywrightUtil.sleep(2);
+            return;
+        }
         try {
             browserAction(() -> page.waitForLoadState(com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
                     new Page.WaitForLoadStateOptions().setTimeout(LOAD_STATE_TIMEOUT)));
@@ -2874,8 +2906,16 @@ public class Boss {
 
         for (int attempt = 1; attempt <= 3; attempt++) {
             try {
-                browserAction(() -> page.waitForSelector(containers,
-                        new Page.WaitForSelectorOptions().setTimeout(15_000)));
+                if (readSteps == null) {
+                    page.waitForSelector(containers, new Page.WaitForSelectorOptions().setTimeout(15_000));
+                } else {
+                    long deadline = System.nanoTime() + Duration.ofSeconds(15).toNanos();
+                    while (!browserRead(() -> page.locator(containers).first().isVisible())) {
+                        warnIfSecurityCheck(keyword);
+                        if (System.nanoTime() >= deadline) throw new IllegalStateException("等待岗位列表超时");
+                        PlaywrightUtil.sleepMs(100);
+                    }
+                }
                 warnIfSecurityCheck(keyword);
                 log.info("岗位列表容器已出现（第{}次尝试）", attempt);
                 return;
@@ -6313,7 +6353,7 @@ public class Boss {
                 persistActiveCursorCheckpoint();
                 throw new SecurityVerifyPausedException("用户在滑块验证期间取消任务");
             }
-            String url = safePageUrl(page);
+            String url = readSteps == null ? safePageUrl(page) : browserRead(page::url);
             if (!isSecurityVerifyUrl(url)) {
                 log.info("检测到已离开安全验证页，继续执行任务，当前页面: {}", url);
                 hitSecurityVerify = false;
@@ -6324,7 +6364,8 @@ public class Boss {
                 persistActiveCursorCheckpoint();
                 throw new SecurityVerifyPausedException("滑块验证超时（超过5分钟）");
             }
-            page.waitForTimeout(2_000);
+            if (readSteps == null) page.waitForTimeout(2_000);
+            else PlaywrightUtil.sleep(2);
         }
     }
 

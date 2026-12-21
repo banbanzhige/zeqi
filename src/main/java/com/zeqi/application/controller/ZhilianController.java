@@ -30,7 +30,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
@@ -438,6 +437,15 @@ public class ZhilianController {
     ) {
         Map<String, Object> response = new HashMap<>();
         try {
+            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
+            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("zhilian")
+                    && !(Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.canJoinReadOnlyScan("zhilian"))) {
+                response.put("success", false);
+                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("status", "busy");
+                return ResponseEntity.badRequest().body(response);
+            }
+
             if (!playwrightManager.ensureLoggedInOrWake("zhilian")) {
                 response.put("success", false);
                 response.put("message", playwrightManager.isPlatformReady("zhilian")
@@ -452,18 +460,10 @@ public class ZhilianController {
                 response.put("status", "running");
                 return ResponseEntity.badRequest().body(response);
             }
-            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("zhilian")) {
-                response.put("success", false);
-                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
-                response.put("status", "busy");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
             Long requestedTrackId = trackIdParam != null && trackIdParam > 0
                     ? trackIdParam
                     : parseOptionalLong(body != null ? body.get("trackId") : null);
-            CompletableFuture.runAsync(() -> zhilianJobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
+            Thread.startVirtualThread(() -> zhilianJobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
                 sendProgress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
             }));

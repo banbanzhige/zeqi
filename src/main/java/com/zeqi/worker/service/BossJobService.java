@@ -240,15 +240,19 @@ public class BossJobService implements JobPlatformService {
             rawCb.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
             return null;
         }
+        long scanSession = playwrightManager.sessionGeneration(PLATFORM);
         boolean sharedRead = false;
-        if ("SCHEDULED".equalsIgnoreCase(triggerSource) && mode == Boss.ExecutionMode.MONITOR_SCAN && configService != null) {
-            try { sharedRead = supportsReadSteps(configService.getBossConfig()); }
+        if (monitorCoordinator != null && configService != null) {
+            try {
+                var config = configService.getBossConfig();
+                sharedRead = Boss.supportsReadOnlyKeywords(config, mode, forcePureCollect)
+                        && (jobTrackServiceProvider != null || config.getKeywords() != null && !config.getKeywords().isEmpty());
+            }
             catch (RuntimeException ignored) { /* 读取失败时保持独占，在任务内给出原因。 */ }
         }
-        var run = monitorCoordinator == null ? null
-                : sharedRead ? monitorCoordinator.awaitScan(PLATFORM, PlatformMonitorCoordinator.Operation.READ_ONLY_STEP,
-                        this::shouldStop, java.time.Duration.ofSeconds(20))
-                : monitorCoordinator.tryAcquire(PLATFORM, PlatformMonitorCoordinator.Operation.SCAN);
+        var run = monitorCoordinator == null ? null : monitorCoordinator.awaitScan(PLATFORM,
+                sharedRead ? PlatformMonitorCoordinator.Operation.READ_ONLY_STEP : PlatformMonitorCoordinator.Operation.SCAN,
+                () -> shouldStop() || scanSession != playwrightManager.sessionGeneration(PLATFORM), Duration.ofSeconds(20));
         if (monitorCoordinator != null && run == null) {
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
@@ -270,7 +274,7 @@ public class BossJobService implements JobPlatformService {
             cb.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensurePlatformReady(PLATFORM);
 
-            long scanSession = playwrightManager.sessionGeneration(PLATFORM);
+            if (scanSession != playwrightManager.sessionGeneration(PLATFORM)) return null;
             boolean isScheduled = "SCHEDULED".equalsIgnoreCase(triggerSource);
             if (isScheduled && !playwrightManager.isLoggedIn(PLATFORM)) {
                 cb.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
@@ -305,6 +309,9 @@ public class BossJobService implements JobPlatformService {
 
             BossConfig baseConfig = configService.getBossConfig();
             if (forcePureCollect) {
+                var snapshot = new BossConfig();
+                org.springframework.beans.BeanUtils.copyProperties(baseConfig, snapshot);
+                baseConfig = snapshot;
                 baseConfig.setAutoGreet(false);
             } else if (!autoGreetingModeMatches(expectedAutoGreet, baseConfig)) {
                 throw new IllegalStateException(AUTO_GREETING_CHANGED);
@@ -396,7 +403,7 @@ public class BossJobService implements JobPlatformService {
                 boss.setProgressCallback(bossCallback);
                 boss.setShouldStopCallback(this::shouldStop);
                 boss.prepare();
-                summary = executeScanWorker(boss, baseConfig, isScheduled && isMonitorMode, run, securityVerifyHitsInRun, scanSession);
+                summary = executeScanWorker(boss, baseConfig, mode, run, securityVerifyHitsInRun, scanSession);
                 deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
             } else {
                 Map<Long, Integer> detailBudgets = allocateTrackDetailBudgets(executionTracks, effectivePerRunDetail);
@@ -461,7 +468,7 @@ public class BossJobService implements JobPlatformService {
                     boss.setShouldStopCallback(this::shouldStop);
                     boss.prepare();
 
-                    Boss.RunSummary sub = executeScanWorker(boss, runtimeConfig, isScheduled && isMonitorMode,
+                    Boss.RunSummary sub = executeScanWorker(boss, runtimeConfig, mode,
                             run, securityVerifyHitsInRun, scanSession);
                     deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
                     executedTracks.add(track);
@@ -524,16 +531,16 @@ public class BossJobService implements JobPlatformService {
                 platformRiskCooldown.recordPause(PLATFORM, Instant.now());
             }
 
-            // 仅正常完成的纯采集快扫提前交还浏览器。风险现场、停止中和投递仍走原收尾顺序。
-            if (run != null && isMonitorMode && !Boolean.TRUE.equals(baseConfig.getAutoGreet())
-                    && summary != null && !summary.hitSecurityVerify() && !summary.hitLoginExpired()
-                    && !wasStopped && summary.deliveredCount() == 0) {
+            // 正常纯采集页面收尾后交出浏览器名额，风险页、登录失效和停止现场继续独占保护。
+            if (run != null && !Boolean.TRUE.equals(baseConfig.getAutoGreet())
+                    && summary != null && summary.deliveredCount() == 0
+                    && !summary.hitSecurityVerify() && !summary.hitLoginExpired() && !wasStopped) {
                 playwrightManager.runOnPlaywright(() -> {
                     if (playwrightManager.sessionGeneration(PLATFORM) == scanSession) {
                         playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
                     }
                 });
-                finishScanBrowser(ephemeralScheduledPage, false);
+                finishScanBrowser(ephemeralScheduledPage, keepScheduledPageOpen);
                 browserFinished = true;
                 run.releaseBrowser();
             } else if (summary != null && !summary.hitSecurityVerify() && !summary.hitLoginExpired()) {
@@ -737,20 +744,18 @@ public class BossJobService implements JobPlatformService {
     }
 
     public static boolean supportsReadSteps(BossConfig config) {
-        return config != null && !Boolean.TRUE.equals(config.getAutoGreet())
-                && !Boolean.TRUE.equals(config.getEnableExpectFeed()) && !Boolean.TRUE.equals(config.getMonitorPreferLatestSort())
-                && config.getKeywords() != null && !config.getKeywords().isEmpty();
+        return Boss.supportsReadOnlyKeywords(config, Boss.ExecutionMode.MONITOR_SCAN, false);
     }
 
-    private Boss.RunSummary executeScanWorker(Boss worker, BossConfig config, boolean scheduledMonitor,
+    private Boss.RunSummary executeScanWorker(Boss worker, BossConfig config, Boss.ExecutionMode mode,
                                                PlatformMonitorCoordinator.Run run, AtomicInteger verifyHits, long session) {
         if (playwrightManager.sessionGeneration(PLATFORM) != session) {
             throw new java.util.concurrent.CancellationException("账号已变化，已停止旧巡检");
         }
-        if (run != null && run.sharedRead() && !supportsReadSteps(config)) {
-            throw new IllegalStateException("巡检条件已变化，本轮已顺延");
-        }
-        if (scheduledMonitor && run != null && supportsReadSteps(config)) {
+        if (run != null && run.sharedRead()) {
+            if (!Boss.supportsReadOnlyKeywords(config, mode, false)) {
+                throw new IllegalStateException("巡检条件已变化，本轮已顺延");
+            }
             var steps = new ReadOnlyBrowserSteps(playwrightManager, run, this::shouldStop, session);
             var result = worker.executeReadOnlyMonitor(verifyHits, steps);
             if (result != null && result.hitLoginExpired()) playwrightManager.markLoginExpired(PLATFORM, session);

@@ -7,7 +7,8 @@ import com.zeqi.worker.liepin.Liepin;
 import com.zeqi.worker.liepin.LiepinConfig;
 import com.zeqi.worker.zhilian.ZhiLian;
 import com.zeqi.worker.zhilian.ZhilianConfig;
-import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.*;
+import static org.mockito.ArgumentMatchers.any;
 import com.sun.net.httpserver.HttpServer;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import org.junit.jupiter.api.Test;
@@ -24,6 +25,74 @@ import static com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Operation.REA
 import static org.junit.jupiter.api.Assertions.*;
 
 class BackgroundReadsTest {
+    @Test
+    void adoptedGuideChatAndDraftAreNeitherNavigatedNorClosed() {
+        var manager = new PlaywrightManager();
+        try {
+            for (String url : List.of("http://127.0.0.1:9527/controlled-browser-guide", "https://www.liepin.com/chat")) {
+                var page = mock(Page.class);
+                when(page.url()).thenReturn(url);
+                assertThrows(CancellationException.class, () -> BackgroundReads.run(manager, "liepin", () -> false, () -> {
+                    try { return BackgroundReads.navigate(page, "http://127.0.0.1/", 1); }
+                    finally { BackgroundReads.close(page); }
+                }));
+                verify(page, never()).evaluate(anyString(), any());
+                verify(page, never()).close();
+            }
+            var draft = mock(Page.class);
+            when(draft.url()).thenReturn("https://www.liepin.com/job/123.html");
+            when(draft.evaluate(anyString())).thenReturn(true);
+            BackgroundReads.run(manager, "liepin", () -> false, () -> { BackgroundReads.close(draft); return null; });
+            verify(draft, never()).close();
+            assertFalse(manager.hasPendingBrowserEvents());
+        } finally { manager.destroy(); }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
+    void realLoopbackIgnoresInvalidFirstResponseAndNeverParsesOnControlThread() throws Exception {
+        var manager = new PlaywrightManager();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                boolean valid = "/valid".equals(exchange.getRequestURI().getPath());
+                if (valid) {
+                    try { Thread.sleep(170); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                }
+                byte[] bytes = (valid ? "{\"count\":1}" : "<main>loading</main>").getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", valid ? "application/json" : "text/html");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        var driver = manager.callOnPlaywright(Playwright::create);
+        try {
+            var page = manager.callOnPlaywright(() -> {
+                var tab = driver.chromium().launch(new BrowserType.LaunchOptions().setHeadless(true)
+                        .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME")))).newPage();
+                tab.navigate("http://127.0.0.1:" + server.getAddress().getPort() + "/");
+                return tab;
+            });
+            Thread worker = Thread.currentThread();
+            var received = new java.util.ArrayList<String>();
+            BackgroundReads.run(manager, "zhilian", () -> false, () -> BackgroundReads.clickText(page, () -> {
+                assertTrue(manager.onPlaywrightThread());
+                page.evaluate("() => {fetch('/invalid').then(() => fetch('/valid'))}");
+                return true;
+            }, url -> true, (url, body) -> {
+                assertSame(worker, Thread.currentThread());
+                received.add(body);
+            }, 3000));
+            assertEquals(List.of("{\"count\":1}"), received);
+            assertFalse(manager.hasPendingBrowserEvents());
+        } finally {
+            server.stop(0);
+            try { manager.runOnPlaywright(driver::close); } finally { manager.destroy(); }
+        }
+    }
+
     @Test
     @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
     void sixPlatformSearchesStartBeforeAnyDocumentReturns() throws Exception {

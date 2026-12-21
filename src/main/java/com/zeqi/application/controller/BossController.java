@@ -25,7 +25,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -90,7 +89,7 @@ public class BossController {
             ));
         }
 
-        CompletableFuture.runAsync(() -> bossJobService.executeDelivery(this::sendBossProgress));
+        Thread.ofVirtual().name("boss-manual").start(() -> bossJobService.executeDelivery(this::sendBossProgress));
 
         return ResponseEntity.ok(Map.of(
                 "status", "started",
@@ -132,7 +131,7 @@ public class BossController {
             if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
                 return ResponseEntity.badRequest().body(Map.of("success", false, "message", BossJobService.AUTO_GREETING_CHANGED));
             }
-            CompletableFuture.runAsync(() -> bossJobService.executeDelivery(requestedTrackId, expectedAutoGreet, forcePureCollect, pm -> {
+            Thread.ofVirtual().name("boss-manual").start(() -> bossJobService.executeDelivery(requestedTrackId, expectedAutoGreet, forcePureCollect, pm -> {
                 sendBossProgress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
             }));

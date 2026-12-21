@@ -41,6 +41,7 @@ public class ZhilianPlatformJobAdapter implements PlatformJobAdapter {
             .supportsAutoDeliver(true)
             .supportsSingleDeliver(true)
             .supportsMonitor(true)
+            .supportsInterleavedRead(true)
             .scoringEnabled(true)
             .build();
 

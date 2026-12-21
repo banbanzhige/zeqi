@@ -1,6 +1,12 @@
 package com.zeqi.worker.scheduler;
 
 import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
+import com.zeqi.application.scoring.platform.PlatformMonitorPlugin;
+import com.zeqi.application.scoring.platform.PlatformMonitorPluginRegistry;
+import org.junit.jupiter.api.Test;
+import org.springframework.context.event.ContextRefreshedEvent;
+import org.springframework.context.support.GenericApplicationContext;
 import com.zeqi.worker.service.BossJobService;
 import com.zeqi.worker.service.Job51JobService;
 import com.zeqi.worker.service.LiepinJobService;
@@ -18,6 +24,32 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class ManualMonitorScanTest {
+
+    @Test
+    void pluginCanRequireExclusiveSchedulingWithoutChangingTheQueue() {
+        var plugin = mock(PlatformMonitorPlugin.class);
+        when(plugin.platform()).thenReturn("eighth");
+        when(plugin.capabilities()).thenReturn(PlatformCapabilities.builder()
+                .platform("eighth").displayName("样本").supportsMonitor(true).supportsInterleavedRead(false).build());
+        var coordinator = new PlatformMonitorCoordinator(3);
+        try (var context = new GenericApplicationContext()) {
+            context.registerBean(PlatformMonitorPluginRegistry.class,
+                    () -> new PlatformMonitorPluginRegistry(java.util.List.of(plugin)));
+            context.refresh();
+            coordinator.loadCapabilities(new ContextRefreshedEvent(context));
+            try (var first = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+                assertTrue(first.sharedRead());
+                assertTrue(coordinator.canJoinReadOnlyScan("51job"));
+                assertEquals(false, coordinator.canJoinReadOnlyScan("eighth"));
+                assertEquals(null, coordinator.tryAcquire("eighth", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP));
+            }
+            try (var single = coordinator.tryAcquire("eighth", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+                assertEquals(false, single.sharedRead());
+                assertEquals(false, coordinator.canJoinReadOnlyScan("liepin"));
+                assertEquals("样本", coordinator.getCoordinatorSnapshot().get("activePlatformLabel"));
+            }
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({

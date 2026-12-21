@@ -31,6 +31,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -46,6 +47,7 @@ import static com.zeqi.worker.liepin.Locators.*;
  * <p>
  * 现网 DOM 实测基线：2026-12-15（登录前单栏 vs 登录后左右分栏 40 卡 + 3 个直招/猎头独立详情页交叉核验：
  * https://www.liepin.com/zhaopin/、/job/*.shtml 与 /a/*.shtml）。
+ * 2026-12-21 只读分步采集沿用上述页面结构，左右分栏的沟通与回执仍由独占流程负责。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击「聊一聊」）：
  * - 拦截 PC 搜索接口（com.liepin.searchfront4c.pc-search-job）提取富元数据（含 JSON 数组标签、融资阶段、商圈与招聘者活跃态）；
@@ -301,6 +303,9 @@ public class Liepin {
         ExecutionMode effectiveMode = mode != null ? mode : ExecutionMode.FULL_DELIVERY;
         this.activeExecutionMode = effectiveMode;
         boolean effectiveAutoDeliver = resolveEffectiveAutoDeliver(config, requestedAutoDeliver);
+        if (BackgroundReads.active() && effectiveAutoDeliver) {
+            throw new IllegalStateException("只读巡检禁止自动联系");
+        }
         String modeLabel = effectiveMode == ExecutionMode.MONITOR_SCAN
                 ? "增量快扫"
                 : (effectiveAutoDeliver ? "深度采集并沟通" : "深度建库采集");
@@ -417,6 +422,9 @@ public class Liepin {
             );
             log.info(message);
             info(message);
+        } catch (CancellationException cancelled) {
+            // 只读步骤在两次浏览器操作之间取消，保留已经归档的记录，交给本轮收尾。
+            stoppedByUser = true;
         } catch (Exception e) {
             log.error("猎聘任务执行异常", e);
             info(com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘任务执行失败"));
@@ -859,29 +867,36 @@ public class Liepin {
         }
     }
 
+    private static boolean isSearchApi(String url) {
+        return url != null && url.contains("com.liepin.searchfront4c.pc-search-job")
+                && !url.contains("pc-search-job-cond-init");
+    }
+
+    private void resetSearchPage() {
+        lastPageApiEntities.clear();
+        interceptedJobsById.clear();
+    }
+
+    private void handleSearchText(String url, String text) {
+        if (!isSearchApi(url)) return;
+        List<LiepinEntity> parsed = parseSearchApiJson(text);
+        if (parsed.isEmpty()) return;
+        resetSearchPage();
+        lastPageApiEntities.addAll(parsed);
+        for (LiepinEntity e : parsed) {
+            if (e.getJobId() != null) interceptedJobsById.put(e.getJobId(), e);
+        }
+        log.debug("拦截到猎聘搜索接口 {} 条岗位数据", parsed.size());
+    }
+
     private void handleSearchApiResponse(Response response) {
         try {
             String url = response.url();
-            if (url != null && response.status() == 200
-                    && url.contains("com.liepin.searchfront4c.pc-search-job")
-                    && !url.contains("com.liepin.searchfront4c.pc-search-job-cond-init")) {
+            if (isSearchApi(url) && response.status() == 200) {
                 String contentType = null;
                 try { contentType = response.headers().get("content-type"); } catch (Exception ignored) {}
                 if (contentType == null || contentType.contains("application/json")) {
-                    String text = response.text();
-                    if (text != null && !text.isEmpty()) {
-                        List<LiepinEntity> parsed = parseSearchApiJson(text);
-                        if (!parsed.isEmpty()) {
-                            lastPageApiEntities.clear();
-                            lastPageApiEntities.addAll(parsed);
-                            for (LiepinEntity e : parsed) {
-                                if (e.getJobId() != null) {
-                                    interceptedJobsById.put(e.getJobId(), e);
-                                }
-                            }
-                            log.debug("拦截到猎聘搜索接口 {} 条岗位数据", parsed.size());
-                        }
-                    }
+                    handleSearchText(url, response.text());
                 }
             }
         } catch (Exception e) {
@@ -982,7 +997,7 @@ public class Liepin {
             String term = keyword == null ? "" : keyword.replace("\"", "").trim();
             if (term.isEmpty()) return;
             String searchUrl = getSearchUrl() + "&key=" + URLEncoder.encode(term, StandardCharsets.UTF_8);
-            BackgroundReads.search(page, searchUrl, () -> { lastPageApiEntities.clear(); }, this::handleSearchApiResponse,
+            BackgroundReads.searchText(page, searchUrl, this::resetSearchPage, Liepin::isSearchApi, this::handleSearchText,
                     () -> collectSearchResults(keyword, mode, effectiveAutoDeliver, true));
         } else {
             collectSearchResults(keyword, mode, effectiveAutoDeliver, false);
@@ -1006,7 +1021,7 @@ public class Liepin {
         int consecutiveEmptyPages = 0;
 
         try {
-            if (!loaded) lastPageApiEntities.clear();
+            if (!loaded) resetSearchPage();
             maxPage = modeMaxPages;
             String encodedKw = URLEncoder.encode(cleanKeyword, StandardCharsets.UTF_8);
             String targetUrl = getSearchUrl() + "&key=" + encodedKw;
@@ -1019,14 +1034,18 @@ public class Liepin {
             }
 
             if (checkAndRecordBlock(page)) {
-                log.warn("猎聘导航搜索页命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
+                log.warn("猎聘导航搜索页命中{}", hitLoginExpired ? "登录失效" : "安全验证");
                 return;
             }
 
             try {
-                page.waitForSelector(PAGINATION_BOX, new Page.WaitForSelectorOptions().setTimeout(8000));
-                Locator lis = page.locator(PAGINATION_BOX).locator("li");
-                setMaxPage(lis, modeMaxPages);
+                if (awaitSelector(page, PAGINATION_BOX, 8000, true)) {
+                    String last = BackgroundReads.read(this::lastPageNumber);
+                    int parsed = Integer.parseInt(last.trim());
+                    if (parsed >= 1) maxPage = Math.min(parsed, modeMaxPages);
+                }
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception ignored) {
                 maxPage = Math.min(maxPage, modeMaxPages);
             }
@@ -1041,7 +1060,8 @@ public class Liepin {
                     return;
                 }
 
-                closeSubscribePopupIfPresent();
+                var checkClick = BackgroundReads.guard();
+                BackgroundReads.read(() -> { closeSubscribePopupIfPresent(checkClick); return null; });
 
                 sendProgress(String.format("正在采集「%s」第 %d 页（已扫 %d 岗）", cleanKeyword, pageIdx + 1, scannedCount),
                         pageIdx + 1, pageLimit);
@@ -1064,23 +1084,100 @@ public class Liepin {
                     break;
                 }
 
-                PlaywrightUtil.sleep(2);
+                pauseScan(2000);
                 if (checkAndRecordBlock(page)) {
                     break;
                 }
 
-                if (!clickNextPageIfAvailable()) {
-                    break;
-                }
-                PlaywrightUtil.sleep(2);
+                if (pageIdx + 1 >= pageLimit) break;
+                resetSearchPage();
+                if (BackgroundReads.active()) {
+                    if (!BackgroundReads.clickText(page, () -> clickNextPageIfAvailable(checkClick), Liepin::isSearchApi,
+                            this::handleSearchText, 3000)) break;
+                } else if (!clickNextPageIfAvailable(null)) break;
+                pauseScan(2000);
                 if (checkAndRecordBlock(page)) {
-                    log.warn("猎聘翻页后命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
+                    log.warn("猎聘翻页后命中{}", hitLoginExpired ? "登录失效" : "安全验证");
                     break;
                 }
             }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             log.error("采集猎聘关键词【{}】出现异常", cleanKeyword, e);
         }
+    }
+
+    private void pauseScan(int millis) {
+        if (BackgroundReads.active()) BackgroundReads.pause(page, millis);
+        else PlaywrightUtil.sleepMs(millis);
+    }
+
+    /** 仅在控制线程做一次即时查询，等待留给当前巡检线程。 */
+    private static boolean awaitSelector(Page target, String selector, int timeout, boolean visible) {
+        if (!BackgroundReads.active()) {
+            target.waitForSelector(selector, new Page.WaitForSelectorOptions().setTimeout(timeout)
+                    .setState(visible ? WaitForSelectorState.VISIBLE : WaitForSelectorState.ATTACHED));
+            return true;
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout);
+        do {
+            if (BackgroundReads.read(() -> {
+                var matches = target.locator(selector);
+                return visible ? matches.first().isVisible() : matches.count() > 0;
+            })) return true;
+            BackgroundReads.pause(target, 100);
+        } while (System.nanoTime() < deadline);
+        return false;
+    }
+
+    // 浏览器只提取标量。卡片 ID 中可能含 URL 编码的 JSON，留在本轮平台线程解析。
+    private record CardSnapshot(boolean visible, String chat, String ext, String scm,
+                                String href, String title, String company) {
+        Long jobId() {
+            Long id = extractJobIdFromTlgExt(chat);
+            if (id == null) id = extractJobIdFromTlgExt(ext);
+            if (id != null) return id;
+            for (Pattern pattern : List.of(JOB_ID_SCM_PATTERN, JOB_ID_CID_PATTERN, JOB_ID_URL_PATTERN)) {
+                Matcher m = pattern.matcher(safeStr(pattern == JOB_ID_URL_PATTERN ? href : scm));
+                if (m.find()) {
+                    try { return Long.valueOf(m.group(1)); }
+                    catch (NumberFormatException ignored) { /* 无效编号不能作为岗位身份 */ }
+                }
+            }
+            return null;
+        }
+
+        LiepinEntity fallback(Long id) {
+            var entity = new LiepinEntity();
+            entity.setJobId(id);
+            entity.setJobLink(normalizeJobLink(href));
+            if (!isBlank(title)) entity.setJobTitle(title.trim());
+            if (!isBlank(company)) entity.setCompName(company.trim());
+            return entity;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<CardSnapshot> readCards() {
+        var rows = BackgroundReads.read(() -> (List<Map<String, Object>>) page.locator(JOB_CARDS).evaluateAll("""
+                cards => cards.map(card => {
+                    const chat = card.querySelector("[data-tlg-elem-id='c_pc_search_job_listcard_chat_btn']");
+                    const link = card.querySelector("a[href*='/job/'], a[href*='/a/']");
+                    const title = card.querySelector("[class*='job-title'], .job-title-box, [data-nick='job-detail-job-info'] [title]");
+                    const company = card.querySelector("[class*='company-name'], .company-name");
+                    return {
+                        visible: card.getClientRects().length > 0 && getComputedStyle(card).visibility === 'visible',
+                        chat: chat?.getAttribute('data-tlg-ext'), ext: card.getAttribute('data-tlg-ext'),
+                        scm: card.getAttribute('data-tlg-scm'), href: link?.getAttribute('href'),
+                        title: link?.textContent?.trim() || title?.getAttribute('title') || title?.textContent,
+                        company: company?.textContent
+                    };
+                })
+                """));
+        return rows.stream().map(row -> new CardSnapshot(Boolean.TRUE.equals(row.get("visible")),
+                (String) row.get("chat"), (String) row.get("ext"), (String) row.get("scm"),
+                (String) row.get("href"), (String) row.get("title"), (String) row.get("company"))).toList();
     }
 
     private int collectCurrentPage(String keyword, int remainingBudget, boolean effectiveAutoDeliver) {
@@ -1092,13 +1189,9 @@ public class Liepin {
 
             boolean cardsMounted = false;
             try {
-                page.waitForSelector(
-                        JOB_CARDS,
-                        new Page.WaitForSelectorOptions()
-                                .setState(WaitForSelectorState.ATTACHED)
-                                .setTimeout(12_000)
-                );
-                cardsMounted = true;
+                cardsMounted = awaitSelector(page, JOB_CARDS, 12_000, false);
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception waitEx) {
                 if (checkAndRecordBlock(page)) {
                     return -1;
@@ -1110,13 +1203,11 @@ public class Liepin {
             }
 
             // 若接口数据尚未到达，短暂等待最多 3 秒
-            if (lastPageApiEntities.isEmpty()) {
+            if (lastPageApiEntities.isEmpty() && !BackgroundReads.active()) {
                 try {
                     page.waitForResponse(r -> {
                         try {
-                            String u = r.url();
-                            return u != null && u.contains("com.liepin.searchfront4c.pc-search-job")
-                                    && !u.contains("pc-search-job-cond-init") && r.status() == 200;
+                            return isSearchApi(r.url()) && r.status() == 200;
                         } catch (Exception ignored) { return false; }
                     }, new Page.WaitForResponseOptions().setTimeout(3000), () -> {});
                 } catch (Exception ignored) {}
@@ -1135,8 +1226,10 @@ public class Liepin {
             List<LiepinEntity> detailCandidates = new ArrayList<>();
             int processedCount = 0;
 
-            Locator cards = page.locator(JOB_CARDS);
-            int cardCount = cardsMounted ? cards.count() : 0;
+            List<CardSnapshot> snapshots = cardsMounted && BackgroundReads.active() ? readCards() : List.of();
+            // 独占沟通流程需要在实际点击前按岗位身份重新定位，纯采集不传递 Locator。
+            Locator cards = !BackgroundReads.active() && cardsMounted ? page.locator(JOB_CARDS) : null;
+            int cardCount = cards == null ? snapshots.size() : cards.count();
             List<LiepinEntity> apiSnapshot = new ArrayList<>(lastPageApiEntities);
 
             if (cardCount > 0) {
@@ -1150,10 +1243,11 @@ public class Liepin {
                         return -1;
                     }
 
-                    Locator card = cards.nth(i);
-                    Long cardJobId = extractJobIdFromCard(card);
+                    CardSnapshot snapshot = cards == null ? snapshots.get(i) : null;
+                    Locator card = cards == null ? null : cards.nth(i);
+                    Long cardJobId = snapshot == null ? extractJobIdFromCard(card) : snapshot.jobId();
                     // 2026-12-15 实测基线：登录态 JOB_CARDS 会多命中 2 个隐藏空节点，无 ID 且不可见时直接跳过以免占位
-                    if (cardJobId == null && !isVisibleSafe(card)) {
+                    if (cardJobId == null && !(snapshot == null ? isVisibleSafe(card) : snapshot.visible())) {
                         continue;
                     }
                     int apiIdx = visibleCardIndex++;
@@ -1169,7 +1263,7 @@ public class Liepin {
                         }
                     }
                     if (incoming == null && cardJobId != null) {
-                        incoming = extractFallbackCardEntity(card, cardJobId);
+                        incoming = snapshot == null ? extractFallbackCardEntity(card, cardJobId) : snapshot.fallback(cardJobId);
                     }
                     if (incoming == null || incoming.getJobId() == null) {
                         continue;
@@ -1180,6 +1274,7 @@ public class Liepin {
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
                     applyActiveSourceFields(incoming);
+                    BackgroundReads.checkActive();
                     LiepinService.UpsertObservationResult res =
                             liepinService.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;
@@ -1235,6 +1330,7 @@ public class Liepin {
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
                     applyActiveSourceFields(incoming);
+                    BackgroundReads.checkActive();
                     LiepinService.UpsertObservationResult res =
                             liepinService.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;
@@ -1472,6 +1568,8 @@ public class Liepin {
             }
 
             return processedCount;
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             log.error("采集猎聘当前页失败", e);
             return -1;
@@ -1500,25 +1598,28 @@ public class Liepin {
 
             if (detailClickedCount > 0) {
                 // 详情页补抓保留拟人间隔（2.5~4.0s），避免连续高频新开标签页触发猎聘滑块验证
-                PlaywrightUtil.sleepMs(2500L + java.util.concurrent.ThreadLocalRandom.current().nextInt(1500));
+                pauseScan(2500 + java.util.concurrent.ThreadLocalRandom.current().nextInt(1500));
                 if (shouldStop() || isBlocked()) break;
             }
+            BackgroundReads.checkActive();
             if (!liepinService.reserveDetailAttempt(dailyCap)) break;
             detailClickedCount++;
             boolean updated = false;
             boolean transientError = false;
             Page detailPage = null;
             try {
-                detailPage = openWorkPage();
-                detailPage.navigate(link, new Page.NavigateOptions()
-                        .setTimeout(20_000)
-                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                Page target = BackgroundReads.read(this::openWorkPage);
+                detailPage = target;
+                if (BackgroundReads.active()) BackgroundReads.navigate(target, link, 20);
+                else target.navigate(link, new Page.NavigateOptions()
+                            .setTimeout(20_000).setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 try {
-                    detailPage.waitForSelector(
-                            "dd[data-selector='job-intro-content'], .job-intro-container dd, .job-description",
-                            new Page.WaitForSelectorOptions().setTimeout(5_000));
+                    if (!awaitSelector(target, "dd[data-selector='job-intro-content'], .job-intro-container dd, .job-description",
+                            5000, true)) pauseScan(1000);
+                } catch (CancellationException cancelled) {
+                    throw cancelled;
                 } catch (Exception ignored) {
-                    PlaywrightUtil.sleep(1);
+                    pauseScan(1000);
                 }
 
                 if (checkAndRecordBlock(detailPage)) {
@@ -1526,11 +1627,13 @@ public class Liepin {
                     break;
                 }
 
-                String landedUrl = safeUrl(detailPage);
+                String landedUrl = BackgroundReads.read(() -> safeUrl(target));
                 if (!isDetailPageMatchingJob(landedUrl, job.getJobId())) {
                     log.warn("猎聘详情页落地 URL 与目标岗位不符，跳过写入与停招判定 (jobId={}, landedUrl={})",
                             job.getJobId(), landedUrl);
-                } else if (isClosedOrPausedJobPage(detailPage)) {
+                } else if (BackgroundReads.read(() -> isClosedOrPausedJobPage(target))) {
+                    if (!BackgroundReads.read(() -> isDetailPageMatchingJob(safeUrl(target), job.getJobId()))) continue;
+                    BackgroundReads.checkActive();
                     // 详情页已确认停招后立即加入本轮跳过集合，避免写库遇锁异常时后续列表循环仍触发自动「聊一聊」
                     closedJobIds.add(job.getJobId());
                     liepinService.markLiepinJobClosedWithoutTouchingUpdatedAt(job.getJobId());
@@ -1542,17 +1645,23 @@ public class Liepin {
                         log.warn("猎聘详情页已打开但未提取到有效 JD/简介 (jobId={}, url={})", job.getJobId(), landedUrl);
                     }
                 }
+            } catch (CancellationException cancelled) {
+                transientError = true;
+                throw cancelled;
             } catch (Exception e) {
                 transientError = true;
                 log.warn("补抓猎聘岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
             } finally {
+                if (detailPage != null) {
+                    try { BackgroundReads.close(detailPage); } catch (Exception ex) {
+                        log.debug("猎聘临时详情页已失效", ex);
+                    }
+                }
                 if (!updated && !transientError && !isBlocked()) {
+                    BackgroundReads.checkActive();
                     try { liepinService.touchDetailAttempted(job.getJobId()); } catch (Exception ex) {
                         log.warn("标记猎聘详情补抓尝试时间失败 (jobId={}): {}", job.getJobId(), ex.getMessage());
                     }
-                }
-                if (detailPage != null) {
-                    try { detailPage.close(); } catch (Exception ignored) {}
                 }
             }
         }
@@ -1684,7 +1793,9 @@ public class Liepin {
         if (detailPage == null || jobId == null || liepinService == null) return false;
         ParsedLiepinDetail htmlParsed = new ParsedLiepinDetail(null, null, null, null, null, null, null);
         try {
-            htmlParsed = parseDetailHtml(detailPage.content());
+            htmlParsed = parseDetailHtml(BackgroundReads.read(detailPage::content));
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception ignored) {}
 
         String jd = null;
@@ -1700,9 +1811,10 @@ public class Liepin {
         }
         if (isBlank(jd)) jd = htmlParsed.jobDescription();
 
+        var labels = readCompanyLabels(detailPage);
         String address = htmlParsed.companyAddress();
         if (isBlank(address)) {
-            address = extractCompanyOtherValue(detailPage, "职位地址", "办公地址", "工作地址", "公司地址");
+            address = extractCompanyOtherValue(labels, "职位地址", "办公地址", "工作地址", "公司地址");
         }
         if (isBlank(address)) {
             address = extractFirstText(detailPage,
@@ -1724,22 +1836,24 @@ public class Liepin {
         if (isBlank(introduce)) {
             introduce = htmlParsed.introduce();
         } else {
-            String regTime = extractCompanyOtherValue(detailPage, "注册时间");
-            String regCapital = extractCompanyOtherValue(detailPage, "注册资本");
+            String regTime = extractCompanyOtherValue(labels, "注册时间");
+            String regCapital = extractCompanyOtherValue(labels, "注册资本");
             introduce = appendRegisterSummary(introduce, regTime, regCapital);
         }
 
         String welfareLabelsJson = extractWelfareLabelsJson(detailPage);
         if (isBlank(welfareLabelsJson)) welfareLabelsJson = htmlParsed.welfareLabelsJson();
 
-        String industry = firstNonBlank(htmlParsed.compIndustry(), extractCompanyOtherValue(detailPage, "企业行业"));
-        String scale = firstNonBlank(htmlParsed.compScale(), extractCompanyOtherValue(detailPage, "人数规模", "公司规模"));
-        String financing = firstNonBlank(htmlParsed.financingStage(), extractCompanyOtherValue(detailPage, "融资阶段"));
+        String industry = firstNonBlank(htmlParsed.compIndustry(), extractCompanyOtherValue(labels, "企业行业"));
+        String scale = firstNonBlank(htmlParsed.compScale(), extractCompanyOtherValue(labels, "人数规模", "公司规模"));
+        String financing = firstNonBlank(htmlParsed.financingStage(), extractCompanyOtherValue(labels, "融资阶段"));
 
         if (isBlank(jd) && isBlank(address) && isBlank(introduce) && isBlank(welfareLabelsJson)
                 && isBlank(industry) && isBlank(scale) && isBlank(financing)) {
             return false;
         }
+        if (BackgroundReads.active() && !BackgroundReads.read(() -> isDetailPageMatchingJob(safeUrl(detailPage), jobId))) return false;
+        BackgroundReads.checkActive();
         if (isBlank(industry) && isBlank(scale) && isBlank(financing)) {
             liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson);
         } else {
@@ -1748,24 +1862,32 @@ public class Liepin {
         return true;
     }
 
-    private String extractCompanyOtherValue(Page detailPage, String... labelKeywords) {
-        if (detailPage == null || labelKeywords == null || labelKeywords.length == 0) return null;
+    @SuppressWarnings("unchecked")
+    private static List<List<String>> readCompanyLabels(Page detailPage) {
         try {
-            Locator boxes = detailPage.locator(".company-other .label-box, .register-info .label-box");
-            int n = Math.min(boxes.count(), 20);
-            for (int i = 0; i < n; i++) {
-                Locator box = boxes.nth(i);
-                String label = box.locator(".label").count() > 0 ? box.locator(".label").first().textContent() : "";
-                if (isBlank(label)) continue;
-                String cleanLabel = label.replaceAll("[：:\\s]+", "");
-                for (String kw : labelKeywords) {
-                    if (cleanLabel.contains(kw)) {
-                        String text = box.locator(".text").count() > 0 ? box.locator(".text").first().textContent() : null;
-                        if (!isBlank(text)) return text.trim();
-                    }
-                }
+            var labels = BackgroundReads.read(() -> (List<List<String>>) detailPage
+                    .locator(".company-other .label-box, .register-info .label-box").evaluateAll("""
+                            boxes => boxes.slice(0, 20).map(box => [
+                                box.querySelector('.label')?.textContent || '',
+                                box.querySelector('.text')?.textContent || ''
+                            ])
+                            """));
+            return labels == null ? List.of() : labels;
+        } catch (CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException unmounted) {
+            return List.of();
+        }
+    }
+
+    private static String extractCompanyOtherValue(List<List<String>> labels, String... labelKeywords) {
+        for (var pair : labels) {
+            if (pair.size() != 2 || isBlank(pair.get(1))) continue;
+            String cleanLabel = pair.get(0).replaceAll("[：:\\s]+", "");
+            for (String kw : labelKeywords) {
+                if (cleanLabel.contains(kw)) return pair.get(1).trim();
             }
-        } catch (Exception ignored) {}
+        }
         return null;
     }
 
@@ -1787,10 +1909,10 @@ public class Liepin {
     private String extractWelfareLabelsJson(Page detailPage) {
         LinkedHashSet<String> tags = new LinkedHashSet<>();
         try {
-            Locator items = detailPage.locator("section.job-apply-container-desc span, section.job-apply-container-desc li, .job-apply-container-desc span");
-            int count = Math.min(items.count(), 20);
-            for (int i = 0; i < count; i++) {
-                String t = items.nth(i).textContent();
+            var items = BackgroundReads.read(() -> detailPage.locator(
+                    "section.job-apply-container-desc span, section.job-apply-container-desc li, .job-apply-container-desc span")
+                    .allTextContents());
+            for (String t : items.stream().limit(20).toList()) {
                 if (!isBlank(t) && t.trim().length() <= 20) {
                     tags.add(t.trim());
                 }
@@ -1806,6 +1928,8 @@ public class Liepin {
                     }
                 }
             }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception ignored) {}
         if (tags.isEmpty()) return null;
         try {
@@ -1818,13 +1942,15 @@ public class Liepin {
     private String extractFirstText(Page targetPage, String... selectors) {
         for (String sel : selectors) {
             try {
-                Locator loc = targetPage.locator(sel).first();
-                if (loc.count() > 0) {
-                    String txt = loc.textContent();
-                    if (txt != null && !txt.trim().isEmpty()) {
-                        return txt.trim();
-                    }
-                }
+                boolean shared = BackgroundReads.active();
+                String txt = BackgroundReads.read(() -> {
+                    Locator loc = targetPage.locator(sel).first();
+                    if (loc.count() == 0) return null;
+                    return shared ? loc.textContent(new Locator.TextContentOptions().setTimeout(750)) : loc.textContent();
+                });
+                if (!isBlank(txt)) return txt.trim();
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception ignored) {}
         }
         return null;
@@ -2298,36 +2424,41 @@ public class Liepin {
         return unique;
     }
 
-    private boolean clickNextPageIfAvailable() {
+    private boolean clickNextPageIfAvailable(Runnable checkClick) {
         try {
             Locator paginationBox = page.locator(PAGINATION_BOX);
             Locator nextLi = paginationBox.locator(NEXT_PAGE);
             if (nextLi.count() > 0) {
-                String cls = nextLi.first().getAttribute("class");
+                String cls = checkClick != null ? nextLi.first().getAttribute("class", new Locator.GetAttributeOptions().setTimeout(750))
+                        : nextLi.first().getAttribute("class");
                 boolean disabled = cls != null && cls.contains("ant-pagination-disabled");
                 if (!disabled) {
-                    lastPageApiEntities.clear();
                     Locator btn = nextLi.first().locator("button.ant-pagination-item-link");
-                    if (btn.count() > 0) {
-                        btn.first().click();
-                    } else {
-                        nextLi.first().click();
-                    }
+                    Locator control = btn.count() > 0 ? btn.first() : nextLi.first();
+                    if (checkClick != null) {
+                        checkClick.run();
+                        clickSearchControl(control);
+                    } else control.click();
                     return true;
                 }
             }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             log.debug("猎聘翻页失败或已到末页: {}", e.getMessage());
         }
         return false;
     }
 
-    private void closeSubscribePopupIfPresent() {
+    private void closeSubscribePopupIfPresent(Runnable checkClick) {
         try {
             Locator closeBtn = page.locator(SUBSCRIBE_CLOSE_BTN).first();
             if (closeBtn.count() > 0 && isVisibleSafe(closeBtn)) {
-                closeBtn.click();
+                checkClick.run();
+                clickSearchControl(closeBtn);
             }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception ignored) {}
     }
 
@@ -2344,17 +2475,14 @@ public class Liepin {
         return sb.toString();
     }
 
-    private void setMaxPage(Locator lis, int cap) {
-        try {
-            int count = lis.count();
-            if (count >= 2) {
-                String pageText = lis.nth(count - 2).textContent();
-                int parsed = Integer.parseInt(pageText.trim());
-                if (parsed >= 1) {
-                    maxPage = Math.min(parsed, cap);
-                }
-            }
-        } catch (Exception ignored) {}
+    private String lastPageNumber() {
+        Locator lis = page.locator(PAGINATION_BOX).locator("li");
+        int count = lis.count();
+        return count >= 2 ? lis.nth(count - 2).textContent(new Locator.TextContentOptions().setTimeout(750)) : "";
+    }
+
+    private static void clickSearchControl(Locator control) {
+        control.click(new Locator.ClickOptions().setTimeout(1000));
     }
 
     /**
@@ -2407,7 +2535,7 @@ public class Liepin {
     }
 
     private boolean checkAndRecordBlock(Page targetPage) {
-        return recordBlock(findDeliveryBlock(targetPage));
+        return recordBlock(BackgroundReads.read(() -> findDeliveryBlock(targetPage)));
     }
 
     private boolean recordBlock(DeliveryBlock block) {
@@ -2612,6 +2740,7 @@ public class Liepin {
     }
 
     private boolean shouldStop() {
+        BackgroundReads.checkActive();
         return shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get());
     }
 

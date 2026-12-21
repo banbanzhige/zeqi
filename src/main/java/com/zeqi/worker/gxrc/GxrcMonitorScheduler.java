@@ -295,8 +295,14 @@ public class GxrcMonitorScheduler {
                 if (sink != null) sink.accept(msg);
             });
             currentProgress = progress;
-            result = collector.executeCollection(
-                    explicitTrackId, fullMode, scanState::isStopping, progress);
+            GxrcCollector.Collected collected;
+            try {
+                collected = collector.collectPages(explicitTrackId, fullMode, scanState::isStopping, progress);
+            } finally {
+                // callWithScanTab 已关闭本轮临时页，评分和通知只保留账号与维护保护。
+                if (run != null) run.releaseBrowser();
+            }
+            result = collected.finish();
             if (result != null) {
                 lastScannedCount = result.getScannedCount();
                 lastNewJobCount = result.getNewJobCount();
@@ -326,7 +332,6 @@ public class GxrcMonitorScheduler {
             log.error("广西人才网采集异常", e);
             lastMessage = "广西人才网采集异常: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         } finally {
-            if (run != null) run.close();
             LocalDateTime finished = LocalDateTime.now();
             lastScanAt = finished;
             try {
@@ -338,15 +343,18 @@ public class GxrcMonitorScheduler {
             } catch (Exception ignored) {
                 nextScanAt = null;
             } finally {
-                recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
-                currentTaskMode = null;
-                currentProgressMessage = null;
-
-                if (pendingQueueCountService != null) {
-                    pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
+                try {
+                    recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
+                    if (pendingQueueCountService != null) {
+                        pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
+                    }
+                } finally {
+                    currentTaskMode = null;
+                    currentProgressMessage = null;
+                    currentProgress = null;
+                    if (run != null) run.close();
+                    scanState.finish();
                 }
-                currentProgress = null;
-                scanState.finish();
                 if (result != null && result.isLoginExpired() && !result.isRiskPaused()) {
                     Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
                     if (sink != null) {

@@ -256,7 +256,9 @@ public class BossMonitorScheduler {
             resp.put("message", "Boss任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")) {
+        if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")
+                && (!monitorCoordinator.canJoinReadOnlyScan("boss") || configService == null
+                || !Boss.supportsReadOnlyKeywords(configService.getBossConfig(), Boss.ExecutionMode.MONITOR_SCAN, forcePureCollect))) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;

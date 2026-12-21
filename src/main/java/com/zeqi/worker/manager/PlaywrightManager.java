@@ -5088,6 +5088,24 @@ public class PlaywrightManager {
         }
     }
 
+    /** 详情本来就是只读子页的目标。用户改开提醒页、进入聊天/账号或留下草稿后，任务不再持有该页。 */
+    boolean protectedReadPage(String platform, Page page) {
+        if (isControlledGuidePage(page)) return true;
+        String url = safePageUrl(page).toLowerCase(Locale.ROOT);
+        return isInteractiveUserPageUrl(normalizePlatform(platform), url)
+                && !url.contains("/jobdetail") && !url.contains("/job/") && !url.contains("/job_detail/");
+    }
+
+    void closeReadPage(String platform, Page page) {
+        if (page.isClosed()) return;
+        if (context != null && !temporaryReads.contains(page)) return;
+        if (protectedReadPage(platform, page) || hasActiveChatDraftOnPage(page)) {
+            temporaryReads.remove(page);
+            return;
+        }
+        page.close();
+    }
+
     private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
         if (scanPage == null || !key.equals(scanPages.get(scanPage))
                 || isControlledGuidePage(scanPage) || scanPage.isClosed()) return;

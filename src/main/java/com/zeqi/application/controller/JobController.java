@@ -43,7 +43,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -620,6 +619,15 @@ public class JobController {
     ) {
         Map<String, Object> response = new HashMap<>();
         try {
+            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
+            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning(ScoringModels.PLATFORM_JOB51)
+                    && !(Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.canJoinReadOnlyScan(ScoringModels.PLATFORM_JOB51))) {
+                response.put("success", false);
+                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("status", "busy");
+                return ResponseEntity.badRequest().body(response);
+            }
+
             if (!playwrightManager.ensureLoggedInOrWake("51job")) {
                 response.put("success", false);
                 response.put("message", playwrightManager.isPlatformReady("51job")
@@ -634,18 +642,10 @@ public class JobController {
                 response.put("status", "running");
                 return ResponseEntity.badRequest().body(response);
             }
-            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning(ScoringModels.PLATFORM_JOB51)) {
-                response.put("success", false);
-                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
-                response.put("status", "busy");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
             Long requestedTrackId = trackIdParam != null && trackIdParam > 0
                     ? trackIdParam
                     : parseOptionalLong(body != null ? body.get("trackId") : null);
-            CompletableFuture.runAsync(() -> job51JobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
+            Thread.startVirtualThread(() -> job51JobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
                 sendJob51Progress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
             }));

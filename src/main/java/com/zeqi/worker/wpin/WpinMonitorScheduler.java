@@ -271,8 +271,14 @@ public class WpinMonitorScheduler {
                     if (sink != null) sink.accept(msg);
                 });
                 currentProgress = progress;
-                result = collector.executeCollection(
-                        explicitTrackId, fullMode, scanState::isStopping, progress);
+                WpinCollector.Collected collected;
+                try {
+                    collected = collector.collectPages(explicitTrackId, fullMode, scanState::isStopping, progress);
+                } finally {
+                    // callWithScanTab 已关闭本轮临时页，评分和通知只保留账号与维护保护。
+                    if (run != null) run.releaseBrowser();
+                }
+                result = collected.finish();
                 lastScannedCount = result.getScannedCount();
                 lastNewJobCount = result.getNewJobCount();
                 lastMessage = result.getSummaryMessage();
@@ -286,14 +292,13 @@ public class WpinMonitorScheduler {
                                 NotificationModels.EVENT_LOGIN_EXPIRED,
                                 "外聘网定时监控检测到登录态已失效，请打开本机择栖重新登录外聘网。");
                     }
-                } else if (commAutoSyncScheduler != null) {
+                } else if (!scanState.isStopping() && commAutoSyncScheduler != null) {
                     commAutoSyncScheduler.notifyScanCompleted(ScoringModels.PLATFORM_WPIN);
                 }
             } catch (Exception e) {
                 log.error("外聘网采集异常", e);
                 lastMessage = "外聘网采集异常: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
             } finally {
-                if (run != null) run.close();
                 LocalDateTime finished = LocalDateTime.now();
                 lastScanAt = finished;
                 try {
@@ -304,12 +309,15 @@ public class WpinMonitorScheduler {
                 } catch (Exception ignored) {
                     nextScanAt = null;
                 } finally {
-                    recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
-                    currentProgressMessage = null;
-
-                    if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_WPIN);
-                    currentProgress = null;
-                    scanState.finish();
+                    try {
+                        recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
+                        if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_WPIN);
+                    } finally {
+                        currentProgressMessage = null;
+                        currentProgress = null;
+                        if (run != null) run.close();
+                        scanState.finish();
+                    }
                     if (result != null && result.isLoginExpired() && !result.isRiskPaused()) {
                         Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
                         if (sink != null) {

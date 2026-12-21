@@ -33,7 +33,6 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 
@@ -206,6 +205,15 @@ public class LiepinController {
     ) {
         Map<String, Object> response = new HashMap<>();
         try {
+            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
+            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("liepin")
+                    && !(Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.canJoinReadOnlyScan("liepin"))) {
+                response.put("success", false);
+                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("status", "busy");
+                return ResponseEntity.badRequest().body(response);
+            }
+
             if (!playwrightManager.ensureLoggedInOrWake("liepin")) {
                 response.put("success", false);
                 response.put("message", playwrightManager.isPlatformReady("liepin")
@@ -220,18 +228,10 @@ public class LiepinController {
                 response.put("status", "running");
                 return ResponseEntity.badRequest().body(response);
             }
-            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("liepin")) {
-                response.put("success", false);
-                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
-                response.put("status", "busy");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
             Long requestedTrackId = trackIdParam != null && trackIdParam > 0
                     ? trackIdParam
                     : parseOptionalLong(body != null ? body.get("trackId") : null);
-            CompletableFuture.runAsync(() -> liepinJobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
+            Thread.startVirtualThread(() -> liepinJobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
                 sendProgress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
             }));

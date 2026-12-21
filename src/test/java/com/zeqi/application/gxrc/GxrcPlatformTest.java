@@ -635,8 +635,8 @@ class GxrcPlatformTest {
         GxrcService cfgSvc = mock(GxrcService.class);
         when(cfgSvc.getConfig()).thenReturn(GxrcConfigDto.builder().monitorEnabled(false).build());
         GxrcCollector collector = mock(GxrcCollector.class);
-        when(collector.executeCollection(any(), anyBoolean(), any(), any()))
-                .thenReturn(GxrcCollector.CollectionResult.builder()
+        when(collector.collectPages(any(), anyBoolean(), any(), any()))
+                .thenReturn(() -> GxrcCollector.CollectionResult.builder()
                         .loginExpired(true)
                         .summaryMessage("登录已失效")
                         .build());

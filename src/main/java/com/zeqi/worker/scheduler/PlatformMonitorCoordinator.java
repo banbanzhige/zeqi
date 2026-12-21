@@ -1,6 +1,8 @@
 package com.zeqi.worker.scheduler;
 
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
+import com.zeqi.application.scoring.platform.PlatformMonitorPluginRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -146,27 +148,57 @@ public class PlatformMonitorCoordinator {
         }
     }
 
-    private static String account(String platform) {
+    private volatile Map<String, PlatformCapabilities> registered = Map.of();
+
+    /** 注册完成后只读能力，不在协调锁内解析 Spring Bean 或调用平台服务。 */
+    @org.springframework.context.event.EventListener
+    void loadCapabilities(org.springframework.context.event.ContextRefreshedEvent refreshed) {
+        var registry = refreshed.getApplicationContext().getBeanProvider(PlatformMonitorPluginRegistry.class);
+        var policies = new LinkedHashMap<String, PlatformCapabilities>();
+        registry.ifAvailable(plugins -> plugins.all().forEach(plugin -> policies.put(plugin.platform(), plugin.capabilities())));
+        registered = Map.copyOf(policies);
+    }
+
+    private String account(String platform) {
         if (platform == null || platform.isBlank()) throw new IllegalArgumentException("缺少招聘平台");
-        String key = ScoringModels.normalizePlatform(platform);
+        String value = platform.trim().toLowerCase(java.util.Locale.ROOT);
+        String key = registered.containsKey(value) ? value : ScoringModels.normalizePlatform(platform);
+        var caps = registered.get(key);
+        if (caps != null && caps.getExecutionTransport() != PlatformCapabilities.ExecutionTransport.BROWSER)
+            throw new IllegalArgumentException("该平台不占用浏览器");
         if (ScoringModels.PLATFORM_SOE.equals(key)) throw new IllegalArgumentException("央国企采集不占用浏览器");
         return key;
+    }
+
+    public synchronized boolean canJoinReadOnlyScan(String platform) {
+        String key = account(platform);
+        var caps = registered.get(key);
+        return (caps == null || caps.isSupportsInterleavedRead()) && waiters.isEmpty()
+                && available(key, Operation.READ_ONLY_STEP);
     }
 
     public synchronized Run tryAcquire(String platform, Operation operation) {
         String key = account(platform);
         if (!waiters.isEmpty() && waiters.peekFirst() != Thread.currentThread()) return null;
-        if (operation == null || maintenanceFrozen || browserMaintenanceLocked || accounts.containsKey(key)) return null;
-        int used = 0;
-        for (Run run : accounts.values()) {
-            if (!run.usingBrowser) continue;
-            if (operation != Operation.READ_ONLY_STEP || run.operation != Operation.READ_ONLY_STEP) return null;
-            used++;
+        var caps = registered.get(key);
+        if (operation == Operation.READ_ONLY_STEP && caps != null && !caps.isSupportsInterleavedRead()) {
+            operation = Operation.SCAN;
         }
-        if (used >= capacity()) return null;
+        if (!available(key, operation)) return null;
         Run run = new Run(key, operation);
         accounts.put(key, run);
         return run;
+    }
+
+    private boolean available(String key, Operation operation) {
+        if (operation == null || maintenanceFrozen || browserMaintenanceLocked || accounts.containsKey(key)) return false;
+        int used = 0;
+        for (Run run : accounts.values()) {
+            if (!run.usingBrowser) continue;
+            if (operation != Operation.READ_ONLY_STEP || run.operation != Operation.READ_ONLY_STEP) return false;
+            used++;
+        }
+        return used < capacity();
     }
 
     /** 仅供平台业务线程调用，绝不在控制线程或定时器上等待。先排队的独占操作不被新巡检越过。 */
@@ -319,7 +351,8 @@ public class PlatformMonitorCoordinator {
         snap.put("activities", accounts.values().stream()
                 .map(run -> new Activity(run.platform, run.id, run.operation, run.usingBrowser, run.track)).toList());
         snap.put("activePlatform", active);
-        snap.put("activePlatformLabel", active != null ? ScoringModels.platformLabel(active) : null);
+        snap.put("activePlatformLabel", active == null ? null : registered.containsKey(active)
+                ? registered.get(active).getDisplayName() : ScoringModels.platformLabel(active));
         snap.put("activeTrackId", track != null ? track.trackId() : null);
         snap.put("activeTrackName", track != null ? track.trackName() : null);
         return snap;

@@ -8,7 +8,7 @@ import com.zeqi.worker.manager.ReadOnlyBrowserSteps;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -77,14 +77,17 @@ class BossReadOnlyMonitorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void keywordScanOwnsThePageAndOnlyWritesAfterValidDetail(boolean expired) throws Exception {
+    @CsvSource({"MONITOR_SCAN,false", "MONITOR_SCAN,true"})
+    void keywordScanOwnsThePageAndOnlyWritesAfterValidDetail(Boss.ExecutionMode mode, boolean expired) throws Exception {
         var coordinator = new PlatformMonitorCoordinator();
-        try (var run = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.SCAN);
+        try (var run = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
              var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
             var page = manager.callOnPlaywright(() -> fixture(expired));
             var data = mock(BossService.class);
-            when(data.reserveDetailAttempt(any(), anyInt())).thenReturn(true);
+            when(data.reserveDetailAttempt(any(), anyInt())).thenAnswer(call -> {
+                if (!Thread.currentThread().isVirtual()) violation.set("reserveDetailAttempt");
+                return true;
+            });
             when(data.insertBossJob(any())).thenAnswer(call -> {
                 if (!Thread.currentThread().isVirtual()) violation.set("insertBossJob");
                 BossJobDataEntity row = call.getArgument(0);
@@ -96,10 +99,11 @@ class BossReadOnlyMonitorTest {
             config.setKeywords(List.of("测试"));
             config.setAutoGreet(false);
             config.setMonitorMaxScan(1);
+            config.setFullMaxScan(1);
             config.setWaitTime("1");
             boss.setPage(page);
             boss.setConfig(config);
-            boss.setExecutionMode(Boss.ExecutionMode.MONITOR_SCAN);
+            boss.setExecutionMode(mode);
             boss.setProgressCallback((message, current, total) -> {});
             boss.setDailyDetailClickLimit(5);
             boss.setPerRunDetailClickLimit(1);
@@ -113,6 +117,7 @@ class BossReadOnlyMonitorTest {
             assertEquals(0, result.deliveredCount());
             assertEquals(expired ? List.of() : List.of(41L), result.newJobIds());
             assertEquals(expired ? 0 : 1, detailCalls.get());
+            verify(data, times(expired ? 0 : 1)).reserveDetailAttempt(any(), anyInt());
             verify(data, times(expired ? 0 : 1)).insertBossJob(any());
         } finally {
             try {

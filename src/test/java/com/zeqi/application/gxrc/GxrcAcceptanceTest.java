@@ -13,6 +13,8 @@ import com.zeqi.worker.comm.PlaywrightPlatformCommFetcher;
 import com.zeqi.worker.gxrc.*;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
@@ -20,6 +22,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.*;
 import java.util.function.Function;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -408,6 +412,52 @@ class GxrcAcceptanceTest {
             collector.setCommAutoSyncSchedulerForTesting(comm);
         }
         GxrcCollector.CollectionResult run() { return collector.executeCollection(null,false,()->false,null); }
+    }
+
+    @Test void scoringAfterTabCloseKeepsAccountAndRejectsOldSessionCompletion() throws Exception {
+        var scan = new Scan();
+        var coordinator = new PlatformMonitorCoordinator();
+        var scorer = mock(PreScreenScoringService.class);
+        var tabClosed = new CountDownLatch(1);
+        var scoring = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        doAnswer(inv -> {
+            Function<Page, ?> collect = inv.getArgument(1);
+            try { return collect.apply(scan.page); }
+            finally { tabClosed.countDown(); }
+        }).when(scan.browser).callWithScanTab(eq("gxrc"), any(), any());
+        when(scan.db.getConfig()).thenReturn(GxrcConfigDto.builder().enableKeywordSearch(true).enableExpectFeed(false)
+                .targetCities(List.of("2")).keywords(List.of("demo")).maxJobsPerKeyword(1)
+                .monitorMaxScan(1).detailBudgetPerRun(0).build());
+        when(scorer.rescoreJob(eq("gxrc"), eq(1L), any())).thenAnswer(inv -> {
+            scoring.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return 1;
+        });
+        scan.collector.setDependenciesForTesting(scan.browser, scan.db, null, coordinator, scorer, null, null, null);
+        var scheduler = new GxrcMonitorScheduler(scan.db, scan.collector);
+        scheduler.setDependenciesForTesting(coordinator, null, null, null, null);
+        assertTrue(scheduler.runNowAsync(null, "MANUAL"));
+        try {
+            assertTrue(scoring.await(5, TimeUnit.SECONDS));
+            assertEquals(0, tabClosed.getCount());
+            assertTrue(coordinator.isAccountBusy("gxrc"));
+            assertFalse(coordinator.tryFreezeMaintenance());
+            assertNull(coordinator.tryAcquire("gxrc", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP));
+            try (var other = coordinator.tryAcquire("wpin", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+                assertNotNull(other);
+            }
+            PlatformSyncSession.invalidate("gxrc");
+        } finally {
+            release.countDown();
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (scheduler.isRunning() && System.nanoTime() < deadline) Thread.sleep(10);
+        assertFalse(scheduler.isRunning());
+        assertFalse(coordinator.hasActiveRuns());
+        verify(scan.db, never()).completeScanBaselines(any(), any());
+        verifyNoInteractions(scan.comm);
+        assertTrue((boolean) scheduler.queueStatus().get("accountMismatchWarning"));
     }
 
     @Test void everyIncrementalRunStartsAtPageOne() {

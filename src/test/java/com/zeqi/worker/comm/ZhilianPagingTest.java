@@ -42,11 +42,11 @@ class ZhilianPagingTest {
             for (int i = 0; i < 10 && payloads.isEmpty(); i++) page.waitForTimeout(100);
             var fetcher = new PlaywrightPlatformCommFetcher(null);
             assertEquals(1, payloads.size());
-            assertNull(ReflectionTestUtils.invokeMethod(fetcher, "readMoreZhilianFeedback", page, payloads, 1));
+            assertNull(ReflectionTestUtils.invokeMethod(fetcher, "readMoreZhilianFeedback", page, payloads, 1, new java.util.ArrayList<>()));
             assertEquals(3, payloads.size());
             assertEquals(3, count.get());
             page.locator("button").evaluate("el => el.disabled = true");
-            ReflectionTestUtils.invokeMethod(fetcher, "readMoreZhilianFeedback", page, payloads, 1);
+            ReflectionTestUtils.invokeMethod(fetcher, "readMoreZhilianFeedback", page, payloads, 1, new java.util.ArrayList<>());
             assertEquals(3, count.get());
         }
     }

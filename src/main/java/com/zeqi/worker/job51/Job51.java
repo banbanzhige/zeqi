@@ -35,6 +35,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -206,6 +207,7 @@ public class Job51 {
     }
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final int READ_LOCATOR_TIMEOUT_MS = 750;
     private static final String BASE_URL = "https://we.51job.com/pc/search?";
     private static final String CARD_SELECTORS = "div.joblist-item, div.j_joblist > div.e, div.sensors_exposure";
     private static final String[] CARD_SELECTOR_PRIORITY = {
@@ -363,6 +365,7 @@ public class Job51 {
         ExecutionMode effectiveMode = mode != null ? mode : ExecutionMode.FULL_DELIVERY;
         this.activeExecutionMode = effectiveMode;
         boolean effectiveAutoDeliver = resolveEffectiveAutoDeliver(config, requestedAutoDeliver);
+        if (BackgroundReads.active() && effectiveAutoDeliver) throw new IllegalStateException("只读巡检禁止自动联系");
         String modeLabel = effectiveMode == ExecutionMode.MONITOR_SCAN
                 ? "增量快扫"
                 : (effectiveAutoDeliver ? "深度采集并投递" : "深度建库采集");
@@ -479,6 +482,9 @@ public class Job51 {
             );
             log.info(message);
             sendProgress(message, null, null);
+        } catch (CancellationException cancelled) {
+            // 只读步骤在两次浏览器操作之间取消，保留已经归档的记录，交给本轮收尾。
+            stoppedByUser = true;
         } catch (Exception e) {
             log.error("51job 任务执行异常", e);
             sendProgress(com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "51job 任务执行失败"), null, null);
@@ -1487,11 +1493,14 @@ public class Job51 {
         return null;
     }
 
+    private static boolean isSearchRequest(String method, String url) {
+        return "GET".equalsIgnoreCase(method) && url != null && url.contains("/api/job/search-pc");
+    }
+
     private void handleSearchApiResponse(Response response) {
         try {
             String url = response.url();
-            if (url == null || !url.contains("/api/job/search-pc")
-                    || !"GET".equalsIgnoreCase(response.request().method())) {
+            if (!isSearchRequest(response.request().method(), url)) {
                 return;
             }
             Map<String, String> headers = response.headers();
@@ -1500,34 +1509,40 @@ public class Job51 {
                 record51jobSearchDiag("JOB51_SEARCH_HTTP_" + response.status(), response.status(), ct, null);
                 return;
             }
-            String requestId = extractQueryParam(url, "requestId");
-            if (requestId != null && !requestId.isBlank() && !processedRequestIds.add(requestId)) {
-                return;
-            }
             if (ct != null && !ct.toLowerCase(Locale.ROOT).contains("json")) {
                 record51jobSearchDiag("JOB51_SEARCH_NON_JSON", 200, ct, "non-json content-type");
                 return;
             }
-            String text = response.text();
-            if (text == null || text.isBlank() || text.trim().startsWith("<")) {
-                record51jobSearchDiag("JOB51_SEARCH_HTML_BODY", 200, ct, "startsWithHtml");
-                return;
-            }
-            List<Job51Entity> parsed = parseSearchApiJson(text);
-            if (!parsed.isEmpty()) {
-                lastPageApiEntities.clear();
-                lastPageApiEntities.addAll(parsed);
-                for (Job51Entity e : parsed) {
-                    if (e.getJobId() != null) {
-                        interceptedJobsById.put(e.getJobId(), e);
-                    }
-                }
-                log.debug("拦截到 51job 搜索接口 {} 条岗位数据", parsed.size());
-            } else if (diagnosticsService != null && diagnosticsService.isDetailedEnabled()) {
-                record51jobSearchDiag("JOB51_SEARCH_EMPTY_PARSED", 200, ct, summarize51jobSearchJsonSchema(text));
-            }
+            acceptSearchText(url, response.text(), ct);
         } catch (Exception e) {
             log.debug("解析 51job 搜索接口响应异常: {}", e.getMessage());
+        }
+    }
+
+    private void acceptSearchText(String url, String text) {
+        BackgroundReads.checkActive();
+        acceptSearchText(url, text, null);
+    }
+
+    private void acceptSearchText(String url, String text, String ct) {
+        String requestId = extractQueryParam(url, "requestId");
+        if (!isBlank(requestId) && !processedRequestIds.add(requestId)) return;
+        if (text == null || text.isBlank() || text.trim().startsWith("<")) {
+            record51jobSearchDiag("JOB51_SEARCH_HTML_BODY", 200, ct, "startsWithHtml");
+            return;
+        }
+        List<Job51Entity> parsed = parseSearchApiJson(text);
+        if (!parsed.isEmpty()) {
+            lastPageApiEntities.clear();
+            lastPageApiEntities.addAll(parsed);
+            for (Job51Entity e : parsed) {
+                if (e.getJobId() != null) {
+                    interceptedJobsById.put(e.getJobId(), e);
+                }
+            }
+            log.debug("拦截到 51job 搜索接口 {} 条岗位数据", parsed.size());
+        } else if (diagnosticsService != null && diagnosticsService.isDetailedEnabled()) {
+            record51jobSearchDiag("JOB51_SEARCH_EMPTY_PARSED", 200, ct, summarize51jobSearchJsonSchema(text));
         }
     }
 
@@ -1761,14 +1776,21 @@ public class Job51 {
         return String.join("-", parts);
     }
 
+    private void resetSearchResults() {
+        lastPageApiEntities.clear();
+        interceptedJobsById.clear();
+    }
+
     private void collectByKeyword(String keyword, ExecutionMode mode, boolean effectiveAutoDeliver) {
         if (BackgroundReads.active()) {
             if (effectiveAutoDeliver) throw new IllegalStateException("只读巡检禁止自动联系");
             String term = keyword == null ? "" : keyword.replace("\"", "").trim();
             if (term.isEmpty()) return;
             String searchUrl = buildSearchUrl(term);
-            BackgroundReads.search(page, searchUrl, () -> { lastPageApiEntities.clear(); }, this::handleSearchApiResponse,
-                    () -> collectSearchResults(keyword, mode, effectiveAutoDeliver, true));
+            // 只设置本轮独占的临时页，DOM 换卡后过期定位不得长时间占住控制线程。
+            BackgroundReads.read(() -> { page.setDefaultTimeout(READ_LOCATOR_TIMEOUT_MS); return null; });
+            BackgroundReads.searchText(page, searchUrl, this::resetSearchResults, Job51::isSearchRequest, this::acceptSearchText,
+                    () -> collectSearchResults(keyword, mode, false, true));
         } else {
             collectSearchResults(keyword, mode, effectiveAutoDeliver, false);
         }
@@ -1807,11 +1829,15 @@ public class Job51 {
 
             // 兼容 51job 默认排序触发一次接口刷新（2026-12-15 实测排序控件为非 div 的 .ss 元素）
             try {
-                Locator sortOptions = page.locator(".ss");
-                if (sortOptions.count() > 0 && isVisibleSafe(sortOptions.first())) {
-                    sortOptions.first().click();
+                if (loaded) {
+                    Runnable guard = BackgroundReads.guard();
+                    boolean sorted = captureSearchAction(() -> clickSortOption(guard), 1000);
+                    if (sorted) BackgroundReads.pause(page, 1000);
+                } else if (clickSortOption(BackgroundReads.guard())) {
                     PlaywrightUtil.sleep(1);
                 }
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception ignored) {}
 
             for (int pageNum = 1; pageNum <= maxPages && scannedForKeyword < maxScanForKeyword; pageNum++) {
@@ -1827,18 +1853,18 @@ public class Job51 {
                 if (pageNum > 1) {
                     Long previousApiFirstId = !lastPageApiEntities.isEmpty()
                             ? lastPageApiEntities.get(0).getJobId() : null;
-                    lastPageApiEntities.clear();
+                    resetSearchResults();
                     if (!jumpToPage(pageNum, previousApiFirstId)) {
                         break;
                     }
-                    PlaywrightUtil.sleep(2);
+                    pauseBetweenReads(2000);
                     if (checkAndRecordBlock(page)) {
                         log.warn("51job 翻页后命中{}: {}", hitLoginExpired ? "登录失效" : "访问验证", safeUrl(page));
                         break;
                     }
                 }
 
-                if (detectNoJobs51job()) {
+                if (BackgroundReads.read(this::detectNoJobs51job)) {
                     sendProgress("关键词「" + cleanKeyword + "」暂无更多符合条件的职位", null, null);
                     break;
                 }
@@ -1861,8 +1887,10 @@ public class Job51 {
                     log.info("51job 关键词【{}】已达本轮上限 {} 岗，结束翻页", cleanKeyword, maxScanForKeyword);
                     break;
                 }
-                PlaywrightUtil.sleep(2);
+                pauseBetweenReads(2000);
             }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             failedKeywordCount++;
             String detail = e.getMessage() != null && !e.getMessage().isBlank() ? e.getMessage() : e.getClass().getSimpleName();
@@ -1870,6 +1898,97 @@ public class Job51 {
             log.error("采集 51job 关键词【{}】出现异常", cleanKeyword, e);
             sendProgress(lastScanError, null, null);
         }
+    }
+
+    private boolean captureSearchAction(Supplier<Boolean> trigger, int timeoutMillis) {
+        return BackgroundReads.clickText(page, trigger, Job51::isSearchRequest, this::acceptSearchText, timeoutMillis);
+    }
+
+    private void pauseBetweenReads(int millis) {
+        if (BackgroundReads.active()) BackgroundReads.pause(page, millis);
+        else PlaywrightUtil.sleepMs(millis);
+    }
+
+    private boolean clickSortOption(Runnable guard) {
+        Locator option = page.locator(".ss").first();
+        if (option.count() == 0 || !isVisibleSafe(option) || shouldStop()) return false;
+        guard.run();
+        option.click(new Locator.ClickOptions().setTimeout(1500));
+        return true;
+    }
+
+    /** 一次读取整页原始属性快照。ID 冲突核对、埋点 JSON 解析和去重均留在平台线程。 */
+    private List<Job51Entity> readCards(int limit) {
+        List<Job51Entity> firstVisible = List.of();
+        for (String selector : CARD_SELECTOR_PRIORITY) {
+            Object result = BackgroundReads.read(() -> page.locator(selector + ":visible").evaluateAll("""
+                    (cards, limit) => cards.slice(0, limit).map(card => {
+                      const attrs = ['data-jobid','data-analysis-jobid','data-job-id'];
+                      const ids = node => attrs.map(attr => node.getAttribute(attr)).filter(Boolean);
+                      const nested = [...card.querySelectorAll('[data-jobid],[data-analysis-jobid],[data-job-id]')];
+                      const sensors = [card, ...card.querySelectorAll('[sensorsdata]')];
+                      const links = [...card.querySelectorAll("a[href*='/pc/jobdetail'],a[href*='jobs.51job.com/'],a.jname[href],a[href*='jobId=']")];
+                      if (nested.length > 200 || sensors.length > 201 || links.length > 200) return {};
+                      return { ids: [...ids(card), ...nested.flatMap(ids)],
+                        sensors: sensors.map(el => el.getAttribute('sensorsdata')).filter(Boolean),
+                        links: links.map(el => el.getAttribute('href')).filter(Boolean),
+                        title: card.querySelector("[class*='jname'],a.jname")?.textContent?.trim() || '',
+                        company: card.querySelector("[class*='cname'],a.cname")?.textContent?.trim() || '' };
+                    })
+                    """, limit));
+            if (!(result instanceof List<?> rows) || rows.isEmpty()) continue;
+            List<Job51Entity> cards = new ArrayList<>(rows.size());
+            for (Object row : rows) {
+                var entity = new Job51Entity();
+                if (row instanceof Map<?, ?> fields) {
+                    Set<Long> ids = new HashSet<>();
+                    collectIds(ids, fields.get("ids"), Job51::parseDigitsJobId);
+                    collectIds(ids, fields.get("links"), Job51::parseJobIdFromHref);
+                    collectIds(ids, fields.get("sensors"), Job51::parseJobIdFromSensorsData);
+                    if (ids.size() == 1) {
+                        entity.setJobId(ids.iterator().next());
+                        entity.setJobLink(normalizeJobLink(null, entity.getJobId()));
+                        entity.setJobTitle((String) fields.get("title"));
+                        entity.setCompName((String) fields.get("company"));
+                    }
+                }
+                cards.add(entity);
+            }
+            if (cards.stream().limit(5).anyMatch(card -> card.getJobId() != null)) return cards;
+            if (firstVisible.isEmpty()) firstVisible = cards;
+        }
+        return firstVisible;
+    }
+
+    private static void collectIds(Set<Long> ids, Object raw, java.util.function.Function<String, Long> parse) {
+        if (raw instanceof List<?> values) {
+            for (Object value : values) {
+                if (value instanceof String text) {
+                    Long id = parse.apply(text);
+                    if (id != null) ids.add(id);
+                }
+            }
+        }
+    }
+
+    private Long firstPageId() {
+        if (!BackgroundReads.active()) return firstListedJobId(resolveCardLocator());
+        return readCards(5).stream().map(Job51Entity::getJobId).filter(Objects::nonNull).findFirst().orElse(null);
+    }
+
+    private boolean waitForCards() {
+        if (!BackgroundReads.active()) {
+            page.waitForSelector(CARD_SELECTORS,
+                    new Page.WaitForSelectorOptions().setState(WaitForSelectorState.ATTACHED).setTimeout(10_000));
+            return true;
+        }
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        do {
+            if (BackgroundReads.read(() -> page.locator(CARD_SELECTORS).count() > 0)) return true;
+            if (checkAndRecordBlock(page)) return false;
+            BackgroundReads.pause(page, 125);
+        } while (System.nanoTime() < deadline);
+        return false;
     }
 
     private int collectCurrentPage(String keyword, int remainingBudget, boolean effectiveAutoDeliver) {
@@ -1880,9 +1999,10 @@ public class Job51 {
 
             boolean cardsMounted = false;
             try {
-                page.waitForSelector(CARD_SELECTORS,
-                        new Page.WaitForSelectorOptions().setState(WaitForSelectorState.ATTACHED).setTimeout(10_000));
-                cardsMounted = true;
+                cardsMounted = waitForCards();
+                if (isBlocked()) return -1;
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception waitEx) {
                 if (checkAndRecordBlock(page)) {
                     return -1;
@@ -1893,7 +2013,7 @@ public class Job51 {
                 }
             }
 
-            if (lastPageApiEntities.isEmpty()) {
+            if (!BackgroundReads.active() && lastPageApiEntities.isEmpty()) {
                 try {
                     page.waitForResponse(r -> {
                         try {
@@ -1917,8 +2037,10 @@ public class Job51 {
             List<Job51Entity> detailCandidates = new ArrayList<>();
             int processedCount = 0;
 
-            Locator cards = cardsMounted ? resolveCardLocator() : page.locator(CARD_SELECTORS);
-            int cardCount = cardsMounted ? cards.count() : 0;
+            List<Job51Entity> snapshot = cardsMounted && BackgroundReads.active()
+                    ? readCards(remainingBudget) : List.of();
+            Locator cards = cardsMounted && !BackgroundReads.active() ? resolveCardLocator() : null;
+            int cardCount = cards == null ? snapshot.size() : cards.count();
             List<Job51Entity> apiSnapshot = new ArrayList<>(lastPageApiEntities);
 
             if (cardCount > 0) {
@@ -1929,8 +2051,8 @@ public class Job51 {
                         stoppedByUser = true;
                         return -1;
                     }
-                    Locator card = cards.nth(i);
-                    Long cardJobId = extractJobIdFromCard(card);
+                    Locator card = cards == null ? null : cards.nth(i);
+                    Long cardJobId = card == null ? snapshot.get(i).getJobId() : extractJobIdFromCard(card);
                     Job51Entity incoming = cardJobId != null ? interceptedJobsById.get(cardJobId) : null;
                     if (incoming == null && i < apiSnapshot.size()) {
                         Job51Entity posCandidate = apiSnapshot.get(i);
@@ -1939,7 +2061,7 @@ public class Job51 {
                         }
                     }
                     if (incoming == null && cardJobId != null) {
-                        incoming = extractFallbackCardEntity(card, cardJobId);
+                        incoming = card == null ? snapshot.get(i) : extractFallbackCardEntity(card, cardJobId);
                     }
                     if (incoming == null || incoming.getJobId() == null) continue;
 
@@ -1948,6 +2070,7 @@ public class Job51 {
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
                     applyActiveSourceFields(incoming);
+                    BackgroundReads.checkActive();
                     Job51Service.UpsertObservationResult res =
                             job51Service.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;
@@ -1991,6 +2114,7 @@ public class Job51 {
                                 incoming.getTrackIdsJson(), activeTrackId));
                     }
                     applyActiveSourceFields(incoming);
+                    BackgroundReads.checkActive();
                     Job51Service.UpsertObservationResult res =
                             job51Service.upsertObservedJob(incoming, keyword, initialBaselineRun);
                     if (res == null || res.entity() == null) continue;
@@ -2153,6 +2277,8 @@ public class Job51 {
             }
 
             return processedCount;
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             log.error("采集 51job 当前页失败", e);
             return -1;
@@ -2397,37 +2523,55 @@ public class Job51 {
             if (detailClickedCount >= roundCap) break;
             String link = normalizeJobLink(job.getJobLink(), job.getJobId());
             if (job.getJobId() == null || isBlank(link)) continue;
+            BackgroundReads.checkActive();
             if (!job51Service.reserveDetailAttempt(dailyCap)) break;
 
             detailClickedCount++;
             boolean updated = false;
             Page detailPage = null;
             try {
-                detailPage = openWorkPage();
-                detailPage.navigate(link, new Page.NavigateOptions()
-                        .setTimeout(20_000)
-                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                PlaywrightUtil.sleep(2);
+                detailPage = BackgroundReads.read(this::openWorkPage);
+                final Page owned = detailPage;
+                if (BackgroundReads.active()) {
+                    BackgroundReads.read(() -> { owned.setDefaultTimeout(READ_LOCATOR_TIMEOUT_MS); return null; });
+                    BackgroundReads.navigate(owned, link, 20);
+                    BackgroundReads.pause(owned, 2000);
+                } else {
+                    owned.navigate(link, new Page.NavigateOptions().setTimeout(20_000)
+                            .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                    PlaywrightUtil.sleep(2);
+                }
 
                 if (checkAndRecordBlock(detailPage)) {
                     log.warn("51job 详情页触发{}，停止本轮详情补抓与自动投递", hitLoginExpired ? "登录失效" : "访问验证");
                     break;
                 }
-                if (!verifyDetailPageMatchesJob(detailPage, job.getJobId())) {
+                if (!BackgroundReads.read(() -> verifyDetailPageMatchesJob(owned, job.getJobId()))) {
                     log.warn("51job 详情页已跳转至其他岗位（目标 jobId={}，当前 URL={}），跳过写入 JD 防止串岗",
                             job.getJobId(), safeUrl(detailPage));
                     continue;
                 }
 
-                updated = enrichDetailFromCurrentPage(detailPage, job.getJobId());
+                if (BackgroundReads.active() && BackgroundReads.read(() ->
+                        isDetailJobClosedOnPage(owned, resolveDetailPrimaryActionScope(owned)))) {
+                    if (BackgroundReads.read(() -> verifyDetailPageMatchesJob(owned, job.getJobId()))) {
+                        BackgroundReads.checkActive();
+                        updated = job51Service.markJob51JobClosedWithoutTouchingUpdatedAt(job.getJobId());
+                    }
+                    continue;
+                }
+                updated = enrichDetailFromCurrentPage(owned, job.getJobId());
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception e) {
                 log.debug("补抓 51job 岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
             } finally {
+                if (detailPage != null) {
+                    try { BackgroundReads.close(detailPage); } catch (Exception ignored) {}
+                }
+                BackgroundReads.checkActive();
                 if (!updated && !isBlocked()) {
                     try { job51Service.touchDetailAttempted(job.getJobId()); } catch (Exception ignored) {}
-                }
-                if (detailPage != null) {
-                    try { detailPage.close(); } catch (Exception ignored) {}
                 }
             }
         }
@@ -2453,11 +2597,18 @@ public class Job51 {
         if (isBlank(jd) && isBlank(address) && isBlank(introduce)) {
             return false;
         }
+        if (BackgroundReads.active() && !BackgroundReads.read(() -> verifyDetailPageMatchesJob(detailPage, jobId))) return false;
+        BackgroundReads.checkActive();
         job51Service.updateDetailFields(jobId, jd, address, introduce, null);
         return true;
     }
 
     private String extractFirstText(Page targetPage, String... selectors) {
+        if (BackgroundReads.active()) {
+            return BackgroundReads.read(() -> (String) targetPage.evaluate("""
+                    selectors => selectors.map(sel => document.querySelector(sel)?.textContent?.trim()).find(Boolean) || null
+                    """, List.of(selectors)));
+        }
         for (String sel : selectors) {
             try {
                 Locator loc = targetPage.locator(sel).first();
@@ -2635,7 +2786,7 @@ public class Job51 {
     }
 
     private boolean jumpToPage(int pageNum, Long previousApiFirstId) {
-        Long previousFirstId = firstListedJobId(resolveCardLocator());
+        Long previousFirstId = firstPageId();
         if (previousFirstId == null) {
             previousFirstId = previousApiFirstId;
         }
@@ -2643,9 +2794,19 @@ public class Job51 {
             try {
                 if (shouldStop()) return false;
                 closeAnyModalOverlays();
-                Integer activePage = readActiveSearchPage();
+                Integer activePage = BackgroundReads.read(this::readActiveSearchPage);
                 if (Objects.equals(activePage, pageNum)) {
                     return waitForPageChange(pageNum, previousFirstId, false);
+                }
+                if (BackgroundReads.active()) {
+                    Runnable guard = BackgroundReads.guard();
+                    boolean triggered = captureSearchAction(() -> clickSearchPage(pageNum, activePage, guard), 6000);
+                    if (!triggered) return false;
+                    if (waitForPageChange(pageNum, previousFirstId, !lastPageApiEntities.isEmpty())) {
+                        BackgroundReads.read(() -> page.evaluate("window.scrollTo(0, 0)"));
+                        return true;
+                    }
+                    continue;
                 }
                 Runnable clickAction = null;
 
@@ -2718,14 +2879,50 @@ public class Job51 {
                     page.evaluate("window.scrollTo(0, 0)");
                     return true;
                 }
+            } catch (CancellationException cancelled) {
+                throw cancelled;
             } catch (Exception e) {
                 if (checkAndRecordBlock(page)) {
                     return false;
                 }
-                PlaywrightUtil.sleep(1);
+                pauseBetweenReads(1000);
             }
         }
         return false;
+    }
+
+    /** 此短动作在监听注册后执行，不把 Locator 或等待响应的工作传给平台线程。 */
+    private boolean clickSearchPage(int target, Integer active, Runnable guard) {
+        Locator pager = page.locator(".el-pagination").first();
+        var click = new Locator.ClickOptions().setTimeout(1500);
+        if (pager.count() > 0) {
+            Locator number = pager.locator(".el-pager li.number").filter(new Locator.FilterOptions()
+                    .setHasText(Pattern.compile("^\\s*" + target + "\\s*$"))).first();
+            if (number.count() > 0) {
+                if (shouldStop() || safeStr(number.getAttribute("class", new Locator.GetAttributeOptions()
+                        .setTimeout(300))).contains("active")) return false;
+                guard.run();
+                number.click(click);
+            } else {
+                if (active != null && active != target - 1) return false;
+                Locator next = pager.locator("button.btn-next:not([disabled]):not(.disabled)").first();
+                if (next.count() == 0 || !next.isEnabled(new Locator.IsEnabledOptions().setTimeout(300)) || shouldStop()) return false;
+                guard.run();
+                next.click(click);
+            }
+        } else {
+            Locator input = page.locator("#jump_page").first();
+            if (input.count() == 0 || shouldStop()) return false;
+            guard.run();
+            input.fill(String.valueOf(target), new Locator.FillOptions().setTimeout(1000));
+            Locator go = page.locator("span.jumpPage").first();
+            if (shouldStop()) return false;
+            boolean hasButton = go.count() > 0;
+            guard.run();
+            if (hasButton) go.click(click);
+            else input.press("Enter", new Locator.PressOptions().setTimeout(1000));
+        }
+        return true;
     }
 
     private Integer readActiveSearchPage() {
@@ -2744,13 +2941,13 @@ public class Job51 {
             if (checkAndRecordBlock(page)) {
                 return false;
             }
-            Integer activePage = readActiveSearchPage();
-            Long currentFirstId = firstListedJobId(resolveCardLocator());
+            Integer activePage = BackgroundReads.read(this::readActiveSearchPage);
+            Long currentFirstId = firstPageId();
             if (currentFirstId == null && !lastPageApiEntities.isEmpty()) {
                 currentFirstId = lastPageApiEntities.get(0).getJobId();
             }
             if (isConfirmedPageChange(pageNum, activePage, previousFirstId, currentFirstId, responseReceived)) return true;
-            if (check < 4) PlaywrightUtil.sleepMs(300);
+            if (check < 4) pauseBetweenReads(300);
         }
         return false;
     }
@@ -2951,27 +3148,30 @@ public class Job51 {
         // 清理遮罩层时只点击安全关闭/取消控件，绝不点击「确定」等可能触发提交的动作按钮
         try {
             for (int t = 0; t < 2; t++) {
-                boolean closed = false;
-                Locator closeBtn = page.locator(
-                        ".success-popup img.close-button, " +
-                        "button.el-dialog__headerbtn, button.el-message-box__headerbtn, " +
-                        "button[aria-label='Close'], .van-popup__close-icon, " +
-                        ".el-dialog__footer button:has-text('取消'), .el-dialog__footer button:has-text('关闭'), " +
-                        ".el-dialog__footer button:has-text('知道了'), .el-message-box__btns button:has-text('取消'), " +
-                        ".el-message-box__btns button:has-text('关闭'), .el-message-box__btns button:has-text('知道了'), " +
-                        "[role='dialog'] button:has-text('关闭'), [role='dialog'] button:has-text('取消'), " +
-                        "[role='dialog'] button:has-text('知道了')"
-                ).first();
-                if (closeBtn.count() > 0 && isVisibleSafe(closeBtn)) {
-                    try {
-                        closeBtn.click(new Locator.ClickOptions().setForce(true).setTimeout(2000));
-                        closed = true;
-                    } catch (Exception ignored) {}
-                }
-                if (!closed) break;
-                PlaywrightUtil.sleep(1);
+                Runnable guard = BackgroundReads.guard();
+                if (!BackgroundReads.read(() -> closeOneOverlay(guard))) break;
+                pauseBetweenReads(1000);
             }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception ignored) {}
+    }
+
+    private boolean closeOneOverlay(Runnable guard) {
+        Locator closeBtn = page.locator(
+                ".success-popup img.close-button, " +
+                "button.el-dialog__headerbtn, button.el-message-box__headerbtn, " +
+                "button[aria-label='Close'], .van-popup__close-icon, " +
+                ".el-dialog__footer button:has-text('取消'), .el-dialog__footer button:has-text('关闭'), " +
+                ".el-dialog__footer button:has-text('知道了'), .el-message-box__btns button:has-text('取消'), " +
+                ".el-message-box__btns button:has-text('关闭'), .el-message-box__btns button:has-text('知道了'), " +
+                "[role='dialog'] button:has-text('关闭'), [role='dialog'] button:has-text('取消'), " +
+                "[role='dialog'] button:has-text('知道了')"
+        ).first();
+        if (closeBtn.count() == 0 || !isVisibleSafe(closeBtn) || shouldStop()) return false;
+        guard.run();
+        closeBtn.click(new Locator.ClickOptions().setForce(true).setTimeout(2000));
+        return true;
     }
 
     boolean isSecurityOrLoginPage(Page targetPage) {
@@ -2983,7 +3183,7 @@ public class Job51 {
     }
 
     private boolean checkAndRecordBlock(Page targetPage) {
-        return recordBlock(findDeliveryBlock(targetPage));
+        return recordBlock(BackgroundReads.read(() -> findDeliveryBlock(targetPage)));
     }
 
     private boolean recordBlock(DeliveryBlock block) {
@@ -3169,7 +3369,9 @@ public class Job51 {
     }
 
     private static String safeUrl(Page p) {
-        try { return p != null && p.url() != null ? p.url() : ""; } catch (Exception ignored) { return ""; }
+        return BackgroundReads.read(() -> {
+            try { return p != null && p.url() != null ? p.url() : ""; } catch (Exception ignored) { return ""; }
+        });
     }
 
     private static String safeDeliveryStatus(Job51Entity entity) {

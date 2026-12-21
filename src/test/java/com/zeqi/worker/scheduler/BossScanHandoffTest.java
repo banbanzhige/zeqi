@@ -37,12 +37,12 @@ class BossScanHandoffTest {
     private final BossJobService service;
     private final Boss worker = mock(Boss.class);
     private final BossConfig settings = new BossConfig();
+    private final ConfigService config = mock(ConfigService.class);
 
     BossScanHandoffTest() {
         when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(page);
         when(browser.isLoggedIn("boss")).thenReturn(true);
         when(browser.callTrackingLoginExpiry(eq("boss"), any(), any())).thenReturn(result);
-        var config = mock(ConfigService.class);
         when(config.getBossConfig()).thenReturn(settings);
         service = new BossJobService(browser, config, mock(BossService.class), mock(PlatformRiskCooldown.class),
                 provider(worker), provider(mock(PreferenceProfileService.class)), provider(scoring));
@@ -109,6 +109,94 @@ class BossScanHandoffTest {
         verify(browser, never()).callTrackingLoginExpiry(any(), any(), any());
         verify(browser).releaseScheduledBackgroundScanPage("boss", page, false);
         assertTrue(coordinator.tryFreezeMaintenance());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void manualKeywordScanSharesAnotherReaderButRetainsAccountUntilScored(boolean full) {
+        settings.setKeywords(List.of("测试"));
+        settings.setAutoGreet(true);
+        coordinator.configureCapacity(new PlatformMonitorCoordinator.Capacity("CUSTOM", 2));
+        try (var other = coordinator.tryAcquire("zhilian", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+            assertNotNull(other);
+            when(worker.executeReadOnlyMonitor(any(), any())).thenAnswer(call -> {
+                assertTrue(other.ownsBrowser());
+                assertEquals(2L, coordinator.getCoordinatorSnapshot().get("browserUsed"));
+                assertFalse(coordinator.tryAcquireBrowserSlot("liepin"));
+                return result;
+            });
+            when(scoring.rescoreAfterScan(eq("boss"), any(), isNull())).thenAnswer(call -> {
+                assertEquals("zhilian", coordinator.getActiveBrowserPlatform());
+                assertTrue(coordinator.isAccountBusy("boss"));
+                verify(browser).resumeBossMonitoring();
+                verify(browser).releaseScheduledBackgroundScanPage("boss", page, false);
+                return 1;
+            });
+            if (full) service.executeDelivery(null, null, true, null);
+            else assertEquals(result, service.executeMonitorScan(null, "MANUAL", null, null, true));
+            verify(worker).setExecutionMode(full ? Boss.ExecutionMode.FULL_DELIVERY : Boss.ExecutionMode.MONITOR_SCAN);
+            verify(worker).setConfig(argThat(c -> !c.getAutoGreet()));
+            verify(worker).executeReadOnlyMonitor(any(), any());
+            verify(browser, never()).callTrackingLoginExpiry(any(), any(), any());
+            verify(notifications).onPlatformScanCompletedAsync("boss", Map.of(), List.of(41L));
+            assertTrue(settings.getAutoGreet());
+            assertFalse(coordinator.isAccountBusy("boss"));
+        }
+    }
+
+    @Test
+    void manualSchedulerCanJoinAnotherReaderButCannotJoinDelivery() throws Exception {
+        settings.setKeywords(List.of("测试"));
+        coordinator.configureCapacity(new PlatformMonitorCoordinator.Capacity("CUSTOM", 2));
+        var scheduler = new BossMonitorScheduler(config, null, service, browser);
+        ReflectionTestUtils.setField(scheduler, "monitorCoordinator", coordinator);
+        try (var delivery = coordinator.tryAcquire("job51", PlatformMonitorCoordinator.Operation.DELIVERY)) {
+            assertNotNull(delivery);
+            assertEquals(false, scheduler.triggerScanNow(null, null, null, true).get("success"));
+            verify(browser, never()).ensureLoggedInOrWake("boss");
+        }
+        var finished = new CountDownLatch(1);
+        when(browser.ensureLoggedInOrWake("boss")).thenReturn(true);
+        when(worker.executeReadOnlyMonitor(any(), any())).thenReturn(result);
+        when(scoring.rescoreAfterScan(eq("boss"), any(), isNull())).thenReturn(1);
+        try (var other = coordinator.tryAcquire("job51", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+            assertNotNull(other);
+            assertEquals(true, scheduler.triggerScanNow(msg -> {
+                if ("success".equalsIgnoreCase(msg.getType())) finished.countDown();
+            }, null, null, true).get("success"));
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+            verify(worker).executeReadOnlyMonitor(any(), any());
+            assertTrue(other.ownsBrowser());
+        }
+    }
+
+    @Test
+    void changedGreetingModeAfterClaimCannotRunAWriterInTheSharedSlot() {
+        settings.setKeywords(List.of("测试"));
+        var changed = new BossConfig();
+        changed.setKeywords(List.of("测试"));
+        changed.setAutoGreet(true);
+        when(config.getBossConfig()).thenReturn(settings, changed);
+        assertNull(service.executeMonitorScan(null, "MANUAL"));
+        verify(worker, never()).executeReadOnlyMonitor(any(), any());
+        verify(browser, never()).callTrackingLoginExpiry(any(), any(), any());
+        verify(browser).releaseScheduledBackgroundScanPage("boss", page, false);
+        assertTrue(coordinator.tryFreezeMaintenance());
+    }
+
+    @Test
+    void sortedMonitorAndExpectationFeedUseExclusiveCompatibility() {
+        settings.setKeywords(List.of("测试"));
+        settings.setMonitorPreferLatestSort(true);
+        assertFalse(BossJobService.supportsReadSteps(settings));
+        assertTrue(Boss.supportsReadOnlyKeywords(settings, Boss.ExecutionMode.FULL_DELIVERY, false));
+        assertEquals(result, service.executeMonitorScan(null, "MANUAL"));
+        settings.setEnableExpectFeed(true);
+        assertFalse(Boss.supportsReadOnlyKeywords(settings, Boss.ExecutionMode.FULL_DELIVERY, true));
+        service.executeDelivery(null, null, true, null);
+        verify(worker, never()).executeReadOnlyMonitor(any(), any());
+        verify(browser, times(2)).callTrackingLoginExpiry(eq("boss"), any(), any());
+        verify(scoring, times(2)).rescoreAfterScan(eq("boss"), any(), isNull());
     }
 
     @Test

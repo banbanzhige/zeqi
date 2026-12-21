@@ -11,6 +11,9 @@ import com.zeqi.application.scoring.mapper.JobTrackMapper;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
 import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
 import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
+import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformCapabilities;
 import com.zeqi.application.scoring.platform.WpinPlatformJobAdapter;
@@ -32,6 +35,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.sqlite.SQLiteDataSource;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.mockito.ArgumentCaptor;
@@ -505,6 +510,65 @@ class WpinPlatformTest {
     }
 
     @Test
+    void closingScanTabFreesBrowserButKeepsAccountAndMaintenanceUntilScored() throws Exception {
+        var browser = mock(PlaywrightManager.class);
+        var db = mock(WpinService.class);
+        var page = mock(Page.class);
+        stubNavigation(page);
+        var coordinator = new PlatformMonitorCoordinator();
+        var tracks = mock(JobTrackService.class);
+        var scorer = mock(PreScreenScoringService.class);
+        var tabClosed = new CountDownLatch(1);
+        var scoring = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(browser.ensureLoggedInOrWake("wpin")).thenReturn(true);
+        when(browser.callWithScanTab(eq("wpin"), any(), any())).thenAnswer(inv -> {
+            Function<Page, ?> collect = inv.getArgument(1);
+            try { return collect.apply(page); }
+            finally { tabClosed.countDown(); }
+        });
+        when(db.getConfig()).thenReturn(WpinConfigDto.builder().enableKeywordSearch(true).detailBudgetPerRun(0).build());
+        when(db.resolveKeywordTasks(null)).thenReturn(List.of(new WpinService.KeywordTask("生产", List.of(7L, 8L))));
+        when(page.content()).thenReturn("""
+                <div class="J_jobsList"><a href="/jobs/jobs-show-42-.htm">海外生产经理</a></div>
+                """);
+        when(db.upsertJob(any(), eq(false), anyList(), anyString())).thenAnswer(inv ->
+                new WpinService.UpsertOutcome(inv.getArgument(0), true));
+        when(scorer.rescoreAfterScan(eq("wpin"), any(), eq(7L))).thenAnswer(inv -> {
+            scoring.countDown();
+            release.await(10, TimeUnit.SECONDS);
+            return 1;
+        });
+        var collector = new WpinCollector();
+        ReflectionTestUtils.setField(collector, "playwrightManager", browser);
+        ReflectionTestUtils.setField(collector, "wpinService", db);
+        ReflectionTestUtils.setField(collector, "jobTrackService", tracks);
+        ReflectionTestUtils.setField(collector, "preScreenScoringService", scorer);
+        var scheduler = new WpinMonitorScheduler(db, collector);
+        ReflectionTestUtils.setField(scheduler, "monitorCoordinator", coordinator);
+        assertTrue(scheduler.runNowAsync(null, "MANUAL"));
+        try {
+            assertTrue(scoring.await(5, TimeUnit.SECONDS));
+            assertEquals(0, tabClosed.getCount());
+            assertTrue(coordinator.isAccountBusy("wpin"));
+            assertFalse(coordinator.tryFreezeMaintenance());
+            assertNull(coordinator.tryAcquire("wpin", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP));
+            try (var other = coordinator.tryAcquire("gxrc", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+                assertNotNull(other);
+            }
+        } finally {
+            release.countDown();
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (scheduler.isRunning() && System.nanoTime() < deadline) Thread.sleep(10);
+        assertFalse(scheduler.isRunning());
+        assertFalse(coordinator.hasActiveRuns());
+        verify(scorer).rescoreAfterScan(eq("wpin"), any(), eq(7L));
+        verify(scorer).rescoreAfterScan(eq("wpin"), any(), eq(8L));
+        verifyNoMoreInteractions(scorer);
+    }
+
+    @Test
     void fastInPageFetchCollectsDetailsWithoutExtraNavigationsAndRespectsWaf() {
         var browser = mock(PlaywrightManager.class);
         var service = mock(WpinService.class);
@@ -878,7 +942,7 @@ class WpinPlatformTest {
         WpinService wpinService = mock(WpinService.class);
         when(wpinService.getConfig()).thenReturn(WpinConfigDto.builder().monitorEnabled(false).build());
         WpinCollector collector = mock(WpinCollector.class);
-        when(collector.executeCollection(isNull(), eq(false), any(), any())).thenReturn(
+        when(collector.collectPages(isNull(), eq(false), any(), any())).thenReturn(() ->
                 WpinCollector.CollectionResult.builder()
                         .scannedCount(0)
                         .newJobCount(0)
