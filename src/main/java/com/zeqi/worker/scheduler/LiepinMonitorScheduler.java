@@ -5,6 +5,7 @@ import com.zeqi.application.scoring.service.AiAdvisorService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.liepin.Liepin;
 import com.zeqi.worker.liepin.LiepinConfig;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -412,6 +413,9 @@ public class LiepinMonitorScheduler {
         status.put("stopping", id != null && liepinJobService.isStopping());
         status.put("currentTriggerSource", liepinJobService.getCurrentTriggerSource());
         status.put("currentTaskMode", liepinJobService.getCurrentTaskMode());
+        MonitorProgress.putTrack(status, liepinJobService.getCurrentActiveTrackId(),
+                liepinJobService.getCurrentActiveTrackName(), liepinJobService.getCurrentActiveTrackIndex(),
+                liepinJobService.getCurrentTotalActiveTracks());
         status.put("recentRuns", liepinJobService.getRecentRuns());
         LocalDateTime next = nextScanAt;
         status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));

@@ -3,6 +3,7 @@ package com.zeqi.application.soe.service;
 import com.zeqi.application.soe.dto.SoeModels.SoeConfigDto;
 import com.zeqi.application.soe.dto.SoeModels.SourceItemView;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zeqi.worker.service.BossJobService;
 import lombok.RequiredArgsConstructor;
@@ -43,6 +44,7 @@ public class SoeMonitorScheduler {
 
     private final PlatformTaskState scanState = new PlatformTaskState();
     private volatile String currentTriggerSource;
+    private volatile MonitorProgress currentProgress;
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ConcurrentLinkedDeque<>();
     private com.zeqi.worker.service.ScanHistory scanHistory;
 
@@ -85,6 +87,8 @@ public class SoeMonitorScheduler {
     public Map<String, Object> queueStatus() {
         var status = getStatusSnapshot(false);
         status.put("runId", scanState.scanId());
+        MonitorProgress progress = currentProgress;
+        if (progress != null) progress.appendTrack(status);
         status.put("stopping", scanState.isStopping());
         status.put("currentTriggerSource", currentTriggerSource);
         status.put("recentRuns", new ArrayList<>(recentRuns));
@@ -152,18 +156,16 @@ public class SoeMonitorScheduler {
             LocalDateTime runStart = startedAt;
             SoeCollectionService.RunResult result = null;
             try {
+                var progress = new MonitorProgress(scanState.scanId(), msg -> {
+                    currentProgressMessage = msg.getMessage();
+                    if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
+                    if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
+                    Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
+                    if (sink != null) sink.accept(msg);
+                });
+                currentProgress = progress;
                 result = collectionService.executeRun(
-                        explicitSourceId,
-                        explicitTrackId,
-                        scanState::isStopping,
-                        msg -> {
-                            currentProgressMessage = msg.getMessage();
-                            if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
-                            if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
-                            Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
-                            if (sink != null) sink.accept(msg);
-                        }
-                );
+                        explicitSourceId, explicitTrackId, scanState::isStopping, progress);
                 lastScannedCount = result.getScannedCount();
                 lastNewJobCount = result.getNewJobCount();
                 lastMessage = result.getSummaryMessage();
@@ -187,6 +189,7 @@ public class SoeMonitorScheduler {
                     } finally {
                         currentProgressMessage = null;
 
+                        currentProgress = null;
                         scanState.finish();
                     }
                 }

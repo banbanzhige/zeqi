@@ -7,12 +7,12 @@ import {
   CirclePause, History as HistoryIcon, Loader2, Play, Radio, RefreshCw, Settings2, X,
 } from 'lucide-react'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
-import { DeliveryList, useQueueCenter } from '@/app/components/SingleDeliverProvider'
-import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
+import { ActiveScanTrack, DeliveryList, useQueueCenter } from '@/app/components/SingleDeliverProvider'
+import type { PlatformId } from '@/lib/platforms'
 import { API_BASE } from '@/lib/api'
 import { isActiveAnalysisTask } from '@/lib/analysis-tasks'
 import {
-  batchApi, imageWarning, isPending, outcomeLabel, postQueueAction, QUEUE_API, queueRequest,
+  batchApi, imageWarning, isPending, outcomeLabel, postQueueAction, QUEUE_API, queuePlatform, queueRequest,
   type Activity, type DeliveryRecord, type Plan, type DigestPlan,
 } from '@/lib/queue-center'
 
@@ -39,8 +39,8 @@ const scanResult: Record<string, string> = {
   LOGIN_EXPIRED: '需登录', RISK_PAUSED: '需验证', SKIPPED: '已跳过',
 }
 
-function platformTitle(platform: PlatformId) {
-  return getPlatformDescriptor(platform).displayName
+function platformTitle(platform?: string) {
+  return platform ? queuePlatform(platform)?.displayName ?? platform : '未标明平台'
 }
 
 function timeLabel(value?: string, zone?: string) {
@@ -52,13 +52,16 @@ function timeLabel(value?: string, zone?: string) {
 }
 
 function jobHref(platform: PlatformId, jobId: number, trackId?: number | null) {
-  return getPlatformDescriptor(platform).routePath + '?tab=jobs&jobId=' + jobId + (trackId ? '&trackId=' + trackId : '')
+  const route = queuePlatform(platform)?.routePath
+  return route && route + '?tab=jobs&jobId=' + jobId + (trackId ? '&trackId=' + trackId : '')
 }
 
 function PlatformName({ platform }: { platform: PlatformId }) {
-  return <Link href={getPlatformDescriptor(platform).routePath} className="inline-flex items-center gap-2.5 text-sm font-medium hover:text-primary">
+  const descriptor = queuePlatform(platform)
+  if (!descriptor) return <span className="break-all text-sm font-medium">{platform}</span>
+  return <Link href={descriptor.routePath} className="inline-flex items-center gap-2.5 text-sm font-medium hover:text-primary">
     <PlatformBrandLogo platform={platform} className="h-7 w-7 shrink-0 rounded-lg" />
-    {platformTitle(platform)}
+    {descriptor.displayName}
   </Link>
 }
 
@@ -75,6 +78,7 @@ function PlanRow({ plan, activity, act, busy }: {
   plan?: Plan; activity: Activity; act: Act; busy: string
 }) {
   const { platform, snapshot: status } = activity
+  const route = queuePlatform(platform)?.routePath
   const [editing, setEditing] = useState(false)
   const [interval, setIntervalText] = useState('')
   const [from, setFrom] = useState('')
@@ -110,7 +114,8 @@ function PlanRow({ plan, activity, act, busy }: {
           <Play size={13} />立即采集
         </button>
         {!plan.enabled && plan.autoContact
-          ? <Link className={button} href={getPlatformDescriptor(platform).routePath + '?tab=config'}>核对自动联系设置</Link>
+          ? route ? <Link className={button} href={route + '?tab=config'}>核对自动联系设置</Link>
+            : <span className="text-xs text-muted-foreground">请先在对应平台核对自动联系设置</span>
           : <button className={button} disabled={!!busy} onClick={() => void toggle()}>
             {plan.enabled ? <CirclePause size={14} /> : <CalendarClock size={14} />}{plan.enabled ? '暂停计划' : '开启计划'}
           </button>}
@@ -143,6 +148,7 @@ function PlanRow({ plan, activity, act, busy }: {
 
 function ReviewRow({ row, act, busy, zone }: { row: DeliveryRecord; act: Act; busy: string; zone: string }) {
   const [checking, setChecking] = useState(false)
+  const href = jobHref(row.platform, row.jobId, row.trackId)
   const review = async (decision: 'SENT' | 'NOT_SENT' | 'READ') => {
     const ok = await act(row.itemId, () => postQueueAction(batchApi(row.platform) + '/items/' + row.itemId + '/review', { decision }),
       decision === 'READ' ? '已读' : '已记录核对结果，未重新发送')
@@ -155,7 +161,7 @@ function ReviewRow({ row, act, busy, zone }: { row: DeliveryRecord; act: Act; bu
         <p>{outcomeLabel(row)}</p>
         <p className="mt-0.5 text-xs text-muted-foreground">{timeLabel(row.updatedAt, zone)}{imageWarning(row) && ' · 请勿重复发送文字'}</p>
       </div>
-      <Link className="text-xs font-medium text-primary hover:underline" href={jobHref(row.platform, row.jobId, row.trackId)}>查看岗位</Link>
+      {href && <Link className="text-xs font-medium text-primary hover:underline" href={href}>查看岗位</Link>}
       {row.status === 'UNCONFIRMED'
         ? <button className={button} disabled={!!busy} onClick={() => setChecking(!checking)}>核对结果</button>
         : !row.acknowledged && (row.status === 'FAILED' || imageWarning(row) || ['RISK', 'LOGIN'].includes(row.resultCode ?? ''))
@@ -315,14 +321,14 @@ function AnalysisList({ tasks, busy, act, failed = false }: {
     {groups.size > 1 && <div className="py-2"><select aria-label="按求职方向筛选研判" value={scope}
       className="rounded-lg border bg-background p-2 text-xs" onChange={e => { setScope(e.target.value); setChecked([]) }}>
       <option value="all">全部方向</option>
-      {Array.from(groups, ([key, task]) => <option key={key} value={key}>{getPlatformDescriptor(task.platform).displayName} · 方向 {task.trackId ?? '默认'}</option>)}
+      {Array.from(groups, ([key, task]) => <option key={key} value={key}>{platformTitle(task.platform)} · 方向 {task.trackId ?? '默认'}</option>)}
     </select></div>}
     {report && <p role="status" className="py-3 text-xs text-primary">{report}</p>}
     {visible.map(task => <div key={task.id} className="flex flex-wrap items-center gap-3 py-3 text-sm">
       <input type="checkbox" aria-label={'选择研判任务 ' + task.id} checked={ids.includes(task.id)}
         disabled={!!busy || !eligible.includes(task) || (ids.length >= 100 && !ids.includes(task.id))}
         onChange={e => setChecked(e.target.checked ? [...ids, task.id] : ids.filter(id => id !== task.id))} />
-      <span>{getPlatformDescriptor(task.platform).displayName}</span>
+      <span>{platformTitle(task.platform)}</span>
       <span className="text-xs text-muted-foreground">{task.taskSource === 'AUTO' ? '自动' : task.taskSource === 'MANUAL' ? '手动' : '历史任务'}</span>
       <span className="privacy-mask min-w-24 flex-1">{task.jobName || '所选岗位'}{task.companyName ? ' · ' + task.companyName : ''}</span>
       <span className="text-xs text-muted-foreground">{failed ? '未完成' : task.status === 'QUEUED' ? '排队中' : task.status === 'COLLECTING' ? '收集资料' : '正在研判'}</span>
@@ -398,10 +404,13 @@ export default function QueuesPage() {
     </div>}
     {snapshot && tab === 'overview' && <>
       {pending > 0 && <Section title={'需要你处理 · ' + pending} extra={<AlertCircle size={18} className="text-amber-600" />}>
-        {alerts.map(({ platform, snapshot: a }) => <div key={platform} className="flex flex-wrap items-center gap-3 py-3">
-          <PlatformName platform={platform} /><span className="flex-1 text-xs">{a.accountMismatchWarning ? '账号已变化' : '需要完成验证'}</span>
-          <Link className={button} href={getPlatformDescriptor(platform).routePath}>前往处理<ChevronRight size={13} /></Link>
-        </div>)}
+        {alerts.map(({ platform, snapshot: a }) => {
+          const route = queuePlatform(platform)?.routePath
+          return <div key={platform} className="flex flex-wrap items-center gap-3 py-3">
+            <PlatformName platform={platform} /><span className="flex-1 text-xs">{a.accountMismatchWarning ? '账号已变化' : '需要完成验证'}</span>
+            {route && <Link className={button} href={route}>前往处理<ChevronRight size={13} /></Link>}
+          </div>
+        })}
         {snapshot.issues.length > 0 && <DeliveryHistory act={act} busy={busy} issuesOnly />}
       </Section>}
       <section className={panel + ' overflow-hidden'}>
@@ -425,7 +434,11 @@ export default function QueuesPage() {
       </section>
       {active.length > 0 && <Section title="正在采集">
         {active.map(({ platform, snapshot: a }) => <div key={platform} className="flex flex-wrap items-center gap-4 py-4">
-          <PlatformName platform={platform} /><p className="privacy-mask min-w-36 flex-1 text-sm text-muted-foreground">{a.currentProgressMessage || '正在准备采集'}</p>
+          <PlatformName platform={platform} />
+          <div className="min-w-36 flex-1 space-y-1">
+            <ActiveScanTrack status={a} />
+            <p className="privacy-mask break-words text-sm text-muted-foreground">{a.currentProgressMessage || '正在准备采集'}</p>
+          </div>
           {a.currentProgressCurrent != null && <span className="text-xs tabular-nums">{a.currentProgressCurrent}{a.currentProgressTotal ? ' / ' + a.currentProgressTotal : ''}</span>}
           {a.runId && <button className={button} disabled={!!busy || a.stopping} onClick={() => void stop(platform, a.runId!)}>
             {a.stopping ? '正在停止…' : '停止本轮'}</button>}

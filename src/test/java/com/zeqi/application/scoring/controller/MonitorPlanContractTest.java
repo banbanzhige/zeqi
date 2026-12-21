@@ -2,6 +2,7 @@ package com.zeqi.application.scoring.controller;
 
 import com.zeqi.application.gxrc.dto.GxrcModels.GxrcConfigDto;
 import com.zeqi.application.gxrc.service.GxrcService;
+import com.zeqi.application.scoring.platform.*;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.MonitorPlanService;
 import com.zeqi.application.scoring.service.MonitorPlanService.Patch;
@@ -38,16 +39,64 @@ class MonitorPlanContractTest {
     private final WpinService wpin = mock(WpinService.class);
     private final GxrcService gxrc = mock(GxrcService.class);
     private final SoeService soe = mock(SoeService.class);
-    private final MonitorPlanService plans = new MonitorPlanService(boss, zhilian, liepin, job51, wpin, gxrc, soe);
     private final Job51MonitorScheduler scheduler = mock(Job51MonitorScheduler.class);
     private final SoeMonitorScheduler http = mock(SoeMonitorScheduler.class);
     private final PlatformMonitorCoordinator coordinator = new PlatformMonitorCoordinator();
-    private final QueueCenterController center = new QueueCenterController(coordinator,
-            mock(ManualBatchDeliverService.class), plans, mock(JobAnalysisQueueService.class),
-            mock(PlatformCommAutoSyncScheduler.class), mock(BossMonitorScheduler.class),
-            mock(ZhilianMonitorScheduler.class), mock(LiepinMonitorScheduler.class), scheduler,
-            mock(WpinMonitorScheduler.class), mock(GxrcMonitorScheduler.class), http,
-            mock(NotificationRhythmService.class));
+    private final BuiltInMonitorPlugins bindings = new BuiltInMonitorPlugins();
+    private final List<PlatformMonitorPlugin> seven = List.of(
+            bindings.bossMonitorPlugin(boss, mock(BossMonitorScheduler.class)),
+            bindings.zhilianMonitorPlugin(zhilian, mock(ZhilianMonitorScheduler.class)),
+            bindings.liepinMonitorPlugin(liepin, mock(LiepinMonitorScheduler.class)),
+            bindings.job51MonitorPlugin(job51, scheduler),
+            bindings.wpinMonitorPlugin(wpin, mock(WpinMonitorScheduler.class)),
+            bindings.gxrcMonitorPlugin(gxrc, mock(GxrcMonitorScheduler.class)),
+            bindings.soeMonitorPlugin(soe, http));
+    private final PlatformMonitorPluginRegistry registry = new PlatformMonitorPluginRegistry(seven);
+    private final MonitorPlanService plans = new MonitorPlanService(registry);
+    private final QueueCenterController center = center(registry);
+
+    private QueueCenterController center(PlatformMonitorPluginRegistry plugins) {
+        return new QueueCenterController(coordinator, mock(ManualBatchDeliverService.class),
+                new MonitorPlanService(plugins), mock(JobAnalysisQueueService.class),
+                mock(PlatformCommAutoSyncScheduler.class), plugins, mock(NotificationRhythmService.class));
+    }
+
+    @Test
+    void eighthPluginParticipatesWithoutChangingPlatformEnumsOrQueueRouting() {
+        var extra = mock(PlatformMonitorPlugin.class);
+        when(extra.platform()).thenReturn("sample8");
+        when(extra.capabilities()).thenReturn(PlatformCapabilities.builder().platform("sample8")
+                .supportsMonitor(true).requiresLogin(false).build());
+        when(extra.queueStatus()).thenReturn(Map.of("currentActiveTrackId", 4L, "currentActiveTrackName", "方向甲",
+                "currentActiveTrackIndex", 1, "currentTotalActiveTracks", 2, "secret", "hidden"));
+        when(extra.readPlan()).thenReturn(new MonitorPlanService.Plan("sample8", false, 40, "08:00-19:00", 30, 90, false));
+        when(extra.stopCurrentRun("run8")).thenReturn(true);
+        when(extra.triggerReadOnlyScan()).thenReturn(Map.of("success", true));
+        var plugins = new java.util.ArrayList<>(seven);
+        plugins.add(extra);
+        var dynamic = center(new PlatformMonitorPluginRegistry(plugins));
+        var state = dynamic.overview();
+        assertEquals(8, ((Map<?, ?>) state.get("plans")).size());
+        var last = (Map<?, ?>) ((List<?>) state.get("activities")).getLast();
+        assertEquals("sample8", last.get("platform"));
+        var snap = (Map<?, ?>) last.get("snapshot");
+        assertEquals("方向甲", snap.get("currentActiveTrackName"));
+        assertEquals(4L, snap.get("currentActiveTrackId"));
+        assertEquals(1, snap.get("currentActiveTrackIndex"));
+        assertEquals(2, snap.get("currentTotalActiveTracks"));
+        assertFalse(snap.containsKey("secret"));
+        var patch = new Patch(null, 40, null);
+        dynamic.updatePlan("SAMPLE8", patch);
+        verify(extra).updatePlan(patch);
+        verify(extra).onPlanUpdated(false);
+        assertEquals(true, dynamic.run("sample8").get("success"));
+        assertEquals(true, dynamic.stop("sample8", "run8").get("success"));
+        when(extra.queueStatus()).thenReturn(Map.of("pausedByRisk", true));
+        assertThrows(IllegalStateException.class, () -> dynamic.run("sample8"));
+        verify(extra, times(1)).triggerReadOnlyScan();
+        plugins.add(extra);
+        assertThrows(IllegalArgumentException.class, () -> new PlatformMonitorPluginRegistry(plugins));
+    }
 
     MonitorPlanContractTest() {
         when(boss.loadBossConfig()).thenReturn(new BossConfig());
@@ -58,6 +107,21 @@ class MonitorPlanContractTest {
         when(gxrc.getConfig()).thenReturn(GxrcConfigDto.builder().build());
         var config = SoeConfigDto.builder().monitorActiveHours("08:00-22:00").monitorIntervalMinutes(360).build();
         when(soe.getConfig()).thenReturn(config);
+    }
+
+    @Test
+    void healthChecksDistinguishExpiredSessionFromSavedSessionAndPublicSources() {
+        var state = new java.util.HashMap<String, Object>(Map.of("loginChecked", true, "monitorEnabled", true));
+        when(scheduler.getStatusSnapshot()).thenReturn(state);
+        when(http.getStatusSnapshot()).thenReturn(state);
+        assertTrue(registry.require("51job").inspectHealth().isPresent());
+        assertTrue(registry.require("soe").inspectHealth().isEmpty());
+        assertEquals(PlatformCapabilities.ExecutionTransport.HTTP, registry.require("soe").capabilities().getExecutionTransport());
+        state.put("savedSession", true);
+        assertTrue(registry.require("job51").inspectHealth().isEmpty());
+        state.put("pausedByRisk", true);
+        state.put("pauseReason", "等待确认");
+        assertEquals("等待确认", registry.require("job51").inspectHealth().orElseThrow());
     }
 
     @Test
@@ -101,7 +165,8 @@ class MonitorPlanContractTest {
 
     @Test
     void invalidLimitsHoursAndImplicitContactNeverPersist() {
-        for (String key : MonitorPlanService.PLATFORMS) {
+        for (var plugin : registry.all()) {
+            String key = plugin.platform();
             var current = plans.read(key);
             assertThrows(IllegalArgumentException.class, () -> plans.update(key, new Patch(true, current.minMinutes() - 1, null)));
             assertThrows(IllegalArgumentException.class, () -> plans.update(key, new Patch(true, current.maxMinutes() + 1, null)));

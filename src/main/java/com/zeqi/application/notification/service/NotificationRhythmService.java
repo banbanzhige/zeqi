@@ -24,10 +24,7 @@ import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.service.BossService;
-import com.zeqi.worker.scheduler.BossMonitorScheduler;
-import com.zeqi.worker.scheduler.Job51MonitorScheduler;
-import com.zeqi.worker.scheduler.LiepinMonitorScheduler;
-import com.zeqi.worker.scheduler.ZhilianMonitorScheduler;
+import com.zeqi.application.scoring.platform.PlatformMonitorPluginRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -95,17 +92,7 @@ public class NotificationRhythmService {
     private JobApplicationTrackerMapper trackerMapper;
 
     @Autowired(required = false)
-    private ObjectProvider<BossMonitorScheduler> bossSchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<ZhilianMonitorScheduler> zhilianSchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<LiepinMonitorScheduler> liepinSchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<Job51MonitorScheduler> job51SchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<com.zeqi.worker.gxrc.GxrcMonitorScheduler> gxrcSchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<com.zeqi.worker.wpin.WpinMonitorScheduler> wpinSchedulerProvider;
+    private ObjectProvider<PlatformMonitorPluginRegistry> monitorPlugins;
 
     public void setCommSnapshotMapperForTesting(PlatformCommSnapshotMapper commSnapshotMapper) {
         this.commSnapshotMapper = commSnapshotMapper;
@@ -1171,39 +1158,18 @@ public class NotificationRhythmService {
 
     private List<String> inspectUnhealthyPlatforms() {
         List<String> alerts = new ArrayList<>();
-        checkSchedulerStatus(alerts, "Boss直聘", bossSchedulerProvider != null ? bossSchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "智联招聘", zhilianSchedulerProvider != null ? zhilianSchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "猎聘", liepinSchedulerProvider != null ? liepinSchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "51job", job51SchedulerProvider != null ? job51SchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "广西人才网", gxrcSchedulerProvider != null ? gxrcSchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "外聘网", wpinSchedulerProvider != null ? wpinSchedulerProvider.getIfAvailable() : null);
-        return alerts;
-    }
-
-    private void checkSchedulerStatus(List<String> alerts, String label, Object scheduler) {
-        if (scheduler == null) return;
-        try {
-            Map<String, Object> snap;
-            if (scheduler instanceof BossMonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof ZhilianMonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof LiepinMonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof Job51MonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof com.zeqi.worker.gxrc.GxrcMonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof com.zeqi.worker.wpin.WpinMonitorScheduler s) snap = s.getStatusSnapshot();
-            else return;
-
-            boolean pausedByRisk = Boolean.TRUE.equals(snap.get("pausedByRisk"));
-            boolean monitorEnabled = Boolean.TRUE.equals(snap.get("monitorEnabled"));
-            boolean isLoggedIn = Boolean.TRUE.equals(snap.get("isLoggedIn"));
-            boolean loginChecked = Boolean.TRUE.equals(snap.get("loginChecked"))
-                    || Boolean.TRUE.equals(snap.get("bossLoginChecked"));
-            if (pausedByRisk) {
-                String reason = snap.get("pauseReason") != null ? String.valueOf(snap.get("pauseReason")) : "触发安全验证暂停监控";
-                alerts.add("**" + label + "**：" + reason);
-            } else if (monitorEnabled && loginChecked && !isLoggedIn && !Boolean.TRUE.equals(snap.get("savedSession"))) {
-                alerts.add("**" + label + "**：定时监控已开启但登录态已失效，请重新扫码登录");
+        var registry = monitorPlugins == null ? null : monitorPlugins.getIfAvailable();
+        if (registry != null) {
+            for (var plugin : registry.all()) {
+                try {
+                    plugin.inspectHealth().ifPresent(reason ->
+                            alerts.add("**" + plugin.capabilities().getDisplayName() + "**：" + reason));
+                } catch (RuntimeException unavailable) {
+                    log.debug("暂时无法读取平台巡检状态 {}", plugin.platform());
+                }
             }
-        } catch (Exception ignore) {}
+        }
+        return alerts;
     }
 
     private BossJobDataEntity loadJobView(String normPlatform, Long id) {

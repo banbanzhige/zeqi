@@ -20,6 +20,7 @@ import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
@@ -1140,8 +1141,10 @@ public class GxrcCollector {
             try {
                 identify(page);
                 if (recLimit > 0) recommendations(bindings, recLimit, recDetail);
-                for (TrackExecutionPlan plan : plans) {
+                for (int i = 0; i < plans.size(); i++) {
                     checkpoint();
+                    TrackExecutionPlan plan = plans.get(i);
+                    if (emit instanceof MonitorProgress progress) progress.select(plan.track(), i + 1, plans.size());
                     keywords(page, plan, fullMode);
                 }
                 checkpoint();
@@ -1154,6 +1157,7 @@ public class GxrcCollector {
                 if (recommendPage != null) try { BackgroundReads.close(recommendPage); } catch (Exception ignored) {}
                 if (detailPage != null) try { BackgroundReads.close(detailPage); } catch (Exception ignored) {}
                 if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(ScoringModels.PLATFORM_GXRC, null, null);
+                if (emit instanceof MonitorProgress progress) progress.clearTrack();
                 scoreSavedRows();
             }
             // 已完成方向独立结算。停止、会话变化和未读完的查询均不得推进未完成的水位。
@@ -1349,11 +1353,16 @@ public class GxrcCollector {
 
         private void recommendations(List<PlatformExpectationBindingEntity> bindings, int limit, int detailEnd) {
             Map<Integer, List<PlatformExpectationBindingEntity>> groups = new LinkedHashMap<>();
+            var orderedTracks = new LinkedHashMap<Long, JobTrackEntity>();
             for (var binding : bindings) {
                 if (binding == null || binding.getTrackId() == null || jobTrackService == null) continue;
-                if (jobTrackService.resolveExecutionTracks(ScoringModels.PLATFORM_GXRC, binding.getTrackId()).isEmpty()) continue;
+                var selected = jobTrackService.resolveExecutionTracks(ScoringModels.PLATFORM_GXRC, binding.getTrackId());
+                if (selected.isEmpty()) continue;
                 int career = parseNonNegativeIntSafe(binding.getPositionCode());
-                if (career > 0) groups.computeIfAbsent(career, k -> new ArrayList<>()).add(binding);
+                if (career > 0) {
+                    groups.computeIfAbsent(career, k -> new ArrayList<>()).add(binding);
+                    orderedTracks.put(binding.getTrackId(), selected.getFirst());
+                }
             }
             if (groups.isEmpty()) {
                 if (!bindings.isEmpty()) {
@@ -1374,6 +1383,9 @@ public class GxrcCollector {
                 if (recScanned >= groupEnd) break;
                 Set<String> signatures = new HashSet<>();
                 var owners = group.getValue();
+                if (emit instanceof MonitorProgress progress) {
+                    progress.selectOwners(owners.stream().map(PlatformExpectationBindingEntity::getTrackId).distinct().toList(), orderedTracks);
+                }
                 Map<Long, GxrcDictionaries.LocationResolution> locations = new HashMap<>();
                 var configured = GxrcDictionaries.resolvePickerLocations(cfg.getTargetCities(), cfg.getTargetDistricts());
                 Map<Long, Boolean> initialByTrack = new HashMap<>();

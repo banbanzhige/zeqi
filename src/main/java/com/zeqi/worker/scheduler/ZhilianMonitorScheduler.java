@@ -5,6 +5,7 @@ import com.zeqi.application.scoring.service.AiAdvisorService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.ZhilianService;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.service.BossJobService;
 import com.zeqi.worker.service.ZhilianJobService;
@@ -412,6 +413,9 @@ public class ZhilianMonitorScheduler {
         status.put("stopping", id != null && zhilianJobService.isStopping());
         status.put("currentTriggerSource", zhilianJobService.getCurrentTriggerSource());
         status.put("currentTaskMode", zhilianJobService.getCurrentTaskMode());
+        MonitorProgress.putTrack(status, zhilianJobService.getCurrentActiveTrackId(),
+                zhilianJobService.getCurrentActiveTrackName(), zhilianJobService.getCurrentActiveTrackIndex(),
+                zhilianJobService.getCurrentTotalActiveTracks());
         status.put("recentRuns", zhilianJobService.getRecentRuns());
         LocalDateTime next = nextScanAt;
         status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));

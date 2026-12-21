@@ -6,6 +6,7 @@ import com.zeqi.application.service.ConfigService;
 import com.zeqi.worker.boss.Boss;
 import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.service.BossJobService;
 import com.zeqi.worker.utils.Bot;
@@ -470,6 +471,9 @@ public class BossMonitorScheduler {
         status.put("stopping", id != null && bossJobService.isStopping());
         status.put("currentTriggerSource", bossJobService.getCurrentTriggerSource());
         status.put("currentTaskMode", bossJobService.getCurrentTaskMode());
+        MonitorProgress.putTrack(status, bossJobService.getCurrentActiveTrackId(),
+                bossJobService.getCurrentActiveTrackName(), bossJobService.getCurrentActiveTrackIndex(),
+                bossJobService.getCurrentTotalActiveTracks());
         status.put("recentRuns", bossJobService.getRecentRuns());
         LocalDateTime next = nextScanAt;
         status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));

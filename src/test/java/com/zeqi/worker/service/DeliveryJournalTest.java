@@ -1,6 +1,7 @@
 package com.zeqi.worker.service;
 
 import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
@@ -36,16 +37,17 @@ class DeliveryJournalTest {
         return new BatchDeliverItemRequest(id, "样本岗位", "样本公司", null, "正文不能入库", false, false, null, 7L, null);
     }
 
-    private ManualBatchDeliverService open(ManualBatchDeliverService.SingleDeliverInvoker fake) {
+    private ManualBatchDeliverService open(DeliveryTestFixture.SingleDeliverInvoker fake) {
         source.setUrl("jdbc:sqlite:" + temp.resolve("queue.db"));
         var adapter = mock(PlatformJobAdapter.class);
+        when(adapter.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true).build());
         when(adapter.platform()).thenReturn("job51");
         when(adapter.getJobById(anyLong())).thenAnswer(call -> {
             long id = call.getArgument(0);
             return CanonicalJob.builder().id(id).platform("job51")
                     .jobKey(id == 2L ? secondKey.get() : "key-" + id).build();
         });
-        var queue = new ManualBatchDeliverService((platform, request) -> {
+        var queue = DeliveryTestFixture.create((platform, request) -> {
             calls.incrementAndGet();
             return fake.deliver(platform, request);
         }, p -> 10, null, 0, 0, new PlatformJobAdapterRegistry(List.of(adapter)), mock(ApplicationTrackerService.class));

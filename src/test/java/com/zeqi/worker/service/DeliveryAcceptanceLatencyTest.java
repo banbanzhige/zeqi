@@ -5,6 +5,7 @@ import com.microsoft.playwright.*;
 import com.sun.net.httpserver.HttpServer;
 import com.zeqi.application.scoring.controller.ManualBatchDeliverController;
 import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
@@ -46,13 +47,14 @@ class DeliveryAcceptanceLatencyTest {
         var resolver = mock(ResumeResolutionService.class);
         when(resolver.resolve(any(ResumeResolutionService.ResumeContext.class))).thenReturn(snapshot);
         var adapter = mock(PlatformJobAdapter.class);
+        when(adapter.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true).build());
         when(adapter.platform()).thenReturn("boss");
         when(adapter.getJobById(anyLong())).thenAnswer(call -> {
             long id = call.getArgument(0);
             return CanonicalJob.builder().platform("boss").id(id).jobKey("sample-" + id).build();
         });
         var invoked = new AtomicInteger();
-        var queue = new ManualBatchDeliverService((platform, item) -> {
+        var queue = DeliveryTestFixture.create((platform, item) -> {
             invoked.incrementAndGet();
             try { Thread.sleep(125); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             return Map.of("success", true, "imageResumeStatus", item.sendImgResume() ? "SENT" : "NOT_REQUESTED");

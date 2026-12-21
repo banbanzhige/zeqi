@@ -5,6 +5,7 @@ import com.zeqi.application.scoring.service.AiAdvisorService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.job51.Job51;
 import com.zeqi.worker.job51.Job51Config;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -410,6 +411,9 @@ public class Job51MonitorScheduler {
         status.put("stopping", id != null && job51JobService.isStopping());
         status.put("currentTriggerSource", job51JobService.getCurrentTriggerSource());
         status.put("currentTaskMode", job51JobService.getCurrentTaskMode());
+        MonitorProgress.putTrack(status, job51JobService.getCurrentActiveTrackId(),
+                job51JobService.getCurrentActiveTrackName(), job51JobService.getCurrentActiveTrackIndex(),
+                job51JobService.getCurrentTotalActiveTracks());
         status.put("recentRuns", job51JobService.getRecentRuns());
         LocalDateTime next = nextScanAt;
         status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));

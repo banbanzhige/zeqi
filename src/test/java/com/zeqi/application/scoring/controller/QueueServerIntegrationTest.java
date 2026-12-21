@@ -3,7 +3,7 @@ package com.zeqi.application.scoring.controller;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.ZeQiApplication;
-import com.zeqi.application.scoring.service.MonitorPlanService;
+import com.zeqi.application.scoring.dto.ScoringModels;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
@@ -50,7 +50,7 @@ class QueueServerIntegrationTest {
             assertEquals(400, send(client, "PUT", "/queue-center/capacity", "{\"mode\":\"CUSTOM\",\"limit\":7}", true).statusCode());
             assertEquals(200, send(client, "PUT", "/queue-center/capacity", "{\"mode\":\"CUSTOM\",\"limit\":1}", true).statusCode());
             var history = ctx.getBean(com.zeqi.worker.service.ScanHistory.class);
-            for (String key : MonitorPlanService.PLATFORMS) {
+            for (String key : ScoringModels.ALL_PLATFORMS) {
                 for (int i = 0; i < 22; i++) {
                     history.record(key, new com.zeqi.worker.service.BossJobService.RunHistoryItem("MONITOR_SCAN",
                             "SCHEDULED", "COMPLETED", "2026-12-19 22:35:00", "2026-12-19 22:36:00",
@@ -80,7 +80,7 @@ class QueueServerIntegrationTest {
                     }
                 });
                 seen.get(10, TimeUnit.SECONDS);
-                for (String platform : MonitorPlanService.PLATFORMS) {
+                for (String platform : ScoringModels.ALL_PLATFORMS) {
                     var plan = state.path("plans").path(platform);
                     assertFalse(plan.path("enabled").asBoolean(true), platform);
                     var body = "{\"enabled\":false,\"intervalMinutes\":" + (plan.path("minMinutes").asInt() + 1)
@@ -113,7 +113,7 @@ class QueueServerIntegrationTest {
                 assertEquals(21, records.get(0).path("newJobCount").asInt());
                 assertFalse(records.toString().contains("PRIVATE-SAMPLE"));
             }
-            for (String platform : MonitorPlanService.PLATFORMS) verifyPlan(platform, restored.path("plans").path(platform));
+            for (String platform : ScoringModels.ALL_PLATFORMS) verifyPlan(platform, restored.path("plans").path(platform));
             assertEquals("18:35", restored.at("/notifications/digest/times/0").asText());
             assertFalse(restored.at("/notifications/digest/enabled").asBoolean(true));
             assertEquals(0, restored.path("deliveries").size());

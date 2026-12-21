@@ -37,7 +37,7 @@ public class GxrcPlatformJobAdapter implements PlatformJobAdapter {
     @Autowired(required = false)
     private BossService bossService;
 
-    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+    static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
             .platform(ScoringModels.PLATFORM_GXRC)
             .displayName("广西人才网")
             .shortLabel("广西人才")
@@ -49,6 +49,7 @@ public class GxrcPlatformJobAdapter implements PlatformJobAdapter {
             .supportsAutoDeliver(false)
             .supportsSingleDeliver(false)
             .supportsMonitor(true)
+            .supportsInterleavedRead(true)
             .scoringEnabled(true)
             .requiresLogin(true)
             .supportsExpectationsSync(true)

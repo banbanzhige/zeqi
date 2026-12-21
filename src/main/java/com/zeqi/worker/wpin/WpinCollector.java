@@ -3,6 +3,7 @@ package com.zeqi.worker.wpin;
 import com.zeqi.worker.service.DeliveryAttempt;
 import com.microsoft.playwright.Page;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.service.JobTrackService;
@@ -16,6 +17,7 @@ import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.service.WpinService;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -661,6 +663,18 @@ public class WpinCollector {
         if (scanTasks.isEmpty()) {
             return CollectionResult.builder().summaryMessage("请先开启「平台自选期望推荐流」或「关键词搜索」并配置采集方向").build();
         }
+        // 同一关键词可能供多个方向共用。按首次出现的方向排序，每轮只解析一次名称。
+        var tracks = new LinkedHashMap<Long, JobTrackEntity>();
+        if (progressSink instanceof MonitorProgress && jobTrackService != null) {
+            for (Long id : scanTasks.stream().flatMap(task -> task.trackIds().stream()).distinct().toList()) {
+                try {
+                    tracks.put(id, jobTrackService.getTrackEntityById(id));
+                } catch (RuntimeException unavailable) {
+                    log.debug("外聘网方向名称暂不可用，继续采集");
+                    tracks.put(id, null);
+                }
+            }
+        }
         List<String> targetRegions = cfg.getTargetRegions() != null ? cfg.getTargetRegions() : List.of();
         int perTaskCap = fullMode
                 ? cfg.getFullMaxScan()
@@ -694,6 +708,7 @@ public class WpinCollector {
             for (int kwIdx = 0; kwIdx < scanTasks.size(); kwIdx++) {
                 if (stopRequested != null && stopRequested.getAsBoolean()) break;
                 ScanTask task = scanTasks.get(kwIdx);
+                if (progressSink instanceof MonitorProgress progress) progress.selectOwners(task.trackIds(), tracks);
                 int kwScanned = 0;
                 String nextListUrl = isNonBlank(task.directStartUrl())
                         ? task.directStartUrl()
@@ -791,6 +806,7 @@ public class WpinCollector {
                 if (riskPaused || loginExpired) break;
             }
 
+            if (progressSink instanceof MonitorProgress progress) progress.clearTrack();
             // 阶段 1 完成后立刻跑一次初筛重算，让页面在补全详情的同时马上呈现出已采列表岗位与分数
             if (scanned > 0 && !loginExpired) {
                 rescoreCollectedTracks(scannedTrackIds, scannedUnbound);

@@ -21,7 +21,7 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
 
     private final BossService bossService;
 
-    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+    static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
             .platform(ScoringModels.PLATFORM_BOSS)
             .displayName("Boss直聘")
             .shortLabel("Boss")
@@ -33,6 +33,7 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
             .supportsAutoDeliver(true)
             .supportsSingleDeliver(true)
             .supportsMonitor(true)
+            .supportsInterleavedRead(true)
             .scoringEnabled(true)
             .build();
 

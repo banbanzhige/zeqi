@@ -2463,16 +2463,16 @@ class PlatformCommSyncTest {
         // 跨模块验证：同步后批量投递跳过原因为 null（绝不报「岗位已进入投后跟进，未重复发送」）
         var registry = new PlatformJobAdapterRegistry(new ArrayList<>(h.adapters.values()));
         var batchSvc = new com.zeqi.worker.service.ManualBatchDeliverService(
-                null, null, null, null, null, null, zhilianSvc, null, null, null,
-                registry, h.trackerService);
+                List.of(), registry, h.trackerService);
+        var candidate = registry.getRequired("zhilian").getJobById(921L);
         try {
-            String skipReasonBeforeClaim = ReflectionTestUtils.invokeMethod(batchSvc, "getSkipReason", "zhilian", 921L);
+            String skipReasonBeforeClaim = ReflectionTestUtils.invokeMethod(batchSvc, "skipReason", "zhilian", candidate, false);
             assertNull(skipReasonBeforeClaim, "无编号弱匹配反馈同步后，未投岗位绝不应被批量投递误跳过");
 
             // 用户人工点击「纳入跟进」确认身份后，批量投递才会按已进入投后跟进跳过，且后续同步邀面试可正常单向推进
             var claimed = h.syncService.claimSnapshot(pending.get(0).getId());
             assertEquals(ApplicationTrackerService.STAGE_REPLIED, claimed.getStage());
-            String skipReasonAfterClaim = ReflectionTestUtils.invokeMethod(batchSvc, "getSkipReason", "zhilian", 921L);
+            String skipReasonAfterClaim = ReflectionTestUtils.invokeMethod(batchSvc, "skipReason", "zhilian", candidate, false);
             assertNotNull(skipReasonAfterClaim);
             assertTrue(skipReasonAfterClaim.contains("已进入投后跟进"));
         } finally {

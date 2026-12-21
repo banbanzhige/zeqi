@@ -6,12 +6,12 @@ import Link from 'next/link'
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Loader2, X } from 'lucide-react'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { notifyOffersBadgeRefresh } from '@/lib/offers-badge'
-import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
+import type { PlatformId } from '@/lib/platforms'
 import { isActiveAnalysisTask, mergeAnalysisTasks } from '@/lib/analysis-tasks'
 import {
   DELIVER_ITEM_FINISHED, QUEUE_API, QUEUE_CHANGED, QUEUE_STREAM,
-  batchApi, enqueue, imageWarning, isPending, outcomeLabel, postQueueAction, queueRequest,
-  type DeliveryRecord, type QueueSnapshot,
+  batchApi, enqueue, imageWarning, isPending, outcomeLabel, postQueueAction, queuePlatform, queueRequest,
+  type Activity, type DeliveryRecord, type QueueSnapshot,
 } from '@/lib/queue-center'
 import type { AnalysisTask } from '@/app/boss/analysis/AiDeepReportPanel'
 import type { GreetingDeliveryOptions, GreetingTargetJob } from '@/app/boss/components/BossGreetingConfirmModal'
@@ -201,7 +201,7 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
     live.some(x => x.platform === platform && x.jobId === jobId), [isSubmitting, live])
 
   const start = useCallback(async (platform: PlatformId, job: SingleDeliverTargetJob, options?: GreetingDeliveryOptions) => {
-    if (!unlocked || !['boss', 'job51', 'zhilian', 'liepin', 'wpin'].includes(platform)) {
+    if (!unlocked || !queuePlatform(platform)?.supportsSingleDeliver) {
       return { accepted: false, error: '该平台暂不能在站内投递' }
     }
     const key = platform + ':' + job.id
@@ -252,7 +252,7 @@ export function DeliveryList({ platform, run }: { platform: PlatformId; run: Bat
   }
   return <div className="space-y-2 py-1">
     <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-      <strong>{getPlatformDescriptor(platform).shortLabel} · 投递 {run.processed}/{run.total}</strong>
+      <strong>{queuePlatform(platform)?.shortLabel ?? platform} · 投递 {run.processed}/{run.total}</strong>
       {run.state === 'RUNNING' && <button className="rounded-lg border px-2.5 py-1 text-xs hover:bg-muted disabled:opacity-60"
         disabled={!!busy || run.stopRequested} onClick={() => void action()}>{run.stopRequested || busy === 'stop' ? '停止中…' : '停止后续'}</button>}
     </div>
@@ -273,6 +273,18 @@ export function DeliveryList({ platform, run }: { platform: PlatformId; run: Bat
       </li>)}
     </ol>
   </div>
+}
+
+export function ActiveScanTrack({ status, compact = false }: { status: Activity['snapshot']; compact?: boolean }) {
+  const name = status.currentActiveTrackName?.trim()
+  const index = status.currentActiveTrackIndex
+  const total = status.currentTotalActiveTracks
+  const hasPosition = index != null && total != null && index > 0 && index <= total
+  if (!status.isRunning || (!name && !hasPosition)) return null
+  return <span className="flex min-w-0 items-center gap-2 text-sm font-medium">
+    {name && <span className={'privacy-mask min-w-0 ' + (compact ? 'max-w-40 truncate' : 'break-all')}>{name}</span>}
+    {hasPosition && <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{index}/{total} 方向</span>}
+  </span>
 }
 
 function QueueCapsule({ notice, dismiss }: { notice: DeliveryRecord | null; dismiss: () => void }) {
@@ -299,8 +311,9 @@ function QueueCapsule({ notice, dismiss }: { notice: DeliveryRecord | null; dism
   }, [active, hovered, open, warning, notice])
   if (!snapshot || path === '/queues' || (!active && !notice && !showIssue)) return null
   const label = showIssue ? '有 ' + snapshot.pendingCount.needsAction + ' 项需要核对'
-    : primary ? getPlatformDescriptor(primary.platform).shortLabel + ' · 投递 ' + primary.snapshot.processed + '/' + primary.snapshot.total
-    : scans.length ? getPlatformDescriptor(scans[0].platform).shortLabel + ' · 正在采集'
+    : primary ? (queuePlatform(primary.platform)?.shortLabel ?? primary.platform) + ' · 投递 ' + primary.snapshot.processed + '/' + primary.snapshot.total
+    : scans.length ? <>{queuePlatform(scans[0].platform)?.shortLabel ?? scans[0].platform} · 正在采集
+      {!open && <ActiveScanTrack status={scans[0].snapshot} compact />}</>
     : manualAi.length ? '正在研判 ' + manualAi.length + ' 个岗位'
     : notice ? outcomeLabel(notice) : ''
   const Icon = showIssue || warning ? AlertTriangle : active ? Loader2 : CheckCircle2
@@ -308,9 +321,9 @@ function QueueCapsule({ notice, dismiss }: { notice: DeliveryRecord | null; dism
     onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
     onFocus={() => setHovered(true)} onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setHovered(false) }}>
     <div className="flex items-center gap-1 px-2 py-1.5">
-      <button className="flex items-center gap-2 px-2 py-1.5 text-sm font-medium" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon className={'h-4 w-4 ' + (showIssue || warning ? 'text-amber-600' : active ? 'animate-spin text-primary' : 'text-primary')} />
-        <span role="status">{offline ? '正在重新连接' : label}</span>{open ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+      <button className="flex min-w-0 items-center gap-2 px-2 py-1.5 text-left text-sm font-medium" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon className={'h-4 w-4 shrink-0 ' + (showIssue || warning ? 'text-amber-600' : active ? 'animate-spin text-primary' : 'text-primary')} />
+        <span role="status" className="min-w-0">{offline ? '正在重新连接' : label}</span>{open ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
       </button>
       {(!active || showIssue) && <button className="rounded-lg p-2 hover:bg-muted" aria-label="关闭提示" onClick={() => {
         setHidden(issueKey); dismiss(); setOpen(false)
@@ -318,8 +331,14 @@ function QueueCapsule({ notice, dismiss }: { notice: DeliveryRecord | null; dism
     </div>
     {open && <div className="max-h-[55vh] w-[370px] max-w-full space-y-3 overflow-auto border-t px-4 py-3">
       {running.map(({ platform, snapshot }) => <DeliveryList key={snapshot.runId} platform={platform} run={snapshot} />)}
-      {scans.map(a => <p className="privacy-mask text-xs" key={a.platform}>{a.snapshot.currentProgressMessage || '正在采集'}</p>)}
-      {notice && <p className="text-xs">{getPlatformDescriptor(notice.platform).shortLabel} · {outcomeLabel(notice)}</p>}
+      {scans.map(({ platform, snapshot: status }) => <div key={platform} className="space-y-1">
+        <div className="flex flex-wrap items-center gap-x-2 text-sm font-medium">
+          <span>{queuePlatform(platform)?.shortLabel ?? platform} · 采集</span>
+          <ActiveScanTrack status={status} />
+        </div>
+        <p className="privacy-mask break-words text-xs text-muted-foreground">{status.currentProgressMessage || '正在采集'}</p>
+      </div>)}
+      {notice && <p className="text-xs">{queuePlatform(notice.platform)?.shortLabel ?? notice.platform} · {outcomeLabel(notice)}</p>}
       <Link className="block text-sm font-medium text-primary hover:underline" href="/queues" onClick={() => setOpen(false)}>
         {showIssue ? '前往核对结果' : '查看全部任务'}
       </Link>

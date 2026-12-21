@@ -1,5 +1,5 @@
 import { API_BASE } from '@/lib/api'
-import type { PlatformId } from '@/lib/platforms'
+import { PLATFORM_DESCRIPTORS, type PlatformId } from '@/lib/platforms'
 import type { BatchDeliverSnapshot, BatchDeliverItemStatusDto } from '@/app/components/workbench/BatchDeliverModal'
 
 export const QUEUE_API = API_BASE + '/api/queue-center'
@@ -7,6 +7,12 @@ export const QUEUE_STREAM = QUEUE_API + '/stream'
 export const QUEUE_CHANGED = 'zeqi:queue-changed'
 export const DELIVER_ITEM_FINISHED = 'zeqi:deliver-item-finished'
 export const batchApi = (platform: PlatformId) => API_BASE + '/api/scoring/' + platform + '/batch-deliver'
+
+// 服务端可以先注册新平台。没有对应工作台时不要把平台入口或投递能力回退到 Boss。
+export function queuePlatform(platform: string) {
+  const key = platform === '51job' ? 'job51' : platform
+  return Object.hasOwn(PLATFORM_DESCRIPTORS, key) ? PLATFORM_DESCRIPTORS[key as PlatformId] : undefined
+}
 
 export type Plan = {
   platform: PlatformId
@@ -38,6 +44,10 @@ export type Activity = {
     lastScanAt?: string
     nextScanAt?: string
     currentTriggerSource?: string
+    currentActiveTrackId?: number | null
+    currentActiveTrackName?: string | null
+    currentActiveTrackIndex?: number | null
+    currentTotalActiveTracks?: number | null
     currentProgressMessage?: string
     currentProgressCurrent?: number
     currentProgressTotal?: number

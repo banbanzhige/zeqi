@@ -2,10 +2,13 @@ package com.zeqi.worker.service;
 
 import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
 import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
+import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverItemRequest;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverSnapshot;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
@@ -30,10 +33,62 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class ManualBatchDeliverServiceTest {
+
+    @Test
+    void registeredGreetingKeepsReviewedOptionsAndIndependentReceipt() throws Exception {
+        var jobs = mock(BossJobService.class);
+        var expected = new PreviewSelection(11L, 3L, "ACTIVE_RESUME", "digest");
+        var item = new BatchDeliverItemRequest(42L, "样本", null, null, "确认的招呼语", true, true, 11L, 3L, expected);
+        when(jobs.deliverSingleJob(eq(42L), eq(item.customGreeting()), eq(true), eq(true), eq(11L),
+                eq(3L), eq(expected), any(java.util.function.BooleanSupplier.class)))
+                .thenReturn(Map.of("success", true, "imageResumeStatus", "UNCONFIRMED"));
+        var adapter = liveAdapter("boss");
+        when(adapter.getJobById(42L)).thenReturn(CanonicalJob.builder().platform("boss").id(42L)
+                .jobKey("boss:42").deliveryStatus("已沟通").build());
+        var plugin = new PlatformDeliveryExecutors().bossDeliveryExecutor(jobs, mock(BossService.class));
+        var queue = new ManualBatchDeliverService(List.of(plugin),
+                new PlatformJobAdapterRegistry(List.of(adapter)), mock(ApplicationTrackerService.class));
+        try {
+            assertThrows(IllegalArgumentException.class, () -> queue.startBatch("boss", List.of(item)));
+            assertThrows(IllegalArgumentException.class, () -> queue.enqueue("boss", "no-preview", zhilianItem(42)));
+            queue.enqueue("boss", "repeat-chat", item);
+            var done = awaitTerminal(queue, "boss");
+            assertEquals(1, done.successCount());
+            assertEquals(1, done.imageUnconfirmedCount());
+            assertEquals("UNCONFIRMED", done.items().getFirst().imageResumeStatus());
+            assertEquals(3L, done.items().getFirst().trackId());
+        } finally { queue.shutdown(); }
+    }
+
+    @Test
+    void deliveryRegistrationHonoursCapabilitiesAndCanonicalKeys() {
+        var adapter = liveAdapter("job51");
+        var external = liveAdapter("gxrc");
+        when(external.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true)
+                .deliveryMode(PlatformCapabilities.DELIVERY_EXTERNAL_LINK_ONLY).build());
+        var adapters = new PlatformJobAdapterRegistry(List.of(adapter, external));
+        var tracker = mock(ApplicationTrackerService.class);
+        var job51 = new PlatformDeliveryExecutors().job51DeliveryExecutor(mock(Job51JobService.class), mock(Job51Service.class));
+        var misconfigured = mock(PlatformDeliveryExecutor.class);
+        when(misconfigured.platformKey()).thenReturn("gxrc");
+        when(misconfigured.timeoutSeconds()).thenReturn(60);
+        var queue = new ManualBatchDeliverService(List.of(job51, misconfigured), adapters, tracker);
+        try {
+            assertTrue(queue.isSupportedPlatform("51job"));
+            assertEquals("job51", queue.getStatus("51job").platform());
+            assertFalse(queue.isSupportedPlatform("gxrc"));
+            assertFalse(queue.isSupportedPlatform("boss"));
+            assertThrows(IllegalArgumentException.class, () -> queue.enqueue("gxrc", "external", zhilianItem(1)));
+            assertThrows(IllegalArgumentException.class, () ->
+                    new ManualBatchDeliverService(List.of(job51, job51), adapters, tracker));
+        } finally { queue.shutdown(); }
+    }
 
     @Test
     void lateClickIsWithdrawnAndTextConfirmationSurvivesImageTimeout() throws Exception {
@@ -94,6 +149,7 @@ class ManualBatchDeliverServiceTest {
 
     private static PlatformJobAdapter liveAdapter(String platform) {
         PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true).build());
         when(adapter.platform()).thenReturn(platform);
         when(adapter.getJobById(anyLong())).thenAnswer(input -> {
             long id = input.getArgument(0);
@@ -104,13 +160,13 @@ class ManualBatchDeliverServiceTest {
 
     private static ManualBatchDeliverService service(
             String platform,
-            ManualBatchDeliverService.SingleDeliverInvoker invoker,
-            ManualBatchDeliverService.PlatformLimitResolver limit,
+            DeliveryTestFixture.SingleDeliverInvoker invoker,
+            DeliveryTestFixture.PlatformLimitResolver limit,
             ManualBatchDeliverService.PauseSleeper sleeper,
             long minIntervalMs,
             long maxIntervalMs
     ) {
-        return new ManualBatchDeliverService(invoker, limit, sleeper, minIntervalMs, maxIntervalMs,
+        return DeliveryTestFixture.create(invoker, limit, sleeper, minIntervalMs, maxIntervalMs,
                 new PlatformJobAdapterRegistry(List.of(liveAdapter(platform))), mock(ApplicationTrackerService.class));
     }
 
@@ -269,7 +325,7 @@ class ManualBatchDeliverServiceTest {
 
     @Test
     void differentPlatformBatchesCanBeAcceptedIndependently() throws Exception {
-        ManualBatchDeliverService svc = new ManualBatchDeliverService(
+        ManualBatchDeliverService svc = DeliveryTestFixture.create(
                 (platform, item) -> Map.of("success", true),
                 platform -> 10, ms -> {}, 0, 0,
                 new PlatformJobAdapterRegistry(List.of(liveAdapter("boss"), liveAdapter("zhilian"))),
@@ -450,7 +506,7 @@ class ManualBatchDeliverServiceTest {
         when(tracker.getTrackerByJobKey("zhilian", "zhilian:6")).thenAnswer(input -> changedAfterFirstSend.get()
                 ? ApplicationTrackerDto.builder().stage(ApplicationTrackerService.STAGE_APPLIED).build() : null);
         List<Long> sent = new CopyOnWriteArrayList<>();
-        ManualBatchDeliverService svc = new ManualBatchDeliverService(
+        ManualBatchDeliverService svc = DeliveryTestFixture.create(
                 (platform, item) -> {
                     sent.add(item.jobId());
                     changedAfterFirstSend.set(true);

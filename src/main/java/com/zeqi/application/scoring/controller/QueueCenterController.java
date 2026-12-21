@@ -3,12 +3,10 @@ package com.zeqi.application.scoring.controller;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.MonitorPlanService;
 import com.zeqi.application.security.LocalAccessGuard;
-import com.zeqi.application.soe.service.SoeMonitorScheduler;
+import com.zeqi.application.scoring.platform.PlatformMonitorPluginRegistry;
 import com.zeqi.application.notification.service.NotificationRhythmService;
-import com.zeqi.worker.gxrc.GxrcMonitorScheduler;
 import com.zeqi.worker.scheduler.*;
 import com.zeqi.worker.service.ManualBatchDeliverService;
-import com.zeqi.worker.wpin.WpinMonitorScheduler;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
@@ -40,13 +38,7 @@ public class QueueCenterController {
     private final MonitorPlanService plans;
     private final JobAnalysisQueueService ai;
     private final PlatformCommAutoSyncScheduler communication;
-    private final BossMonitorScheduler boss;
-    private final ZhilianMonitorScheduler zhilian;
-    private final LiepinMonitorScheduler liepin;
-    private final Job51MonitorScheduler job51;
-    private final WpinMonitorScheduler wpin;
-    private final GxrcMonitorScheduler gxrc;
-    private final SoeMonitorScheduler soe;
+    private final PlatformMonitorPluginRegistry plugins;
     private final NotificationRhythmService notifications;
 
     private final String instanceId = UUID.randomUUID().toString();
@@ -133,9 +125,9 @@ public class QueueCenterController {
             long now = System.nanoTime();
             if (freshPlans || planCache.isEmpty() || now - planReadAt > TimeUnit.SECONDS.toNanos(15)) {
                 Map<String, MonitorPlanService.Plan> next = new LinkedHashMap<>();
-                for (String key : MonitorPlanService.PLATFORMS) {
+                for (var plugin : plugins.all()) {
                     try {
-                        next.put(key, plans.read(key));
+                        next.put(plugin.platform(), plugin.readPlan());
                     } catch (RuntimeException ignored) {
                         // 未知配置不显示成已暂停，其他平台仍可用。
                     }
@@ -152,10 +144,11 @@ public class QueueCenterController {
             List<Map<String, Object>> batches = new ArrayList<>();
             int running = 0;
             int needsAction = 0;
-            for (String key : MonitorPlanService.PLATFORMS) {
+            for (var plugin : plugins.all()) {
+                String key = plugin.platform();
                 Map<String, Object> status;
                 try {
-                    status = new LinkedHashMap<>(monitor(key));
+                    status = new LinkedHashMap<>(plugin.queueStatus());
                     status.keySet().retainAll(STATUS_FIELDS);
                 } catch (RuntimeException e) {
                     status = new LinkedHashMap<>(Map.of("unavailable", true));
@@ -170,7 +163,7 @@ public class QueueCenterController {
                 if (Boolean.TRUE.equals(status.get("isRunning"))) running++;
                 if (Boolean.TRUE.equals(status.get("pausedByRisk")) || Boolean.TRUE.equals(status.get("accountMismatchWarning"))) needsAction++;
                 activities.add(Map.of("platform", key, "kind", "monitor", "snapshot", status));
-                if (!deliveries.isSupportedPlatform(key)) continue;
+                if (!plugin.capabilities().isSupportsSingleDeliver() || !deliveries.isSupportedPlatform(key)) continue;
                 var batch = deliveries.getStatus(key);
                 if (batch == null || batch.runId() == null) continue;
                 if ("RUNNING".equals(batch.state())) running++;
@@ -215,71 +208,28 @@ public class QueueCenterController {
     private static final Set<String> STATUS_FIELDS = Set.of("runId", "isRunning", "stopping", "currentTaskMode",
             "currentTriggerSource", "currentProgressMessage", "currentProgressCurrent", "currentProgressTotal",
             "pausedByRisk", "accountMismatchWarning", "pausedByWaterline", "lastScanAt", "lastMessage", "nextScanAt",
+            "currentActiveTrackId", "currentActiveTrackName", "currentActiveTrackIndex", "currentTotalActiveTracks",
             "recentRuns");
-
-    private Map<String, Object> monitor(String key) {
-        return switch (key) {
-            case "boss" -> boss.queueStatus();
-            case "zhilian" -> zhilian.queueStatus();
-            case "liepin" -> liepin.queueStatus();
-            case "job51" -> job51.queueStatus();
-            case "wpin" -> wpin.queueStatus();
-            case "gxrc" -> gxrc.queueStatus();
-            case "soe" -> soe.queueStatus();
-            default -> throw new IllegalArgumentException("不支持的招聘平台");
-        };
-    }
 
     @PutMapping("/plans/{platform}")
     public Map<String, Object> updatePlan(@PathVariable String platform, @RequestBody MonitorPlanService.Patch patch) {
         var saved = plans.update(platform, patch);
-        switch (saved.platform()) {
-            case "boss" -> boss.onConfigUpdated(false);
-            case "zhilian" -> zhilian.onConfigUpdated(false);
-            case "liepin" -> liepin.onConfigUpdated(false);
-            case "job51" -> job51.onConfigUpdated(false);
-            case "wpin" -> wpin.onConfigUpdated(saved.enabled());
-            case "gxrc" -> gxrc.onConfigUpdated(false);
-            case "soe" -> soe.onConfigUpdated(saved.enabled());
-        }
         return Map.of("success", true, "plan", saved, "overview", overview());
     }
 
     @PostMapping("/plans/{platform}/run")
     public Map<String, Object> run(@PathVariable String platform) {
-        String key = MonitorPlanService.platform(platform);
-        if (Boolean.TRUE.equals(monitor(key).get("pausedByRisk"))) {
+        var plugin = plugins.require(platform);
+        if (Boolean.TRUE.equals(plugin.queueStatus().get("pausedByRisk"))) {
             throw new IllegalStateException("请先回平台页完成安全验证");
         }
         // 从中心手动发起始终只采集，不继承平台的自动联系选项。
-        return switch (key) {
-            case "boss" -> boss.triggerScanNow(null, null, null, true);
-            case "zhilian" -> zhilian.triggerScanNow(null, false);
-            case "liepin" -> liepin.triggerScanNow(null, false);
-            case "job51" -> job51.triggerScanNow(null, false);
-            case "wpin" -> started(wpin.runNowAsync(null, "MANUAL"));
-            case "gxrc" -> started(gxrc.runNowAsync(null, "MANUAL"));
-            case "soe" -> started(soe.runNowAsync(null, null, "MANUAL"));
-            default -> throw new IllegalArgumentException("不支持的招聘平台");
-        };
-    }
-
-    private Map<String, Object> started(boolean started) {
-        return Map.of("success", started, "message", started ? "已启动采集" : "暂时无法启动，请查看平台状态");
+        return plugin.triggerReadOnlyScan();
     }
 
     @PostMapping("/plans/{platform}/runs/{runId}/stop")
     public Map<String, Object> stop(@PathVariable String platform, @PathVariable String runId) {
-        boolean stopped = switch (MonitorPlanService.platform(platform)) {
-            case "boss" -> boss.stopScan(runId);
-            case "zhilian" -> zhilian.stopScan(runId);
-            case "liepin" -> liepin.stopScan(runId);
-            case "job51" -> job51.stopScan(runId);
-            case "wpin" -> wpin.stopScan(runId);
-            case "gxrc" -> gxrc.stopScan(runId);
-            case "soe" -> soe.stopScan(runId);
-            default -> false;
-        };
+        boolean stopped = plugins.require(platform).stopCurrentRun(runId);
         if (!stopped) throw new IllegalStateException("本轮已结束或正在停止，请查看最新进度");
         return Map.of("success", true, "message", "正在停止本轮，定时计划保持不变");
     }

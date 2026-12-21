@@ -11,6 +11,7 @@ import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.service.WpinService;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
@@ -76,6 +77,7 @@ public class WpinMonitorScheduler {
 
     private final PlatformTaskState scanState = new PlatformTaskState();
     private volatile String currentTriggerSource;
+    private volatile MonitorProgress currentProgress;
     private final PendingQueueWaterlineGuard waterlineGuard = new PendingQueueWaterlineGuard();
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ConcurrentLinkedDeque<>();
     private com.zeqi.worker.service.ScanHistory scanHistory;
@@ -128,6 +130,8 @@ public class WpinMonitorScheduler {
     public Map<String, Object> queueStatus() {
         var status = getStatusSnapshot(false);
         status.put("runId", scanState.scanId());
+        MonitorProgress progress = currentProgress;
+        if (progress != null) progress.appendTrack(status);
         status.put("stopping", scanState.isStopping());
         status.put("currentTriggerSource", currentTriggerSource);
         status.put("recentRuns", new ArrayList<>(recentRuns));
@@ -259,18 +263,16 @@ public class WpinMonitorScheduler {
                         return;
                     }
                 }
+                var progress = new MonitorProgress(scanState.scanId(), msg -> {
+                    currentProgressMessage = msg.getMessage();
+                    if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
+                    if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
+                    Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
+                    if (sink != null) sink.accept(msg);
+                });
+                currentProgress = progress;
                 result = collector.executeCollection(
-                        explicitTrackId,
-                        fullMode,
-                        scanState::isStopping,
-                        msg -> {
-                            currentProgressMessage = msg.getMessage();
-                            if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
-                            if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
-                            Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
-                            if (sink != null) sink.accept(msg);
-                        }
-                );
+                        explicitTrackId, fullMode, scanState::isStopping, progress);
                 lastScannedCount = result.getScannedCount();
                 lastNewJobCount = result.getNewJobCount();
                 lastMessage = result.getSummaryMessage();
@@ -306,6 +308,7 @@ public class WpinMonitorScheduler {
                     currentProgressMessage = null;
 
                     if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_WPIN);
+                    currentProgress = null;
                     scanState.finish();
                     if (result != null && result.isLoginExpired() && !result.isRiskPaused()) {
                         Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;

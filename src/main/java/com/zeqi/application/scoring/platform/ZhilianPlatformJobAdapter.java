@@ -29,7 +29,7 @@ public class ZhilianPlatformJobAdapter implements PlatformJobAdapter {
     @Autowired(required = false)
     private BossService bossService;
 
-    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+    static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
             .platform(ScoringModels.PLATFORM_ZHILIAN)
             .displayName("智联招聘")
             .shortLabel("智联")

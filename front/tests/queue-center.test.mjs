@@ -39,6 +39,8 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
     platform, snapshot: {
       isRunning: index === 5, runId: index === 5 ? 'scan-gxrc-001' : null,
       currentTriggerSource: 'MANUAL', currentProgressMessage: '模拟岗位方向',
+      currentActiveTrackId: index === 5 ? 42 : null, currentActiveTrackName: index === 5 ? '活动策划' : null,
+      currentActiveTrackIndex: index === 5 ? 1 : null, currentTotalActiveTracks: index === 5 ? 2 : null,
       recentRuns: [{ finishedAt: '2026-12-20 10:30:00', status: 'COMPLETED', summaryMessage: '采集结束', scannedCount: 8, newJobCount: 3 }],
     },
   }))
@@ -103,12 +105,21 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   await page.goto(origin + '/queues')
   await page.getByRole('button', { name: '停止本轮', exact: true }).click()
   const byButton = name => page.getByRole('button', { name, exact: true })
+  const checkTrackPrivacy = async scope => {
+    const track = scope.getByText('活动策划', { exact: true })
+    await track.waitFor()
+    await scope.getByText('1/2 方向', { exact: true }).waitFor()
+    await page.keyboard.press('Alt+p')
+    await page.waitForFunction(() => document.documentElement.classList.contains('privacy-mode'))
+    assert.notEqual(await track.evaluate(el => getComputedStyle(el).filter), 'none')
+    assert.notEqual(await scope.getByText('模拟岗位方向', { exact: true }).evaluate(el => getComputedStyle(el).filter), 'none')
+    assert.notEqual(await scope.getByText('模拟岗位1', { exact: true }).evaluate(el => getComputedStyle(el).filter), 'none')
+    await page.keyboard.press('Alt+p')
+    await page.waitForFunction(() => !document.documentElement.classList.contains('privacy-mode'))
+  }
   await byButton('核对结果').waitFor()
   assert.equal(await page.getByRole('complementary', { name: '后台任务' }).count(), 0)
-  await page.keyboard.press('Alt+p')
-  await page.waitForFunction(() => document.documentElement.classList.contains('privacy-mode'))
-  assert.notEqual(await page.getByText('模拟岗位1', { exact: true }).evaluate(el => getComputedStyle(el).filter), 'none')
-  await page.keyboard.press('Alt+p')
+  await checkTrackPrivacy(page)
   await byButton('移出').last().click()
   await page.waitForFunction(() => document.querySelectorAll('ol li button').length === 1)
   const firstConnectionCount = reconnects
@@ -116,8 +127,10 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   await page.waitForTimeout(100)
   assert.ok(reconnects > firstConnectionCount)
   await page.goto(origin + '/notifications')
-  await page.getByRole('complementary', { name: '后台任务' }).waitFor()
-  await page.getByRole('complementary', { name: '后台任务' }).getByRole('button').first().click()
+  const capsule = page.getByRole('complementary', { name: '后台任务' })
+  await capsule.getByRole('button').first().click()
+  await capsule.getByText('广西人才 · 采集', { exact: true }).waitFor()
+  await checkTrackPrivacy(capsule)
   await byButton('停止后续').click()
   await page.goto(origin + '/queues')
   await byButton('核对结果').click()
@@ -148,6 +161,17 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   assert.equal(await page.locator('a[href*="logId=7"]').count(), 1)
   await page.getByText('采集结束').first().waitFor()
   await byButton('运行概况').click()
+  // 新增插件尚无前端工作台，仍可展示采集状态，不应串到默认平台或编造方向进度。
+  ids.push({ platform: 'demo-eight', snapshot: {
+    isRunning: true, currentTriggerSource: 'SCHEDULED', currentProgressMessage: '正在读取公开列表',
+    currentActiveTrackName: '公共服务', currentActiveTrackIndex: 0, currentTotalActiveTracks: 2,
+  } })
+  snapshot.pendingCount.runningTasks++
+  snapshot.version++
+  await byButton('刷新').click()
+  await page.getByText('公共服务', { exact: true }).waitFor()
+  assert.equal(await page.getByText('demo-eight', { exact: true }).evaluate(el => el.closest('a') === null), true)
+  assert.equal(await page.getByText('0/2 方向', { exact: true }).count(), 0)
   await page.setViewportSize({ width: 768, height: 900 })
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
   await page.waitForTimeout(300)

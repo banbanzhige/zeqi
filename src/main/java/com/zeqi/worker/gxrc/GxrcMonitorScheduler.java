@@ -8,6 +8,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PendingQueueCountService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zeqi.worker.service.BossJobService;
@@ -62,6 +63,7 @@ public class GxrcMonitorScheduler {
 
     private final PlatformTaskState scanState = new PlatformTaskState();
     private volatile String currentTriggerSource;
+    private volatile MonitorProgress currentProgress;
     private final PendingQueueWaterlineGuard waterlineGuard = new PendingQueueWaterlineGuard();
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ConcurrentLinkedDeque<>();
     private com.zeqi.worker.service.ScanHistory scanHistory;
@@ -147,6 +149,8 @@ public class GxrcMonitorScheduler {
     public Map<String, Object> queueStatus() {
         var status = getStatusSnapshot(false);
         status.put("runId", scanState.scanId());
+        MonitorProgress progress = currentProgress;
+        if (progress != null) progress.appendTrack(status);
         status.put("stopping", scanState.isStopping());
         status.put("currentTriggerSource", currentTriggerSource);
         status.put("recentRuns", new ArrayList<>(recentRuns));
@@ -283,18 +287,16 @@ public class GxrcMonitorScheduler {
                     return;
                 }
             }
+            var progress = new MonitorProgress(scanState.scanId(), msg -> {
+                currentProgressMessage = msg.getMessage();
+                if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
+                if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
+                Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
+                if (sink != null) sink.accept(msg);
+            });
+            currentProgress = progress;
             result = collector.executeCollection(
-                    explicitTrackId,
-                    fullMode,
-                    scanState::isStopping,
-                    msg -> {
-                        currentProgressMessage = msg.getMessage();
-                        if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
-                        if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
-                        Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
-                        if (sink != null) sink.accept(msg);
-                    }
-            );
+                    explicitTrackId, fullMode, scanState::isStopping, progress);
             if (result != null) {
                 lastScannedCount = result.getScannedCount();
                 lastNewJobCount = result.getNewJobCount();
@@ -343,6 +345,7 @@ public class GxrcMonitorScheduler {
                 if (pendingQueueCountService != null) {
                     pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
                 }
+                currentProgress = null;
                 scanState.finish();
                 if (result != null && result.isLoginExpired() && !result.isRiskPaused()) {
                     Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;

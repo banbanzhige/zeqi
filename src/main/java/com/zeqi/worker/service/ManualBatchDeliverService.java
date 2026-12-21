@@ -1,22 +1,14 @@
 package com.zeqi.worker.service;
 
-import com.zeqi.application.entity.BossConfigEntity;
-import com.zeqi.application.entity.Job51ConfigEntity;
-import com.zeqi.application.entity.LiepinConfigEntity;
-import com.zeqi.application.entity.ZhilianConfigEntity;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.CanonicalJob;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
 import com.zeqi.application.service.BossService;
-import com.zeqi.application.service.Job51Service;
-import com.zeqi.application.service.LiepinService;
-import com.zeqi.application.service.ZhilianService;
-import com.zeqi.application.wpin.service.WpinService;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
-import com.zeqi.worker.wpin.WpinMonitorScheduler;
 import jakarta.annotation.PreDestroy;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
@@ -49,29 +41,11 @@ public class ManualBatchDeliverService {
     public static final long MAX_INTERVAL_MS = 2000L;
     public static final int MAX_CONSECUTIVE_FAILURES = 2;
 
-    private static final Set<String> SUPPORTED_PLATFORMS = Set.of(
-            ScoringModels.PLATFORM_BOSS,
-            ScoringModels.PLATFORM_ZHILIAN,
-            ScoringModels.PLATFORM_LIEPIN,
-            ScoringModels.PLATFORM_JOB51,
-            ScoringModels.PLATFORM_WPIN
-    );
-
     private static final Pattern CIRCUIT_BREAKER_PATTERN = Pattern.compile(
             "验证码|滑块|安全验证|访问验证|风控|频繁|访问异常|未登录|请先.*登录|登录已过期|登录失效|登录跳转|掉线|额度|上限|待核对|冷却|暂停|另一平台正在使用|已有.*任务在运行",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern CLIENT_RUN_ID = Pattern.compile("[A-Za-z0-9_-]{8,64}");
-
-    @FunctionalInterface
-    public interface SingleDeliverInvoker {
-        Map<String, Object> deliver(String platform, BatchDeliverItemRequest item);
-    }
-
-    @FunctionalInterface
-    public interface PlatformLimitResolver {
-        int resolveLimit(String platform);
-    }
 
     @FunctionalInterface
     public interface PauseSleeper {
@@ -320,8 +294,7 @@ public class ManualBatchDeliverService {
     }
 
     private final ExecutorService executor;
-    private final SingleDeliverInvoker invoker;
-    private final PlatformLimitResolver limitResolver;
+    private final Map<String, PlatformDeliveryExecutor> deliveries;
     private final PauseSleeper sleeper;
     private final PlatformJobAdapterRegistry adapterRegistry;
     private final ApplicationTrackerService trackerService;
@@ -332,11 +305,6 @@ public class ManualBatchDeliverService {
     // 无数据库的独立单测也使用相同的状态转换。实际运行从 SQLite 查询历史凭据。
     private final Map<String, DeliveryRecord> localRecords = new ConcurrentHashMap<>();
     private final AtomicBoolean closing = new AtomicBoolean();
-    private Job51JobService job51BatchService;
-    private ZhilianJobService zhilianBatchService;
-    private LiepinJobService liepinBatchService;
-    private BossJobService bossBatchService;
-    private WpinMonitorScheduler wpinBatchService;
 
     @Autowired(required = false)
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
@@ -375,10 +343,10 @@ public class ManualBatchDeliverService {
 
     public enum ExitResult { READY, BUSY, STALE }
 
-    /** 固定顺序锁住五个账号，仅检查内存状态。不能在询问用户或等待平台回执时持锁。 */
+    /** 固定顺序锁住所有已注册投递账号，仅检查内存状态。不能在询问用户或等待平台回执时持锁。 */
     public ExitResult desktopExit(String owner, String action) {
         if (owner == null || action == null || !CLIENT_RUN_ID.matcher(owner).matches()) return ExitResult.STALE;
-        var all = SUPPORTED_PLATFORMS.stream().sorted().map(this::lane).toList();
+        var all = deliveries.keySet().stream().sorted().map(this::lane).toList();
         all.forEach(lane -> lane.lock.lock());
         try {
             if (closing.get()) return ExitResult.STALE;
@@ -427,50 +395,28 @@ public class ManualBatchDeliverService {
     }
 
     @Autowired
-    public ManualBatchDeliverService(
-            @Autowired(required = false) BossJobService bossJobService,
-            @Autowired(required = false) ZhilianJobService zhilianJobService,
-            @Autowired(required = false) LiepinJobService liepinJobService,
-            @Autowired(required = false) Job51JobService job51JobService,
-            @Autowired(required = false) WpinMonitorScheduler wpinMonitorScheduler,
-            @Autowired(required = false) BossService bossService,
-            @Autowired(required = false) ZhilianService zhilianService,
-            @Autowired(required = false) LiepinService liepinService,
-            @Autowired(required = false) Job51Service job51Service,
-            @Autowired(required = false) WpinService wpinService,
-            PlatformJobAdapterRegistry adapterRegistry,
-            ApplicationTrackerService trackerService
-    ) {
-        this(
-                (platform, item) -> invokeSinglePlatformDeliver(
-                        platform, item, bossJobService, zhilianJobService, liepinJobService, job51JobService, wpinMonitorScheduler
-                ),
-                platform -> resolveConfiguredLimit(platform, bossService, zhilianService, liepinService, job51Service, wpinService),
-                null,
-                MIN_INTERVAL_MS,
-                MAX_INTERVAL_MS,
-                adapterRegistry,
-                trackerService
-        );
-        this.bossBatchService = bossJobService;
-        this.wpinBatchService = wpinMonitorScheduler;
-        this.job51BatchService = job51JobService;
-        this.zhilianBatchService = zhilianJobService;
-        this.liepinBatchService = liepinJobService;
+    public ManualBatchDeliverService(List<PlatformDeliveryExecutor> executors,
+                                     PlatformJobAdapterRegistry adapterRegistry,
+                                     ApplicationTrackerService trackerService) {
+        this(executors, null, MIN_INTERVAL_MS, MAX_INTERVAL_MS, adapterRegistry, trackerService);
     }
 
-    /** 测试专用构造器，支持注入假投递器、上限解析器与零等待睡眠器。 */
-    ManualBatchDeliverService(
-            SingleDeliverInvoker invoker,
-            PlatformLimitResolver limitResolver,
-            PauseSleeper sleeper,
-            long minIntervalMs,
-            long maxIntervalMs,
-            PlatformJobAdapterRegistry adapterRegistry,
-            ApplicationTrackerService trackerService
-    ) {
-        this.invoker = invoker;
-        this.limitResolver = limitResolver;
+    ManualBatchDeliverService(List<PlatformDeliveryExecutor> executors, PauseSleeper sleeper,
+                                      long minIntervalMs, long maxIntervalMs,
+                                      PlatformJobAdapterRegistry adapterRegistry,
+                                      ApplicationTrackerService trackerService) {
+        var registered = new LinkedHashMap<String, PlatformDeliveryExecutor>();
+        for (var plugin : executors) {
+            if (plugin.platformKey() == null || plugin.platformKey().isBlank() || plugin.timeoutSeconds() <= 0) {
+                throw new IllegalArgumentException("投递执行器缺少平台标识或等待时间");
+            }
+            String key = ScoringModels.normalizePlatform(plugin.platformKey());
+            var capabilities = adapterRegistry.getRequired(key).capabilities();
+            if (capabilities == null || !capabilities.isSupportsSingleDeliver()
+                    || PlatformCapabilities.DELIVERY_EXTERNAL_LINK_ONLY.equals(capabilities.getDeliveryMode())) continue;
+            if (registered.putIfAbsent(key, plugin) != null) throw new IllegalArgumentException("重复注册投递执行器：" + key);
+        }
+        this.deliveries = Map.copyOf(registered);
         this.sleeper = sleeper;
         this.adapterRegistry = adapterRegistry;
         this.trackerService = trackerService;
@@ -493,12 +439,12 @@ public class ManualBatchDeliverService {
     }
 
     public void stopPending() {
-        for (String platform : SUPPORTED_PLATFORMS) stopBatch(platform, null);
+        for (String platform : deliveries.keySet()) stopBatch(platform, null);
     }
 
     public boolean isSupportedPlatform(String platform) {
         if (platform == null || platform.isBlank()) return false;
-        try { return SUPPORTED_PLATFORMS.contains(ScoringModels.normalizePlatform(platform)); }
+        try { return deliveries.containsKey(ScoringModels.normalizePlatform(platform)); }
         catch (IllegalArgumentException ignored) { return false; }
     }
 
@@ -647,18 +593,7 @@ public class ManualBatchDeliverService {
     private record Prepared(BatchDeliverItemRequest item, String jobKey, String confirmation) {}
 
     private Prepared prepare(String platform, BatchDeliverItemRequest item, boolean single) {
-        if ("boss".equals(platform)) {
-            if (item.customGreeting() == null || item.customGreeting().isBlank()) throw new IllegalArgumentException("请确认开场白正文");
-            if (item.expectedResume() == null || item.expectedResume().source() == null || item.expectedResume().source().isBlank()) {
-                throw new IllegalArgumentException("请先重新预览简历再发送");
-            }
-            if (resumeResolver != null) {
-                var context = new com.zeqi.application.scoring.service.ResumeResolutionService.ResumeContext(
-                        item.resumeId(), platform, item.jobId(), null, null,
-                        item.trackId() == null ? null : String.valueOf(item.trackId()));
-                resumeResolver.resolve(context).confirmPreview(item.expectedResume(), Boolean.TRUE.equals(item.sendImgResume()));
-            }
-        }
+        deliveries.get(platform).validateConfirmation(item, resumeResolver);
         var job = adapterRegistry.getRequired(platform).getJobById(item.jobId());
         if (job == null || job.getJobKey() == null || job.getJobKey().isBlank()) {
             throw new IllegalArgumentException("岗位信息已变化，请刷新后重新确认");
@@ -688,7 +623,7 @@ public class ManualBatchDeliverService {
             if (old != null) return old;
         } finally { lane.lock.unlock(); }
         requireAvailable();
-        int limit = CollectionLimitPolicy.clampManualBatchDeliverLimit(limitResolver.resolveLimit(platform));
+        int limit = CollectionLimitPolicy.clampManualBatchDeliverLimit(deliveries.get(platform).configuredLimit());
         if (items.size() > limit) throw new IllegalArgumentException("超过当前平台设置的单次批量上限（" + limit + " 岗）");
         long session = browser == null ? 0 : browser.sessionGeneration(platform);
         if (browser != null && browser.isLoginChecked(platform) && !browser.isLoggedIn(platform)
@@ -1041,7 +976,7 @@ public class ManualBatchDeliverService {
                 var job = adapterRegistry.getRequired(run.platform).getJobById(request.jobId());
                 String skip = job == null || !Objects.equals(job.getJobKey(), record.jobKey())
                         ? "岗位信息已变化，未发送" : skipReason(run.platform, job, Boolean.TRUE.equals(request.allowRepeatChat()));
-                int limit = CollectionLimitPolicy.clampManualBatchDeliverLimit(limitResolver.resolveLimit(run.platform));
+                int limit = CollectionLimitPolicy.clampManualBatchDeliverLimit(deliveries.get(run.platform).configuredLimit());
                 PlatformMonitorCoordinator.Run slot;
                 lane.lock.lock();
                 try {
@@ -1138,18 +1073,17 @@ public class ManualBatchDeliverService {
         var attempt = new DeliveryAttempt(cancelled, progress -> {
             if (itemId.equals(lane.inFlight) && "SENDING".equals(item.record.status())) item.message = progress;
         });
-        long seconds = switch (run.platform) {
-            case "zhilian" -> 45;
-            case "job51" -> 75;
-            case "boss" -> 180;
-            default -> 90;
-        };
+        PlatformDeliveryExecutor plugin = deliveries.get(run.platform);
+        long seconds = plugin.timeoutSeconds();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
         var task = CompletableFuture.supplyAsync(() -> {
             try {
                 if (cancelled.getAsBoolean()) return Map.<String, Object>of("skipped", true, "message", "已停止，未发送");
                 java.util.function.Supplier<Map<String, Object>> action =
-                        () -> attempt.execute(() -> dispatch(run.platform, request, cancelled));
+                        () -> attempt.execute(() -> {
+                            DeliveryAttempt.opening();
+                            return plugin.deliver(request, cancelled);
+                        });
                 var result = slot == null ? action.get() : coordinator.withDeliverySlot(slot, action);
                 // 旧适配器可能捕获了提交前的取消异常。此处仍持有在途编号，能准确区分点击前后。
                 return attempt.cancelledBeforeClick() ? attempt.expire() : result;
@@ -1187,20 +1121,6 @@ public class ManualBatchDeliverService {
         return attempt.expire();
     }
 
-    private Map<String, Object> dispatch(String platform, BatchDeliverItemRequest item, BooleanSupplier cancelled) {
-        if (bossBatchService != null || wpinBatchService != null || liepinBatchService != null
-                || zhilianBatchService != null || job51BatchService != null) DeliveryAttempt.opening();
-        if ("boss".equals(platform) && bossBatchService != null) {
-            return bossBatchService.deliverSingleJob(item.jobId(), item.customGreeting(), item.sendImgResume(),
-                    Boolean.TRUE.equals(item.allowRepeatChat()), item.resumeId(), item.trackId(), item.expectedResume(), cancelled);
-        }
-        if ("wpin".equals(platform) && wpinBatchService != null) return wpinBatchService.deliverSingleJob(item.jobId(), cancelled);
-        if ("liepin".equals(platform) && liepinBatchService != null) return liepinBatchService.deliverSingleJob(item.jobId(), cancelled);
-        if ("zhilian".equals(platform) && zhilianBatchService != null) return zhilianBatchService.deliverSingleJob(item.jobId(), cancelled);
-        if ("job51".equals(platform) && job51BatchService != null) return job51BatchService.deliverSingleJob(item.jobId(), cancelled);
-        return invoker.deliver(platform, item);
-    }
-
     private void recordItemProgress(ActiveRun run, int index, String code, long elapsedMs) {
         if (diagnosticsService == null || !diagnosticsService.isEnabled()) return;
         if (!diagnosticsService.isDetailedEnabled() && !"BATCH_ITEM_TIMEOUT".equals(code)
@@ -1219,10 +1139,7 @@ public class ManualBatchDeliverService {
         }
         try {
             BatchDeliverSnapshot snap = run.toSnapshot();
-            String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(run.platform) ? "51job"
-                    : ScoringModels.PLATFORM_ZHILIAN.equals(run.platform) ? "zhilian"
-                    : ScoringModels.PLATFORM_LIEPIN.equals(run.platform) ? "liepin"
-                    : ScoringModels.PLATFORM_WPIN.equals(run.platform) ? "wpin" : "boss";
+            String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(run.platform) ? "51job" : run.platform;
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("state", snap.state());
             meta.put("total", snap.total());
@@ -1255,14 +1172,9 @@ public class ManualBatchDeliverService {
         return "OTHER";
     }
 
-    private String getSkipReason(String platform, Long jobId) {
-        PlatformJobAdapter adapter = adapterRegistry.getRequired(platform);
-        return skipReason(platform, adapter.getJobById(jobId), false);
-    }
-
     private String skipReason(String platform, CanonicalJob job, boolean followUp) {
         var adapter = adapterRegistry.getRequired(platform);
-        boolean repeat = followUp && ScoringModels.PLATFORM_BOSS.equals(platform);
+        boolean repeat = followUp && deliveries.get(platform).supportsRepeatChat();
         if (job == null) return "岗位记录已不存在，未发送";
 
         var current = job.toScoringView();
@@ -1292,78 +1204,5 @@ public class ManualBatchDeliverService {
     private long nextIntervalMillis() {
         if (maxIntervalMs <= minIntervalMs) return minIntervalMs;
         return ThreadLocalRandom.current().nextLong(minIntervalMs, maxIntervalMs + 1);
-    }
-
-    private static Map<String, Object> invokeSinglePlatformDeliver(
-            String platform,
-            BatchDeliverItemRequest item,
-            BossJobService bossJobService,
-            ZhilianJobService zhilianJobService,
-            LiepinJobService liepinJobService,
-            Job51JobService job51JobService,
-            WpinMonitorScheduler wpinMonitorScheduler
-    ) {
-        return switch (platform) {
-            case ScoringModels.PLATFORM_BOSS -> {
-                if (bossJobService == null) yield Map.of("success", false, "message", "Boss 投递服务未就绪");
-                yield bossJobService.deliverSingleJob(
-                        item.jobId(),
-                        item.customGreeting(),
-                        item.sendImgResume(),
-                        Boolean.TRUE.equals(item.allowRepeatChat()),
-                        item.resumeId(),
-                        item.trackId(),
-                        item.expectedResume()
-                );
-            }
-            case ScoringModels.PLATFORM_ZHILIAN -> {
-                if (zhilianJobService == null) yield Map.of("success", false, "message", "智联投递服务未就绪");
-                yield zhilianJobService.deliverSingleJob(item.jobId());
-            }
-            case ScoringModels.PLATFORM_LIEPIN -> {
-                if (liepinJobService == null) yield Map.of("success", false, "message", "猎聘沟通服务未就绪");
-                yield liepinJobService.deliverSingleJob(item.jobId());
-            }
-            case ScoringModels.PLATFORM_JOB51 -> {
-                if (job51JobService == null) yield Map.of("success", false, "message", "51job 申请服务未就绪");
-                yield job51JobService.deliverSingleJob(item.jobId());
-            }
-            case ScoringModels.PLATFORM_WPIN -> {
-                if (wpinMonitorScheduler == null) yield Map.of("success", false, "message", "外聘网投递服务未就绪");
-                yield wpinMonitorScheduler.deliverSingleJob(item.jobId());
-            }
-            default -> Map.of("success", false, "message", "不支持的平台：" + platform);
-        };
-    }
-
-    private static int resolveConfiguredLimit(
-            String platform,
-            BossService bossService,
-            ZhilianService zhilianService,
-            LiepinService liepinService,
-            Job51Service job51Service,
-            WpinService wpinService
-    ) {
-        Integer raw = switch (platform) {
-            case ScoringModels.PLATFORM_BOSS -> {
-                BossConfigEntity cfg = bossService != null ? bossService.getFirstConfig() : null;
-                yield cfg != null ? cfg.getManualBatchDeliverLimit() : null;
-            }
-            case ScoringModels.PLATFORM_ZHILIAN -> {
-                ZhilianConfigEntity cfg = zhilianService != null ? zhilianService.getFirstConfig() : null;
-                yield cfg != null ? cfg.getManualBatchDeliverLimit() : null;
-            }
-            case ScoringModels.PLATFORM_LIEPIN -> {
-                LiepinConfigEntity cfg = liepinService != null ? liepinService.getFirstConfig() : null;
-                yield cfg != null ? cfg.getManualBatchDeliverLimit() : null;
-            }
-            case ScoringModels.PLATFORM_JOB51 -> {
-                Job51ConfigEntity cfg = job51Service != null ? job51Service.getFirstConfig() : null;
-                yield cfg != null ? cfg.getManualBatchDeliverLimit() : null;
-            }
-            case ScoringModels.PLATFORM_WPIN -> wpinService != null ? wpinService.getConfig().getManualBatchDeliverLimit() : null;
-            default -> null;
-        };
-        return CollectionLimitPolicy.clampManualBatchDeliverLimit(raw);
     }
 }

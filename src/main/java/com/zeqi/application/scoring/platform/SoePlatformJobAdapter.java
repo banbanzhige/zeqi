@@ -36,7 +36,7 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
     @Autowired(required = false)
     private BossService bossService;
 
-    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+    static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
             .platform(ScoringModels.PLATFORM_SOE)
             .displayName("央国企招聘")
             .shortLabel("央国企")
@@ -48,6 +48,7 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
             .supportsAutoDeliver(false)
             .supportsSingleDeliver(false)
             .supportsMonitor(true)
+            .executionTransport(PlatformCapabilities.ExecutionTransport.HTTP)
             .scoringEnabled(true)
             .requiresLogin(false)
             .supportsExpectationsSync(false)
