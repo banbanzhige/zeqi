@@ -928,7 +928,7 @@ public class ZhiLian {
                 if (!hasResumePicker(page)) return result;
                 result = new ApplyOutcome(ApplyState.UNCONFIRMED, "智联仍在等待选择简历，请先核对投递记录");
             }
-            if (shouldStop() || System.nanoTime() >= deadline) return result;
+            if ((shouldStop() && !DeliveryAttempt.awaitingAutomaticReceipt()) || System.nanoTime() >= deadline) return result;
             if (!attempted.get()) {
                 confirmZhilianResumeSelectionIfNeeded(page, attempted,
                         () -> popup.opened() || !sameJob.getAsBoolean() || System.nanoTime() >= deadline);
@@ -987,6 +987,7 @@ public class ZhiLian {
                     return false;
                 }
                 // 发出点击前即标记已尝试：即使点击超时或弹窗瞬时关闭抛异常，后续轮询只读核对回执，绝不重复点击
+                if (DeliveryAttempt.submissionFrozen()) return false;
                 attempted.set(true);
                 submitBtn.click(new Locator.ClickOptions().setTimeout(3_000));
                 return true;
@@ -1481,7 +1482,7 @@ public class ZhiLian {
                     Locator next = page.locator("a.soupager__btn:has-text(\"下一页\")").first();
                     if (next.count() == 0) return false;
                     guard.run();
-                    next.click(new Locator.ClickOptions().setTimeout(1500).setNoWaitAfter(true));
+                    next.click(new Locator.ClickOptions().setTimeout(1500));
                     return true;
                 }, 2000, 2000)) {
                     // 翻页后先检测是否被弹到登录/风控验证页，避免白等卡片超时漏记风控状态
@@ -1564,7 +1565,7 @@ public class ZhiLian {
                     guard.run();
                     input.fill(expected, new Locator.FillOptions().setTimeout(1200));
                     guard.run();
-                    input.press("Enter", new Locator.PressOptions().setTimeout(1200).setNoWaitAfter(true));
+                    input.press("Enter", new Locator.PressOptions().setTimeout(1200));
                 } else {
                     input.fill(expected);
                     input.press("Enter");
@@ -1878,6 +1879,7 @@ public class ZhiLian {
                 }
                 if (shouldStop()) { stoppedByUser = true; return; }
                 if (!sameJob.getAsBoolean()) return;
+                if (DeliveryAttempt.submissionFrozen()) { stoppedByUser = true; return; }
                 page.onPopup(popup);
                 clickStarted = true;
                 clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));
@@ -2443,6 +2445,7 @@ public class ZhiLian {
                                     || !isExplicitApplyButtonText(clickedHandle.textContent())) {
                                 continue;
                             }
+                            if (DeliveryAttempt.submissionFrozen()) { stoppedByUser = true; return -1; }
                             page.onPopup(popup);
                             clickStarted = true;
                             clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(10_000));

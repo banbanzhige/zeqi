@@ -985,6 +985,86 @@ class WpinPlatformTest {
         verify(notificationRhythm, never()).onPlatformAlertAsync(anyString(), anyString(), anyString());
     }
 
+    @Test
+    void wpinDetailFailureReleasesBrowserFirstAndStillRescoresSavedListJobs() throws Exception {
+        WpinService wpinService = mock(WpinService.class);
+        when(wpinService.getConfig()).thenReturn(WpinConfigDto.builder()
+                .enableKeywordSearch(true)
+                .enableExpectFeed(false)
+                .keywords(List.of("生产经理"))
+                .monitorMaxScan(10)
+                .maxJobsPerKeyword(10)
+                .detailBudgetPerRun(5)
+                .dailyDetailBudget(50)
+                .build());
+        when(wpinService.resolveKeywordTasks(null))
+                .thenReturn(List.of(new WpinService.KeywordTask("生产经理", List.of(7L))));
+        when(wpinService.findByJobKey("wpin:88412")).thenReturn(null);
+        when(wpinService.upsertJob(any(WpinJobEntity.class), eq(false), any(), any())).thenAnswer(inv -> {
+            WpinJobEntity saved = inv.getArgument(0);
+            saved.setId(42L);
+            saved.setJobKey("wpin:88412");
+            return new WpinService.UpsertOutcome(saved, true);
+        });
+        when(wpinService.reserveDetailAttempt(anyInt())).thenThrow(new IllegalStateException("detail quota boom"));
+
+        PlaywrightManager browser = mock(PlaywrightManager.class);
+        Page page = mock(Page.class);
+        stubNavigation(page);
+        when(browser.ensureLoggedInOrWake(ScoringModels.PLATFORM_WPIN)).thenReturn(true);
+        when(browser.isLoggedIn(ScoringModels.PLATFORM_WPIN)).thenReturn(true);
+        when(browser.callWithScanTab(eq(ScoringModels.PLATFORM_WPIN), any(), any())).thenAnswer(inv -> {
+            Function<Page, Object> action = inv.getArgument(1);
+            return action.apply(page);
+        });
+        String listHtml = """
+                <div class="J_allListBox">
+                  <div class="J_jobsList">
+                    <div class="td-j-name"><a href="/jobs/jobs-show-88412-.htm">驻越南生产经理</a></div>
+                    <div class="td-j-c"><a href="/company/company-show-501-.htm">海辰新能源科技</a></div>
+                    <div class="td-j-w">20000以上/月</div>
+                    <div class="td-j-d">越南·胡志明</div>
+                  </div>
+                </div>
+                """;
+        when(page.content()).thenReturn(listHtml);
+        when(page.title()).thenReturn("外聘网职位列表");
+        when(page.evaluate(anyString(), any())).thenReturn(htmlResponse(WpinCollector.BASE_URL + "/jobs/jobs-list.htm", 200, listHtml));
+
+        var coordinator = new PlatformMonitorCoordinator();
+        var scoring = mock(PreScreenScoringService.class);
+        var tracks = mock(JobTrackService.class);
+        var profile = ScoringModels.PreferenceProfileDto.builder().id(1L).targetRoles(List.of("生产经理")).build();
+        when(tracks.getProfileForTrack(7L)).thenReturn(profile);
+
+        var browserOccupiedDuringRescore = new AtomicReference<Boolean>();
+        when(scoring.rescoreAfterScan(eq(ScoringModels.PLATFORM_WPIN), eq(profile), eq(7L))).thenAnswer(inv -> {
+            browserOccupiedDuringRescore.set(coordinator.isAnotherPlatformRunning("boss"));
+            return 1;
+        });
+
+        var collector = new WpinCollector();
+        ReflectionTestUtils.setField(collector, "playwrightManager", browser);
+        ReflectionTestUtils.setField(collector, "wpinService", wpinService);
+        ReflectionTestUtils.setField(collector, "jobTrackService", tracks);
+        ReflectionTestUtils.setField(collector, "preScreenScoringService", scoring);
+
+        var scheduler = new WpinMonitorScheduler(wpinService, collector);
+        ReflectionTestUtils.setField(scheduler, "playwrightManager", browser);
+        ReflectionTestUtils.setField(scheduler, "monitorCoordinator", coordinator);
+
+        assertTrue(scheduler.runNowAsync(null, "MANUAL", false));
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (scheduler.isRunning() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertFalse(scheduler.isRunning());
+        verify(scoring, times(1)).rescoreAfterScan(eq(ScoringModels.PLATFORM_WPIN), eq(profile), eq(7L));
+        assertEquals(Boolean.FALSE, browserOccupiedDuringRescore.get(), "异常补评分必须在归还浏览器名额之后执行");
+        assertTrue(String.valueOf(scheduler.getStatusSnapshot(false).get("lastMessage")).contains("detail quota boom"),
+                "异常语义必须保留，不得伪装成采集成功");
+    }
+
     private static void stubAuthenticatedTab(PlaywrightManager browser, Page page) {
         stubNavigation(page);
         when(browser.isLoggedIn(ScoringModels.PLATFORM_WPIN)).thenReturn(true);

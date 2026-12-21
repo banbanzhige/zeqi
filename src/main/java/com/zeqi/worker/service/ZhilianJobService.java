@@ -327,13 +327,14 @@ public class ZhilianJobService implements JobPlatformService {
                     zhilian.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
                 }
                 zhilian.setProgressCallback(zhilianCallback);
-                zhilian.setShouldStopCallback(cancelled::getAsBoolean);
+                zhilian.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                 zhilian.prepare();
                 summary = shared
                         ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
                                 () -> zhilian.execute(mode, false), ZhiLian.RunSummary::hitLoginExpired)
                         : playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                                () -> zhilian.execute(mode, confirmedMode), ZhiLian.RunSummary::hitLoginExpired);
+                                () -> DeliveryAttempt.automatic(scan, () -> zhilian.execute(mode, confirmedMode)), ZhiLian.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0;
                 boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
@@ -375,14 +376,15 @@ public class ZhilianJobService implements JobPlatformService {
                         zhilian.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
                     }
                     zhilian.setProgressCallback(zhilianCallback);
-                    zhilian.setShouldStopCallback(cancelled::getAsBoolean);
+                    zhilian.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                     zhilian.prepare();
 
                     ZhiLian.RunSummary sub = shared
                         ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
                                 () -> zhilian.execute(mode, false), ZhiLian.RunSummary::hitLoginExpired)
                         : playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                                () -> zhilian.execute(mode, confirmedMode), ZhiLian.RunSummary::hitLoginExpired);
+                                () -> DeliveryAttempt.automatic(scan, () -> zhilian.execute(mode, confirmedMode)), ZhiLian.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -820,7 +822,7 @@ public class ZhilianJobService implements JobPlatformService {
 
     public boolean shouldStop() {
         return taskState.isStopping()
-                || (monitorCoordinator != null && monitorCoordinator.isStopRequested());
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested(PLATFORM));
     }
 
     public long runningForMillis() {

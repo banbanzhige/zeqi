@@ -9,6 +9,29 @@ import java.util.function.Supplier;
 
 /** 单次手动投递的授权。由调用方显式带到控制线程，超时后禁止旧命令发起新的外部操作。 */
 public final class DeliveryAttempt {
+    // 自动采集在控制线程上逐岗执行。只在新的外发动作前检查冻结，已点击的回执继续核对。
+    private static final ThreadLocal<BooleanSupplier> AUTO_SUBMIT = new ThreadLocal<>();
+
+    static <T> T automatic(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.Run run, Supplier<T> action) {
+        if (run == null) return action.get();
+        var previous = AUTO_SUBMIT.get();
+        AUTO_SUBMIT.set(run::maySubmit);
+        try { return action.get(); }
+        finally {
+            if (previous == null) AUTO_SUBMIT.remove();
+            else AUTO_SUBMIT.set(previous);
+        }
+    }
+
+    public static boolean submissionFrozen() {
+        var allowed = AUTO_SUBMIT.get();
+        return allowed != null && !allowed.getAsBoolean();
+    }
+
+    public static boolean awaitingAutomaticReceipt() {
+        return AUTO_SUBMIT.get() != null;
+    }
+
     private static final ThreadLocal<DeliveryAttempt> CURRENT = new ThreadLocal<>();
     private final BooleanSupplier cancelled;
     private final Consumer<String> progress;
@@ -66,6 +89,7 @@ public final class DeliveryAttempt {
     }
 
     public static void submit(String stage) {
+        if (submissionFrozen()) throw new CancellationException("自动投递已进入退出收尾，禁止新的外发");
         var attempt = CURRENT.get();
         if (attempt == null) return;
         synchronized (attempt) {

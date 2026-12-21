@@ -910,7 +910,7 @@ public class Job51 {
                 if (changed.getAsBoolean()
                         || (sameJob != null && !sameJob.getAsBoolean())
                         || (preClickCheck != null && !preClickCheck.getAsBoolean())
-                        || shouldStop()) {
+                        || DeliveryAttempt.submissionFrozen() || shouldStop()) {
                     return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "任务已停止或页面已变化，未点击申请");
                 }
                 click.run();
@@ -953,7 +953,7 @@ public class Job51 {
             if (receipt != null) {
                 return receipt;
             }
-            if (shouldStop()) return new ApplyOutcome(ApplyState.UNCONFIRMED, "申请后收到停止请求，请核对投递记录");
+            if (shouldStop() && !DeliveryAttempt.awaitingAutomaticReceipt()) return new ApplyOutcome(ApplyState.UNCONFIRMED, "申请后收到停止请求，请核对投递记录");
             if (pageOrJobChanged.getAsBoolean()) {
                 recordApplyPhase("JOB51_PAGE_CHANGED");
                 // 允许已在途的本岗响应送达，不读取新页面/新卡片上的按钮或回执。
@@ -3136,6 +3136,7 @@ public class Job51 {
                         || shouldStop()) {
                     return false;
                 }
+                if (DeliveryAttempt.submissionFrozen()) return false;
                 attempted.set(true);
                 confirmBtn.click(new Locator.ClickOptions().setTimeout(3000));
                 return true;

@@ -77,7 +77,7 @@ class BossReadOnlyMonitorTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"MONITOR_SCAN,false", "MONITOR_SCAN,true"})
+    @CsvSource({"MONITOR_SCAN,false", "MONITOR_SCAN,true", "FULL_DELIVERY,false"})
     void keywordScanOwnsThePageAndOnlyWritesAfterValidDetail(Boss.ExecutionMode mode, boolean expired) throws Exception {
         var coordinator = new PlatformMonitorCoordinator();
         try (var run = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);

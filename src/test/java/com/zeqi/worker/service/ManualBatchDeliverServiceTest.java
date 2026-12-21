@@ -42,18 +42,107 @@ import static org.mockito.Mockito.when;
 class ManualBatchDeliverServiceTest {
 
     @Test
-    void desktopExitTreatsAutomaticScanAsBusyAndRequestsItsSafeStop() {
-        var svc = service("job51", (platform, item) -> Map.of("success", true), p -> 10, ms -> {}, 0, 0);
+    void desktopExitFreezesNewSubmissionsButDrainsAnAutomaticReceipt() {
+        var queue = service("job51", (platform, item) -> fail(), p -> 10, ms -> {}, 0, 0);
         var coordinator = new PlatformMonitorCoordinator();
-        ReflectionTestUtils.setField(svc, "coordinator", coordinator);
-        try (var scan = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.SCAN)) {
-            assertNotNull(scan);
-            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, svc.desktopExit("auto-stop", "prepare"));
-            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, svc.desktopExit("auto-stop", "stop"));
-            assertTrue(coordinator.isStopRequested());
-        } finally {
-            svc.shutdown();
-        }
+        ReflectionTestUtils.setField(queue, "coordinator", coordinator);
+        var busy = ManualBatchDeliverService.ExitResult.BUSY;
+        var ready = ManualBatchDeliverService.ExitResult.READY;
+        var op = PlatformMonitorCoordinator.Operation.SCAN;
+        try {
+            try (var scan = coordinator.tryAcquire("boss", op)) {
+                DeliveryAttempt.automatic(scan, () -> {
+                    assertFalse(DeliveryAttempt.submissionFrozen());
+                    assertEquals(busy, queue.desktopExit("auto-stop", "prepare"));
+                    assertTrue(DeliveryAttempt.submissionFrozen());
+                    assertFalse(coordinator.isStopRequested("boss"));
+                    assertEquals(ready, queue.desktopExit("auto-stop", "cancel"));
+                    assertFalse(DeliveryAttempt.submissionFrozen());
+                    assertEquals(busy, queue.desktopExit("auto-stop", "prepare"));
+                    assertEquals(busy, queue.desktopExit("auto-stop", "stop"));
+                    assertTrue(coordinator.isStopRequested("boss"));
+                    assertTrue(DeliveryAttempt.awaitingAutomaticReceipt());
+                    assertEquals(busy, queue.desktopExit("auto-stop", "commit"));
+                    return null;
+                });
+            }
+            assertFalse(DeliveryAttempt.awaitingAutomaticReceipt());
+            assertNull(coordinator.tryAcquire("liepin", op), "回执收尾至提交退出期间不能再启动外发");
+            assertEquals(ready, queue.desktopExit("auto-stop", "commit"));
+            assertNull(coordinator.tryAcquire("liepin", op));
+        } finally { queue.shutdown(); }
+    }
+
+    @Test
+    void readOnlyScanDoesNotRequireExitConfirmationAndExpiredLeaseCannotBlockLaterTasks() {
+        var queue = service("job51", (platform, item) -> fail(), p -> 10, ms -> {}, 0, 0);
+        var coordinator = new PlatformMonitorCoordinator();
+        var clock = new java.util.concurrent.atomic.AtomicLong(10);
+        ReflectionTestUtils.setField(queue, "waitClock", (java.util.function.LongSupplier) clock::get);
+        ReflectionTestUtils.setField(queue, "coordinator", coordinator);
+        try {
+            try (var scan = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.EXCLUSIVE_READ)) {
+                assertNotNull(scan);
+                assertEquals(ManualBatchDeliverService.ExitResult.READY, queue.desktopExit("read-only", "prepare"));
+            }
+            assertNull(coordinator.tryAcquire("job51", PlatformMonitorCoordinator.Operation.SCAN));
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(91));
+            try (var scan = coordinator.tryAcquire("job51", PlatformMonitorCoordinator.Operation.SCAN)) {
+                assertNotNull(scan);
+                assertTrue(scan.maySubmit());
+                assertEquals(ManualBatchDeliverService.ExitResult.BUSY, queue.desktopExit("direct-id", "direct"));
+            }
+        } finally { queue.shutdown(); }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"deliver", "remove", "stop", "cancel-exit"})
+    void confirmedDeliveryQueuesAheadOfLaterReadersWithoutHoldingLaneLock(String decision) throws Exception {
+        var calls = new AtomicInteger();
+        var queue = service("zhilian", (platform, item) -> {
+            calls.incrementAndGet();
+            return Map.of("success", true);
+        }, p -> 10, ms -> {}, 0, 0);
+        var coordinator = new PlatformMonitorCoordinator();
+        coordinator.configureCapacity(new PlatformMonitorCoordinator.Capacity("CUSTOM", 2));
+        ReflectionTestUtils.setField(queue, "coordinator", coordinator);
+        var read = PlatformMonitorCoordinator.Operation.READ_ONLY_STEP;
+        try (var boss = coordinator.tryAcquire("boss", read)) {
+            assertTrue(coordinator.canJoinReadOnlyScan("liepin"));
+            var receipt = queue.enqueue("zhilian", "wait-first", zhilianItem(1), true);
+            assertNull(coordinator.tryAcquire("liepin", read));
+            assertEquals(1, coordinator.getCoordinatorSnapshot().get("waiting"));
+            assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+                switch (decision) {
+                    case "stop" -> queue.stopBatch("zhilian", receipt.runId());
+                    case "remove" -> queue.cancelItem("zhilian", receipt.runId(), receipt.itemId());
+                    case "cancel-exit" -> {
+                        assertEquals(ManualBatchDeliverService.ExitResult.BUSY, queue.desktopExit("exit-test", "prepare"));
+                        boss.releaseBrowser();
+                        assertFalse(coordinator.canJoinReadOnlyScan("liepin"));
+                        assertEquals(0, calls.get());
+                        assertEquals(ManualBatchDeliverService.ExitResult.READY, queue.desktopExit("exit-test", "cancel"));
+                    }
+                }
+            });
+            boss.releaseBrowser();
+            var done = awaitTerminal(queue, "zhilian");
+            assertNotEquals("RUNNING", done.state());
+            assertEquals(decision.equals("stop") || decision.equals("remove") ? 0 : 1, calls.get());
+            assertEquals(0, coordinator.getCoordinatorSnapshot().get("waiting"));
+            assertTrue(coordinator.canJoinReadOnlyScan("liepin"));
+        } finally { queue.shutdown(); }
+    }
+
+    @Test
+    void customPlatformExecutorIsVisibleAndCanActuallyDeliver() throws Exception {
+        var queue = service("sample8", (platform, item) -> Map.of("success", platform.equals("sample8")), p -> 10, ms -> {}, 0, 0);
+        try {
+            assertTrue(queue.isSupportedPlatform("SAMPLE8"));
+            assertFalse(queue.isSupportedPlatform("unregistered"));
+            queue.enqueue("sample8", "custom-eight", zhilianItem(8));
+            assertEquals(1, awaitTerminal(queue, "sample8").successCount());
+        } finally { queue.shutdown(); }
     }
 
     @Test

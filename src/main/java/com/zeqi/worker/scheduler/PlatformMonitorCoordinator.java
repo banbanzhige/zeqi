@@ -11,6 +11,7 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** 账号从开始到业务收尾串行。页面收尾后可以提前归还浏览器，保留账号和升级保护。 */
@@ -24,7 +25,7 @@ public class PlatformMonitorCoordinator {
     private com.zeqi.application.service.ConfigService settings;
     private static final String CAPACITY_KEY = "TASK_BROWSER_CONCURRENCY";
     public record Capacity(String mode, int limit) {}
-    private final java.util.ArrayDeque<Thread> waiters = new java.util.ArrayDeque<>();
+    private final java.util.ArrayDeque<Object> waiters = new java.util.ArrayDeque<>();
     private long sequence;
 
     public PlatformMonitorCoordinator() {
@@ -63,7 +64,7 @@ public class PlatformMonitorCoordinator {
 
     private boolean maintenanceFrozen;
     private boolean shutdownRequested;
-    private boolean exitStopRequested;
+    private BooleanSupplier exitFrozen = () -> false;
     private boolean browserMaintenanceLocked;
     private int foregroundBrowserOperations;
     private int activeAnalysisTasks;
@@ -85,7 +86,8 @@ public class PlatformMonitorCoordinator {
 
     public record ActiveTrackInfo(String platform, Long trackId, String trackName) {}
 
-    public enum Operation { LEGACY, SCAN, READ_ONLY_STEP, DELIVERY }
+    /** SCAN 可自动外发。仅因排序/期望等需要独占的只读巡检单独标识。 */
+    public enum Operation { LEGACY, SCAN, EXCLUSIVE_READ, READ_ONLY_STEP, DELIVERY }
 
     private final ThreadLocal<Run> deliveryOwner = new ThreadLocal<>();
 
@@ -111,6 +113,15 @@ public class PlatformMonitorCoordinator {
         private final long id;
         private final Operation operation;
         private boolean usingBrowser = true;
+        private boolean stopAfterReceipt;
+
+        public boolean maySubmit() {
+            synchronized (PlatformMonitorCoordinator.this) {
+                return operation == Operation.SCAN && ownsBrowser() && !stopAfterReceipt
+                        && !shutdownRequested && !exitFrozen.getAsBoolean();
+            }
+        }
+        public boolean outbound() { return operation == Operation.SCAN; }
         private ActiveTrackInfo track;
 
         private Run(String platform, Operation operation) {
@@ -184,7 +195,7 @@ public class PlatformMonitorCoordinator {
         if (!waiters.isEmpty() && waiters.peekFirst() != Thread.currentThread()) return null;
         var caps = registered.get(key);
         if (operation == Operation.READ_ONLY_STEP && caps != null && !caps.isSupportsInterleavedRead()) {
-            operation = Operation.SCAN;
+            operation = Operation.EXCLUSIVE_READ;
         }
         if (!available(key, operation)) return null;
         Run run = new Run(key, operation);
@@ -193,7 +204,8 @@ public class PlatformMonitorCoordinator {
     }
 
     private boolean available(String key, Operation operation) {
-        if (operation == null || maintenanceFrozen || browserMaintenanceLocked || accounts.containsKey(key)) return false;
+        if (operation == null || maintenanceFrozen || shutdownRequested || browserMaintenanceLocked
+                || accounts.containsKey(key) || exitFrozen.getAsBoolean()) return false;
         int used = 0;
         for (Run run : accounts.values()) {
             if (!run.usingBrowser) continue;
@@ -210,13 +222,13 @@ public class PlatformMonitorCoordinator {
         long deadline = System.nanoTime() + budget.toNanos();
         var thread = Thread.currentThread();
         synchronized (this) {
-            if (accounts.containsKey(key) || maintenanceFrozen || browserMaintenanceLocked) return null;
+            if (accounts.containsKey(key) || maintenanceFrozen || browserMaintenanceLocked || exitFrozen.getAsBoolean()) return null;
             waiters.addLast(thread);
         }
         try {
             while (!stopped.getAsBoolean() && !thread.isInterrupted() && System.nanoTime() < deadline) {
                 synchronized (this) {
-                    if (maintenanceFrozen || browserMaintenanceLocked || accounts.containsKey(key)) return null;
+                    if (maintenanceFrozen || browserMaintenanceLocked || accounts.containsKey(key) || exitFrozen.getAsBoolean()) return null;
                     Run run = tryAcquire(key, operation);
                     if (run != null) return run;
                 }
@@ -226,6 +238,38 @@ public class PlatformMonitorCoordinator {
         } finally {
             synchronized (this) { waiters.remove(thread); }
         }
+    }
+
+    /** 等待凭据只属于一个已确认的队首岗位。试领不阻塞，也不回调账号锁。 */
+    public final class DeliveryWait implements AutoCloseable {
+        private final String key;
+        private DeliveryWait(String key) { this.key = key; }
+
+        public boolean ready() {
+            synchronized (PlatformMonitorCoordinator.this) {
+                return waiters.peekFirst() == this && available(key, Operation.DELIVERY);
+            }
+        }
+
+        public Run claim() {
+            synchronized (PlatformMonitorCoordinator.this) {
+                if (!ready()) return null;
+                waiters.removeFirst();
+                var run = new Run(key, Operation.DELIVERY);
+                accounts.put(key, run);
+                return run;
+            }
+        }
+
+        @Override public void close() {
+            synchronized (PlatformMonitorCoordinator.this) { waiters.remove(this); }
+        }
+    }
+
+    public synchronized DeliveryWait queueDelivery(String platform) {
+        var ticket = new DeliveryWait(account(platform));
+        waiters.addLast(ticket);
+        return ticket;
     }
 
     public boolean tryAcquireBrowserSlot(String platform) {
@@ -300,26 +344,28 @@ public class PlatformMonitorCoordinator {
         return maintenanceFrozen;
     }
 
-    /** Freeze new browser work before Spring begins destroying worker beans. */
-    public synchronized void requestShutdown() {
-        shutdownRequested = true;
-        maintenanceFrozen = true;
+    /**
+     * 与浏览器领取共用同一临界区。询问只冻结，确认停止后原执行编号永久禁止下一条外发。
+     * 手动队列已按固定顺序持有账号锁。lease 只读 volatile 及单调时钟，不得反向获取账号锁。
+     */
+    public synchronized boolean desktopExit(BooleanSupplier lease, boolean stop, boolean commit, boolean manualBusy) {
+        exitFrozen = lease;
+        boolean busy = manualBusy;
+        for (Run run : accounts.values()) {
+            if (run.operation != Operation.SCAN && run.operation != Operation.DELIVERY) continue;
+            busy = true;
+            if (stop && run.operation == Operation.SCAN) run.stopAfterReceipt = true;
+        }
+        if (commit && !busy) {
+            shutdownRequested = true;
+            maintenanceFrozen = true;
+        }
+        return busy;
     }
 
-    public synchronized boolean isShutdownRequested() {
-        return shutdownRequested;
-    }
-
-    public synchronized void requestExitStop() {
-        exitStopRequested = true;
-    }
-
-    public synchronized void cancelExitStop() {
-        if (!shutdownRequested) exitStopRequested = false;
-    }
-
-    public synchronized boolean isStopRequested() {
-        return shutdownRequested || exitStopRequested;
+    public synchronized boolean isStopRequested(String platform) {
+        var run = accounts.get(account(platform));
+        return shutdownRequested || (run != null && run.stopAfterReceipt);
     }
 
     public synchronized void unfreezeMaintenance() {

@@ -3,7 +3,6 @@ package com.zeqi.application.controller;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.controller.QueueCenterController;
 import com.zeqi.worker.service.ManualBatchDeliverService;
-import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import org.springframework.web.bind.annotation.PathVariable;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
@@ -38,8 +37,6 @@ public class SystemLifecycleController {
     private final ConfigurableApplicationContext applicationContext;
     private final String expectedToken;
     private final Runnable shutdownAction;
-    private PlatformMonitorCoordinator monitorCoordinator;
-    private ManualBatchDeliverService deliveries;
 
     @Autowired
     public SystemLifecycleController(ConfigurableApplicationContext applicationContext) {
@@ -54,13 +51,6 @@ public class SystemLifecycleController {
         this.applicationContext = applicationContext;
         this.expectedToken = expectedToken == null ? "" : expectedToken.trim();
         this.shutdownAction = shutdownAction;
-    }
-
-    @Autowired(required = false)
-    void bindShutdownGuards(org.springframework.beans.factory.ObjectProvider<PlatformMonitorCoordinator> coordinator,
-                            org.springframework.beans.factory.ObjectProvider<ManualBatchDeliverService> deliveries) {
-        this.monitorCoordinator = coordinator.getIfAvailable();
-        this.deliveries = deliveries.getIfAvailable();
     }
 
     private ResponseEntity<Map<String, Object>> authorize(String providedToken, HttpServletRequest request) {
@@ -130,8 +120,6 @@ public class SystemLifecycleController {
             }
         }
         log.info("收到桌面壳优雅停机指令，准备释放浏览器引擎与数据库连接并退出...");
-        if (monitorCoordinator != null) monitorCoordinator.requestShutdown();
-        if (deliveries != null) deliveries.prepareShutdown();
         if (shutdownAction != null) {
             shutdownAction.run();
         } else {

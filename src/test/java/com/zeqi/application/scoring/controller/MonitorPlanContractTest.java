@@ -117,6 +117,9 @@ class MonitorPlanContractTest {
         assertTrue(registry.require("51job").inspectHealth().isPresent());
         assertTrue(registry.require("soe").inspectHealth().isEmpty());
         assertEquals(PlatformCapabilities.ExecutionTransport.HTTP, registry.require("soe").capabilities().getExecutionTransport());
+        state.put("bossSavedSession", true);
+        assertTrue(registry.require("job51").inspectHealth().isEmpty());
+        state.remove("bossSavedSession");
         state.put("savedSession", true);
         assertTrue(registry.require("job51").inspectHealth().isEmpty());
         state.put("pausedByRisk", true);

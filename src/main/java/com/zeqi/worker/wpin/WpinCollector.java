@@ -708,8 +708,9 @@ public class WpinCollector {
                 0, scanTasks.size());
 
         var targets = new ScoringTargets();
-        CollectionResult result = playwrightManager.callWithScanTab(ScoringModels.PLATFORM_WPIN, page -> {
-            try {
+        CollectionResult result;
+        try {
+            result = playwrightManager.callWithScanTab(ScoringModels.PLATFORM_WPIN, page -> {
             int scanned = 0;
             int newlyInserted = 0;
             int detailFetched = 0;
@@ -913,13 +914,16 @@ public class WpinCollector {
                     .riskVerifyUrl(riskVerifyUrl)
                     .summaryMessage(summary)
                     .build();
-            } catch (RuntimeException failure) {
-                // A detail-page failure must not discard list rows already persisted in this run.
-                // Re-score the saved direction snapshot before propagating the original failure.
-                rescoreCollectedTracks(List.copyOf(targets.tracks), targets.unbound);
-                throw failure;
-            }
         }, () -> stopRequested != null && stopRequested.getAsBoolean());
+        } catch (RuntimeException failure) {
+            // 详情阶段或页面读取抛异常时，释放浏览器后再为本轮已落库岗位补做规则评分，且保留原始异常语义。
+            var ids = List.copyOf(targets.tracks);
+            boolean unbound = targets.unbound;
+            return () -> {
+                rescoreCollectedTracks(ids, unbound);
+                throw failure;
+            };
+        }
         // 同一方向的列表和详情合并重评一次，不占用浏览器等待本地计算。
         var ids = List.copyOf(targets.tracks);
         boolean unbound = targets.unbound;

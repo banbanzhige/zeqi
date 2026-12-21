@@ -175,6 +175,12 @@ public class ManualBatchDeliverService {
         boolean mayWait;
         long waitUntil;
         boolean awaitingConsent;
+        PlatformMonitorCoordinator.DeliveryWait ticket;
+
+        void withdraw() {
+            if (ticket != null) ticket.close();
+            ticket = null;
+        }
         volatile DeliveryRecord record;
         volatile String message;
 
@@ -219,7 +225,6 @@ public class ManualBatchDeliverService {
         String circuitBreakReason;
         String finishedAt;
         boolean dismissed;
-        PlatformMonitorCoordinator.Run deliveryLease;
 
         ActiveRun(String runId, String platform, String startedAt) {
             this.runId = runId;
@@ -355,24 +360,15 @@ public class ManualBatchDeliverService {
             if (held && !exitLease.owner().equals(owner)) return ExitResult.STALE;
             if (!held && !"prepare".equals(action) && !"direct".equals(action)) return ExitResult.STALE;
             if ("cancel".equals(action)) {
-                if (coordinator != null) coordinator.cancelExitStop();
                 exitLease = null;
                 all.forEach(lane -> lane.changed.signalAll());
                 return ExitResult.READY;
             }
             if (!Set.of("prepare", "stop", "status", "commit", "direct").contains(action)) return ExitResult.STALE;
-            // Establish the owner lease before reporting an automatic scan as busy so
-            // the same desktop request can follow with the explicit stop action.
+            // 询问与确认收尾各自只有一次有效期，轮询不会把冻结无限延长。
             if (!held && "prepare".equals(action)) {
                 exitLease = new ExitLease(owner, waitClock.getAsLong() + TimeUnit.SECONDS.toNanos(90), false);
-                held = true;
-            }
-            if (coordinator != null && coordinator.hasActiveRuns()) {
-                if ("stop".equals(action)) coordinator.requestExitStop();
-                return ExitResult.BUSY;
-            }
-            // 询问期间只冻结一次，不因状态查询而续期。确认停止后给在途回执独立的收尾时间。
-            if ("stop".equals(action) && !exitLease.draining()) {
+            } else if ("stop".equals(action) && !exitLease.draining()) {
                 exitLease = new ExitLease(owner, waitClock.getAsLong() + TimeUnit.SECONDS.toNanos(210), true);
             }
             boolean busy = false;
@@ -382,14 +378,19 @@ public class ManualBatchDeliverService {
                 if (lane.current != null && lane.current.running()) {
                     busy = true;
                     if ("stop".equals(action)) {
+                        lane.current.items.forEach(MutableItem::withdraw);
                         lane.current.stopRequested.set(true);
                         lane.changed.signalAll();
                     }
                 }
             }
+            boolean commit = "commit".equals(action) || "direct".equals(action);
+            if (coordinator != null) {
+                busy = coordinator.desktopExit(this::exitFrozen, "stop".equals(action), commit, busy);
+            }
             if (busy) return ExitResult.BUSY;
             // 与全部账号的最后一次检查同一临界区，拒绝随后到达的受理和旧弹窗的取消。
-            if ("commit".equals(action) || "direct".equals(action)) closing.set(true);
+            if (commit) closing.set(true);
             return ExitResult.READY;
         } finally {
             for (var lane : all.reversed()) lane.lock.unlock();
@@ -420,7 +421,7 @@ public class ManualBatchDeliverService {
             if (plugin.platformKey() == null || plugin.platformKey().isBlank() || plugin.timeoutSeconds() <= 0) {
                 throw new IllegalArgumentException("投递执行器缺少平台标识或等待时间");
             }
-            String key = ScoringModels.normalizePlatform(plugin.platformKey());
+            String key = adapterRegistry.resolveKey(plugin.platformKey());
             var capabilities = adapterRegistry.getRequired(key).capabilities();
             if (capabilities == null || !capabilities.isSupportsSingleDeliver()
                     || PlatformCapabilities.DELIVERY_EXTERNAL_LINK_ONLY.equals(capabilities.getDeliveryMode())) continue;
@@ -437,7 +438,8 @@ public class ManualBatchDeliverService {
 
     @PreDestroy
     public void shutdown() {
-        prepareShutdown();
+        closing.set(true);
+        stopPending();
         executor.shutdown();
         try {
             // 已进入发送的调用自行核对。超时仍留 SENDING 供下次启动恢复。
@@ -447,25 +449,19 @@ public class ManualBatchDeliverService {
         }
     }
 
-    /** Freeze admission and request safe stop before Spring destroys browser beans. */
-    public void prepareShutdown() {
-        closing.set(true);
-        stopPending();
-    }
-
     public void stopPending() {
         for (String platform : deliveries.keySet()) stopBatch(platform, null);
     }
 
     public boolean isSupportedPlatform(String platform) {
         if (platform == null || platform.isBlank()) return false;
-        try { return deliveries.containsKey(ScoringModels.normalizePlatform(platform)); }
+        try { return deliveries.containsKey(adapterRegistry.resolveKey(platform)); }
         catch (IllegalArgumentException ignored) { return false; }
     }
 
     private String canonical(String raw) {
         if (!isSupportedPlatform(raw)) throw new IllegalArgumentException("该平台不支持站内投递");
-        return ScoringModels.normalizePlatform(raw);
+        return adapterRegistry.resolveKey(raw);
     }
 
     private Lane lane(String platform) { return lanes.computeIfAbsent(platform, key -> new Lane()); }
@@ -685,6 +681,7 @@ public class ManualBatchDeliverService {
             run.items.addAll(accepted);
             if (!append) {
                 lane.current = run;
+                if (wait && busy(platform)) registerWait(accepted.getFirst(), waitClock.getAsLong());
                 try {
                     executor.execute(() -> executeRun(lane, run));
                 } catch (RejectedExecutionException failure) {
@@ -697,6 +694,14 @@ public class ManualBatchDeliverService {
         } finally {
             lane.lock.unlock();
         }
+    }
+
+    private void registerWait(MutableItem item, long now) {
+        if (item.waitUntil == 0) item.waitUntil = now + TimeUnit.SECONDS.toNanos(20);
+        if (item.ticket == null && coordinator != null) {
+            item.ticket = coordinator.queueDelivery(item.record.platform());
+        }
+        item.message = "等待浏览器，最多 20 秒";
     }
 
     public void allowWait(String raw, String runId, String itemId) {
@@ -712,7 +717,8 @@ public class ManualBatchDeliverService {
             }
             item.mayWait = true;
             item.awaitingConsent = false;
-            item.waitUntil = waitClock.getAsLong() + TimeUnit.SECONDS.toNanos(20);
+            item.waitUntil = 0;
+            registerWait(item, waitClock.getAsLong());
             lane.changed.signalAll();
         } finally { lane.lock.unlock(); }
     }
@@ -742,6 +748,7 @@ public class ManualBatchDeliverService {
             if (run == null || run.dismissed) return BatchDeliverSnapshot.idle(platform);
             if ((runId == null || run.runId.equals(runId)) && run.running()) {
                 run.stopRequested.set(true);
+                run.items.forEach(MutableItem::withdraw);
                 lane.changed.signalAll();
             }
             return run.toSnapshot();
@@ -870,6 +877,7 @@ public class ManualBatchDeliverService {
     }
 
     private void transition(MutableItem item, String status, String code, String image, boolean jobClosed, String message) {
+        item.withdraw();
         DeliveryRecord before = item.record;
         DeliveryRecord next = before.changed(status, code, image, jobClosed);
         if (journal != null) journal.transition(next, before.status());
@@ -895,6 +903,7 @@ public class ManualBatchDeliverService {
             log.error("保存队列收尾状态失败", failure);
         } finally {
             for (var item : run.items) {
+                item.withdraw();
                 boolean sending = "SENDING".equals(item.record.status());
                 if (sending || "PENDING".equals(item.record.status())) {
                     item.record = item.record.changed(sending ? "UNCONFIRMED" : "SKIPPED", "INTERRUPTED", null, false);
@@ -965,18 +974,25 @@ public class ManualBatchDeliverService {
                     transition(item, "SKIPPED", "BUSY", null, false, "等待已过期，未发送，请重新确认");
                     continue;
                 }
-                if (item.awaitingConsent) {
-                    if (item.waitUntil == 0) item.waitUntil = now + TimeUnit.SECONDS.toNanos(20);
-                    item.awaitingConsent = !item.mayWait;
-                    item.message = item.awaitingConsent ? "浏览器忙，请在 20 秒内选择是否等待，否则跳过"
-                            : "等待浏览器，最多 20 秒";
-                    lane.changed.await(100, TimeUnit.MILLISECONDS);
+                if (sessionChanged(item)) {
+                    run.circuitBreakReason = "登录账号已变化，未发送的岗位请重新确认";
                     continue;
                 }
-                // An explicitly confirmed wait leaves the lane lock before entering the
-                // coordinator queue. Stop/remove/exit therefore remain responsive.
-                if (busy(run.platform)) return item;
-                return item;
+                if (item.ticket != null) {
+                    if (item.ticket.ready()) return item;
+                } else if (item.awaitingConsent || busy(run.platform)) {
+                    if (item.mayWait) {
+                        registerWait(item, now);
+                    } else {
+                        if (item.waitUntil == 0) item.waitUntil = now + TimeUnit.SECONDS.toNanos(20);
+                        item.awaitingConsent = true;
+                        item.message = "浏览器忙，请在 20 秒内选择是否等待，否则跳过";
+                    }
+                } else {
+                    return item;
+                }
+                // await 原子释放账号锁。停止、移出和退出操作均可立即唤醒本线程。
+                lane.changed.await(50, TimeUnit.MILLISECONDS);
             }
         } finally { lane.lock.unlock(); }
     }
@@ -995,47 +1011,25 @@ public class ManualBatchDeliverService {
                 String skip = job == null || !Objects.equals(job.getJobKey(), record.jobKey())
                         ? "岗位信息已变化，未发送" : skipReason(run.platform, job, Boolean.TRUE.equals(request.allowRepeatChat()));
                 int limit = CollectionLimitPolicy.clampManualBatchDeliverLimit(deliveries.get(run.platform).configuredLimit());
-                PlatformMonitorCoordinator.Run slot = run.deliveryLease;
-                if (slot == null && item.mayWait && coordinator != null && busy(run.platform)) {
-                    slot = coordinator.awaitScan(run.platform, PlatformMonitorCoordinator.Operation.DELIVERY,
-                            () -> closing.get() || run.stopRequested.get() || exitFrozen(),
-                            java.time.Duration.ofSeconds(20));
-                    if (slot == null) {
-                        lane.lock.lock();
-                        try {
-                            if ("PENDING".equals(item.record.status())) {
-                                transition(item, "SKIPPED", "BUSY", null, false, "等待浏览器超时，未发送，请重新确认");
-                            }
-                        } finally { lane.lock.unlock(); }
-                        continue;
-                    }
-                    run.deliveryLease = slot;
-                }
+                PlatformMonitorCoordinator.Run slot;
                 lane.lock.lock();
                 try {
-                    if (closing.get() || exitFrozen() || run.stopRequested.get() || !"PENDING".equals(item.record.status())) {
-                        if (slot != null) { slot.close(); if (run.deliveryLease == slot) run.deliveryLease = null; }
-                        continue;
-                    }
+                    if (closing.get() || exitFrozen() || run.stopRequested.get() || !"PENDING".equals(item.record.status())) continue;
                     if (sessionChanged(item)) {
                         run.circuitBreakReason = "登录账号已变化，未发送的岗位请重新确认";
-                        if (slot != null) { slot.close(); if (run.deliveryLease == slot) run.deliveryLease = null; }
                         continue;
                     }
                     if (skip != null || (item.waitUntil != 0 && waitClock.getAsLong() - item.waitUntil >= 0)) {
                         transition(item, "SKIPPED", "NOT_SENT", null, false, skip == null ? "等待已过期，请重新确认" : skip);
                         failures = 0;
-                        if (slot != null) { slot.close(); if (run.deliveryLease == slot) run.deliveryLease = null; }
                         continue;
                     }
                     if (attempts >= limit) {
                         run.circuitBreakReason = "已恢复默认安全上限或调整上限，本批达到 " + limit + " 次发送，已停止余下投递。";
-                        if (slot != null) { slot.close(); if (run.deliveryLease == slot) run.deliveryLease = null; }
                         continue;
                     }
-                    if (slot == null) {
-                        slot = coordinator == null ? null : coordinator.tryAcquire(run.platform, PlatformMonitorCoordinator.Operation.DELIVERY);
-                    }
+                    slot = coordinator == null ? null : item.ticket != null ? item.ticket.claim()
+                            : coordinator.tryAcquire(run.platform, PlatformMonitorCoordinator.Operation.DELIVERY);
                     if (coordinator != null && slot == null) continue;
                     try {
                         transition(item, "SENDING", null, null, false, "正在处理");
@@ -1067,10 +1061,6 @@ public class ManualBatchDeliverService {
                     run.currentJobName = null;
                     lane.nextAttempt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(nextIntervalMillis());
                 } finally { lane.lock.unlock(); }
-                if (slot != null) {
-                    slot.close();
-                    if (run.deliveryLease == slot) run.deliveryLease = null;
-                }
                 recordItemProgress(run, index, "BATCH_ITEM_" + item.record.status(),
                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
             }

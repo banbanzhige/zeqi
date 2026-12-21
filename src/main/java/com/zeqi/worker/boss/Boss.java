@@ -3325,6 +3325,7 @@ public class Boss {
                             "聊天页面暂时无法核对，未发送", true, false, ImageResumeOutcome.NOT_REQUESTED);
                 }
                 try {
+                    if (DeliveryAttempt.submissionFrozen()) return NOT_SENT;
                     DeliveryAttempt.submit("正在发送招呼语");
                     sendText.first().click();
                     DeliveryAttempt.receipt();
@@ -4267,6 +4268,7 @@ public class Boss {
             wsTracker.markSubmitStart(targetPage);
             try {
                 try {
+                    if (DeliveryAttempt.submissionFrozen()) return ImageResumeOutcome.FAILED;
                     DeliveryAttempt.upload();
                     if (confirmedImage != null) {
                         String mimeType = Objects.requireNonNullElse(Files.probeContentType(imagePath), "application/octet-stream");

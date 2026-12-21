@@ -326,13 +326,14 @@ public class Job51JobService implements JobPlatformService {
                     job51.setActiveExpectations(expectSvc.listActiveBindingsForExecution(SCORING_PLATFORM, null));
                 }
                 job51.setProgressCallback(job51Callback);
-                job51.setShouldStopCallback(cancelled::getAsBoolean);
+                job51.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                 job51.prepare();
                 summary = shared
                         ? playwrightManager.callReadOnlyMonitor(PLAYWRIGHT_PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
                                 () -> job51.execute(mode, false), Job51.RunSummary::hitLoginExpired)
                         : playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
-                                () -> job51.execute(mode, confirmedMode), Job51.RunSummary::hitLoginExpired);
+                                () -> DeliveryAttempt.automatic(scan, () -> job51.execute(mode, confirmedMode)), Job51.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0, failedKw = 0;
                 boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
@@ -375,14 +376,15 @@ public class Job51JobService implements JobPlatformService {
                         job51.setActiveExpectations(expectSvc.listActiveBindingsForExecution(SCORING_PLATFORM, track.getId()));
                     }
                     job51.setProgressCallback(job51Callback);
-                    job51.setShouldStopCallback(cancelled::getAsBoolean);
+                    job51.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                     job51.prepare();
 
                     Job51.RunSummary sub = shared
                         ? playwrightManager.callReadOnlyMonitor(PLAYWRIGHT_PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
                                 () -> job51.execute(mode, false), Job51.RunSummary::hitLoginExpired)
                         : playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
-                                () -> job51.execute(mode, confirmedMode), Job51.RunSummary::hitLoginExpired);
+                                () -> DeliveryAttempt.automatic(scan, () -> job51.execute(mode, confirmedMode)), Job51.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -847,7 +849,7 @@ public class Job51JobService implements JobPlatformService {
 
     public boolean shouldStop() {
         return taskState.isStopping()
-                || (monitorCoordinator != null && monitorCoordinator.isStopRequested());
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested(SCORING_PLATFORM));
     }
 
     public long runningForMillis() {

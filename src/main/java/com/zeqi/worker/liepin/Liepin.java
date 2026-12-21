@@ -1513,6 +1513,7 @@ public class Liepin {
                             continue;
                         }
 
+                        if (DeliveryAttempt.submissionFrozen()) { stoppedByUser = true; return -1; }
                         clickStarted = true;
                         clickedHandle.click(new ElementHandle.ClickOptions().setTimeout(8000));
                         waitForChatOverlayBriefly(page);

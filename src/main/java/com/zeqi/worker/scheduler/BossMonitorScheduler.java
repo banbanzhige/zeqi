@@ -151,7 +151,8 @@ public class BossMonitorScheduler {
         if (bossJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy("boss"))) {
             return;
         }
-        if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss") && !BossJobService.supportsReadSteps(config)) {
+        if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")
+                && (!monitorCoordinator.canJoinReadOnlyScan("boss") || !BossJobService.supportsReadSteps(config))) {
             lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
             return;
         }

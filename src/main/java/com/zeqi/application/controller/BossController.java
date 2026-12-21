@@ -38,6 +38,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public class BossController {
     @org.springframework.beans.factory.annotation.Autowired
     private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.zeqi.application.service.ConfigService configService;
 
     private static final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -105,15 +109,7 @@ public class BossController {
     ) {
         Map<String, Object> response = new HashMap<>();
         try {
-            if (!playwrightManager.ensureLoggedInOrWake("boss")) {
-                response.put("success", false);
-                response.put("message", playwrightManager.isPlatformReady("boss")
-                        ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
-                        : "请先点击「去登录 Boss」扫码登录");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-            if (bossJobService.isRunning()) {
+            if (bossJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy("boss"))) {
                 long seconds = bossJobService.runningForMillis() / 1000;
                 response.put("success", false);
                 response.put("message", String.format(
@@ -130,6 +126,23 @@ public class BossController {
             boolean forcePureCollect = body != null && Boolean.TRUE.equals(body.get("forcePureCollect"));
             if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
                 return ResponseEntity.badRequest().body(Map.of("success", false, "message", BossJobService.AUTO_GREETING_CHANGED));
+            }
+            boolean readOnly = configService != null && com.zeqi.worker.boss.Boss.supportsReadOnlyKeywords(
+                    configService.getBossConfig(), com.zeqi.worker.boss.Boss.ExecutionMode.FULL_DELIVERY, forcePureCollect);
+            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")
+                    && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan("boss"))) {
+                response.put("success", false);
+                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("status", "busy");
+                return ResponseEntity.badRequest().body(response);
+            }
+            if (!playwrightManager.ensureLoggedInOrWake("boss")) {
+                response.put("success", false);
+                response.put("message", playwrightManager.isPlatformReady("boss")
+                        ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
+                        : "请先点击「去登录 Boss」扫码登录");
+                response.put("status", "not_logged_in");
+                return ResponseEntity.badRequest().body(response);
             }
             Thread.ofVirtual().name("boss-manual").start(() -> bossJobService.executeDelivery(requestedTrackId, expectedAutoGreet, forcePureCollect, pm -> {
                 sendBossProgress(pm);

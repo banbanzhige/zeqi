@@ -327,13 +327,14 @@ public class LiepinJobService implements JobPlatformService {
                     liepin.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
                 }
                 liepin.setProgressCallback(liepinCallback);
-                liepin.setShouldStopCallback(cancelled::getAsBoolean);
+                liepin.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                 liepin.prepare();
                 summary = shared
                         ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
                                 () -> liepin.execute(mode, false), Liepin.RunSummary::hitLoginExpired)
                         : playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                                () -> liepin.execute(mode, confirmedMode), Liepin.RunSummary::hitLoginExpired);
+                                () -> DeliveryAttempt.automatic(scan, () -> liepin.execute(mode, confirmedMode)), Liepin.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0;
                 boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
@@ -375,14 +376,15 @@ public class LiepinJobService implements JobPlatformService {
                         liepin.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
                     }
                     liepin.setProgressCallback(liepinCallback);
-                    liepin.setShouldStopCallback(cancelled::getAsBoolean);
+                    liepin.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                     liepin.prepare();
 
                     Liepin.RunSummary sub = shared
                         ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
                                 () -> liepin.execute(mode, false), Liepin.RunSummary::hitLoginExpired)
                         : playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                                () -> liepin.execute(mode, confirmedMode), Liepin.RunSummary::hitLoginExpired);
+                                () -> DeliveryAttempt.automatic(scan, () -> liepin.execute(mode, confirmedMode)), Liepin.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -813,7 +815,7 @@ public class LiepinJobService implements JobPlatformService {
 
     public boolean shouldStop() {
         return taskState.isStopping()
-                || (monitorCoordinator != null && monitorCoordinator.isStopRequested());
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested(PLATFORM));
     }
 
     public long runningForMillis() {

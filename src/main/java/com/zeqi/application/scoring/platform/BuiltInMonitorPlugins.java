@@ -137,7 +137,8 @@ public class BuiltInMonitorPlugins {
             }
             boolean checked = Boolean.TRUE.equals(snap.get("loginChecked")) || Boolean.TRUE.equals(snap.get("bossLoginChecked"));
             if (capabilities.isRequiresLogin() && checked && Boolean.TRUE.equals(snap.get("monitorEnabled"))
-                    && !Boolean.TRUE.equals(snap.get("isLoggedIn")) && !Boolean.TRUE.equals(snap.get("savedSession"))) {
+                    && !Boolean.TRUE.equals(snap.get("isLoggedIn")) && !Boolean.TRUE.equals(snap.get("savedSession"))
+                    && !Boolean.TRUE.equals(snap.get("bossSavedSession"))) {
                 return Optional.of("定时监控已开启但登录态已失效，请重新扫码登录");
             }
             return Optional.empty();
