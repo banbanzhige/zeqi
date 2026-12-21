@@ -63,8 +63,8 @@ class A3HeadedResourceProbeTest {
                 long start = System.nanoTime();
                 @SuppressWarnings("unchecked")
                 List<?> rawElapsed = (List<?>) pages.getFirst().evaluate("async n => { const t=performance.now(); "
-                        + "const values=await Promise.all(Array.from({length:n}, async () => { const s=performance.now(); "
-                        + "await fetch('/read'); return performance.now()-s; })); return values; }", capacity);
+                        + "const values=await Promise.all(Array.from({length:n}, async (_, i) => { const s=performance.now(); "
+                        + "await fetch('/read?slot=' + i + '&nonce=' + crypto.randomUUID(), {cache:'no-store'}); return performance.now()-s; })); return values; }", capacity);
                 List<Double> elapsed = rawElapsed.stream().map(value -> ((Number) value).doubleValue()).toList();
                 long duration = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
                 long rss = chromeWorkingSetMb();
@@ -74,26 +74,32 @@ class A3HeadedResourceProbeTest {
                         elapsed.stream().mapToDouble(Double::doubleValue).max().orElse(0), rss - baseline);
                 for (Page page : pages) page.close();
             }
+            Page guide = context.newPage();
+            guide.navigate("http://127.0.0.1:" + port + "/controlled-browser-guide");
             Page active = context.newPage();
             Page background = context.newPage();
             active.navigate("http://127.0.0.1:" + port + "/");
             background.navigate("http://127.0.0.1:" + port + "/");
             active.bringToFront();
             System.out.printf("A3_HEADED state=non-active-tab elapsedMs=%.1f rssDeltaMb=%d%n",
-                    ((Number) background.evaluate("async () => { const t=performance.now(); await fetch('/read'); return performance.now()-t; }")).doubleValue(),
+                    ((Number) background.evaluate("async () => { const t=performance.now(); await fetch('/read?slot=background-1&nonce=' + crypto.randomUUID(), {cache:'no-store'}); return performance.now()-t; }")).doubleValue(),
                     chromeWorkingSetMb() - baseline);
             Process covered = new ProcessBuilder("notepad.exe").start();
             Thread.sleep(500);
             System.out.printf("A3_HEADED state=covered-window elapsedMs=%.1f rssDeltaMb=%d%n",
-                    ((Number) background.evaluate("async () => { const t=performance.now(); await fetch('/read'); return performance.now()-t; }")).doubleValue(),
+                    ((Number) background.evaluate("async () => { const t=performance.now(); await fetch('/read?slot=covered&nonce=' + crypto.randomUUID(), {cache:'no-store'}); return performance.now()-t; }")).doubleValue(),
                     chromeWorkingSetMb() - baseline);
             covered.destroy();
-            minimizeAndRestoreChrome();
-            System.out.printf("A3_HEADED state=minimized-and-restored elapsedMs=%.1f rssDeltaMb=%d%n",
-                    ((Number) active.evaluate("async () => { const t=performance.now(); await fetch('/read'); return performance.now()-t; }")).doubleValue(),
-                    chromeWorkingSetMb() - baseline);
+            minimizeChrome();
+            double minimizedElapsed = ((Number) active.evaluate("async () => { const t=performance.now(); await fetch('/read?slot=minimized&nonce=' + crypto.randomUUID(), {cache:'no-store'}); return performance.now()-t; }")).doubleValue();
+            restoreChrome();
+            System.out.printf("A3_HEADED state=minimized-during-request elapsedMs=%.1f rssDeltaMb=%d guideUrl=%s%n",
+                    minimizedElapsed,
+                    chromeWorkingSetMb() - baseline, guide.url());
             active.close();
             background.close();
+            assertTrue(guide.url().contains("/controlled-browser-guide"), "T-52 提醒页不得被采集页误导航");
+            guide.close();
             context.close();
         } finally {
             server.stop(0);
@@ -116,13 +122,22 @@ class A3HeadedResourceProbeTest {
         }
     }
 
-    private static void minimizeAndRestoreChrome() {
+    private static void minimizeChrome() {
         String type = "using System; using System.Runtime.InteropServices; public static class A3Win { "
                 + "[DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); }";
         String command = "Add-Type -TypeDefinition '" + type + "'; "
                 + "$p=Get-Process chrome | ? MainWindowHandle | select -First 1; "
                 + "[A3Win]::ShowWindowAsync($p.MainWindowHandle,6) | Out-Null; "
-                + "Start-Sleep -Milliseconds 300; "
+                ;
+        try { new ProcessBuilder("powershell.exe", "-NoProfile", "-Command", command).start().waitFor(3, TimeUnit.SECONDS); }
+        catch (Exception ignored) { }
+    }
+
+    private static void restoreChrome() {
+        String type = "using System; using System.Runtime.InteropServices; public static class A3Win { "
+                + "[DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow); }";
+        String command = "Add-Type -TypeDefinition '" + type + "'; "
+                + "$p=Get-Process chrome | ? MainWindowHandle | select -First 1; "
                 + "[A3Win]::ShowWindowAsync($p.MainWindowHandle,9) | Out-Null";
         try { new ProcessBuilder("powershell.exe", "-NoProfile", "-Command", command).start().waitFor(3, TimeUnit.SECONDS); }
         catch (Exception ignored) { }
