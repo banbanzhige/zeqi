@@ -1,11 +1,11 @@
 # ==============================================================================
-# 择栖（ZeQi）NAS / Linux 单卷 Docker Compose 部署模板
+# 择栖（ZeQi）官方唯一全功能 NAS / Linux 单卷 Docker Compose 部署模板
 # ------------------------------------------------------------------------------
 # 【安全与访问提醒】
 # 1. v1.2.1 起在 ZEQI_RUN_MODE=server 下已默认强制开启 Web 访问密码锁：
 #    首次启动会自动生成一次性初始化口令（同时写入 /data/setup-token.txt 并打印到 docker logs）。
-# 2. 本模板默认仅绑定宿主机回环地址 127.0.0.1:9527；如需在 NAS / 局域网内访问，
-#    请将下方 ports 改为 "${ZEQI_HOST_PORT:-9527}:9527"（或指定内网网卡 IP）。
+# 2. 容器外仅暴露唯一 9527 端口（严禁裸露 VNC/noVNC 端口）；默认仅绑定宿主机回环地址 127.0.0.1:9527。
+#    如需在 NAS / 局域网内访问，请将下方 ports 改为 "${ZEQI_HOST_PORT:-9527}:9527"（或指定内网网卡 IP）。
 # 3. 如需公网远程访问，仍强烈建议通过 Tailscale / WireGuard 或 HTTPS 反向代理（开启 ZEQI_TRUST_PROXY=true）接入，
 #    切勿明文 HTTP 直接暴露公网。
 # ==============================================================================
@@ -18,6 +18,7 @@ services:
       # 可选：国内构建加速推荐配置 ZEQI_RELEASE_MIRROR_PREFIX（保留完整 Ed25519 + SHA-256 验签）：
       # args:
       #   ZEQI_RELEASE_MIRROR_PREFIX: "https://ghproxy.net/"
+      #   NPM_REGISTRY: "https://registry.npmmirror.com"
       #   # 如需指定自定义模板库直链（注意会跳过官方 Ed25519 验签，建议同时配置 ZEQI_TEMPLATE_SHA256）：
       #   # ZEQI_TEMPLATE_URL: "https://your-mirror/zeqi-update-v<版本号>.zip"
       #   # ZEQI_TEMPLATE_SHA256: "<64位sha256>"
@@ -26,12 +27,18 @@ services:
     restart: unless-stopped
     # 给 Spring Boot 优雅停机（含活跃 SSE 长连接释放）与 SQLite WAL 落盘留足余量
     stop_grace_period: 60s
+    # Chromium 多标签页采集所需共享内存（防止 /dev/shm 默认 64MB 导致标签页崩溃）
+    shm_size: "2gb"
+    # 保留 Chromium 原生沙箱（不加 --no-sandbox，降低招聘平台滑块验证概率）；
+    # 若极少数封闭 NAS 面板禁止设置 security_opt，可移除此项并显式设 ZEQI_BROWSER_NO_SANDBOX="true"
+    security_opt:
+      - seccomp:unconfined
     ports:
-      # 安全护栏：默认仅绑定本机 127.0.0.1；在 NAS / 局域网内访问时可改为 "${ZEQI_HOST_PORT:-9527}:9527"
-      # （切勿在无反向代理鉴权的情况下映射至公网 IP！）
+      # 安全护栏：唯一对外端口 9527，默认仅绑定本机 127.0.0.1；
+      # 在 NAS / 局域网内访问时可改为 "${ZEQI_HOST_PORT:-9527}:9527"（切勿无 HTTPS 鉴权直接映射至公网 IP！）
       - "127.0.0.1:${ZEQI_HOST_PORT:-9527}:9527"
     environment:
-      # 运行模式：server（无头常驻服务，不弹本地浏览器窗口）
+      # 运行模式：server（无头常驻服务，默认强制开启 Web 访问密码锁）
       ZEQI_RUN_MODE: "server"
       # 容器内监听地址与端口（容器内部需绑定 0.0.0.0 以便宿主机端口转发）
       SERVER_ADDRESS: "0.0.0.0"
@@ -39,24 +46,29 @@ services:
       # 禁用本地自动打开界面与独立应用窗
       ZEQI_AUTO_OPEN_UI: "false"
       ZEQI_UI_APP_WINDOW: "false"
-      # 单卷统一数据目录（数据库、简历档案、图片简历、日志全部落盘于此）
+      # 单卷统一数据目录（数据库、浏览器登录态、简历档案、图片简历、日志全部落盘于此）
       ZEQI_DATA_DIR: "/data"
       ZEQI_DB_URL: "jdbc:sqlite:/data/db/zeqi.db?busy_timeout=5000&journal_mode=WAL"
       ZEQI_LOG_FILE: "/data/logs/zeqi.log"
-      # 容器内关闭面向桌面便携版的应用内差量自更新（升级请通过重新构建/拉取镜像完成）
+      # 容器内关闭面向桌面便携版的应用内差量自更新（升级请通过 docker compose pull && docker compose up -d 完成）
       ZEQI_UPDATE_ENABLED: "false"
       ZEQI_UPDATER_PROTOCOL: "0"
+      # 单端口 9527 认证远程扫码画布（内置开源 Chromium + Xvfb + 按需 noVNC，闲置 15 分钟自动停止投屏）
+      ZEQI_REMOTE_BROWSER_ENABLED: "${ZEQI_REMOTE_BROWSER_ENABLED:-true}"
+      ZEQI_SCREEN_RESOLUTION: "${ZEQI_SCREEN_RESOLUTION:-1366x860x24}"
+      # Chromium 沙箱兜底开关：默认 false 保留原生沙箱；仅在无法配置 security_opt: [seccomp:unconfined] 的封闭 NAS 面板下显式设为 true
+      ZEQI_BROWSER_NO_SANDBOX: "${ZEQI_BROWSER_NO_SANDBOX:-false}"
       # 访问密码锁配置（server 模式默认强制开启，首次启动自动生成一次性口令 /data/setup-token.txt）：
-      # ZEQI_ACCESS_PASSWORD: ""   # 可选：预设登录密码（8-64 位），设置后无需使用 setup-token.txt 首次设密
-      # ZEQI_RESET_PASSWORD: "false" # 可选：设为 true 重启一次可无损重置密码（重置后请移除该变量）
-      # ZEQI_AUTH_MODE: ""         # 可选：设为 off 可显式关闭密码锁（仅限完全受信任的内网隔离环境，不推荐）
-      # ZEQI_TRUST_PROXY: "false"  # 可选：经 Nginx/Caddy/Traefik 等 HTTPS 反向代理暴露时设为 true
+      # ZEQI_ACCESS_PASSWORD: ""     # 可选：预设登录密码（8-64 位），设置后无需使用 setup-token.txt 首次设密
+      # ZEQI_RESET_PASSWORD: "false" # 可选：设为 true 并执行 docker compose up -d 重置密码（完成后请移除并再次 up -d）
+      # ZEQI_AUTH_MODE: ""           # 可选：设为 off 可显式关闭密码锁（仅限完全受信任的内网隔离环境，不推荐）
+      # ZEQI_TRUST_PROXY: "false"    # 可选：经 Nginx/Caddy/Traefik 等 HTTPS 反向代理暴露时设为 true
       # 时区配置（保证定时采集与每日简报按北京时间触发）
       TZ: "Asia/Shanghai"
       # NAS 宿主机文件权限映射（默认 1000:1000；群晖/飞牛/Unraid 可按实际用户调整，如 1026/100 或 99/100）
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
-      # JVM 内存与容器参数（低配 NAS 可按需调小，如 -Xmx512m）
+      # JVM 内存与容器参数（启用浏览器采集建议宿主机预留 >= 2GB 可用内存；低配 NAS 可按需调小堆上限）
       JAVA_OPTS: "${JAVA_OPTS:--XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0}"
     volumes:
       # 单卷持久化：首次启动空目录时自动从内置脱敏模板库初始化，重建容器零数据丢失

@@ -8,7 +8,7 @@ import Link from 'next/link'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { createPortal } from 'react-dom'
 import { BiSave, BiPlay, BiStop, BiLogOut, BiImage, BiZoomIn, BiX, BiRadar, BiSlider, BiChevronDown, BiBarChart, BiListUl, BiHistory, BiCog, BiBrain } from 'react-icons/bi'
-import { ExternalLink, FileText, Loader2, MapPin, Send } from 'lucide-react'
+import { ExternalLink, FileText, Loader2, MapPin, MonitorPlay, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CollapsibleSection } from '@/components/ui/collapsible-section'
@@ -31,6 +31,7 @@ import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterline
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
 import { API_BASE } from '@/lib/api'
+import { fetchRemoteBrowserStatus, requestOpenRemoteBrowser } from '@/lib/remote-browser'
 import { parseTagStringCaseInsensitive } from '@/lib/tag-input'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { resolveWorkbenchLocation } from '@/lib/track-location'
@@ -185,6 +186,17 @@ export default function BossPage() {
     pendingQueueResumeLimit: 90,
   })
   const savedExpectFeedRef = useRef(config.enableExpectFeed)
+  const [remoteBrowserAvailable, setRemoteBrowserAvailable] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void fetchRemoteBrowserStatus().then((st) => {
+      if (active && st) setRemoteBrowserAvailable(Boolean(st.available))
+    })
+    return () => {
+      active = false
+    }
+  }, [])
   const applyAutoEnabledExpectFeed = useCallback(() => {
     const previousSaved = savedExpectFeedRef.current
     savedExpectFeedRef.current = 1
@@ -1146,11 +1158,21 @@ export default function BossPage() {
   const handleOpenBossLogin = async () => {
     try {
       setOpeningLogin(true)
+      // SERVER 模式下立即唤起容器远程浏览器画布，让用户实时看到受控 Chromium 启动与二维码加载
+      if (remoteBrowserAvailable) {
+        requestOpenRemoteBrowser({
+          title: 'Boss直聘 远程扫码登录',
+          reason: '正在容器内置浏览器中打开 Boss直聘 登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。',
+        })
+      }
       const response = await fetch(`${API_BASE}/api/boss/login`, { method: 'POST' })
       const data = await response.json().catch(() => ({}))
       if (data.alreadyLoggedIn) {
         applyLoginStatus(true, performance.now())
         triggerMonitorRefresh()
+      }
+      if (remoteBrowserAvailable && data.success && !data.alreadyLoggedIn && !data.cancelled) {
+        return
       }
       setSaveResult({
         success: Boolean(data.success),
@@ -1495,6 +1517,26 @@ export default function BossPage() {
                       上次 {monitorStatus.lastRun.finishedAt?.slice(11, 16) || '-'}（扫 {monitorStatus.lastRun.scannedCount} / 新 {monitorStatus.lastRun.newJobCount}）
                     </button>
                   </Tooltip>
+                </>
+              )}
+              {remoteBrowserAvailable && (monitorStatus?.pausedByRisk || !isLoggedIn) && (
+                <>
+                  <span className="opacity-40">·</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      requestOpenRemoteBrowser({
+                        title: 'Boss直聘 远程浏览器画布',
+                        reason: monitorStatus?.pausedByRisk
+                          ? '平台当前处于风控验证暂停，可在下方画布中完成滑块验证后恢复监控。'
+                          : '可在下方远程画布中完成 Boss直聘 扫码登录或验证操作。',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-full border border-primary/35 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+                  >
+                    <MonitorPlay className="h-3 w-3" />
+                    <span>远程画布</span>
+                  </button>
                 </>
               )}
             </div>

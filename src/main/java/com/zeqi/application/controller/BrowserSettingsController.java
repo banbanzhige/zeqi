@@ -225,6 +225,8 @@ public class BrowserSettingsController {
         out.put("proxyModeLabel", proxyMode.getLabel());
         out.put("osFamily", osFamily);
         out.put("runMode", runtimeProperties.getResolvedRunMode().name());
+        out.put("sandboxDisabled", runtimeProperties.getBrowser() != null && runtimeProperties.getBrowser().isNoSandbox());
+        out.put("remoteBrowserEnabled", runtimeProperties.isRemoteBrowserActive());
         out.put("customPathExample", customPathExampleForOs(osFamily));
         out.put("envOverrideActive", envOverrideActive);
         out.put("envOverridePath", envOverridePath);

@@ -15,11 +15,12 @@ import {
   BiRadar,
   BiStop,
 } from 'react-icons/bi'
-import { ExternalLink, Loader2, MapPin } from 'lucide-react'
+import { ExternalLink, Loader2, MapPin, MonitorPlay } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
+import { fetchRemoteBrowserStatus, requestOpenRemoteBrowser } from '@/lib/remote-browser'
 import { effectiveDetailClickLimit, formatScanQuotaPhrase } from '@/lib/collection-limits'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { resolveWorkbenchLocation } from '@/lib/track-location'
@@ -198,6 +199,18 @@ export default function PlatformWorkbenchShell({
 
   const [notice, setNotice] = useState<{ success: boolean; tone?: 'success' | 'info' | 'error'; text: string } | null>(null)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
+  const [remoteBrowserAvailable, setRemoteBrowserAvailable] = useState(false)
+
+  useEffect(() => {
+    if (!desc.requiresLogin) return
+    let active = true
+    void fetchRemoteBrowserStatus().then((st) => {
+      if (active && st) setRemoteBrowserAvailable(Boolean(st.available))
+    })
+    return () => {
+      active = false
+    }
+  }, [desc.requiresLogin])
   const [loggingOut, setLoggingOut] = useState(false)
   const [showAccountMenu, setShowAccountMenu] = useState(false)
   const [accountMenuPos, setAccountMenuPos] = useState<{ top: number; left: number } | null>(null)
@@ -545,6 +558,13 @@ export default function PlatformWorkbenchShell({
     try {
       setOpeningLogin(true)
       setNotice(null)
+      // SERVER 模式下立即打开容器远程浏览器画布，让用户实时看到受控 Chromium 启动与二维码加载，不必等待页面导航完成
+      if (remoteBrowserAvailable) {
+        requestOpenRemoteBrowser({
+          title: `${desc.displayName} 远程扫码登录`,
+          reason: '正在容器内置浏览器中打开登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。',
+        })
+      }
       const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/login`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
       const isCancelled = Boolean(data.cancelled)
@@ -982,6 +1002,26 @@ export default function PlatformWorkbenchShell({
                         上次 {monitorStatus.lastRun.finishedAt?.slice(11, 16) || '-'}（扫 {monitorStatus.lastRun.scannedCount} / 新 {monitorStatus.lastRun.newJobCount}）
                       </button>
                     </Tooltip>
+                  </>
+                )}
+                {remoteBrowserAvailable && desc.requiresLogin && (monitorStatus?.pausedByRisk || !isLoggedIn) && (
+                  <>
+                    <span className="opacity-40">·</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        requestOpenRemoteBrowser({
+                          title: `${desc.displayName} 远程浏览器画布`,
+                          reason: monitorStatus?.pausedByRisk
+                            ? '平台当前处于风控验证暂停，可在下方画布中完成滑块验证后恢复监控。'
+                            : '可在下方远程画布中完成平台扫码登录或验证操作。',
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-primary/35 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+                    >
+                      <MonitorPlay className="h-3 w-3" />
+                      <span>远程画布</span>
+                    </button>
                   </>
                 )}
               </div>

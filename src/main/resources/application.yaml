@@ -46,6 +46,17 @@ zeqi:
     ui-app-window: ${ZEQI_UI_APP_WINDOW:true}
     auto-open-ui: ${ZEQI_AUTO_OPEN_UI:true}
     eager-init: ${ZEQI_BROWSER_EAGER_INIT:false}
+    no-sandbox: ${ZEQI_BROWSER_NO_SANDBOX:false}
+  remote-browser:
+    enabled: ${ZEQI_REMOTE_BROWSER_ENABLED:false}
+    vnc-host: ${ZEQI_REMOTE_BROWSER_VNC_HOST:127.0.0.1}
+    vnc-port: ${ZEQI_REMOTE_BROWSER_VNC_PORT:5900}
+    websockify-host: ${ZEQI_REMOTE_BROWSER_WS_HOST:127.0.0.1}
+    websockify-port: ${ZEQI_REMOTE_BROWSER_WS_PORT:6080}
+    display: ${DISPLAY::99}
+    screen-resolution: ${ZEQI_SCREEN_RESOLUTION:1366x860x24}
+    novnc-dir: ${ZEQI_NOVNC_DIR:/usr/share/novnc}
+    idle-timeout-minutes: ${ZEQI_REMOTE_BROWSER_IDLE_MINUTES:15}
   static-server:
     extra-port-enabled: ${ZEQI_EXTRA_FRONTEND_PORT:false}
   update:

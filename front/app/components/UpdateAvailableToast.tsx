@@ -25,8 +25,9 @@ import {
  * - 「跳过此版本」记住版本号，直到发布更高版本时才重新提醒。
  */
 export default function UpdateAvailableToast() {
-  const { phase: authPhase } = useAuthLock()
+  const { phase: authPhase, status: authStatus } = useAuthLock()
   const { accepted: disclaimerAccepted, gateActive: disclaimerGateActive } = useDisclaimer()
+  const isServerMode = authStatus?.runMode === 'SERVER'
 
   const [status, setStatus] = useState<UpdateStatusDto | null>(null)
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null)
@@ -46,9 +47,9 @@ export default function UpdateAvailableToast() {
     return () => window.removeEventListener(UPDATE_STATUS_CHANGED_EVENT, onChanged)
   }, [])
 
-  // 首屏在后端 5 秒启动检查后补拉一次，确保几秒内就能看到新版提醒
+  // 首屏在后端 5 秒启动检查后补拉一次，确保几秒内就能看到新版提醒（SERVER 容器模式通过 Docker 镜像升级，跳过探测）
   useEffect(() => {
-    if (!readyToShow) return
+    if (!readyToShow || isServerMode) return
     let active = true
     const timer = window.setTimeout(async () => {
       const next = await fetchUpdateStatus(AbortSignal.timeout(3000))
@@ -60,7 +61,7 @@ export default function UpdateAvailableToast() {
       active = false
       window.clearTimeout(timer)
     }
-  }, [readyToShow])
+  }, [readyToShow, isServerMode])
 
   // 检测页面是否存在其他正在显示的模态框（如老用户在线状态确认卡片、版本更新弹窗），避免叠弹窗
   useEffect(() => {

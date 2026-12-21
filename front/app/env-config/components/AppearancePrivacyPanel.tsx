@@ -33,6 +33,7 @@ import {
   notifyPlatformVisibilityChanged,
 } from '@/lib/platforms'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { useAuthLock } from '@/app/components/AuthLockProvider'
 import {
   SteamingRiceBowlIcon,
   triggerWhaleRiceFeast,
@@ -123,6 +124,24 @@ const emptySubscribe = () => () => {}
 export default function AppearancePrivacyPanel() {
   const { theme, setTheme } = useTheme()
   const { privacyMode, setPrivacyMode } = usePrivacy()
+  const { status: authStatus } = useAuthLock()
+  const [healthRunMode, setHealthRunMode] = useState<string | null>(null)
+  const isServerMode = authStatus?.runMode === 'SERVER' || healthRunMode === 'SERVER'
+
+  useEffect(() => {
+    let active = true
+    fetch(`${API_BASE}/api/health`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && typeof data?.runMode === 'string') {
+          setHealthRunMode(data.runMode.trim().toUpperCase())
+        }
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
   const [sidebarPlatforms, setSidebarPlatforms] = useState<
     Array<{
       platform: string
@@ -482,7 +501,15 @@ export default function AppearancePrivacyPanel() {
               <div className="space-y-0.5">
                 <div className="font-semibold text-foreground">100% 业务数据本地存储 · 个人隐私零上报</div>
                 <p className="text-[11.5px]">
-                  全部岗位记录、AI 报告、简历档案与密钥均保存在本机 SQLite（<code className="font-mono text-[11px]">db/zeqi.db</code>）与本地数据目录，默认仅监听 <code className="font-mono text-[11px]">127.0.0.1</code>；外部联网仅限你主动启用的自备大模型、检查更新与可选在线状态。
+                  {isServerMode ? (
+                    <>
+                      全部岗位记录、AI 报告、简历档案与密钥均统一持久化在容器单卷 <code className="font-mono text-[11px]">/data</code>（<code className="font-mono text-[11px]">/data/db/zeqi.db</code>），并由 Web 访问密码锁保护；外部联网仅限你主动启用的自备大模型与可选在线状态。
+                    </>
+                  ) : (
+                    <>
+                      全部岗位记录、AI 报告、简历档案与密钥均保存在本机 SQLite（<code className="font-mono text-[11px]">db/zeqi.db</code>）与本地数据目录，默认仅监听 <code className="font-mono text-[11px]">127.0.0.1</code>；外部联网仅限你主动启用的自备大模型、检查更新与可选在线状态。
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -495,7 +522,8 @@ export default function AppearancePrivacyPanel() {
       {/* 2.5 全端访问密码锁 */}
       <AccessLockSettingsCard />
 
-      {/* 3. 桌面窗口关闭行为 */}
+      {/* 3. 桌面窗口关闭行为（SERVER 容器/NAS 模式自动隐藏） */}
+      {!isServerMode && (
       <Card>
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -586,6 +614,7 @@ export default function AppearancePrivacyPanel() {
           )}
         </CardContent>
       </Card>
+      )}
 
       {/* 招聘平台侧栏管理（全部平台默认全显，任意不常用平台可收进隐藏折叠分组） */}
       <Card className="border-border/80 bg-card/85 shadow-sm">

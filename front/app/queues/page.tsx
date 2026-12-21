@@ -6,6 +6,7 @@ import {
   AlertCircle, ArrowRight, CalendarClock, Check, CheckCircle2, ChevronRight,
   CirclePause, History as HistoryIcon, Loader2, Play, Radio, RefreshCw, Settings2, X,
 } from 'lucide-react'
+import { useAuthLock } from '@/app/components/AuthLockProvider'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { ActiveScanTrack, DeliveryList, useQueueCenter } from '@/app/components/SingleDeliverProvider'
 import type { PlatformId } from '@/lib/platforms'
@@ -227,6 +228,8 @@ function digestStatus(plan: DigestPlan) {
 }
 
 function OtherPlans({ plan, act, busy, deferred }: { plan?: DigestPlan; act: Act; busy: string; deferred: boolean }) {
+  const { status: authStatus } = useAuthLock()
+  const isServerMode = authStatus?.runMode === 'SERVER'
   const [editor, setEditor] = useState<{ revision: number; times: string[] } | null>(null)
   const [preview, setPreview] = useState<string>('')
   const [sync, setSync] = useState<CommAutoSyncConfig>()
@@ -235,12 +238,14 @@ function OtherPlans({ plan, act, busy, deferred }: { plan?: DigestPlan; act: Act
   useEffect(() => {
     const abort = new AbortController()
     const changed = (event: Event) => setUpdate((event as CustomEvent<UpdateStatusDto>).detail)
-    window.addEventListener(UPDATE_STATUS_CHANGED_EVENT, changed)
-    void fetchUpdateStatus(abort.signal).then(result => { if (!abort.signal.aborted) setUpdate(result) })
+    if (!isServerMode) {
+      window.addEventListener(UPDATE_STATUS_CHANGED_EVENT, changed)
+      void fetchUpdateStatus(abort.signal).then(result => { if (!abort.signal.aborted) setUpdate(result) })
+    }
     void queueRequest<{ config: CommAutoSyncConfig }>(syncUrl, { signal: abort.signal })
       .then(data => { if (!abort.signal.aborted) setSync(data.config) }).catch(() => {})
     return () => { abort.abort(); window.removeEventListener(UPDATE_STATUS_CHANGED_EVENT, changed) }
-  }, [syncUrl])
+  }, [syncUrl, isServerMode])
   const put = (body: unknown) => ({ method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const save = (body: unknown) => act('digest', () => queueRequest(QUEUE_API + '/digest', put(body)), '简报计划已保存')
   const check = (manual: boolean) => act('update', async () => {
@@ -286,7 +291,7 @@ function OtherPlans({ plan, act, busy, deferred }: { plan?: DigestPlan; act: Act
         onReload={() => void act('sync', async () => setSync((await queueRequest<{ config: CommAutoSyncConfig }>(syncUrl)).config))}
         onSave={patch => void act('sync', async () => setSync((await queueRequest<{ config: CommAutoSyncConfig }>(syncUrl, put(patch))).config), '同步策略已保存')} />}
     </div>
-    {update?.autoCheckConfigurable && <div className="flex flex-wrap items-center gap-3 py-4">
+    {!isServerMode && update?.autoCheckConfigurable && <div className="flex flex-wrap items-center gap-3 py-4">
       <span className="min-w-32 text-sm font-medium">检查更新</span>
       <span className="min-w-28 flex-1 text-sm">{update.state === 'CHECKING' ? '正在检查' : update.state === 'ERROR' ? '检查未完成' :
         update.updateAvailable ? '有可用更新' : update.autoCheckEnabled ? '已开启自动检查' : '已暂停自动检查'}</span>
