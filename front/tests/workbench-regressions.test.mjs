@@ -103,6 +103,7 @@ describe('Workbench regressions in the embedded frontend', {
 
   test('both 0-Key resume actions explicitly disable AI', async (t) => {
     const page = await openPage(t, '/resumes', resumeApi(false))
+    await page.getByRole('tab', { name: '在线体检与首屏优化' }).click()
     const [compare] = await Promise.all([
       page.waitForRequest((request) => request.url().endsWith('/api/resumes/compare-online')),
       page.getByRole('button', { name: '开始一致性体检（0-Key）', exact: true }).click(),
@@ -119,6 +120,7 @@ describe('Workbench regressions in the embedded frontend', {
 
   test('holding Enter only opens the AI confirmation', async (t) => {
     const page = await openPage(t, '/resumes', resumeApi(true))
+    await page.getByRole('tab', { name: '在线体检与首屏优化' }).click()
     await page.getByRole('button', { name: '开始一致性体检（AI 增强）', exact: true }).focus()
     await page.keyboard.down('Enter')
     const dialog = page.getByRole('dialog', { name: '确认发起 AI 简历一致性体检？' })
@@ -416,6 +418,7 @@ describe('Workbench regressions in the embedded frontend', {
     const serverPage = await serverContext.newPage()
     serverPage.setDefaultTimeout(10_000)
     await serverPage.goto(origin + '/resumes')
+    await serverPage.getByRole('tab', { name: '在线体检与首屏优化' }).click()
     await serverPage.getByRole('button', { name: '开始一致性体检（0-Key）', exact: true }).click()
     await serverPage.getByRole('heading', { name: '设置访问密码' }).waitFor()
     await serverPage.getByLabel('服务端初始化口令（一次性）').waitFor()

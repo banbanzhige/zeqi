@@ -97,6 +97,51 @@ public class ResumeController {
     }
 
     /**
+     * 原地上传新版文件升级已有本地母版（保留原 ID、默认状态、求职方向绑定、打招呼简介及衍生优化稿关联）。
+     */
+    @PostMapping(value = "/{id}/replace-file", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<Map<String, Object>> replaceMasterFile(
+            @PathVariable Long id,
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "useAi", required = false, defaultValue = "false") boolean useAi
+    ) {
+        try {
+            UserResumeService.ReplaceMasterFileResult replaced =
+                    userResumeService.replaceMasterFile(id, file, useAi);
+            UserResumeService.UploadResumeResult result = replaced.upload();
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("resume", result.resume());
+            resp.put("aiConfigured", userResumeService.isAiConfigured());
+            resp.put("extractionStatus", result.extractionStatus());
+            resp.put("parseMode", result.parseMode());
+            resp.put("sanitizeSummary", result.sanitizeSummary());
+            resp.put("draft", result.draft());
+            resp.put("sanitizedText", result.sanitizedText());
+            resp.put("warnings", result.warnings());
+            resp.put("imageRefreshed", replaced.imageRefreshed());
+            resp.put("staleImageCleared", replaced.staleImageCleared());
+            String baseMsg;
+            if (replaced.imageRefreshed()) {
+                baseMsg = "已原地替换母版原件并自动刷新配套图片简历（保留原求职方向绑定与打招呼简介）";
+            } else if (replaced.staleImageCleared()) {
+                baseMsg = "已原地替换母版原件（保留原求职方向绑定与打招呼简介），并已自动清除旧版配套图片简历以防错发，如需 Boss 图简请前往「图片与原件」重新生成或上传";
+            } else {
+                baseMsg = "已原地替换母版原件（保留原求职方向绑定与打招呼简介）";
+            }
+            resp.put("message", baseMsg + "；如需同步线上，请记得前往对应招聘平台更换「附件简历」。");
+            return ResponseEntity.ok(resp);
+        } catch (NoSuchElementException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(errorBody(e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        } catch (Exception e) {
+            log.error("原地替换母版原件失败 (id={})", id, e);
+            return ResponseEntity.internalServerError().body(errorBody("替换母版原件失败：" + e.getMessage()));
+        }
+    }
+
+    /**
      * 获取已上传的本地简历档案列表及当前激活项。
      */
     @GetMapping
@@ -670,8 +715,9 @@ public class ResumeController {
             boolean useAi = body == null || !Boolean.FALSE.equals(body.get("useAi"));
             String sanitizedText = body != null && body.get("sanitizedText") instanceof String s ? s : null;
             String expectedUpdatedAt = body != null && body.get("expectedUpdatedAt") instanceof String s ? s : null;
+            boolean preserveSummary = body != null && Boolean.TRUE.equals(body.get("preserveSummary"));
             UserResumeService.UploadResumeResult result =
-                    userResumeService.reparseResume(id, useAi, sanitizedText, expectedUpdatedAt);
+                    userResumeService.reparseResume(id, useAi, sanitizedText, expectedUpdatedAt, preserveSummary);
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("resume", result.resume());

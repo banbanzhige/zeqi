@@ -16,6 +16,8 @@ export type ResumeSanitizePreviewData = {
   warnings?: string[]
   /** 是否以「确认后交给 AI 整理」为主操作（0-Key 时为 false，仅保存本机版） */
   allowAiParse: boolean
+  /** 原地替换母版原件后衔接 AI 整理时，保留原有自定义打招呼精炼简介与旧图清理告警 */
+  preserveSummary?: boolean
   modelLabel?: string | null
 }
 
@@ -113,6 +115,7 @@ export default function ResumeSanitizePreviewModal({
           useAi,
           sanitizedText: normalizedCurrent,
           expectedUpdatedAt: data.expectedUpdatedAt,
+          ...(data.preserveSummary ? { preserveSummary: true } : {}),
         }),
       })
       const body = await res.json().catch(() => ({}))

@@ -138,6 +138,7 @@ public final class ResumeModels {
         private String targetJobTitle;
         private String targetCompanyName;
         private String targetJobSalary;
+        private String targetJobUrl;
         private String targetJobStatusBucket; // PENDING | DELIVERED | INTERVIEW | CLOSED | CUSTOM
         private String targetJobStatusLabel;  // 待投递 | 已投递 | 沟通中 | 已约面 | 面试中 | Offer | 已淘汰 | 岗已停招 | 外部 JD
         private boolean targetJobClosed;

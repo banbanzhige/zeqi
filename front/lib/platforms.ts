@@ -248,6 +248,25 @@ export function normalizePlatformId(platform?: string | null): PlatformId {
   return 'boss'
 }
 
+/**
+ * 各招聘平台官方在线简历管理页地址（仅用于通过择栖受控浏览器直达，便于用户手动更新在线简历或更换附件 PDF）。
+ */
+export const PLATFORM_ONLINE_RESUME_URLS: Partial<Record<PlatformId, string>> = {
+  boss: 'https://www.zhipin.com/web/geek/resume',
+  zhilian: 'https://i.zhaopin.com/resume',
+  liepin: 'https://c.liepin.com/resume/edit',
+  job51: 'https://www.51job.com/resume/center',
+  gxrc: 'https://my.gxrc.com/',
+  wpin: 'https://www.wpinjobs.com/personal/resume_list.htm',
+}
+
+export function getPlatformOnlineResumeUrl(platform?: string | null): string | null {
+  if (!platform) return null
+  const raw = platform.trim().toLowerCase()
+  if (raw === 'custom' || raw === 'soe') return null
+  return PLATFORM_ONLINE_RESUME_URLS[normalizePlatformId(raw)] ?? null
+}
+
 export function getPlatformDescriptor(platform?: string | null): PlatformDescriptor {
   return PLATFORM_DESCRIPTORS[normalizePlatformId(platform)]
 }

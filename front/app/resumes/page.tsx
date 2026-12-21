@@ -4,9 +4,12 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
+  ArrowLeft,
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Copy,
   ExternalLink,
@@ -16,22 +19,31 @@ import {
   FilePlus2,
   FileText,
   FolderOpen,
+  GitCompareArrows,
   Image as ImageIcon,
   Loader2,
+  MoreHorizontal,
   Pencil,
-  Plus,
   Printer,
   RefreshCw,
   Save,
   ShieldCheck,
   Sparkles,
   Star,
-  Tag,
   Trash2,
   Upload,
+  UserRound,
   Wand2,
   X,
 } from 'lucide-react'
+import BossGreetingConfirmModal, {
+  type GreetingDeliveryOptions,
+  type GreetingTargetJob,
+} from '@/app/boss/components/BossGreetingConfirmModal'
+import {
+  SINGLE_DELIVER_FINISHED_EVENT,
+  useSingleDeliver,
+} from '@/app/components/SingleDeliverProvider'
 import {
   FloatingTabBar,
   FloatingTopBar,
@@ -53,8 +65,17 @@ import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
+import { openInControlledBrowser } from '@/lib/controlled-browser'
+import { getPlatformOnlineResumeUrl } from '@/lib/platforms'
 import { isImeSafeEnter } from '@/lib/utils'
-import { printTailoredResumeMarkdown } from '@/app/boss/analysis/tailored-resume-print'
+import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
+import {
+  LOCAL_PRINT_CONTACT_STORAGE_KEY,
+  hasLocalPrintContact,
+  parseLocalPrintContact,
+  printTailoredResumeMarkdown,
+} from '@/app/boss/analysis/tailored-resume-print'
+import PrintContactModal from './components/PrintContactModal'
 import ResumeParseReviewModal, {
   AppliedResumeChanges,
   CurrentProfileSnapshot,
@@ -66,22 +87,22 @@ import {
   ResumeSummary,
   ResumeTailorWorkbenchResult,
   SanitizeSummary,
-  formatParseModeLabel,
   formatResumeFileSize,
 } from '@/app/preferences/components/resume-types'
+import MasterResumeSwitcherBar from './components/MasterResumeSwitcherBar'
 import OnlineResumeToolsCard from './components/OnlineResumeToolsCard'
 import ResumeMarkdownPreview from './components/ResumeMarkdownPreview'
 import ResumeProfileEditor, { ProfileSavePayload } from './components/ResumeProfileEditor'
 import ResumeTrackBindingRow from './components/ResumeTrackBindingRow'
 import TailorAdviceBoard from './components/TailorAdviceBoard'
 import TailorAdviceModal from './components/TailorAdviceModal'
-import TailoredResumeSidebar from './components/TailoredResumeSidebar'
+import TailoredResumeGallery from './components/TailoredResumeGallery'
 import type { JobTrack } from '@/app/preferences/components/job-track-types'
 
 const ACCEPTED_ALL = '.pdf,.docx,.md,.txt,.png,.jpg,.jpeg,.gif'
 
 type TopTab = 'masters' | 'tailored'
-type DetailSubTab = 'profile' | 'editor' | 'assets'
+type DetailSubTab = 'profile' | 'editor' | 'assets' | 'tools'
 type EditorViewMode = 'split' | 'edit' | 'preview'
 
 type ResumeDetailState = {
@@ -94,34 +115,42 @@ type ResumeDetailState = {
   tailorReport: ResumeTailorWorkbenchResult | null
 }
 
-const PLATFORM_LABELS: Record<string, string> = {
-  boss: 'Boss直聘',
-  liepin: '猎聘',
-  zhilian: '智联',
-  '51job': '51job',
-  job51: '51job',
-  soe: '央国企招聘',
-  wpin: '外聘网',
-  gxrc: '广西人才网',
-  custom: '外部 JD',
-}
-
 export default function ResumesCenterPage() {
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const replaceFileInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
+  const { startBossDeliver } = useSingleDeliver()
+
+  const [printContactOpen, setPrintContactOpen] = useState(false)
+  const [savedPrintContactRaw] = useLocalStorageValue(LOCAL_PRINT_CONTACT_STORAGE_KEY)
+  const hasContactHeader = useMemo(
+    () => hasLocalPrintContact(parseLocalPrintContact(savedPrintContactRaw)),
+    [savedPrintContactRaw]
+  )
+  const [greetingModalJob, setGreetingModalJob] = useState<GreetingTargetJob | null>(null)
+  const [greetingModalTrackId, setGreetingModalTrackId] = useState<number | null>(null)
+  const [greetingModalDraft, setGreetingModalDraft] = useState<string>('')
 
   const [loading, setLoading] = useState(true)
   const [resumes, setResumes] = useState<ResumeSummary[]>([])
   const [activeResumeId, setActiveResumeId] = useState<number | null>(null)
 
-  // 顶层双 Tab：简历原版（母版库） vs AI 岗位优化建议
+  // 顶层双 Tab：简历原版（母版库） vs AI 岗位优化建议（方案 B：全宽卡片墙 ↔ 全宽详情）
   const [topTab, setTopTab] = useState<TopTab>('masters')
   const [selectedMasterId, setSelectedMasterId] = useState<number | null>(null)
   const [selectedTailoredId, setSelectedTailoredId] = useState<number | null>(null)
+  const [tailoredView, setTailoredView] = useState<'list' | 'detail'>('list')
   const [adviceModalOpen, setAdviceModalOpen] = useState(false)
   const [regeneratingAdvice, setRegeneratingAdvice] = useState(false)
   const [pendingSuggestion, setPendingSuggestion] = useState<ResumeTailorWorkbenchResult | null>(null)
   const [tailorSourceMasterId, setTailorSourceMasterId] = useState<number | null>(null)
+
+  // 母版头卡「···」溢出菜单 & 定制详情「快速切换」下拉
+  const [masterMoreMenuOpen, setMasterMoreMenuOpen] = useState(false)
+  const masterMoreMenuRef = useRef<HTMLDivElement | null>(null)
+  const [tailoredSwitchOpen, setTailoredSwitchOpen] = useState(false)
+  const tailoredSwitchRef = useRef<HTMLDivElement | null>(null)
+  const pendingRenameIdRef = useRef<number | null>(null)
 
   const [aiConfigured, setAiConfigured] = useState(false)
   const [useAi, setUseAi] = useState(true)
@@ -212,6 +241,7 @@ export default function ResumesCenterPage() {
   const [imageBusy, setImageBusy] = useState(false)
   const [imageVersion, setImageVersion] = useState(() => Date.now())
   const [zoomImageOpen, setZoomImageOpen] = useState(false)
+  const [sanitizeExpanded, setSanitizeExpanded] = useState(false)
 
   // 标题 / 标签 / 正文 / 定制版开场白编辑状态
   const [editingTitle, setEditingTitle] = useState(false)
@@ -275,10 +305,21 @@ export default function ResumesCenterPage() {
     return map
   }, [masterResumes])
 
-  // 当前需要加载详情的简历 ID
+  const tailoredCountByMaster = useMemo(() => {
+    const map = new Map<number, number>()
+    for (const t of tailoredResumes) {
+      if (t.parentResumeId) {
+        map.set(t.parentResumeId, (map.get(t.parentResumeId) || 0) + 1)
+      }
+    }
+    return map
+  }, [tailoredResumes])
+
+  // 当前需要加载详情的简历 ID（AI 简历优化处于总览卡片墙时无需请求单条详情）
   const activeInspectId = useMemo(() => {
-    return topTab === 'masters' ? selectedMasterId : selectedTailoredId
-  }, [topTab, selectedMasterId, selectedTailoredId])
+    if (topTab === 'masters') return selectedMasterId
+    return tailoredView === 'detail' ? selectedTailoredId : null
+  }, [topTab, selectedMasterId, selectedTailoredId, tailoredView])
   const detail = loadedDetail?.resume.id === activeInspectId ? loadedDetail : null
   useLayoutEffect(() => {
     inspectIdRef.current = activeInspectId
@@ -360,12 +401,18 @@ export default function ResumesCenterPage() {
             if (hit.resumeKind === 'TAILORED') {
               setTopTab('tailored')
               setSelectedTailoredId(hit.id)
+              setTailoredView('detail')
               setAdviceModalOpen(false)
             } else {
               setTopTab('masters')
               setSelectedMasterId(hit.id)
               setTailorSourceMasterId(hit.id)
-              if (opts.urlTab === 'editor' || opts.urlTab === 'assets' || opts.urlTab === 'profile') {
+              if (
+                opts.urlTab === 'editor' ||
+                opts.urlTab === 'assets' ||
+                opts.urlTab === 'profile' ||
+                opts.urlTab === 'tools'
+              ) {
                 setDetailSubTab(opts.urlTab)
               }
             }
@@ -463,7 +510,12 @@ export default function ResumesCenterPage() {
       setTitleDraft(d.resume.title || '')
       setMarkdownDraft(d.draft.structuredMarkdown ?? d.sanitizedText ?? '')
       setTailoredGreetingDraft(d.summaryText || '')
-      setEditingTitle(false)
+      if (pendingRenameIdRef.current === d.resume.id) {
+        pendingRenameIdRef.current = null
+        setEditingTitle(true)
+      } else {
+        setEditingTitle(false)
+      }
     } catch {
       if (isCurrent()) setNotice({ type: 'error', text: '读取简历详情失败，请重试。' })
     } finally {
@@ -495,6 +547,10 @@ export default function ResumesCenterPage() {
       }
     }
     void loadList({ urlResumeId, urlTab, urlTrackId, hasUrlJobIntent })
+    const handleDeliverFinished = () => {
+      void loadList()
+    }
+    window.addEventListener(SINGLE_DELIVER_FINISHED_EVENT, handleDeliverFinished)
     const reviewPlatformRaw = new URLSearchParams(window.location.search).get('review')?.trim().toLowerCase() ?? ''
     const validReviewPlatforms = new Set(['boss', 'zhilian', 'liepin', 'job51', 'wpin', 'gxrc'])
     if (validReviewPlatforms.has(reviewPlatformRaw)) {
@@ -513,7 +569,13 @@ export default function ResumesCenterPage() {
         .catch(() => {
           if (!controller.signal.aborted) setNotice({ type: 'warning', text: '暂时无法读取待核对的简历，请重新同步' })
         })
-      return () => controller.abort()
+      return () => {
+        window.removeEventListener(SINGLE_DELIVER_FINISHED_EVENT, handleDeliverFinished)
+        controller.abort()
+      }
+    }
+    return () => {
+      window.removeEventListener(SINGLE_DELIVER_FINISHED_EVENT, handleDeliverFinished)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -521,6 +583,9 @@ export default function ResumesCenterPage() {
   useEffect(() => {
     setReparseDialogOpen(false)
     setDeleteImageDialogOpen(false)
+    setMasterMoreMenuOpen(false)
+    setTailoredSwitchOpen(false)
+    setSanitizeExpanded(false)
     if (activeInspectId != null) {
       void loadDetail(activeInspectId)
     } else {
@@ -528,6 +593,31 @@ export default function ResumesCenterPage() {
       setLoadingDetail(false)
     }
   }, [activeInspectId])
+
+  useEffect(() => {
+    if (!masterMoreMenuOpen && !tailoredSwitchOpen) return
+    const handleOutside = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (masterMoreMenuOpen && !masterMoreMenuRef.current?.contains(target)) {
+        setMasterMoreMenuOpen(false)
+      }
+      if (tailoredSwitchOpen && !tailoredSwitchRef.current?.contains(target)) {
+        setTailoredSwitchOpen(false)
+      }
+    }
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMasterMoreMenuOpen(false)
+        setTailoredSwitchOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleOutside)
+    document.addEventListener('keydown', handleKey)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      document.removeEventListener('keydown', handleKey)
+    }
+  }, [masterMoreMenuOpen, tailoredSwitchOpen])
 
   useEffect(() => {
     if (!createModalOpen && !zoomImageOpen) return
@@ -652,8 +742,135 @@ export default function ResumesCenterPage() {
     }
   }
 
-  const handleSyncPlatformResume = async (platform: string, reviewToken?: string) => {
-    if (busyStage || syncInFlight.current || !resumeSyncSupportedPlatforms.includes(platform)) return
+  const handleReplaceMasterFile = async (file: File) => {
+    if (!selectedResume || !file) return
+    if (selectedResume.resumeKind === 'TAILORED' || selectedResume.platformSyncSource) {
+      setNotice({ type: 'warning', text: '仅本地原版母版支持原地上传新版替换原件。' })
+      return
+    }
+    if (file.size === 0) {
+      setNotice({ type: 'error', text: '所选文件为空，请重新选择有效简历。' })
+      return
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setNotice({ type: 'error', text: '文件大小不能超过 10MB。' })
+      return
+    }
+    const lower = file.name.toLowerCase()
+    const isImage = /\.(png|jpe?g|gif)$/.test(lower)
+    if (!isImage && !/\.(pdf|docx|md|txt)$/.test(lower)) {
+      setNotice({
+        type: 'error',
+        text: '暂支持 .pdf / .docx / .md / .txt 文档简历，或 .png / .jpg / .gif 纯图片简历。',
+      })
+      return
+    }
+
+    const targetId = selectedResume.id
+    const wantsAiPreview = !isImage && useAi && aiConfigured
+    setNotice(null)
+    setBusyStage(
+      isImage
+        ? '正在用新版图片原地替换当前母版原件...'
+        : wantsAiPreview
+        ? '原地替换原件 → 提取正文 → 本地隐私脱敏（完成后供你核对再发给 AI）...'
+        : '原地替换原件 → 提取正文 → 本地脱敏并刷新母版画像...'
+    )
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      formData.append('useAi', 'false')
+
+      const res = await fetch(`${API_BASE}/api/resumes/${targetId}/replace-file`, {
+        method: 'POST',
+        body: formData,
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success || !data.resume) {
+        setNotice({ type: 'error', text: data.message || `替换原件失败（HTTP ${res.status}）` })
+        return
+      }
+      const replaced: ResumeSummary = data.resume
+      setImageVersion(Date.now())
+      await loadList({ selectMasterId: replaced.id })
+      await loadDetail(replaced.id)
+
+      const serverAiConfigured = typeof data.aiConfigured === 'boolean' ? data.aiConfigured : aiConfigured
+      setAiConfigured(serverAiConfigured)
+      const sanitizedText = typeof data.sanitizedText === 'string' ? data.sanitizedText : ''
+      const extractionStatus = typeof data.extractionStatus === 'string' ? data.extractionStatus : ''
+      const canOpenAiPreview =
+        !isImage && useAi && serverAiConfigured &&
+        extractionStatus !== 'SCANNED_IMAGE_ONLY' &&
+        sanitizedText.trim().length >= 10
+
+      if (canOpenAiPreview) {
+        setSanitizePreview({
+          resumeId: replaced.id,
+          expectedUpdatedAt: replaced.updatedAt,
+          title: replaced.title || file.name,
+          fileName: replaced.fileName || file.name,
+          sanitizedText,
+          maskedCount: Number(data.sanitizeSummary?.totalMasked ?? replaced.maskedCount ?? 0),
+          warnings: Array.isArray(data.warnings) ? (data.warnings as string[]) : [],
+          allowAiParse: true,
+          preserveSummary: true,
+        })
+        setNotice({
+          type: 'success',
+          text: '已用新版文件原地替换原件（保留原名称、方向绑定与关联关系），请核对脱敏正文后再确认是否由 AI 重新整理画像。',
+        })
+      } else {
+        setNotice({
+          type: 'success',
+          text: data.message || '已用新版文件原地更新当前母版，所有求职方向绑定均已保留。',
+        })
+      }
+    } catch {
+      setNotice({ type: 'error', text: '网络异常，替换原件失败。' })
+    } finally {
+      setBusyStage(null)
+      if (replaceFileInputRef.current) replaceFileInputRef.current.value = ''
+    }
+  }
+
+  const handleOpenBossGreeting = (targetResume: ResumeSummary, greetingText: string) => {
+    if (!targetResume.targetJobId) return
+    setGreetingModalJob({
+      id: targetResume.targetJobId,
+      jobName: targetResume.targetJobTitle || targetResume.title,
+      companyName: targetResume.targetCompanyName || undefined,
+      salary: targetResume.targetJobSalary || undefined,
+      jobUrl: targetResume.targetJobUrl || undefined,
+      deliveryStatus: targetResume.targetJobStatusLabel || undefined,
+      bestTrackId: targetResume.targetTrackId ?? null,
+    })
+    setGreetingModalTrackId(targetResume.targetTrackId ?? null)
+    setGreetingModalDraft(greetingText)
+  }
+
+  const handleConfirmBossGreeting = async (
+    job: GreetingTargetJob,
+    options: GreetingDeliveryOptions
+  ): Promise<string | null> => {
+    const res = startBossDeliver(job, options)
+    if (!res.accepted) {
+      return res.error || '发送打招呼请求未受理，请稍后重试'
+    }
+    setGreetingModalJob(null)
+    setNotice({
+      type: 'info',
+      text: '已转入后台发送 Boss 打招呼，右下角进度卡片会实时反馈结果（完成后自动刷新状态）。',
+    })
+    return null
+  }
+
+  const handleSyncPlatformResume = async (
+    platform: string,
+    reviewToken?: string,
+    opts?: { keepCurrentView?: boolean }
+  ): Promise<boolean> => {
+    if (busyStage || syncInFlight.current || !resumeSyncSupportedPlatforms.includes(platform)) return false
     syncInFlight.current = true
     setSyncReview(null)
     setBusyStage(`正在从 ${formatPlatformShort(platform)} 只读同步在线简历并脱敏解析...`)
@@ -670,24 +887,31 @@ export default function ResumesCenterPage() {
         (data.success && (data.platform !== platform || data.resume?.platformSyncSource !== platform))
       if (mismatch) {
         setNotice({ type: 'warning', text: '返回的简历来源与所选平台不符，已保留当前页面，请刷新后重试。' })
-        return
+        return false
       }
       if (res.ok && data.status === 'REVIEW_REQUIRED' && data.reviewToken && data.sanitizedText) {
         setSyncReview({ platform, token: data.reviewToken, previous: data.previousText ?? '', incoming: data.sanitizedText })
-        return
+        return false
       }
       if (!res.ok || !data.success || !data.resume) {
         setNotice({
           type: 'warning',
           text: data.message ? formatPlatformShort(platform) + '同步失败，' + data.message : `未能同步 ${formatPlatformShort(platform)} 在线简历，请确认已登录或直接导入本地 PDF/Word`,
         })
-        return
+        return false
       }
       const synced: ResumeSummary = data.resume
-      setTopTab('masters')
-      await loadList({ selectMasterId: synced.id })
-      await loadDetail(synced.id)
-      setDetailSubTab('profile')
+      if (opts?.keepCurrentView) {
+        await loadList()
+        if (inspectIdRef.current === synced.id) {
+          await loadDetail(synced.id)
+        }
+      } else {
+        setTopTab('masters')
+        await loadList({ selectMasterId: synced.id })
+        await loadDetail(synced.id)
+        setDetailSubTab('profile')
+      }
       const attachNote =
         Array.isArray(data.detectedAttachments) && data.detectedAttachments.length > 0
           ? `（检测到 ${data.detectedAttachments.length} 份平台附件。如需原版排版，可导入本地 PDF。）`
@@ -696,8 +920,10 @@ export default function ResumesCenterPage() {
         type: 'success',
         text: `${data.message || '已同步平台在线简历'}${attachNote}`,
       })
+      return true
     } catch {
       setNotice({ type: 'error', text: '同步平台在线简历失败，请检查后端连接' })
+      return false
     } finally {
       syncInFlight.current = false
       setBusyStage(null)
@@ -914,6 +1140,9 @@ export default function ResumesCenterPage() {
       if (target.resumeKind === 'TAILORED') {
         const remainingTailored = tailoredResumes.filter((r) => r.id !== target.id)
         const nextTailoredId = selectedTailoredId === target.id ? remainingTailored[0]?.id ?? null : selectedTailoredId
+        if (selectedTailoredId === target.id) {
+          setTailoredView('list')
+        }
         await loadList({ selectTailoredId: nextTailoredId })
       } else {
         const remainingMasters = masterResumes.filter((r) => r.id !== target.id)
@@ -1352,7 +1581,7 @@ export default function ResumesCenterPage() {
                     '已保存本岗定制开场白'
                   )
                 }
-                className="h-7 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-2.5 text-xs"
+                className="h-7 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground px-2.5 text-xs"
               >
                 {savingContent ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
                 保存开场白
@@ -1401,9 +1630,9 @@ export default function ResumesCenterPage() {
                       key={m.key}
                       type="button"
                       onClick={() => setEditorMode(m.key)}
-                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium ${
+                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium cursor-pointer ${
                         editorMode === m.key
-                          ? 'bg-teal-600 text-white'
+                          ? 'bg-primary text-primary-foreground'
                           : 'text-muted-foreground hover:text-foreground'
                       }`}
                     >
@@ -1445,7 +1674,7 @@ export default function ResumesCenterPage() {
                     '已保存简历正文修改'
                   )
                 }
-                className="h-7 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-2.5 text-xs"
+                className="h-7 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground px-2.5 text-xs"
               >
                 {savingContent ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
                 保存正文
@@ -1454,6 +1683,29 @@ export default function ResumesCenterPage() {
           </CardHeader>
 
           <CardContent className="space-y-3">
+            {selectedResume.platformSyncSource && (() => {
+              const plat = selectedResume.platformSyncSource
+              const platUrl = getPlatformOnlineResumeUrl(plat)
+              return (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/[0.06] px-3.5 py-2 text-xs text-foreground/90">
+                  <span className="leading-5 min-w-0 flex-1">
+                    当前为 <strong className="font-semibold text-primary">{formatPlatformShort(plat)} 单向只读同步副本</strong>，在此修改仅作用于择栖本机评分与导出，不会自动回写至{formatPlatformShort(plat)}。如需更新线上简历，请复制正文前往{formatPlatformShort(plat)}修改，完成后再点右上角「同步在线」拉取最新版。
+                  </span>
+                  {platUrl && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void openInControlledBrowser(platUrl, plat)}
+                      className="h-7 rounded-lg px-2.5 text-[11px] border-primary/30 text-primary hover:bg-primary/10 hover:text-primary shrink-0 shadow-none"
+                    >
+                      <span>去 {formatPlatformShort(plat)} 修改</span>
+                      <ExternalLink className="ml-1 h-3 w-3" />
+                    </Button>
+                  )}
+                </div>
+              )
+            })()}
             <div
               className={
                 editorMode === 'split' ? 'grid gap-3 xl:grid-cols-2 items-start' : 'space-y-3'
@@ -1482,9 +1734,9 @@ export default function ResumesCenterPage() {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.02] px-3.5 py-2.5">
-              <span className="text-xs text-muted-foreground">
-                改完即可直接导出干净 A4 PDF，或一键渲染为 Boss 配套图片简历：
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/80 bg-muted/35 px-3.5 py-2.5">
+              <span className="text-xs text-muted-foreground leading-5">
+                修改仅存本机（不会回写招聘平台）；导出新 A4 PDF 后请前往对应平台更换「附件简历」，或复制正文更新「在线简历」。
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -1493,11 +1745,26 @@ export default function ResumesCenterPage() {
                   variant="outline"
                   disabled={!markdownDraft.trim()}
                   onClick={() => void handleCopy('md', markdownDraft)}
-                  className="h-7.5 rounded-lg px-2.5 text-xs"
+                  className="h-8 rounded-lg px-2.5 text-xs"
                 >
                   {copiedKey === 'md' ? <Check className="mr-1 h-3 w-3 text-emerald-600" /> : <Copy className="mr-1 h-3 w-3" />}
                   {copiedKey === 'md' ? '已复制' : '复制正文'}
                 </Button>
+                <Tooltip content="设置仅存本机的姓名/手机/邮箱，导出 A4 PDF 时自动补齐抬头并还原脱敏占位符（绝不外发 AI）">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setPrintContactOpen(true)}
+                    className="h-8 rounded-lg px-2.5 text-xs gap-1 shadow-none"
+                  >
+                    <UserRound className="h-3.5 w-3.5 text-primary/80" />
+                    <span>抬头资料</span>
+                    {hasContactHeader && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />
+                    )}
+                  </Button>
+                </Tooltip>
                 <Button
                   type="button"
                   size="sm"
@@ -1507,7 +1774,7 @@ export default function ResumesCenterPage() {
                     const error = printTailoredResumeMarkdown(selectedResume.title, markdownDraft)
                     if (error) setNotice({ type: 'error', text: error })
                   }}
-                  className="h-7.5 rounded-lg px-2.5 text-xs"
+                  className="h-8 rounded-lg px-2.5 text-xs"
                 >
                   <Printer className="mr-1 h-3 w-3" />
                   导出 / 打印 A4 PDF
@@ -1517,7 +1784,7 @@ export default function ResumesCenterPage() {
                   size="sm"
                   disabled={imageBusy || !markdownDraft.trim()}
                   onClick={() => void handleRenderMarkdownImage()}
-                  className="h-7.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 text-xs"
+                  className="h-8 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
                 >
                   {imageBusy ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <FileImage className="mr-1 h-3 w-3" />}
                   渲染为 Boss 图片简历
@@ -1530,198 +1797,269 @@ export default function ResumesCenterPage() {
     )
   }
 
-  /* 公共图片与原件核查区（母版与定制版共用） */
+  /* 公共图片与原件核查区（方案 2A：左原件 / 右图片双栏 + 底部脱敏核查单行折叠） */
   const renderAssetsCard = (showOriginalSource: boolean) => {
     if (!selectedResume || !detail) return null
-    return (
-      <div className="space-y-4">
-        <Card>
-          <CardHeader className="pb-2.5">
-            <CardTitle className="text-sm flex items-center gap-1.5">
-              <ImageIcon className="h-4 w-4 text-teal-600 dark:text-teal-400" />
-              <span>本版本专属「Boss 图片简历」</span>
-              <InfoTip
-                maxWidth={340}
-                content="每份简历独立保存自己的图片简历（{id}/image.*）。支持 PDF 一键转图、按编辑后的正文直接排版渲染、或手动上传图片，投递时绝不串图。"
-              />
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2">
-              {selectedResume.fileExt?.toLowerCase() === 'pdf' && (
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={imageBusy}
-                  onClick={() => void handleRenderPdfImage()}
-                  className="rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs h-8"
-                >
-                  {imageBusy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileImage className="mr-1.5 h-3.5 w-3.5" />}
-                  从 PDF 原件一键渲染
-                </Button>
-              )}
-              {!isPureImage && markdownDraft.trim().length > 0 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={selectedResume.fileExt?.toLowerCase() === 'pdf' ? 'outline' : 'default'}
-                  disabled={imageBusy}
-                  onClick={() => void handleRenderMarkdownImage()}
-                  className={
-                    selectedResume.fileExt?.toLowerCase() === 'pdf'
-                      ? 'rounded-lg text-xs h-8'
-                      : 'rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs h-8'
-                  }
-                >
-                  {imageBusy ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileEdit className="mr-1.5 h-3.5 w-3.5" />}
-                  按当前编辑正文生成图片
-                </Button>
-              )}
+    const imageCard = (
+      <Card>
+        <CardHeader className="pb-2.5 flex flex-row items-center justify-between gap-2">
+          <CardTitle className="text-sm flex items-center gap-1.5">
+            <ImageIcon className="h-4 w-4 text-primary" />
+            <span>本版本专属「Boss 图片简历」</span>
+            <InfoTip
+              maxWidth={340}
+              content="每份简历独立保存自己的图片简历（{id}/image.*）。支持 PDF 一键转图、按编辑后的正文直接排版渲染、或手动上传图片，投递时绝不串图。"
+            />
+          </CardTitle>
+          {selectedResume.imageSize ? (
+            <span className="text-[11px] text-muted-foreground tabular-nums shrink-0">
+              {formatResumeFileSize(selectedResume.imageSize)}
+            </span>
+          ) : null}
+        </CardHeader>
+        <CardContent className="space-y-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedResume.fileExt?.toLowerCase() === 'pdf' && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={imageBusy}
+                onClick={() => void handleRenderPdfImage()}
+                className="h-8 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs px-2.5"
+              >
+                {imageBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <FileImage className="mr-1 h-3.5 w-3.5" />}
+                从 PDF 渲染
+              </Button>
+            )}
+            {!isPureImage && markdownDraft.trim().length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant={selectedResume.fileExt?.toLowerCase() === 'pdf' ? 'outline' : 'default'}
+                disabled={imageBusy}
+                onClick={() => void handleRenderMarkdownImage()}
+                className={
+                  selectedResume.fileExt?.toLowerCase() === 'pdf'
+                    ? 'h-8 rounded-xl text-xs px-2.5 shadow-none'
+                    : 'h-8 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs px-2.5'
+                }
+              >
+                {imageBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <FileEdit className="mr-1 h-3.5 w-3.5" />}
+                按正文生成
+              </Button>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={imageBusy}
+              onClick={() => imageInputRef.current?.click()}
+              className="h-8 rounded-xl text-xs px-2.5 shadow-none"
+            >
+              <Upload className="mr-1 h-3.5 w-3.5" />
+              {selectedResume.hasImageResume ? '替换图片' : '手动上传'}
+            </Button>
+            {selectedResume.hasImageResume && !isPureImage && (
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
                 disabled={imageBusy}
-                onClick={() => imageInputRef.current?.click()}
-                className="rounded-lg text-xs h-8"
+                onClick={() => setDeleteImageDialogOpen(true)}
+                className="h-8 rounded-xl text-xs px-2.5 text-rose-600 hover:text-rose-700"
               >
-                <Upload className="mr-1.5 h-3.5 w-3.5" />
-                {selectedResume.hasImageResume ? '上传替换图片' : '手动上传图片'}
+                <Trash2 className="mr-1 h-3.5 w-3.5" />
+                移除
               </Button>
-              {selectedResume.hasImageResume && !isPureImage && (
+            )}
+          </div>
+
+          {currentImageUrl ? (
+            <div className="rounded-xl border border-border/80 bg-muted/35 p-3 space-y-2">
+              <div className="text-[11px] text-muted-foreground">
+                点击图片放大预览（隐私模式下自动模糊保护）
+              </div>
+              <button
+                type="button"
+                onClick={() => setZoomImageOpen(true)}
+                className="w-full flex justify-center overflow-hidden rounded-lg bg-card border border-border/60 p-2 hover:border-primary/50 transition-colors cursor-zoom-in"
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={currentImageUrl}
+                  alt={`${selectedResume.title} 图片简历预览`}
+                  className="max-h-[440px] w-auto object-contain privacy-mask-strong"
+                />
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-muted/20 px-5 py-9 text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                <ImageIcon className="h-5 w-5" />
+              </div>
+              <div className="text-xs font-medium text-foreground">暂未配置配套图片简历</div>
+              <p className="max-w-[260px] text-[11.5px] leading-5 text-muted-foreground">
+                支持从左侧 PDF 原件一键转图、按编辑正文排版渲染，或手动上传你的定稿图片，投递时与本母版严格绑定。
+              </p>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    )
+
+    return (
+      <div className="space-y-4">
+        {showOriginalSource ? (
+          <div className="grid gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(320px,1fr)] items-start">
+            {/* 左栏：本地原件预览 */}
+            <Card>
+              <CardHeader className="pb-2.5 flex flex-row flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-sm flex items-center gap-1.5">
+                  <Eye className="h-4 w-4 text-primary" />
+                  <span>本地原件预览</span>
+                </CardTitle>
+                <div className="flex items-center gap-2">
+                  {!selectedResume.platformSyncSource && (
+                    <Tooltip content="上传新版 PDF / Word / MD 原地升级此母版，保留全部求职方向绑定、默认状态与定制关联">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={Boolean(busyStage)}
+                        onClick={() => replaceFileInputRef.current?.click()}
+                        className="h-7 rounded-lg px-2.5 text-[11px] border-primary/30 text-primary hover:bg-primary/10 hover:text-primary shadow-none"
+                      >
+                        <Upload className="mr-1 h-3 w-3" />
+                        上传新版替换原件
+                      </Button>
+                    </Tooltip>
+                  )}
+                  {currentFileUrl && selectedResume.hasSourceFile && (
+                    <a
+                      href={currentFileUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                    >
+                      新标签页打开 <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                {selectedResume.fileExt?.toLowerCase() === 'pdf' && currentFileUrl ? (
+                  <div className="overflow-hidden rounded-xl border border-border/80 bg-muted/40">
+                    <iframe
+                      src={currentFileUrl}
+                      title={selectedResume.title}
+                      className="h-[clamp(350px,41vh,440px)] w-full privacy-mask-strong"
+                    />
+                  </div>
+                ) : isPureImage && currentImageUrl ? (
+                  <div className="flex justify-center rounded-xl border border-border/80 bg-card p-4">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={currentImageUrl}
+                      alt={selectedResume.title}
+                      className="max-h-[440px] w-auto object-contain privacy-mask-strong"
+                    />
+                  </div>
+                ) : (
+                  <pre className="h-[clamp(350px,41vh,440px)] overflow-auto whitespace-pre-wrap rounded-xl border border-border/80 bg-muted/30 p-4 text-xs leading-6 text-foreground privacy-mask-strong">
+                    {detail.draft.structuredMarkdown || detail.sanitizedText || '暂无可预览文本内容'}
+                  </pre>
+                )}
+                <p className="text-[11px] text-muted-foreground leading-5">
+                  {selectedResume.platformSyncSource
+                    ? `本档案为 ${formatPlatformShort(selectedResume.platformSyncSource)} 单向同步副本；如需修改线上内容，请前往对应平台更新后再点右上角「同步在线」。`
+                    : '简历中心为本机托管（不会回写招聘平台）；外部修改或重排新 PDF 后，点上方「上传新版替换原件」即可原地升级当前母版并保留所有求职方向绑定，同时记得前往各招聘平台更换「附件简历」。'}
+                </p>
+              </CardContent>
+            </Card>
+
+            {/* 右栏：Boss 配套图片简历 */}
+            {imageCard}
+          </div>
+        ) : (
+          imageCard
+        )}
+
+        {/* 底部：AI 外发脱敏核查（默认收起为清爽单行，点展开才查看脱敏全文） */}
+        <Card>
+          <CardContent className="px-4 sm:px-5 py-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground shrink-0">
+                  <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>AI 外发脱敏核查</span>
+                </span>
+                <span className="rounded-full bg-emerald-500/12 text-emerald-800 dark:text-emerald-300 px-2.5 py-0.5 text-[11px] font-medium">
+                  已替换 {detail.sanitizeSummary.totalMasked} 处隐私
+                </span>
+                <div className="hidden md:flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <span>手机 {detail.sanitizeSummary.phoneCount}</span>
+                  <span className="opacity-40">·</span>
+                  <span>邮箱 {detail.sanitizeSummary.emailCount}</span>
+                  <span className="opacity-40">·</span>
+                  <span>微信/QQ {detail.sanitizeSummary.messagingCount}</span>
+                  <span className="opacity-40">·</span>
+                  <span>姓名/人口学 {detail.sanitizeSummary.personalInfoCount}</span>
+                  <span className="opacity-40">·</span>
+                  <span>住址 {detail.sanitizeSummary.addressCount}</span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {detail.sanitizedText && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void handleCopy('sanitized', detail.sanitizedText)}
+                    className="h-8 rounded-xl text-xs px-2.5 shadow-none"
+                  >
+                    {copiedKey === 'sanitized' ? <Check className="mr-1 h-3 w-3 text-emerald-600" /> : <Copy className="mr-1 h-3 w-3" />}
+                    {copiedKey === 'sanitized' ? '已复制' : '复制脱敏文本'}
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={imageBusy}
-                  onClick={() => setDeleteImageDialogOpen(true)}
-                  className="rounded-lg text-xs h-8 text-rose-600 hover:text-rose-700"
+                  aria-expanded={sanitizeExpanded}
+                  onClick={() => setSanitizeExpanded((v) => !v)}
+                  className="h-8 rounded-xl text-xs px-3 gap-1 shadow-none"
                 >
-                  <Trash2 className="mr-1 h-3.5 w-3.5" />
-                  移除图片
+                  <span>{sanitizeExpanded ? '收起正文' : '展开核查正文'}</span>
+                  <ChevronDown className={`h-3.5 w-3.5 transition-transform ${sanitizeExpanded ? 'rotate-180' : ''}`} />
                 </Button>
-              )}
-              {selectedResume.imageSize ? (
-                <span className="text-xs text-muted-foreground ml-auto tabular-nums">
-                  当前大小：{formatResumeFileSize(selectedResume.imageSize)}
-                </span>
-              ) : null}
+              </div>
             </div>
 
-            {currentImageUrl ? (
-              <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-3">
-                <div className="flex items-center justify-between mb-2 text-xs text-muted-foreground">
-                  <span>点击图片放大预览（隐私模式下自动模糊保护）</span>
+            {sanitizeExpanded && (
+              <div className="pt-2.5 border-t border-border/60 space-y-2.5">
+                <div className="flex md:hidden flex-wrap gap-1.5 text-[11px]">
+                  <span className="rounded-full bg-muted px-2.5 py-0.5 text-muted-foreground">
+                    手机：{detail.sanitizeSummary.phoneCount}
+                  </span>
+                  <span className="rounded-full bg-muted px-2.5 py-0.5 text-muted-foreground">
+                    邮箱：{detail.sanitizeSummary.emailCount}
+                  </span>
+                  <span className="rounded-full bg-muted px-2.5 py-0.5 text-muted-foreground">
+                    微信/QQ：{detail.sanitizeSummary.messagingCount}
+                  </span>
+                  <span className="rounded-full bg-muted px-2.5 py-0.5 text-muted-foreground">
+                    姓名/人口学：{detail.sanitizeSummary.personalInfoCount}
+                  </span>
+                  <span className="rounded-full bg-muted px-2.5 py-0.5 text-muted-foreground">
+                    住址：{detail.sanitizeSummary.addressCount}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setZoomImageOpen(true)}
-                  className="w-full flex justify-center overflow-hidden rounded-lg bg-white dark:bg-[#0d111a] border border-border/60 p-2 hover:border-teal-500/50 transition-colors cursor-zoom-in"
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={currentImageUrl}
-                    alt={`${selectedResume.title} 图片简历预览`}
-                    className="max-h-[420px] w-auto object-contain privacy-mask-strong"
-                  />
-                </button>
-              </div>
-            ) : (
-              <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/15 p-8 text-center text-xs text-muted-foreground">
-                该版本尚未配置配套图片简历；可直接点击上方「按当前编辑正文生成图片」「从 PDF 一键渲染」或手动上传。
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        {showOriginalSource && (
-          <Card>
-            <CardHeader className="pb-2.5 flex flex-row items-center justify-between">
-              <CardTitle className="text-sm flex items-center gap-1.5">
-                <Eye className="h-4 w-4 text-teal-600" />
-                <span>本地原件预览</span>
-              </CardTitle>
-              {currentFileUrl && selectedResume.hasSourceFile && (
-                <a
-                  href={currentFileUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-300 hover:underline"
-                >
-                  新标签页打开 <ExternalLink className="h-3 w-3" />
-                </a>
-              )}
-            </CardHeader>
-            <CardContent>
-              {selectedResume.fileExt?.toLowerCase() === 'pdf' && currentFileUrl ? (
-                <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-black/40">
-                  <iframe
-                    src={currentFileUrl}
-                    title={selectedResume.title}
-                    className="h-[540px] w-full privacy-mask-strong"
-                  />
-                </div>
-              ) : isPureImage && currentImageUrl ? (
-                <div className="flex justify-center rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0d111a] p-4">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={currentImageUrl}
-                    alt={selectedResume.title}
-                    className="max-h-[540px] w-auto object-contain privacy-mask-strong"
-                  />
-                </div>
-              ) : (
-                <pre className="max-h-[360px] overflow-auto whitespace-pre-wrap rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-4 text-xs leading-6 text-foreground privacy-mask-strong">
-                  {detail.draft.structuredMarkdown || detail.sanitizedText || '暂无可预览文本内容'}
+                <pre className="max-h-[300px] overflow-auto whitespace-pre-wrap rounded-xl border border-border/80 bg-muted/30 p-3.5 text-xs leading-6 text-foreground privacy-mask-strong">
+                  {detail.sanitizedText || '该版本为纯图片简历，不包含可外发给 AI 的正文文本。'}
                 </pre>
-              )}
-            </CardContent>
-          </Card>
-        )}
-
-        <Card>
-          <CardHeader className="pb-2.5 flex flex-row items-center justify-between gap-2">
-            <CardTitle className="text-sm flex items-center gap-1.5">
-              <ShieldCheck className="h-4 w-4 text-emerald-600" />
-              <span>AI 外发脱敏核查（已替换 {detail.sanitizeSummary.totalMasked} 处隐私）</span>
-            </CardTitle>
-            {detail.sanitizedText && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => void handleCopy('sanitized', detail.sanitizedText)}
-                className="h-7 rounded-lg text-xs px-2.5"
-              >
-                {copiedKey === 'sanitized' ? <Check className="mr-1 h-3 w-3 text-emerald-600" /> : <Copy className="mr-1 h-3 w-3" />}
-                {copiedKey === 'sanitized' ? '已复制' : '复制脱敏文本'}
-              </Button>
+              </div>
             )}
-          </CardHeader>
-          <CardContent className="space-y-2.5">
-            <div className="flex flex-wrap gap-1.5 text-[11px]">
-              <span className="rounded-full bg-emerald-500/12 text-emerald-800 dark:text-emerald-300 px-2.5 py-0.5 font-medium">
-                总脱敏：{detail.sanitizeSummary.totalMasked} 处
-              </span>
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-muted-foreground">
-                手机：{detail.sanitizeSummary.phoneCount}
-              </span>
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-muted-foreground">
-                邮箱：{detail.sanitizeSummary.emailCount}
-              </span>
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-muted-foreground">
-                微信/QQ：{detail.sanitizeSummary.messagingCount}
-              </span>
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-muted-foreground">
-                姓名/人口学：{detail.sanitizeSummary.personalInfoCount}
-              </span>
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-muted-foreground">
-                住址：{detail.sanitizeSummary.addressCount}
-              </span>
-            </div>
-            <pre className="max-h-[300px] overflow-auto whitespace-pre-wrap rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.02] p-3.5 text-xs leading-6 text-foreground privacy-mask-strong">
-              {detail.sanitizedText || '该版本为纯图片简历，不包含可外发给 AI 的正文文本。'}
-            </pre>
           </CardContent>
         </Card>
       </div>
@@ -1739,6 +2077,16 @@ export default function ResumesCenterPage() {
         onChange={(e) => {
           const f = e.target.files?.[0]
           if (f) void handleUploadFile(f)
+        }}
+      />
+      <input
+        ref={replaceFileInputRef}
+        type="file"
+        accept={ACCEPTED_ALL}
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0]
+          if (f) void handleReplaceMasterFile(f)
         }}
       />
       <input
@@ -1765,8 +2113,8 @@ export default function ResumesCenterPage() {
                 maxWidth={340}
                 content={
                   topTab === 'masters'
-                    ? '维护不同求职方向的基础母版，供求职意向、平台投递与 AI 优化诊断共用；支持全文编辑与 PDF / 图片简历渲染。'
-                    : '针对具体岗位的关键词诊断、逐条改写对照与专属打招呼话术（生成即自动保存，零编造严格基于你的母版经历）。'
+                    ? '维护不同方向的基础母版，供求职意向与 AI 研判共用。平台在线简历为单向只读同步（平台 → 择栖），如需更新平台侧在线简历或附件 PDF，请前往对应招聘平台更换。'
+                    : '针对具体岗位的关键词诊断、逐条改写对照与专属打招呼开场白（严格基于母版零编造；导出 PDF 或复制文案后请手动前往目标平台更新投递）。'
                 }
               />
             </div>
@@ -1782,14 +2130,14 @@ export default function ResumesCenterPage() {
                 setTopTab('masters')
                 setDetailSubTab('profile')
               }}
-              className={floatingTabButtonClass(topTab === 'masters', 'teal')}
+              className={floatingTabButtonClass(topTab === 'masters', 'primary')}
             >
               <FolderOpen className="h-3.5 w-3.5 shrink-0" />
               <span>母版库</span>
               <span
                 className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
                   topTab === 'masters'
-                    ? 'bg-[#00BEBD]/18 text-[#007a79] dark:text-[#2dd4bf]'
+                    ? 'bg-primary/15 text-primary'
                     : 'bg-slate-200/70 dark:bg-white/10 text-muted-foreground'
                 }`}
               >
@@ -1803,6 +2151,7 @@ export default function ResumesCenterPage() {
               aria-selected={topTab === 'tailored'}
               onClick={() => {
                 setTopTab('tailored')
+                setTailoredView('list')
               }}
               className={floatingTabButtonClass(topTab === 'tailored', 'violet')}
             >
@@ -1904,7 +2253,7 @@ export default function ResumesCenterPage() {
                       className="absolute right-0 mt-1.5 z-40 w-48 rounded-xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white/98 dark:bg-[#171d29]/98 shadow-xl backdrop-blur p-1.5 space-y-0.5"
                     >
                       <div className="px-2.5 py-1 text-[10.5px] text-muted-foreground">
-                        单向只读同步（平台 → 择栖）
+                        单向只读同步（平台 → 择栖，不回写平台）
                       </div>
                       {resumeSyncSupportedPlatforms.map((plat) => (
                         <button
@@ -2067,7 +2416,7 @@ export default function ResumesCenterPage() {
                         e.stopPropagation()
                         fileInputRef.current?.click()
                       }}
-                      className="rounded-xl bg-teal-600 hover:bg-teal-700 text-white px-4 h-9 text-xs font-medium"
+                      className="rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-4 h-9 text-xs font-medium"
                     >
                       <Upload className="mr-1.5 h-3.5 w-3.5" />
                       选择本地文件上传
@@ -2130,184 +2479,23 @@ export default function ResumesCenterPage() {
             </CardContent>
           </Card>
         ) : (
-          <div className="grid gap-5 lg:grid-cols-[296px_minmax(0,1fr)] items-start">
-            {/* 左栏：纯简历原版列表（全区拖放，无常驻上传框） */}
-            <Card
-              className="relative overflow-hidden"
-              onDragOver={(e) => {
-                e.preventDefault()
-                setDragging(true)
+          <div className="space-y-4">
+            {/* 顶部横向母版胶囊切换条（取代原 300px 中间列，支持全条拖放导入） */}
+            <MasterResumeSwitcherBar
+              masters={masterResumes}
+              selectedId={selectedMasterId}
+              activeResumeId={activeResumeId}
+              tailoredCountByMaster={tailoredCountByMaster}
+              busy={Boolean(busyStage)}
+              onSelect={(id) => setSelectedMasterId(id)}
+              onOpenCreateBlank={() => {
+                setNewBlankTitle('')
+                setCreateModalOpen(true)
               }}
-              onDragLeave={(e) => {
-                if (e.currentTarget === e.target) setDragging(false)
-              }}
-              onDrop={(e) => {
-                e.preventDefault()
-                setDragging(false)
-                const f = e.dataTransfer.files?.[0]
-                if (f) void handleUploadFile(f)
-              }}
-            >
-              {dragging && (
-                <div
-                  onDragLeave={() => setDragging(false)}
-                  className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-teal-500 bg-teal-50/95 dark:bg-teal-950/90 backdrop-blur-[2px] p-4 text-center"
-                >
-                  <Upload className="h-7 w-7 text-teal-600 dark:text-teal-300" />
-                  <div className="text-sm font-bold text-teal-800 dark:text-teal-200">松手导入新简历原版</div>
-                  <div className="text-[11px] text-teal-700/80 dark:text-teal-300/80">
-                    支持 PDF / DOCX / MD / TXT / 图片
-                  </div>
-                </div>
-              )}
+              onUploadFile={(f) => void handleUploadFile(f)}
+            />
 
-              <CardHeader className="pb-2.5 flex flex-row items-center justify-between gap-2">
-                <CardTitle className="text-sm flex items-center gap-1.5">
-                  <FolderOpen className="h-4 w-4 text-teal-600 dark:text-teal-400" />
-                  <span>原版母版</span>
-                  <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
-                    ({masterResumes.length})
-                  </span>
-                </CardTitle>
-                <div className="flex items-center gap-1">
-                  <Tooltip content="上传本地文件（也可直接拖入本栏）">
-                    <button
-                      type="button"
-                      disabled={Boolean(busyStage)}
-                      onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2 text-[11px] font-medium text-foreground hover:border-teal-500 hover:text-teal-700 disabled:opacity-40"
-                    >
-                      <Upload className="h-3 w-3" />
-                      导入
-                    </button>
-                  </Tooltip>
-                  <Tooltip content="新建空白 Markdown 简历模板">
-                    <button
-                      type="button"
-                      disabled={Boolean(busyStage)}
-                      onClick={() => {
-                        setNewBlankTitle('')
-                        setCreateModalOpen(true)
-                      }}
-                      className="inline-flex h-7 items-center gap-0.5 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-2 text-[11px] font-medium text-foreground hover:border-teal-500 hover:text-teal-700 disabled:opacity-40"
-                    >
-                      <Plus className="h-3 w-3" />
-                      新建
-                    </button>
-                  </Tooltip>
-                </div>
-              </CardHeader>
-
-              <CardContent className="space-y-2 pt-0">
-                {masterResumes.map((r) => {
-                  const isSelected = r.id === selectedMasterId
-                  const isActive = r.active || r.id === activeResumeId
-                  const derivedCount = tailoredResumes.filter((t) => t.parentResumeId === r.id).length
-                  return (
-                    <div
-                      key={r.id}
-                      onClick={() => setSelectedMasterId(r.id)}
-                      className={`group cursor-pointer rounded-xl border p-2.5 transition-all ${
-                        isSelected
-                          ? 'border-teal-500/75 bg-teal-500/[0.08] shadow-xs'
-                          : 'border-slate-200/80 dark:border-white/10 bg-white dark:bg-white/[0.02] hover:border-teal-500/40'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-1.5">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {r.platformSyncSource && (
-                              <PlatformBrandLogo
-                                platform={r.platformSyncSource}
-                                className="h-3.5 w-3.5 rounded-[3px] shrink-0"
-                              />
-                            )}
-                            <div className="truncate text-xs font-semibold text-foreground privacy-mask-strong">
-                              {r.title || r.fileName}
-                            </div>
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10.5px] text-muted-foreground">
-                            {r.platformSyncSource ? (
-                              <span className="inline-flex items-center gap-1 rounded bg-[#00BEBD]/14 px-1.5 py-0.2 text-[10px] font-medium text-[#007a79] dark:text-[#2dd4bf]">
-                                {formatPlatformShort(r.platformSyncSource)}在线简历
-                              </span>
-                            ) : (
-                              <span className="uppercase font-medium">{r.fileExt}</span>
-                            )}
-                            {r.hasImageResume && (
-                              <span className="text-emerald-700 dark:text-emerald-300">· 含图</span>
-                            )}
-                            {r.projectCount ? <span>· {r.projectCount}项</span> : null}
-                            {derivedCount > 0 && (
-                              <span className="text-violet-700 dark:text-violet-300">· {derivedCount}份定制</span>
-                            )}
-                            <span>· {formatParseModeLabel(r.parseMode, r.extractionStatus)}</span>
-                          </div>
-                        </div>
-                        {isActive && (
-                          <span className="shrink-0 inline-flex items-center gap-0.5 rounded-full bg-teal-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white">
-                            <Star className="h-2.5 w-2.5 fill-current" />
-                            默认
-                          </span>
-                        )}
-                      </div>
-
-                      <div
-                        className="mt-2 pt-1.5 border-t border-border/50 flex items-center justify-between gap-1 text-[10.5px]"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div className="flex items-center gap-2">
-                          {!isActive && (
-                            <button
-                              type="button"
-                              onClick={() => void handleActivate(r.id)}
-                              className="font-medium text-teal-700 dark:text-teal-300 hover:underline"
-                            >
-                              设为默认
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedMasterId(r.id)
-                              setTitleDraft(r.title || '')
-                              setEditingTitle(true)
-                            }}
-                            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5"
-                          >
-                            <Pencil className="h-2.5 w-2.5" />
-                            改名
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDuplicateResume(r)}
-                            className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5"
-                          >
-                            <Copy className="h-2.5 w-2.5" />
-                            复制
-                          </button>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => setDeleteResumeTarget(r)}
-                          className="text-muted-foreground hover:text-rose-600 inline-flex items-center gap-0.5"
-                        >
-                          <Trash2 className="h-2.5 w-2.5" />
-                          删除
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })}
-
-                <div className="pt-1 text-center text-[10.5px] text-muted-foreground">
-                  将 PDF / Word / MD / 图片拖入本栏即可快速新增
-                </div>
-              </CardContent>
-            </Card>
-
-            {/* 右栏：选中原版的精简 3-Tab 工作台 */}
+            {/* 全宽主工作台 */}
             <div className="min-w-0 space-y-4">
               {loadingDetail || !selectedResume || !detail ? (
                 <Card>
@@ -2316,275 +2504,357 @@ export default function ResumesCenterPage() {
                     正在加载简历详情...
                   </CardContent>
                 </Card>
-              ) : (
-                <>
-                  <Card className="overflow-hidden">
-                    <CardContent className="px-4 sm:px-5 pt-4 pb-3 space-y-2.5">
-                      {/* 第 1 行：全宽标题 + 轻量改名/默认标识 | 右侧轻量工具图标（重新识别 / 复制） */}
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          {editingTitle ? (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Input
-                                value={titleDraft}
-                                onChange={(e) => setTitleDraft(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (isImeSafeEnter(e)) void handleSaveTitle()
-                                  if (e.key === 'Escape') {
+              ) : (() => {
+                const isActiveMaster = selectedResume.active || selectedResume.id === activeResumeId
+                const effectiveMasterSubTab: DetailSubTab =
+                  isPureImage && detailSubTab === 'tools' ? 'profile' : detailSubTab
+                const rawFileName = (selectedResume.fileName || '').trim()
+                const baseFileName = rawFileName.replace(/\.[^.]+$/, '').trim()
+                const showDistinctFileName = Boolean(
+                  rawFileName && baseFileName !== (selectedResume.title || '').trim()
+                )
+                return (
+                  <>
+                    <Card className="overflow-visible">
+                      <CardContent className="px-4 sm:px-5 pt-4 pb-3 space-y-2.5">
+                        {/* 第 1 行：全宽标题 + 状态徽章 | 右侧仅保留高频主操作 + 「···」收纳低频操作 */}
+                        <div className="flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="min-w-0 flex-1">
+                            {editingTitle ? (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Input
+                                  value={titleDraft}
+                                  onChange={(e) => setTitleDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (isImeSafeEnter(e)) void handleSaveTitle()
+                                    if (e.key === 'Escape') {
+                                      setEditingTitle(false)
+                                      setTitleDraft(selectedResume.title || '')
+                                    }
+                                  }}
+                                  maxLength={60}
+                                  autoFocus
+                                  className="h-8 max-w-md text-sm font-semibold privacy-mask-strong"
+                                />
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  disabled={savingContent}
+                                  onClick={() => void handleSaveTitle()}
+                                  className="h-8 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
+                                >
+                                  <Check className="mr-1 h-3.5 w-3.5" />
+                                  保存名称
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => {
                                     setEditingTitle(false)
                                     setTitleDraft(selectedResume.title || '')
-                                  }
-                                }}
-                                maxLength={60}
-                                autoFocus
-                                className="h-8 max-w-sm text-sm font-semibold privacy-mask-strong"
-                              />
-                              <Button
-                                type="button"
-                                size="sm"
-                                disabled={savingContent}
-                                onClick={() => void handleSaveTitle()}
-                                className="h-8 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
-                              >
-                                <Check className="mr-1 h-3.5 w-3.5" />
-                                保存名称
-                              </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                onClick={() => {
-                                  setEditingTitle(false)
-                                  setTitleDraft(selectedResume.title || '')
-                                }}
-                                className="h-8 rounded-full px-3 text-xs"
-                              >
-                                取消
-                              </Button>
-                            </div>
-                          ) : (
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <h2
-                                onDoubleClick={() => {
-                                  setTitleDraft(selectedResume.title || '')
-                                  setEditingTitle(true)
-                                }}
-                                title="双击可直接重命名"
-                                className="text-[17px] font-bold text-foreground cursor-text truncate privacy-mask-strong"
-                              >
-                                {selectedResume.title}
-                              </h2>
-                              <Tooltip content="重命名该母版">
-                                <button
-                                  type="button"
-                                  aria-label="重命名该母版"
-                                  onClick={() => {
+                                  }}
+                                  className="h-8 rounded-full px-3 text-xs"
+                                >
+                                  取消
+                                </Button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-2 min-w-0">
+                                <h2
+                                  onDoubleClick={() => {
                                     setTitleDraft(selectedResume.title || '')
                                     setEditingTitle(true)
                                   }}
-                                  className="inline-flex h-6 w-6 items-center justify-center rounded-full text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-teal-700 dark:hover:text-teal-300 transition-colors cursor-pointer shrink-0"
+                                  title="双击可直接重命名"
+                                  className="text-[18px] font-bold text-foreground cursor-text truncate privacy-mask-strong"
                                 >
-                                  <Pencil className="h-3.5 w-3.5" />
-                                </button>
-                              </Tooltip>
-                              {selectedResume.platformSyncSource && (
-                                <Tooltip content="只读同步自招聘平台在线简历并已本地脱敏；后续平台侧修改后再次同步会自动更新，并提醒刷新旧 AI 研判报告">
-                                  <span className="inline-flex items-center gap-1 rounded-full bg-teal-500/12 dark:bg-teal-500/20 border border-teal-500/25 px-2 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-200 shrink-0 whitespace-nowrap">
-                                    <PlatformBrandLogo
-                                      platform={selectedResume.platformSyncSource}
-                                      className="h-3.5 w-3.5 rounded-[3px] shrink-0"
-                                    />
-                                    <span>{formatPlatformShort(selectedResume.platformSyncSource)} 在线简历</span>
-                                  </span>
+                                  {selectedResume.title}
+                                </h2>
+                                <Tooltip content="重命名该母版">
+                                  <button
+                                    type="button"
+                                    aria-label="重命名该母版"
+                                    onClick={() => {
+                                      setTitleDraft(selectedResume.title || '')
+                                      setEditingTitle(true)
+                                    }}
+                                    className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-primary transition-colors cursor-pointer shrink-0"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
                                 </Tooltip>
-                              )}
-                              {(selectedResume.active || selectedResume.id === activeResumeId) && (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-[#00BEBD]/14 dark:bg-[#00BEBD]/20 border border-[#00BEBD]/25 px-2 py-0.5 text-[11px] font-semibold text-[#007a79] dark:text-[#2dd4bf] shrink-0 whitespace-nowrap">
-                                  <Star className="h-3 w-3 fill-current" />
-                                  默认母版
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {selectedResume.platformSyncSource && resumeSyncSupportedPlatforms.includes(selectedResume.platformSyncSource) && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="h-8 gap-1.5 text-xs"
-                              disabled={Boolean(busyStage)}
-                              onClick={() => void handleSyncPlatformResume(selectedResume.platformSyncSource!)}
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                              从{formatPlatformShort(selectedResume.platformSyncSource)}重新同步
-                            </Button>
-                          )}
-                          {!isPureImage && selectedResume.extractionStatus !== 'MANUAL' && (
-                            <Tooltip content="重新识别简历内容">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                aria-label="重新识别简历内容"
-                                disabled={Boolean(busyStage)}
-                                onClick={() => setReparseDialogOpen(true)}
-                                className="h-8 w-8 rounded-full p-0 text-muted-foreground hover:text-foreground shrink-0"
-                              >
-                                <RefreshCw className="h-3.5 w-3.5" />
-                              </Button>
-                            </Tooltip>
-                          )}
-                          <Tooltip content="复制为新母版">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              aria-label="复制为新母版"
-                              disabled={Boolean(busyStage)}
-                              onClick={() => void handleDuplicateResume(selectedResume)}
-                              className="h-8 w-8 rounded-full p-0 text-muted-foreground hover:text-foreground shrink-0"
-                            >
-                              <Copy className="h-3.5 w-3.5" />
-                            </Button>
-                          </Tooltip>
-                        </div>
-                      </div>
-
-                      {/* 第 2 行：单行精简元信息 | 右侧两个高频动作（AI 简历优化 + 回填求职意向） */}
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        {(() => {
-                          const rawFileName = (selectedResume.fileName || '').trim()
-                          const baseFileName = rawFileName.replace(/\.[^.]+$/, '').trim()
-                          const showDistinctFileName = Boolean(
-                            rawFileName && baseFileName !== (selectedResume.title || '').trim()
-                          )
-                          return (
-                            <div
-                              title={rawFileName ? `原文件：${rawFileName}（已脱敏 ${selectedResume.maskedCount} 处隐私）` : undefined}
-                              className="flex items-center gap-x-1.5 text-xs text-muted-foreground min-w-0 flex-wrap"
-                            >
-                              {showDistinctFileName && (
-                                <>
-                                  <span className="truncate max-w-[160px] privacy-mask-strong">{rawFileName}</span>
-                                  <span className="opacity-45">·</span>
-                                </>
-                              )}
-                              <span className="whitespace-nowrap">{selectedResume.fileExt.toUpperCase()}</span>
-                              {selectedResume.pageCount ? (
-                                <>
-                                  <span className="opacity-45">·</span>
-                                  <span className="whitespace-nowrap">{selectedResume.pageCount} 页</span>
-                                </>
-                              ) : null}
-                              <span className="opacity-45">·</span>
-                              <span className="whitespace-nowrap tabular-nums">{formatResumeFileSize(selectedResume.fileSize)}</span>
-                              <span className="opacity-45">·</span>
-                              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                                已脱敏 {selectedResume.maskedCount} 处
-                              </span>
-                            </div>
-                          )
-                        })()}
-
-                        {!isPureImage && (
-                          <div className="flex items-center gap-1.5 shrink-0 flex-nowrap">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              onClick={() => startTailorFromMaster(selectedResume.id)}
-                              className="h-8 rounded-full border-[#00BEBD]/45 bg-[#00BEBD]/10 hover:bg-[#00BEBD]/18 text-[#007a79] dark:text-[#2dd4bf] text-xs font-semibold px-2.5 xl:px-3 whitespace-nowrap"
-                            >
-                              <Wand2 className="mr-1 h-3.5 w-3.5 shrink-0" />
-                              AI 简历优化 →
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              onClick={handleOpenSyncProfileModal}
-                              className="h-8 rounded-full text-xs px-2.5 xl:px-3 border-slate-200 dark:border-white/15 text-foreground/85 hover:border-teal-500/50 hover:text-teal-700 dark:hover:text-teal-300 whitespace-nowrap"
-                            >
-                              <Sparkles className="mr-1 h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-                              回填求职意向
-                            </Button>
+                                {selectedResume.platformSyncSource && (
+                                  <Tooltip content="只读同步自招聘平台在线简历并已本地脱敏；后续平台侧修改后再次同步会自动更新，并提醒刷新旧 AI 研判报告">
+                                    <span className="inline-flex items-center gap-1 rounded-lg bg-primary/10 border border-primary/20 px-2 py-0.5 text-[11px] font-medium text-primary shrink-0 whitespace-nowrap">
+                                      <PlatformBrandLogo
+                                        platform={selectedResume.platformSyncSource}
+                                        className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                                      />
+                                      <span>{formatPlatformShort(selectedResume.platformSyncSource)} 在线简历</span>
+                                    </span>
+                                  </Tooltip>
+                                )}
+                                {isActiveMaster && (
+                                  <span className="inline-flex items-center gap-1 rounded-lg bg-primary/10 border border-primary/20 px-2 py-0.5 text-[11px] font-semibold text-primary shrink-0 whitespace-nowrap">
+                                    <Star className="h-3 w-3 fill-current" />
+                                    默认母版
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
-                        )}
-                      </div>
 
-                      {/* 第 3 行：真实「适用求职方向」双向绑定条（支持下拉勾选平台意向 + 兼容自定义备注标签） */}
-                      <ResumeTrackBindingRow
-                        resumeId={selectedResume.id}
-                        tracks={tracks}
-                        roleTags={selectedResume.roleTags || []}
-                        busyTrackId={busyTrackBindId}
-                        onToggleTrackBinding={handleToggleTrackBinding}
-                        onAddCustomTag={(tag) => handleAddRoleTag(tag)}
-                        onRemoveCustomTag={handleRemoveRoleTag}
-                      />
-                    </CardContent>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {!isPureImage && (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => startTailorFromMaster(selectedResume.id)}
+                                  className="h-8 rounded-xl border-primary/30 bg-primary/10 hover:bg-primary/15 text-primary hover:text-primary text-xs font-semibold px-3 shadow-none whitespace-nowrap"
+                                >
+                                  <Wand2 className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+                                  AI 简历优化
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={handleOpenSyncProfileModal}
+                                  className="h-8 rounded-xl text-xs font-medium px-3 border-border/90 text-foreground/85 hover:border-primary/40 hover:text-primary hover:bg-primary/[0.05] shadow-none whitespace-nowrap"
+                                >
+                                  <Sparkles className="mr-1.5 h-3.5 w-3.5 text-primary/80 shrink-0" />
+                                  回填求职意向
+                                </Button>
+                              </>
+                            )}
 
-                    {/* 贴底青绿下划线 3-Tab（与顶部悬浮胶囊区分层级，选中态 2.5px 主色高亮条清晰承接下方内容区） */}
-                    <div
-                      role="tablist"
-                      aria-label="母版内容分区切换"
-                      className="flex flex-wrap items-center gap-1 sm:gap-2 px-4 sm:px-5 border-t border-slate-200/75 dark:border-white/[0.08] bg-slate-50/45 dark:bg-white/[0.015]"
-                    >
-                      {(
-                        [
-                          { key: 'profile', label: '画像与打招呼', icon: FileText },
-                          { key: 'editor', label: '正文编辑与导出', icon: FileEdit },
-                          {
-                            key: 'assets',
-                            label: selectedResume.hasImageResume ? '图片与原件 · 含图' : '图片与原件',
-                            icon: ImageIcon,
-                          },
-                        ] as const
-                      ).map((tab) => {
-                        const Icon = tab.icon
-                        const active = detailSubTab === tab.key
-                        return (
-                          <button
-                            key={tab.key}
-                            type="button"
-                            role="tab"
-                            aria-selected={active}
-                            onClick={() => setDetailSubTab(tab.key)}
-                            className={`relative inline-flex items-center gap-1.5 px-3 py-2.5 text-[12.5px] transition-colors cursor-pointer whitespace-nowrap border-b-[2.5px] ${
-                              active
-                                ? 'border-primary text-primary font-semibold'
-                                : 'border-transparent text-muted-foreground hover:text-foreground font-medium'
-                            }`}
+                            {/* 统一「···」更多操作菜单（与主按钮同高同圆角，收纳设为默认 / 重新同步 / 改名 / 重识别 / 复制 / 删除） */}
+                            <div ref={masterMoreMenuRef} className="relative">
+                              <Tooltip content="更多母版操作" disabled={masterMoreMenuOpen}>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  aria-label="更多母版操作"
+                                  aria-expanded={masterMoreMenuOpen}
+                                  aria-haspopup="menu"
+                                  disabled={Boolean(busyStage)}
+                                  onClick={() => setMasterMoreMenuOpen((v) => !v)}
+                                  className="h-8 w-8 rounded-xl p-0 text-muted-foreground hover:text-foreground border-border/90 shadow-none shrink-0"
+                                >
+                                  <MoreHorizontal className="h-4 w-4" />
+                                </Button>
+                              </Tooltip>
+
+                              {masterMoreMenuOpen && (
+                                <div
+                                  role="menu"
+                                  aria-label="当前母版管理菜单"
+                                  className="absolute right-0 top-10 z-40 w-48 rounded-xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2232] p-1.5 shadow-xl space-y-0.5 animate-in fade-in zoom-in-95 duration-100"
+                                >
+                                  {!isActiveMaster && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setMasterMoreMenuOpen(false)
+                                        void handleActivate(selectedResume.id)
+                                      }}
+                                      className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 cursor-pointer"
+                                    >
+                                      <Star className="h-3.5 w-3.5" />
+                                      设为全局默认母版
+                                    </button>
+                                  )}
+                                  {selectedResume.platformSyncSource &&
+                                    resumeSyncSupportedPlatforms.includes(selectedResume.platformSyncSource) && (
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        onClick={() => {
+                                          setMasterMoreMenuOpen(false)
+                                          void handleSyncPlatformResume(selectedResume.platformSyncSource!)
+                                        }}
+                                        className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-foreground hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                                      >
+                                        <RefreshCw className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                                        从{formatPlatformShort(selectedResume.platformSyncSource)}重新同步
+                                      </button>
+                                    )}
+                                  {!selectedResume.platformSyncSource && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setMasterMoreMenuOpen(false)
+                                        replaceFileInputRef.current?.click()
+                                      }}
+                                      className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-primary hover:bg-primary/10 cursor-pointer"
+                                    >
+                                      <Upload className="h-3.5 w-3.5" />
+                                      上传新版替换原件
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setMasterMoreMenuOpen(false)
+                                      setTitleDraft(selectedResume.title || '')
+                                      setEditingTitle(true)
+                                    }}
+                                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-foreground hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
+                                    重命名母版
+                                  </button>
+                                  {!isPureImage && selectedResume.extractionStatus !== 'MANUAL' && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      onClick={() => {
+                                        setMasterMoreMenuOpen(false)
+                                        setReparseDialogOpen(true)
+                                      }}
+                                      className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-foreground hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                                    >
+                                      <RefreshCw className="h-3.5 w-3.5 text-muted-foreground" />
+                                      重新识别简历内容
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setMasterMoreMenuOpen(false)
+                                      void handleDuplicateResume(selectedResume)
+                                    }}
+                                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-foreground hover:bg-slate-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                                  >
+                                    <Copy className="h-3.5 w-3.5 text-muted-foreground" />
+                                    复制为新母版
+                                  </button>
+                                  <div className="my-1 border-t border-slate-100 dark:border-white/10" />
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setMasterMoreMenuOpen(false)
+                                      setDeleteResumeTarget(selectedResume)
+                                    }}
+                                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                    删除此母版
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* 第 2 行：精简元信息 + 适用方向合并成舒展一行（无多余分割线） */}
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-0.5">
+                          <div
+                            title={rawFileName ? `原文件：${rawFileName}（已脱敏 ${selectedResume.maskedCount} 处隐私）` : undefined}
+                            className="flex items-center gap-x-1.5 text-xs text-muted-foreground min-w-0 flex-wrap"
                           >
-                            <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-primary' : 'opacity-75'}`} />
-                            <span>{tab.label}</span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </Card>
+                            {showDistinctFileName && (
+                              <>
+                                <span className="truncate max-w-[180px] privacy-mask-strong">{rawFileName}</span>
+                                <span className="opacity-45">·</span>
+                              </>
+                            )}
+                            <span className="whitespace-nowrap">{selectedResume.fileExt.toUpperCase()}</span>
+                            {selectedResume.pageCount ? (
+                              <>
+                                <span className="opacity-45">·</span>
+                                <span className="whitespace-nowrap">{selectedResume.pageCount} 页</span>
+                              </>
+                            ) : null}
+                            <span className="opacity-45">·</span>
+                            <span className="whitespace-nowrap tabular-nums">{formatResumeFileSize(selectedResume.fileSize)}</span>
+                            <span className="opacity-45">·</span>
+                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                              已脱敏 {selectedResume.maskedCount} 处
+                            </span>
+                          </div>
 
-                  {detailSubTab === 'profile' && (
-                    <>
-                      {!isPureImage && (
-                        <OnlineResumeToolsCard
-                          selectedResume={selectedResume}
-                          masterResumes={masterResumes}
-                          tracks={tracks}
-                          useAi={useAi}
-                          aiConfigured={aiConfigured}
-                          supportedSyncPlatforms={resumeSyncSupportedPlatforms}
-                          syncBusy={Boolean(busyStage)}
-                          onSyncPlatformResume={(plat) => void handleSyncPlatformResume(plat)}
-                          onJumpToEditor={() => setDetailSubTab('editor')}
-                          onJumpToAssets={() => setDetailSubTab('assets')}
-                          onImportLocalFile={() => fileInputRef.current?.click()}
-                        />
-                      )}
+                          <span className="hidden md:inline-block h-3.5 w-px bg-slate-200 dark:bg-white/15 shrink-0" />
+
+                          <ResumeTrackBindingRow
+                            borderless
+                            resumeId={selectedResume.id}
+                            tracks={tracks}
+                            roleTags={selectedResume.roleTags || []}
+                            busyTrackId={busyTrackBindId}
+                            onToggleTrackBinding={handleToggleTrackBinding}
+                            onAddCustomTag={(tag) => handleAddRoleTag(tag)}
+                            onRemoveCustomTag={handleRemoveRoleTag}
+                          />
+                        </div>
+                      </CardContent>
+
+                      {/* 贴底 4-Tab：将「在线体检与首屏优化」独立成第 4 个标签页，把首屏还给简历画像 */}
+                      <div
+                        role="tablist"
+                        aria-label="母版内容分区切换"
+                        className="flex flex-wrap items-center gap-1 sm:gap-2 px-4 sm:px-5 border-t border-slate-200/75 dark:border-white/[0.08] bg-slate-50/45 dark:bg-white/[0.015] rounded-b-2xl"
+                      >
+                        {(
+                          [
+                            { key: 'profile' as const, label: '概览与画像', icon: FileText, hidden: false },
+                            { key: 'editor' as const, label: '正文编辑与导出', icon: FileEdit, hidden: false },
+                            {
+                              key: 'assets' as const,
+                              label: '图片与原件',
+                              badge: selectedResume.hasImageResume ? '含图' : undefined,
+                              icon: ImageIcon,
+                              hidden: false,
+                            },
+                            {
+                              key: 'tools' as const,
+                              label: '在线体检与首屏优化',
+                              icon: GitCompareArrows,
+                              hidden: isPureImage,
+                            },
+                          ]
+                        )
+                          .filter((tab) => !tab.hidden)
+                          .map((tab) => {
+                            const Icon = tab.icon
+                            const active = effectiveMasterSubTab === tab.key
+                            return (
+                              <button
+                                key={tab.key}
+                                type="button"
+                                role="tab"
+                                aria-selected={active}
+                                onClick={() => setDetailSubTab(tab.key)}
+                                className={`relative inline-flex items-center gap-1.5 px-3 py-2.5 text-[12.5px] transition-colors cursor-pointer whitespace-nowrap border-b-[2.5px] ${
+                                  active
+                                    ? 'border-primary text-primary font-semibold'
+                                    : 'border-transparent text-muted-foreground hover:text-foreground font-medium'
+                                }`}
+                              >
+                                <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-primary' : 'opacity-75'}`} />
+                                <span>{tab.label}</span>
+                                {'badge' in tab && tab.badge && (
+                                  <span className="rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-1.5 py-0 text-[10px] font-medium">
+                                    {tab.badge}
+                                  </span>
+                                )}
+                              </button>
+                            )
+                          })}
+                      </div>
+                    </Card>
+
+                    {effectiveMasterSubTab === 'profile' && (
                       <ResumeProfileEditor
                         resume={selectedResume}
                         draft={detail.draft}
@@ -2592,17 +2862,32 @@ export default function ResumesCenterPage() {
                         saving={savingContent}
                         onSaveContent={handleSaveContent}
                       />
-                    </>
-                  )}
-                  {detailSubTab === 'editor' && renderMarkdownEditorCard(false)}
-                  {detailSubTab === 'assets' && renderAssetsCard(true)}
-                </>
-              )}
+                    )}
+                    {effectiveMasterSubTab === 'editor' && renderMarkdownEditorCard(false)}
+                    {effectiveMasterSubTab === 'assets' && renderAssetsCard(true)}
+                    {effectiveMasterSubTab === 'tools' && !isPureImage && (
+                      <OnlineResumeToolsCard
+                        selectedResume={selectedResume}
+                        masterResumes={masterResumes}
+                        tracks={tracks}
+                        useAi={useAi}
+                        aiConfigured={aiConfigured}
+                        supportedSyncPlatforms={resumeSyncSupportedPlatforms}
+                        syncBusy={Boolean(busyStage)}
+                        onSyncPlatformResume={(plat, opts) => handleSyncPlatformResume(plat, undefined, opts)}
+                        onJumpToEditor={() => setDetailSubTab('editor')}
+                        onJumpToAssets={() => setDetailSubTab('assets')}
+                        onImportLocalFile={() => fileInputRef.current?.click()}
+                      />
+                    )}
+                  </>
+                )
+              })()}
             </div>
           </div>
         )
       ) : (
-        /* ==================== Tab 2：AI 岗位优化建议（生成即自动落盘 + 可视化看板） ==================== */
+        /* ==================== Tab 2：AI 岗位优化建议（方案 B：全宽卡片墙总览 ↔ 全宽详情看板） ==================== */
         masterResumes.length === 0 && tailoredResumes.length === 0 ? (
           <Card>
             <CardContent className="p-12 text-center space-y-4">
@@ -2619,14 +2904,14 @@ export default function ResumesCenterPage() {
                 type="button"
                 size="sm"
                 onClick={() => setTopTab('masters')}
-                className="rounded-xl bg-teal-600 hover:bg-teal-700 text-white px-4 h-9 text-xs"
+                className="rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-4 h-9 text-xs"
               >
                 前往「简历原版」导入或新建 →
               </Button>
             </CardContent>
           </Card>
         ) : tailoredResumes.length === 0 ? (
-          /* 0 份优化建议时：全宽内联展示新建优化建议表单（生成完即自动落盘并进入可视化看板） */
+          /* 0 份优化建议时：全宽内联展示新建优化建议表单（生成完即自动落盘并直达全宽详情） */
           <TailorAdviceModal
             pendingSuggestion={pendingSuggestion}
             onPendingSuggestionChange={setPendingSuggestion}
@@ -2639,91 +2924,214 @@ export default function ResumesCenterPage() {
             initialJobId={urlJobIntent.jobId}
             initialTrackId={urlJobIntent.trackId}
             onGenerated={async (savedId) => {
+              const alreadyViewingSame = inspectIdRef.current === savedId
               setImageVersion(Date.now())
+              setSelectedTailoredId(savedId)
+              setTailoredView('detail')
               await loadList({ selectTailoredId: savedId })
-              await loadDetail(savedId)
+              if (alreadyViewingSame) {
+                await loadDetail(savedId)
+              }
             }}
             onNotice={(n) => setNotice(n)}
           />
+        ) : tailoredView === 'list' ? (
+          /* 方案 B 状态 ①：全宽多列卡片墙总览 */
+          <TailoredResumeGallery
+            tailoredResumes={tailoredResumes}
+            masterById={masterById}
+            busy={Boolean(busyStage)}
+            onSelect={(id) => {
+              setSelectedTailoredId(id)
+              setTailoredView('detail')
+            }}
+            onRequestRename={(r) => {
+              pendingRenameIdRef.current = r.id
+              setSelectedTailoredId(r.id)
+              setTitleDraft(r.title || '')
+              setTailoredView('detail')
+              setEditingTitle(true)
+            }}
+            onDeleteOne={handleDelete}
+            onBatchDelete={handleBatchDelete}
+          />
         ) : (
-          /* 有优化建议时：左栏多维分类库 + 右栏可视化优化建议看板 */
-          <div className="grid gap-5 lg:grid-cols-[316px_minmax(0,1fr)] items-start">
-            <TailoredResumeSidebar
-              tailoredResumes={tailoredResumes}
-              masterById={masterById}
-              masterCount={masterResumes.length}
-              viewMode="view"
-              selectedId={selectedTailoredId}
-              busy={Boolean(busyStage)}
-              onStartCreate={() => setAdviceModalOpen(true)}
-              onSelect={(id) => setSelectedTailoredId(id)}
-              onRequestRename={(r) => {
-                setSelectedTailoredId(r.id)
-                setTitleDraft(r.title || '')
-                setEditingTitle(true)
-              }}
-              onDeleteOne={handleDelete}
-              onBatchDelete={handleBatchDelete}
-            />
+          /* 方案 B 状态 ②：全宽优化详情看板 + 顶部轻返回/快速切换条 */
+          (() => {
+            const currentIdx = tailoredResumes.findIndex((r) => r.id === selectedTailoredId)
+            const prevItem = currentIdx > 0 ? tailoredResumes[currentIdx - 1] : null
+            const nextItem =
+              currentIdx >= 0 && currentIdx < tailoredResumes.length - 1
+                ? tailoredResumes[currentIdx + 1]
+                : null
 
-            <div className="min-w-0 space-y-4">
-              {loadingDetail || !selectedResume || !detail ? (
-                <Card>
-                  <CardContent className="p-12 text-center text-sm text-muted-foreground">
-                    <Loader2 className="h-5 w-5 animate-spin inline mr-2 text-violet-600" />
-                    正在加载 AI 简历优化看板...
-                  </CardContent>
-                </Card>
-              ) : (
-                <TailorAdviceBoard
-                  resume={selectedResume}
-                  tailorReport={detail.tailorReport}
-                  summaryText={detail.summaryText}
-                  fallbackMarkdown={detail.draft.structuredMarkdown || detail.sanitizedText || ''}
-                  parentMaster={
-                    selectedResume.parentResumeId
-                      ? masterById.get(selectedResume.parentResumeId) ?? null
-                      : null
-                  }
-                  saving={savingContent}
-                  regenerating={regeneratingAdvice}
-                  imageBusy={imageBusy}
-                  imageVersion={imageVersion}
-                  editingTitle={editingTitle}
-                  titleDraft={titleDraft}
-                  onStartEditTitle={() => {
-                    setTitleDraft(selectedResume.title || '')
-                    setEditingTitle(true)
-                  }}
-                  onChangeTitleDraft={(v) => setTitleDraft(v)}
-                  onSaveTitle={handleSaveTitle}
-                  onCancelEditTitle={() => {
-                    setEditingTitle(false)
-                    setTitleDraft(selectedResume.title || '')
-                  }}
-                  onSaveGreeting={async (greeting) => {
-                    await handleSaveContent({ summaryText: greeting }, '已保存本岗专属打招呼开场白')
-                  }}
-                  onSaveTailoredMarkdown={async (markdown) => {
-                    await handleSaveContent({ structuredMarkdown: markdown }, '已保存岗位定制版简历正文')
-                  }}
-                  onRenderTailoredImage={async (markdown) => {
-                    await handleRenderMarkdownImage(markdown)
-                  }}
-                  onNotice={(n) => setNotice(n)}
-                  onRegenerate={handleRegenerateAdvice}
-                  onJumpMaster={(mid) => {
-                    setSelectedMasterId(mid)
-                    setTopTab('masters')
-                    setDetailSubTab('profile')
-                  }}
-                  onTriggerImageUpload={() => imageInputRef.current?.click()}
-                  onDeleteImage={handleDeleteVersionImage}
-                  onOpenZoomImage={() => setZoomImageOpen(true)}
-                />
-              )}
-            </div>
-          </div>
+            return (
+              <div className="space-y-3.5">
+                {/* 详情页顶部轻导航条：返回卡片墙 + 快速切换下拉 + 上下翻页 */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setTailoredView('list')}
+                    className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>全部优化稿 ({tailoredResumes.length})</span>
+                  </Button>
+
+                  {tailoredResumes.length > 1 && (
+                    <div className="flex items-center gap-1.5">
+                      <div ref={tailoredSwitchRef} className="relative">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          aria-expanded={tailoredSwitchOpen}
+                          aria-haspopup="menu"
+                          onClick={() => setTailoredSwitchOpen((v) => !v)}
+                          className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
+                        >
+                          <span className="text-muted-foreground">快速切换</span>
+                          <span className="tabular-nums font-semibold text-foreground">
+                            {currentIdx >= 0 ? `${currentIdx + 1} / ${tailoredResumes.length}` : tailoredResumes.length}
+                          </span>
+                          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${tailoredSwitchOpen ? 'rotate-180' : ''}`} />
+                        </Button>
+
+                        {tailoredSwitchOpen && (
+                          <div
+                            role="menu"
+                            aria-label="快速切换其他优化稿"
+                            className="absolute right-0 top-10 z-40 w-72 max-h-72 overflow-y-auto rounded-2xl border border-[#d7e0ec] dark:border-white/[0.14] bg-white dark:bg-[#1a2232] p-1.5 shadow-xl space-y-0.5 animate-in fade-in zoom-in-95 duration-100"
+                          >
+                            {tailoredResumes.map((item) => {
+                              const active = item.id === selectedTailoredId
+                              return (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setSelectedTailoredId(item.id)
+                                    setTailoredSwitchOpen(false)
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors cursor-pointer ${
+                                    active
+                                      ? 'bg-violet-500/12 text-foreground'
+                                      : 'hover:bg-slate-50 dark:hover:bg-white/[0.05] text-foreground/90'
+                                  }`}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-xs font-medium privacy-mask-strong">
+                                      {item.title || item.fileName}
+                                    </div>
+                                    {(item.targetCompanyName || item.targetJobTitle) && (
+                                      <div className="truncate text-[10.5px] text-muted-foreground">
+                                        {item.targetCompanyName ? `${item.targetCompanyName} · ` : ''}
+                                        {item.targetJobTitle}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {active && <Check className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400 shrink-0" />}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="inline-flex items-center rounded-full border border-[#d7e0ec]/90 dark:border-white/[0.12] bg-white/90 dark:bg-[#1a2232]/90 shadow-xs p-0.5">
+                        <Tooltip content="上一份优化稿">
+                          <button
+                            type="button"
+                            disabled={!prevItem}
+                            aria-label="上一份优化稿"
+                            onClick={() => prevItem && setSelectedTailoredId(prevItem.id)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-foreground hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <ChevronLeft className="h-3.5 w-3.5" />
+                          </button>
+                        </Tooltip>
+                        <Tooltip content="下一份优化稿">
+                          <button
+                            type="button"
+                            disabled={!nextItem}
+                            aria-label="下一份优化稿"
+                            onClick={() => nextItem && setSelectedTailoredId(nextItem.id)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-foreground hover:bg-slate-100 dark:hover:bg-white/10 disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed"
+                          >
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          </button>
+                        </Tooltip>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {loadingDetail || !selectedResume || !detail ? (
+                  <Card>
+                    <CardContent className="p-12 text-center text-sm text-muted-foreground">
+                      <Loader2 className="h-5 w-5 animate-spin inline mr-2 text-violet-600" />
+                      正在加载 AI 简历优化看板...
+                    </CardContent>
+                  </Card>
+                ) : (
+                  <TailorAdviceBoard
+                    resume={selectedResume}
+                    tailorReport={detail.tailorReport}
+                    summaryText={detail.summaryText}
+                    fallbackMarkdown={detail.draft.structuredMarkdown || detail.sanitizedText || ''}
+                    parentMaster={
+                      selectedResume.parentResumeId
+                        ? masterById.get(selectedResume.parentResumeId) ?? null
+                        : null
+                    }
+                    saving={savingContent}
+                    regenerating={regeneratingAdvice}
+                    imageBusy={imageBusy}
+                    imageVersion={imageVersion}
+                    editingTitle={editingTitle}
+                    titleDraft={titleDraft}
+                    onStartEditTitle={() => {
+                      setTitleDraft(selectedResume.title || '')
+                      setEditingTitle(true)
+                    }}
+                    onChangeTitleDraft={(v) => setTitleDraft(v)}
+                    onSaveTitle={handleSaveTitle}
+                    onCancelEditTitle={() => {
+                      setEditingTitle(false)
+                      setTitleDraft(selectedResume.title || '')
+                    }}
+                    onSaveGreeting={async (greeting) => {
+                      await handleSaveContent({ summaryText: greeting }, '已保存本岗专属打招呼开场白')
+                    }}
+                    onSaveTailoredMarkdown={async (markdown) => {
+                      await handleSaveContent({ structuredMarkdown: markdown }, '已保存岗位定制版简历正文')
+                    }}
+                    onRenderTailoredImage={async (markdown) => {
+                      await handleRenderMarkdownImage(markdown)
+                    }}
+                    onNotice={(n) => setNotice(n)}
+                    onRegenerate={handleRegenerateAdvice}
+                    onDeleteResume={async () => {
+                      await handleDelete(selectedResume)
+                    }}
+                    onJumpMaster={(mid) => {
+                      setSelectedMasterId(mid)
+                      setTopTab('masters')
+                      setDetailSubTab('profile')
+                    }}
+                    onTriggerImageUpload={() => imageInputRef.current?.click()}
+                    onDeleteImage={handleDeleteVersionImage}
+                    onOpenZoomImage={() => setZoomImageOpen(true)}
+                    onOpenBossGreeting={handleOpenBossGreeting}
+                    onMasterAdopted={() => void loadList()}
+                  />
+                )}
+              </div>
+            )
+          })()
         )
       )}
 
@@ -2741,10 +3149,15 @@ export default function ResumesCenterPage() {
         initialTrackId={urlJobIntent.trackId}
         onClose={() => setAdviceModalOpen(false)}
         onGenerated={async (savedId) => {
+          const alreadyViewingSame = inspectIdRef.current === savedId
           setImageVersion(Date.now())
           setAdviceModalOpen(false)
+          setSelectedTailoredId(savedId)
+          setTailoredView('detail')
           await loadList({ selectTailoredId: savedId })
-          await loadDetail(savedId)
+          if (alreadyViewingSame) {
+            await loadDetail(savedId)
+          }
         }}
         onNotice={(n) => setNotice(n)}
       />
@@ -2813,7 +3226,7 @@ export default function ResumesCenterPage() {
                   size="sm"
                   disabled={creatingBlank}
                   onClick={() => void handleCreateBlankResume()}
-                  className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-4 text-xs"
+                  className="h-8 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs"
                 >
                   {creatingBlank ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}
                   立即创建
@@ -2990,6 +3403,28 @@ export default function ResumesCenterPage() {
           setNotice({ type: 'success', text: outcome.message })
           void loadList({ selectMasterId: outcome.resumeId }).then(() => loadDetail(outcome.resumeId))
         }}
+      />
+
+      <PrintContactModal
+        open={printContactOpen}
+        onClose={() => setPrintContactOpen(false)}
+        onSaved={(saved) => {
+          const ok = hasLocalPrintContact(saved)
+          setNotice({
+            type: 'success',
+            text: ok
+              ? '已保存本机导出抬头资料（仅存本机浏览器，不上传、不发给 AI），点击「导出 / 打印 A4 PDF」将自动补齐联系方式。'
+              : '已清空本机导出抬头资料。',
+          })
+        }}
+      />
+
+      <BossGreetingConfirmModal
+        job={greetingModalJob}
+        trackId={greetingModalTrackId}
+        initialGreeting={greetingModalDraft}
+        onClose={() => setGreetingModalJob(null)}
+        onConfirm={handleConfirmBossGreeting}
       />
     </div>
   )
