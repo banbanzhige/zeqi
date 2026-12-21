@@ -844,6 +844,7 @@ public class GxrcCollector {
         Matcher sections = CONTACT_CON_PATTERN.matcher(html);
         while (sections.find()) parseContactBlock(sections.group(1), draft);
 
+        // [PIT-04] 广西人才网推荐区 .pos-recommend-con 位于 .ent-wrap 之前且复用 a.ent-name，必须做平衡标签容器隔离（2026-12-20 真机实证）
         // 企业侧栏：严格限定在 .ent-wrap 容器内提取 .ent-name 与 /Company/<guid>，
         // 严禁全页扫描 class="ent-name"（推荐区 .pos-recommend-con 存在 20 个同名 a.ent-name，跨标签会误抓推荐岗位标题）。
         String entWrap = extractBalancedElementByClass(html, "div", "ent-wrap");

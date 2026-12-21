@@ -2017,7 +2017,7 @@ export default function AiAdvisorPanel({
                           target="_blank"
                           rel="noopener noreferrer"
                           onClick={(e) => handleControlledJobLinkClick(e, jobDetail.jobUrl, platform)}
-                          title={`在择栖已登录的受控浏览器中打开${platformDesc.shortLabel}原页`}
+                          title={`在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`}
                           className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 text-[11.5px] font-medium text-blue-600 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-white/5"
                         >
                           {platformDesc.shortLabel} 原页 <ExternalLink className="h-3 w-3" />

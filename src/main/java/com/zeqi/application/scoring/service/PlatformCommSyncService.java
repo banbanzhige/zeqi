@@ -54,6 +54,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -1296,14 +1297,18 @@ public class PlatformCommSyncService {
         return false;
     }
 
+    private static final Pattern BASIC_HTML_ENTITY =
+            Pattern.compile("&(quot|apos|amp|lt|gt|nbsp|#39|#x27);", Pattern.CASE_INSENSITIVE);
+
     private static boolean hasNewHrMessage(FetchedCommItem item, PlatformCommSnapshotEntity existing) {
         if (!item.lastMessageFromHr() || isPassiveWpinSource(item.rawSource())
                 || existing == null || isOlderActivity(item, existing)) return false;
         LocalDateTime activityAt = item.lastActivityAt();
         if (activityAt != null && (existing.getLastActivityAt() == null
                 || activityAt.isAfter(existing.getLastActivityAt()))) return true;
-        String preview = clamp(item.lastMessagePreview(), 140);
-        return preview != null && !preview.equals(existing.getLastMessagePreview());
+        String preview = clampPreview(item.lastMessagePreview(), 140);
+        String existingPreview = clampPreview(existing.getLastMessagePreview(), 140);
+        return preview != null && !preview.equals(existingPreview);
     }
 
     private static boolean isOlderActivity(FetchedCommItem item, PlatformCommSnapshotEntity existing) {
@@ -2764,7 +2769,7 @@ public class PlatformCommSyncService {
             String claimStatus,
             LocalDateTime now
     ) {
-        String preview = clamp(item.lastMessagePreview(), 140);
+        String preview = clampPreview(item.lastMessagePreview(), 140);
         String extUrl = resolveUpsertExternalUrl(platform, externalJobKey, item.externalUrl(), existing);
         String incomingCard = normalizeCardType(item.cardType());
         if (CARD_NONE.equals(incomingCard)) {
@@ -3304,7 +3309,7 @@ public class PlatformCommSyncService {
     ) {
         LocalDateTime refNow = now != null ? now : LocalDateTime.now();
         boolean locked = existing != null && Integer.valueOf(1).equals(existing.getManualFollowupLocked());
-        if (!acceptsMessage(existing, item, clamp(item.lastMessagePreview(), 140))) {
+        if (!acceptsMessage(existing, item, clampPreview(item.lastMessagePreview(), 140))) {
             return new FollowupResolution(normalizeFollowupState(existing.getFollowupState()), locked);
         }
         if (locked) {
@@ -3531,7 +3536,7 @@ public class PlatformCommSyncService {
                 .commStatus(e.getCommStatus())
                 .commStatusLabel(!isBlank(e.getCommStatusLabel()) ? e.getCommStatusLabel() : commStatusLabel(e.getCommStatus()))
                 .unreadCount(!passiveWpin && e.getUnreadCount() != null ? e.getUnreadCount() : 0)
-                .lastMessagePreview(e.getLastMessagePreview())
+                .lastMessagePreview(decodeBasicHtmlEntities(e.getLastMessagePreview()))
                 .lastMessageFromHr(isConfirmedIncoming(e))
                 .lastActivityAt(e.getLastActivityAt() != null ? e.getLastActivityAt().format(TS_FMT) : null)
                 .lastActivityLabel(!isBlank(e.getLastActivityLabel())
@@ -3610,6 +3615,33 @@ public class PlatformCommSyncService {
 
     private static String trimNullable(String s) {
         return isBlank(s) ? null : s.trim();
+    }
+
+    private static String clampPreview(String s, int maxLen) {
+        return clamp(decodeBasicHtmlEntities(s), maxLen);
+    }
+
+    /** 单遍解码平台接口偶发返回的常见 HTML 实体（如 &quot; / &#39; / &amp;），不做二次解码。 */
+    public static String decodeBasicHtmlEntities(String s) {
+        if (s == null || s.indexOf('&') < 0) return s;
+        Matcher m = BASIC_HTML_ENTITY.matcher(s);
+        if (!m.find()) return s;
+        StringBuilder sb = new StringBuilder(s.length());
+        do {
+            String key = m.group(1).toLowerCase(Locale.ROOT);
+            String replacement = switch (key) {
+                case "quot" -> "\"";
+                case "apos", "#39", "#x27" -> "'";
+                case "lt" -> "<";
+                case "gt" -> ">";
+                case "nbsp" -> " ";
+                case "amp" -> "&";
+                default -> m.group(0);
+            };
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        } while (m.find());
+        m.appendTail(sb);
+        return sb.toString();
     }
 
     private static String clamp(String s, int maxLen) {

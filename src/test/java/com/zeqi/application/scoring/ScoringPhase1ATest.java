@@ -11,6 +11,7 @@ import com.zeqi.application.entity.BossOptionEntity;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.*;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.entity.UserPreferenceProfileEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
 import com.zeqi.application.scoring.service.BossRecommendationService;
@@ -1629,7 +1630,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.1", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.2", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))
@@ -1722,6 +1723,172 @@ class ScoringPhase1ATest {
                 .get(ScoringModels.DIM_LOCATION_FIT);
         assertNotNull(locRm);
         assertEquals(88.0, locRm.getScore(), "全国模式下叠加远程偏好仍应正常加分（74 + 14 = 88）");
+    }
+
+    @Test
+    void tagCleaningSplitsSafeDelimitersPreservesSymbolsAndDeduplicatesCaseInsensitively() {
+        List<String> cleaned = PreferenceProfileService.splitAndCleanTagList(List.of(
+                "高压、低压",
+                "Linux; linux；LINUX",
+                "Excel/PPT, A/B测试，Spring Boot\nC++\r\nNode.js"
+        ));
+        assertEquals(
+                List.of("高压", "低压", "Linux", "Excel/PPT", "A/B测试", "Spring Boot", "C++", "Node.js"),
+                cleaned
+        );
+
+        String longChineseList = "达梦、数据库实施运维、Linux系统运维、网络监控运维工程师、Kubernetes集群维护、Prometheus监控";
+        List<String> trackKeywords = com.zeqi.application.scoring.service.JobTrackService.cleanKeywords(List.of(longChineseList));
+        assertEquals(6, trackKeywords.size(), "必须先按顿号拆分再执行单条 40 字符截断");
+        assertEquals("达梦", trackKeywords.get(0));
+        assertEquals("Prometheus监控", trackKeywords.get(5));
+    }
+
+    @Test
+    void excludeKeywordsCoverJobLabelsAvoidDoubleCasePenaltyAndPreserveNegation() {
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 20, 18, 0);
+
+        PreferenceProfileDto dupCaseProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux", "linux"))
+                .excludeKeywords(List.of("linux", "Linux"))
+                .expectedSalaryMinK(10)
+                .expectedSalaryMaxK(15)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+
+        BossJobDataEntity linuxJob = new BossJobDataEntity();
+        linuxJob.setId(601L);
+        linuxJob.setEncryptId("boss-601");
+        linuxJob.setCompanyName("示例科技");
+        linuxJob.setJobName("Linux运维工程师");
+        linuxJob.setSalary("12-15K");
+        linuxJob.setLocation("成都");
+        linuxJob.setJobDescription("负责日常服务器巡检、监控告警处理与故障恢复，熟悉 Linux 系统维护工作。");
+
+        JobEvaluationEntity dupEval = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_BOSS, linuxJob, dupCaseProfile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        assertEquals(8.0, dupEval.getRiskPenalty(), "大小写重复排雷词 linux/Linux 只应扣一次 8 分，不得双倍扣 16 分");
+
+        PreferenceProfileDto labelExcludeProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .excludeKeywords(List.of("高压", "出差"))
+                .expectedSalaryMinK(10)
+                .expectedSalaryMaxK(15)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+
+        BossJobDataEntity labelOnlyJob = new BossJobDataEntity();
+        labelOnlyJob.setId(602L);
+        labelOnlyJob.setEncryptId("boss-602");
+        labelOnlyJob.setCompanyName("示例数据中心");
+        labelOnlyJob.setJobName("IDC机房运维工程师");
+        labelOnlyJob.setSalary("10-12K");
+        labelOnlyJob.setLocation("成都");
+        labelOnlyJob.setJobLabels("[\"高压电工证\",\"五险一金\"]");
+        labelOnlyJob.setJobDescription("负责机房设备巡检、网络维护与工单处理，工作稳定无需出差，周末无加班。");
+
+        JobEvaluationEntity labelEval = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_BOSS, labelOnlyJob, labelExcludeProfile, Set.of(), Set.of(), Set.of(), null, List.of(), now);
+        assertEquals(8.0, labelEval.getRiskPenalty(),
+                "仅出现在 jobLabels 的「高压电工证」应命中排雷词「高压」(-8分)，且 JD 中「无需出差」应受否定词保护、句尾「无加班」不得跨字段否定标签");
+    }
+
+    @Test
+    void sanitizeLegacyDirtyTagProfilesIsIdempotentAndSkipsCleanRows() {
+        Map<Long, UserPreferenceProfileEntity> store = new LinkedHashMap<>();
+        UserPreferenceProfileEntity dirty = new UserPreferenceProfileEntity();
+        dirty.setId(1L);
+        dirty.setIsActive(1);
+        dirty.setScoringRevision(3L);
+        dirty.setTargetRolesJson("[\"达梦、数据库实施运维\"]");
+        dirty.setCoreSkillsJson("[\"Linux、MySQL\",\"linux\"]");
+        dirty.setBonusSkillsJson("[\"Docker；K8s\"]");
+        dirty.setExcludeKeywordsJson("[\"高压、低压\",\"高压\"]");
+        dirty.setPreferredDistrictsJson("[\"高新区、天府新区\"]");
+        dirty.setPreferredIndustriesJson("[\"软件/IT服务\"]");
+        store.put(1L, dirty);
+
+        UserPreferenceProfileEntity clean = new UserPreferenceProfileEntity();
+        clean.setId(2L);
+        clean.setIsActive(0);
+        clean.setScoringRevision(5L);
+        clean.setTargetRolesJson("[\"产品经理\"]");
+        clean.setCoreSkillsJson("[\"Excel/PPT\"]");
+        clean.setBonusSkillsJson("[]");
+        clean.setExcludeKeywordsJson("[\"出差\"]");
+        clean.setPreferredDistrictsJson("[]");
+        clean.setPreferredIndustriesJson("[\"软件/IT服务\"]");
+        store.put(2L, clean);
+
+        UserPreferenceProfileMapper profileMapper = mock(UserPreferenceProfileMapper.class);
+        when(profileMapper.selectList(any())).thenAnswer(inv -> new ArrayList<>(store.values()));
+        when(profileMapper.updateById(any(UserPreferenceProfileEntity.class))).thenAnswer(inv -> {
+            UserPreferenceProfileEntity e = inv.getArgument(0);
+            store.put(e.getId(), e);
+            return 1;
+        });
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        Map<Long, PreferenceProfileDto> firstRun = profileService.sanitizeLegacyDirtyTagProfiles();
+        assertEquals(1, firstRun.size(), "仅包含脏分隔符或重复大小写的档案应被更新");
+        assertTrue(firstRun.containsKey(1L));
+        assertFalse(firstRun.containsKey(2L), "原本干净的档案不得触发更新与重算");
+        assertEquals(List.of("达梦", "数据库实施运维"), firstRun.get(1L).getTargetRoles());
+        assertEquals(List.of("Linux", "MySQL"), firstRun.get(1L).getCoreSkills());
+        assertEquals(List.of("Docker", "K8s"), firstRun.get(1L).getBonusSkills());
+        assertEquals(List.of("高压", "低压"), firstRun.get(1L).getExcludeKeywords());
+        assertEquals(List.of("高新区", "天府新区"), firstRun.get(1L).getPreferredDistricts());
+        assertEquals(List.of("软件/IT服务"), firstRun.get(1L).getPreferredIndustries(), "固定行业字典项不得被拆坏");
+        assertEquals(4L, store.get(1L).getScoringRevision());
+        assertEquals(5L, store.get(2L).getScoringRevision());
+
+        // 第二次运行必须完全幂等：0 写库、0 版本递增
+        Map<Long, PreferenceProfileDto> secondRun = profileService.sanitizeLegacyDirtyTagProfiles();
+        assertTrue(secondRun.isEmpty(), "二次运行必须完全幂等");
+        assertEquals(4L, store.get(1L).getScoringRevision());
+    }
+
+    @Test
+    void sanitizeLegacyDirtyTagDataIncludesTrackWhenOnlyJobTrackKeywordsChange() {
+        PreferenceProfileService profileService = mock(PreferenceProfileService.class);
+        // 偏好档案表原本完全干净，不返回变更
+        when(profileService.sanitizeLegacyDirtyTagProfiles()).thenReturn(Collections.emptyMap());
+        PreferenceProfileDto cleanProfile = PreferenceProfileDto.builder()
+                .id(10L)
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux"))
+                .build();
+        when(profileService.getProfileById(10L)).thenReturn(cleanProfile);
+
+        com.zeqi.application.scoring.entity.JobTrackEntity dirtyKwTrack = new com.zeqi.application.scoring.entity.JobTrackEntity();
+        dirtyKwTrack.setId(7L);
+        dirtyKwTrack.setProfileId(10L);
+        dirtyKwTrack.setSearchKeywordsJson("[\"达梦、数据库实施运维\",\"达梦\"]");
+
+        com.zeqi.application.scoring.entity.JobTrackEntity cleanKwTrack = new com.zeqi.application.scoring.entity.JobTrackEntity();
+        cleanKwTrack.setId(8L);
+        cleanKwTrack.setProfileId(11L);
+        cleanKwTrack.setSearchKeywordsJson("[\"产品经理\"]");
+
+        com.zeqi.application.scoring.mapper.JobTrackMapper trackMapper =
+                mock(com.zeqi.application.scoring.mapper.JobTrackMapper.class);
+        when(trackMapper.selectList(any())).thenReturn(List.of(dirtyKwTrack, cleanKwTrack));
+        when(trackMapper.update(isNull(), any())).thenReturn(1);
+
+        com.zeqi.application.scoring.service.JobTrackService trackService =
+                new com.zeqi.application.scoring.service.JobTrackService(trackMapper, profileService);
+        Map<Long, PreferenceProfileDto> affected = trackService.sanitizeLegacyDirtyTagData();
+
+        assertEquals(1, affected.size(), "仅 job_track.search_keywords_json 发生有效清洗变化的方向也必须纳入受影响集合");
+        assertSame(cleanProfile, affected.get(7L));
+        assertFalse(affected.containsKey(8L), "两张关键词配置表均无变化的方向不得误纳入");
+        verify(trackMapper, times(1)).update(isNull(), any());
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(

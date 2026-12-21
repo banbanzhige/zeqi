@@ -31,6 +31,7 @@ import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterline
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
 import { API_BASE } from '@/lib/api'
+import { parseTagStringCaseInsensitive } from '@/lib/tag-input'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { resolveWorkbenchLocation } from '@/lib/track-location'
 import {
@@ -996,8 +997,8 @@ export default function BossPage() {
         // 显式传 0 表示清除 Boss 覆盖、恢复自动跟随「简历中心」全局默认
         defaultResumeId:
           effectiveDefaultResumeId && effectiveDefaultResumeId > 0 ? effectiveDefaultResumeId : 0,
-        // 关键词：前端发送逗号分隔的纯文本，后端统一组装为 JSON 列表
-        keywords: keywordsDisplay,
+        // 关键词：前端统一按安全分隔符拆词后发送逗号分隔文本，后端统一组装为 JSON 列表
+        keywords: parseTagStringCaseInsensitive(keywordsDisplay).join(', '),
         industry: toBracketList(selectedIndustry),
         experience: toBracketList(selectedExperience),
         degree: toBracketList(selectedDegree),

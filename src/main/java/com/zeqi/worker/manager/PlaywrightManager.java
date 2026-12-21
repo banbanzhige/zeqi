@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.controller.ControlledBrowserGuideController;
 import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.diagnostics.DiagnosticLogSanitizer;
 import com.zeqi.application.entity.CookieEntity;
@@ -26,7 +27,9 @@ import jakarta.annotation.PreDestroy;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.web.servlet.context.ServletWebServerInitializedEvent;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import org.springframework.scheduling.annotation.Scheduled;
 
@@ -35,6 +38,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -158,6 +162,15 @@ public class PlaywrightManager {
 
     // 持久化上下文启动时自带的空白页：创建第一个业务页后立即关闭，避免空白页长期挂起 CDP
     private final List<Page> startupBlankPages = new ArrayList<>();
+
+    // [T-52] 受控浏览器最左侧常驻本地提醒标签页（127.0.0.1），禁止向第三方站点注入 DOM 横幅或开启 enable-automation
+    static final String CONTROLLED_PROFILE_DISPLAY_NAME = "择栖专用";
+    // 宋瓷天青主色 (#1A737A) 对应的 Chromium ARGB SkColor，仅作用于原生浏览器外框，网页不可见
+    static final int CONTROLLED_THEME_CELADON_SKCOLOR = 0xFF1A737A;
+    static final int CONTROLLED_THEME_VARIANT_TONAL_SPOT = 1;
+    private volatile Page controlledGuidePage;
+    private volatile int activeServerPort = -1;
+    private volatile String localGuideUrlOverride;
 
     // 当前拉起浏览器所使用的实际来源、路径、版本、代理模式与隔离 Profile 目录（供设置页与诊断面板展示）
     private volatile ActiveBrowserSession activeBrowserSession;
@@ -602,6 +615,226 @@ public class PlaywrightManager {
         }
     }
 
+    @EventListener
+    public void onWebServerInitialized(ServletWebServerInitializedEvent event) {
+        if (event != null && event.getWebServer() != null) {
+            int port = event.getWebServer().getPort();
+            if (port > 0) {
+                this.activeServerPort = port;
+            }
+        }
+    }
+
+    void setLocalGuideUrlOverrideForTest(String url) {
+        this.localGuideUrlOverride = url;
+    }
+
+    String resolveControlledBrowserGuideUrl() {
+        String override = this.localGuideUrlOverride;
+        if (override != null) {
+            return override.isBlank() ? null : override;
+        }
+        int port = this.activeServerPort;
+        if (port <= 0) {
+            return null;
+        }
+        return "http://127.0.0.1:" + port + ControlledBrowserGuideController.GUIDE_PATH;
+    }
+
+    static boolean isControlledGuideUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url.trim());
+            String host = uri.getHost();
+            String path = uri.getPath();
+            boolean loopback = "127.0.0.1".equalsIgnoreCase(host)
+                    || "localhost".equalsIgnoreCase(host)
+                    || "::1".equals(host);
+            return loopback && ControlledBrowserGuideController.GUIDE_PATH.equals(path);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean isStartupBlankPageUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        String normalized = url.trim().toLowerCase(Locale.ROOT);
+        return "about:blank".equals(normalized)
+                || "chrome://newtab".equals(normalized)
+                || "chrome://newtab/".equals(normalized)
+                || "edge://newtab".equals(normalized)
+                || "edge://newtab/".equals(normalized);
+    }
+
+    boolean isControlledGuidePage(Page page) {
+        if (page == null) {
+            return false;
+        }
+        try {
+            if (page.isClosed()) {
+                if (page == controlledGuidePage) {
+                    controlledGuidePage = null;
+                }
+                return false;
+            }
+            boolean matches = isControlledGuideUrl(safePageUrl(page));
+            if (!matches && page == controlledGuidePage) {
+                controlledGuidePage = null;
+            }
+            return matches;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * [T-52] 零侵入写入受控浏览器独立 Profile 的原生视觉标识（宋瓷天青顶栏色 +「择栖专用」徽标）。
+     * 仅修改本机独立 userDataDir 的 Chromium 原生外框配置，不注入任何第三方网页 DOM，不开启 enable-automation。
+     */
+    void prepareControlledBrowserProfileVisualIdentity(Path userDataDir) {
+        if (userDataDir == null) {
+            return;
+        }
+        ObjectMapper mapper = new ObjectMapper();
+        Path defaultDir = userDataDir.resolve("Default");
+        Path preferences = defaultDir.resolve("Preferences");
+        try {
+            Files.createDirectories(defaultDir);
+            ObjectNode rootNode = readJsonObjectOrEmpty(mapper, preferences);
+            if (rootNode != null) {
+                boolean modified = false;
+
+                ObjectNode profileNode = getOrCreateObject(rootNode, "profile");
+                if (!CONTROLLED_PROFILE_DISPLAY_NAME.equals(profileNode.path("name").asText(""))) {
+                    profileNode.put("name", CONTROLLED_PROFILE_DISPLAY_NAME);
+                    modified = true;
+                }
+                if (profileNode.path("using_default_name").asBoolean(true)) {
+                    profileNode.put("using_default_name", false);
+                    modified = true;
+                }
+
+                String customThemeExtensionId = rootNode.path("extensions").path("theme").path("id").asText("");
+                if (customThemeExtensionId.isBlank()) {
+                    ObjectNode browserNode = getOrCreateObject(rootNode, "browser");
+                    ObjectNode themeNode = getOrCreateObject(browserNode, "theme");
+                    if (themeNode.path("follows_system_colors").asBoolean(true)) {
+                        themeNode.put("follows_system_colors", false);
+                        modified = true;
+                    }
+                    if (!themeNode.has("user_color2")
+                            || themeNode.path("user_color2").asInt(0) != CONTROLLED_THEME_CELADON_SKCOLOR) {
+                        themeNode.put("user_color2", CONTROLLED_THEME_CELADON_SKCOLOR);
+                        modified = true;
+                    }
+                    if (!themeNode.has("color_variant2")
+                            || themeNode.path("color_variant2").asInt(-1) != CONTROLLED_THEME_VARIANT_TONAL_SPOT) {
+                        themeNode.put("color_variant2", CONTROLLED_THEME_VARIANT_TONAL_SPOT);
+                        modified = true;
+                    }
+                    if (themeNode.path("is_grayscale2").asBoolean(true)) {
+                        themeNode.put("is_grayscale2", false);
+                        modified = true;
+                    }
+
+                    ObjectNode autogeneratedNode = getOrCreateObject(rootNode, "autogenerated");
+                    ObjectNode autoThemeNode = getOrCreateObject(autogeneratedNode, "theme");
+                    if (!autoThemeNode.has("color")
+                            || autoThemeNode.path("color").asInt(0) != CONTROLLED_THEME_CELADON_SKCOLOR) {
+                        autoThemeNode.put("color", CONTROLLED_THEME_CELADON_SKCOLOR);
+                        modified = true;
+                    }
+                }
+
+                if (modified) {
+                    writeJsonSafely(mapper, preferences, rootNode);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("写入受控浏览器 Preferences 视觉标识失败（不影响启动）: {}", e.getMessage());
+        }
+
+        Path localState = userDataDir.resolve("Local State");
+        try {
+            ObjectNode localRoot = readJsonObjectOrEmpty(mapper, localState);
+            if (localRoot != null) {
+                boolean modified = false;
+                ObjectNode profileNode = getOrCreateObject(localRoot, "profile");
+                ObjectNode infoCacheNode = getOrCreateObject(profileNode, "info_cache");
+                ObjectNode defaultCacheNode = getOrCreateObject(infoCacheNode, "Default");
+                if (!CONTROLLED_PROFILE_DISPLAY_NAME.equals(defaultCacheNode.path("name").asText(""))) {
+                    defaultCacheNode.put("name", CONTROLLED_PROFILE_DISPLAY_NAME);
+                    modified = true;
+                }
+                if (defaultCacheNode.path("is_using_default_name").asBoolean(true)) {
+                    defaultCacheNode.put("is_using_default_name", false);
+                    modified = true;
+                }
+                if (!CONTROLLED_PROFILE_DISPLAY_NAME.equals(defaultCacheNode.path("shortcut_name").asText(""))) {
+                    defaultCacheNode.put("shortcut_name", CONTROLLED_PROFILE_DISPLAY_NAME);
+                    modified = true;
+                }
+                if (!defaultCacheNode.has("profile_highlight_color")) {
+                    defaultCacheNode.put("profile_highlight_color", CONTROLLED_THEME_CELADON_SKCOLOR);
+                    modified = true;
+                }
+                if (modified) {
+                    writeJsonSafely(mapper, localState, localRoot);
+                }
+            }
+        } catch (Exception e) {
+            log.debug("写入受控浏览器 Local State 视觉标识失败（不影响启动）: {}", e.getMessage());
+        }
+    }
+
+    private static ObjectNode readJsonObjectOrEmpty(ObjectMapper mapper, Path file) throws IOException {
+        if (!Files.exists(file)) {
+            return mapper.createObjectNode();
+        }
+        if (!Files.isRegularFile(file)) {
+            return null;
+        }
+        if (Files.size(file) == 0L) {
+            return mapper.createObjectNode();
+        }
+        JsonNode root = mapper.readTree(file.toFile());
+        return root instanceof ObjectNode objectNode ? objectNode : null;
+    }
+
+    private static ObjectNode getOrCreateObject(ObjectNode parent, String field) {
+        JsonNode existing = parent.get(field);
+        if (existing instanceof ObjectNode objectNode) {
+            return objectNode;
+        }
+        ObjectNode created = parent.putObject(field);
+        return created;
+    }
+
+    static boolean writeJsonSafely(ObjectMapper mapper, Path target, ObjectNode root) {
+        Path tmp = target.resolveSibling(target.getFileName().toString() + ".zeqi.tmp");
+        try {
+            mapper.writeValue(tmp.toFile(), root);
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            return true;
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+            // 临时文件替换失败时绝不直接覆写原配置，保留原文件并跳过外观修改
+            log.debug("安全替换浏览器配置文件 {} 失败，已保留原文件并跳过外观修改: {}", target.getFileName(), e.getMessage());
+            return false;
+        }
+    }
+
     /**
      * 启动前清理持久化 profile 的异常状态：
      * 1. 把"上次崩溃退出"标记改回 Normal，避免 Chrome 弹"要恢复页面吗？"模态框挂死 CDP；
@@ -831,6 +1064,7 @@ public class PlaywrightManager {
                 Path candidateProfileDir = BrowserProfileState.profileDirectory(getRuntimeProperties(), candidate, true);
                 Files.createDirectories(candidateProfileDir);
                 boolean hasSavedWindowPlacement = sanitizeProfileState(candidateProfileDir);
+                prepareControlledBrowserProfileVisualIdentity(candidateProfileDir);
                 List<String> launchArgs = buildBrowserLaunchArgs(effectiveProxy, hasSavedWindowPlacement);
 
                 BrowserContext launched = openPersistentContextCandidate(candidate, candidateProfileDir, launchArgs);
@@ -842,7 +1076,8 @@ public class PlaywrightManager {
                 attachContextCloseHandler(launched);
 
                 startupBlankPages.clear();
-                startupBlankPages.addAll(launched.pages());
+                controlledGuidePage = null;
+                openOrReuseControlledGuideTabOnPlaywrightThread(launched, launched.pages());
 
                 // 若上次在浏览器未启动或使用其他内核时执行过退出登录，启动后立刻清理当前 Profile 残留 Cookie
                 flushPendingCookieClearsOnPlaywrightThread(candidateProfileDir);
@@ -966,6 +1201,7 @@ public class PlaywrightManager {
             temporaryReads.clear();
             pendingLoginChecks.clear();
             lastLoginChecks.clear();
+            controlledGuidePage = null;
             loginWindowUntilMs.clear();
             lastZhilianDiagKey = "";
             if ("UNEXPECTED_CLOSE".equals(closeReason)) {
@@ -1035,6 +1271,71 @@ public class PlaywrightManager {
         }
     }
 
+    /**
+     * [T-52] 仅复用启动阶段确认的真实空白标签页（about:blank / newtab）打开择栖本地常驻提醒页（127.0.0.1），
+     * 严禁接管或回收任何已打开的非空白业务页面；其余多余真实空白页才纳入回收列表。
+     */
+    private void openOrReuseControlledGuideTabOnPlaywrightThread(BrowserContext launched, List<Page> initialPages) {
+        String guideUrl = resolveControlledBrowserGuideUrl();
+        Page existingGuide = null;
+        List<Page> realBlanks = new ArrayList<>();
+        if (initialPages != null) {
+            for (Page page : initialPages) {
+                if (page == null) {
+                    continue;
+                }
+                try {
+                    if (page.isClosed()) {
+                        continue;
+                    }
+                    String url = safePageUrl(page);
+                    if (existingGuide == null && isControlledGuideUrl(url)) {
+                        existingGuide = page;
+                    } else if (isStartupBlankPageUrl(url)) {
+                        realBlanks.add(page);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        if (guideUrl == null) {
+            startupBlankPages.addAll(realBlanks);
+            return;
+        }
+        if (existingGuide != null) {
+            controlledGuidePage = existingGuide;
+            startupBlankPages.addAll(realBlanks);
+            return;
+        }
+        Page guideTab;
+        if (!realBlanks.isEmpty()) {
+            guideTab = realBlanks.get(0);
+            for (int idx = 1; idx < realBlanks.size(); idx++) {
+                startupBlankPages.add(realBlanks.get(idx));
+            }
+        } else {
+            try {
+                guideTab = launched.newPage();
+            } catch (Exception e) {
+                log.debug("创建受控浏览器常驻提醒页失败（忽略）: {}", e.getMessage());
+                return;
+            }
+        }
+        if (guideTab == null) {
+            return;
+        }
+        try {
+            guideTab.navigate(guideUrl, new Page.NavigateOptions()
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                    .setTimeout(3_000));
+            controlledGuidePage = guideTab;
+            log.info("✓ 已在受控浏览器打开常驻提醒页: {}", ControlledBrowserGuideController.GUIDE_PATH);
+        } catch (Exception e) {
+            log.debug("加载受控浏览器常驻提醒页失败（降级为普通启动空白页）: {}", e.getMessage());
+            startupBlankPages.add(guideTab);
+        }
+    }
+
     private void closeStartupBlankPagesIfAny() {
         if (startupBlankPages.isEmpty()) {
             return;
@@ -1042,10 +1343,14 @@ public class PlaywrightManager {
         int closedCount = 0;
         for (Page startup : new ArrayList<>(startupBlankPages)) {
             try {
-                if (!startup.isClosed()) {
-                    startup.close();
-                    closedCount++;
+                if (startup == null || startup.isClosed()) {
+                    continue;
                 }
+                if (isControlledGuidePage(startup) || !isStartupBlankPageUrl(safePageUrl(startup))) {
+                    continue;
+                }
+                startup.close();
+                closedCount++;
             } catch (Exception e) {
                 log.debug("关闭启动空白页失败（忽略）: {}", e.getMessage());
             }
@@ -1078,6 +1383,11 @@ public class PlaywrightManager {
         wpinPage = null;
         gxrcPage = null;
         startupBlankPages.clear();
+        controlledGuidePage = null;
+        scanPages.clear();
+        temporaryReads.clear();
+        pendingLoginChecks.clear();
+        lastLoginChecks.clear();
         loginWindowUntilMs.clear();
         initializedPlatforms.clear();
         initializingPlatforms.clear();
@@ -2431,9 +2741,11 @@ public class PlaywrightManager {
                 List<Page> pages = context.pages();
                 if (pages != null) {
                     for (Page candidate : new ArrayList<>(pages)) {
-                        if (candidate == null || candidate == primaryPage || scanPages.containsKey(candidate)
-                                || temporaryReads.contains(candidate) || candidate == wpinPage || candidate == gxrcPage
-                                || candidate == bossPage || candidate == liepinPage || candidate == job51Page) {
+                        if (candidate == null || candidate == primaryPage
+                                || scanPages.containsKey(candidate) || temporaryReads.contains(candidate)
+                                || candidate == wpinPage || candidate == gxrcPage
+                                || candidate == bossPage || candidate == liepinPage || candidate == job51Page
+                                || isControlledGuidePage(candidate)) {
                             continue;
                         }
                         try {
@@ -2858,9 +3170,11 @@ public class PlaywrightManager {
     }
 
     /**
-     * 在择栖已登录的受控浏览器中以新标签页打开职位原页，方便用户带登录态查看完整信息与直接沟通：
-     * 1. 若受控浏览器已运行，优先通过同 profile 的 Chromium 单实例 IPC 唤起新标签页并置前（扫描运行中也能秒开且零干扰）；
-     * 2. 若受控浏览器未启动，按需拉起持久化上下文并注入该平台已存 Cookie 后直接打开原岗页。
+     * [T-52] 在择栖受控浏览器中打开招聘平台职位原页、聊天页或滑块/安全验证页。
+     * // [PIT-08] Boss 直聘与智联招聘服务端实施 PC 网页端单会话互踢，电脑端不可拆到用户日常浏览器独立登录，商业平台原页与验证页统一收口至受控窗口（2026-12-21 真机实证）
+     * 1. 若受控浏览器已运行，优先通过同 profile 的 Chromium 单实例 IPC 唤起新标签页并置前；
+     * 2. 若受控浏览器未启动，按需拉起持久化上下文并补注缺失凭证后打开目标页面；
+     * 3. 若受控窗口忙碌返回 BUSY，严禁声称或引导回退到系统浏览器。
      */
     public OpenUrlResult openUrlInControlledBrowser(String rawUrl, String platformHint) {
         return withForegroundBrowserOperation(() -> openControlledUrl(rawUrl));
@@ -2883,13 +3197,14 @@ public class PlaywrightManager {
                 }
             }
             if (openViaRunningBrowserProcess(url)) {
-                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_HANDOFF", "已在受控浏览器新标签页打开职位原页");
+                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_HANDOFF", "已在择栖专用窗口新标签页打开原页");
             }
             if (!isPlaywrightBusy()) {
                 runOnPlaywright(() -> openNewTabOnPlaywrightThread(url));
-                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_TAB", "已在受控浏览器新标签页打开职位原页");
+                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_TAB", "已在择栖专用窗口新标签页打开原页");
             }
-            return new OpenUrlResult(false, targetPlatform, "BUSY_FALLBACK", "受控浏览器正在扫描，已回退系统浏览器打开");
+            return new OpenUrlResult(false, targetPlatform, "BUSY",
+                    "择栖专用窗口正忙，请等待当前任务空闲后重试，或直接切到该窗口操作（请勿在另一电脑浏览器重复登录）");
         }
 
         ensureBrowserContextReady();
@@ -2901,7 +3216,7 @@ public class PlaywrightManager {
             injectSavedCookiesIfPresent(targetPlatform);
             openNewTabOnPlaywrightThread(url);
         });
-        return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起受控浏览器并打开职位原页");
+        return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起择栖专用窗口并打开原页");
     }
 
     private boolean openViaRunningBrowserProcess(String url) {
@@ -2964,6 +3279,7 @@ public class PlaywrightManager {
         injectSavedCookiesIfMissingAuth(key);
     }
 
+    // [PIT-06] 持久化 Profile 已有有效鉴权 Cookie 时严禁用 SQLite 陈旧快照覆盖，仅在缺失凭证或其他内核目录存入更新快照时补注（2026-12-11 真机实证）
     /** 沿用当前资料目录的会话，只有缺少凭证或其他目录已存入更新的有效快照时才补注。 */
     boolean injectSavedCookiesIfMissingAuth(String platform) {
         if (cookieService == null || context == null || browserClosed || platform == null || platform.isBlank()) {
@@ -4464,6 +4780,8 @@ public class PlaywrightManager {
                 closeQuietly(zhilianPage, "智联招聘页面");
                 closeQuietly(wpinPage, "外聘网页面");
                 closeQuietly(gxrcPage, "广西人才网页面");
+                closeQuietly(controlledGuidePage, "受控浏览器常驻提醒页");
+                controlledGuidePage = null;
                 for (Page blank : new ArrayList<>(startupBlankPages)) {
                     closeQuietly(blank, "启动空白页");
                 }
@@ -4496,6 +4814,10 @@ public class PlaywrightManager {
                 activeProfilePendingClears = Set.of();
                 initializedPlatforms.clear();
                 initializingPlatforms.clear();
+                scanPages.clear();
+                temporaryReads.clear();
+                pendingLoginChecks.clear();
+                lastLoginChecks.clear();
                 browserClosed = true;
                 recordDiagnostic("system", BrowserDiagnosticsService.CAT_BROWSER_CLOSED, "INFO",
                         "GRACEFUL_SHUTDOWN", "应用优雅停机，已释放受控浏览器与驱动",
@@ -4654,7 +4976,7 @@ public class PlaywrightManager {
         }
         String observedDraftSig = null;
         for (Page p : pages) {
-            if (p == null) continue;
+            if (p == null || isControlledGuidePage(p)) continue;
             try {
                 if (p.isClosed()) continue;
                 Object state = p.evaluate("""
@@ -4767,7 +5089,8 @@ public class PlaywrightManager {
     }
 
     private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
-        if (scanPage == null || !key.equals(scanPages.get(scanPage)) || scanPage.isClosed()) return;
+        if (scanPage == null || !key.equals(scanPages.get(scanPage))
+                || isControlledGuidePage(scanPage) || scanPage.isClosed()) return;
         if (scanPage == getPlatformPage(key)) return;
         if (isInteractiveUserPageUrl(key, safePageUrl(scanPage)) || hasActiveChatDraftOnPage(scanPage)) {
             log.info("检测到 {} 临时后台页正处于用户交互页面或聊天编辑状态，保留该页不自动关闭", key);

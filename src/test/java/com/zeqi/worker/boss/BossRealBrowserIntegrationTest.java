@@ -1112,4 +1112,322 @@ class BossRealBrowserIntegrationTest {
             context.close();
         }
     }
+
+    /**
+     * 真实 Chromium + 本机回环 HTTP（严禁挂 context.route 拦截）：
+     * 精确复现真实网络下 Playwright onRequest -> rawRequestHeaders 与 onResponse 的事件时序，
+     * 验证去掉 onRequest 阻塞 allHeaders() 后，POST /wapi/zpupload/quicklyUpload 能在 ~4s 确认 SENT 且 inFlightAtEnd=0，
+     * 同时验证「其他 /web/geek/chat 标签页计数」「秒读已读」及「可见失败图标快速识别 FAILED」。
+     */
+    @Test
+    void bossRealNetworkLoopbackWithoutRouteInterceptionClearsInFlightAndDetectsReceipt(@TempDir Path tempDir) throws Exception {
+        byte[] tinyPng = Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        Path pngFile = tempDir.resolve("resume-loopback.png");
+        Files.write(pngFile, tinyPng);
+
+        com.sun.net.httpserver.HttpServer server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        int port = server.getAddress().getPort();
+        String baseUrl = "http://127.0.0.1:" + port;
+        server.createContext("/img/resume.png", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "image/png");
+            ex.sendResponseHeaders(200, tinyPng.length);
+            try (var os = ex.getResponseBody()) { os.write(tinyPng); }
+        });
+        server.createContext("/wapi/zpupload/quicklyUpload", ex -> {
+            ex.getRequestBody().readAllBytes();
+            byte[] body = ("{\"code\":0,\"zpData\":{\"url\":\"" + baseUrl + "/img/resume.png\"}}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "application/json; charset=utf-8");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        java.util.function.Function<String, String> chatHtml = (mode) -> """
+                <html><body>
+                  <div class="chat-conversation"><div class="top-info">测试企业 运营专员</div></div>
+                  <div class="chat-message"><ul class="im-list">
+                    <li class="message-item item-myself" data-mid="greet-1">
+                      <div class="message-content"><p class="text">您好，简历方便看看吗？</p></div>
+                      <span class="status-delivery">送达</span>
+                    </li>
+                  </ul></div>
+                  <div class="btn-sendimg" aria-label="发送图片">
+                    <input id="imgInput" type="file" style="display:none" accept="image/png,image/jpeg" />
+                  </div>
+                  <script>
+                    document.getElementById('imgInput').addEventListener('change', (e) => {
+                      if (!e.target.files || !e.target.files.length) return;
+                      fetch('/wapi/zpupload/quicklyUpload', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                        body: 'md5=deadbeef&fileName=resume.png'
+                      }).then(r => r.json()).then(d => {
+                        const li = document.createElement('li');
+                        li.className = 'message-item item-myself';
+                        li.setAttribute('data-mid', 'img-live-1');
+                        const mode = '%s';
+                        if (mode === 'delivered') {
+                          li.innerHTML = '<div class="message-content"><i class="status-delivery">送达</i><img src="' + d.zpData.url + '" /></div>';
+                        } else if (mode === 'read') {
+                          li.innerHTML = '<div class="message-content"><i class="status-read">已读</i><img src="' + d.zpData.url + '" /></div>';
+                        } else if (mode === 'icon-fail') {
+                          li.innerHTML = '<div class="message-content"><img src="' + d.zpData.url + '" /></div><i class="icon-fail">!</i>';
+                        }
+                        document.querySelector('.chat-message .im-list').appendChild(li);
+                      });
+                    });
+                  </script>
+                </body></html>
+                """.formatted(mode);
+        server.createContext("/web/geek/chat", ex -> {
+            String query = Objects.toString(ex.getRequestURI().getQuery(), "");
+            String mode = query.contains("mode=read") ? "read"
+                    : (query.contains("mode=icon-fail") ? "icon-fail" : "delivered");
+            byte[] body = chatHtml.apply(mode).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "text/html; charset=utf-8");
+            ex.sendResponseHeaders(200, body.length);
+            try (var os = ex.getResponseBody()) { os.write(body); }
+        });
+        server.start();
+
+        BrowserContext context = launchRealPersistentContext(tempDir.resolve("profile-loopback-noroute"), true);
+        try {
+            // 故意保持一个用户常驻的 /web/geek/chat 页签，验证 otherBossChatTabsOpen 探针准确计数
+            Page existingChatTab = context.pages().isEmpty() ? context.newPage() : context.pages().getFirst();
+            existingChatTab.navigate(baseUrl + "/web/geek/chat?mode=delivered");
+            existingChatTab.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                    .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+
+            BossService bossService = mock(BossService.class);
+            BossResumeImageService imgService = mock(BossResumeImageService.class);
+            when(imgService.getCurrentImagePath()).thenReturn(Optional.of(pngFile));
+            Boss boss = new Boss(bossService, null, imgService);
+
+            java.util.Properties betaProps = new java.util.Properties();
+            betaProps.setProperty("version", "1.2.6-beta.1");
+            var diagSvc = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                    new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                    Optional.of(new org.springframework.boot.info.BuildProperties(betaProps)));
+            boss.setDiagnosticsService(diagSvc);
+
+            // 1. 无 context.route 真实回环 POST /wapi/zpupload/quicklyUpload + 送达 -> 必须 ~4s 内判 SENT 且 inFlightAtEnd=0
+            Page liveDelivered = context.newPage();
+            try {
+                liveDelivered.navigate(baseUrl + "/web/geek/chat?mode=delivered");
+                liveDelivered.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                long startNs = System.nanoTime();
+                Boss.ImageResumeOutcome res = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", liveDelivered, null, null, null);
+                long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+                assertEquals(Boss.ImageResumeOutcome.SENT, res,
+                        "真实网络回环（无 context.route）下，quicklyUpload 200 + 送达必须正常返回 SENT，不能卡满 45 秒");
+                assertTrue(elapsedMs >= 2_900L && elapsedMs < 15_000L,
+                        "应满足 3 秒稳定窗口且绝不能卡满 45 秒超时，实际耗时 " + elapsedMs + "ms");
+                var ev = diagSvc.getRecentEvents(1).getFirst();
+                assertEquals("BOSS_IMAGE_RECEIPT", ev.code());
+                assertEquals("SENT", ev.meta().get("outcome"));
+                assertEquals(0, ((Number) ev.meta().get("inFlightAtEnd")).intValue(),
+                        "真实网络下 inFlightAtEnd 必须归零（严防 onRequest allHeaders 重入泄漏）");
+                assertEquals(1, ((Number) ev.meta().get("otherBossChatTabsOpen")).intValue(),
+                        "详细探针应准确识别同浏览器中另开 1 个 /web/geek/chat 标签页");
+                assertEquals("delivered", ev.meta().get("statusBucket"));
+                assertTrue(String.valueOf(ev.meta().get("uploadSamples")).contains("quicklyUpload"));
+            } finally {
+                liveDelivered.close();
+            }
+
+            // 2. 真实回环 + HR 秒读「已读」 -> 必须正常返回 SENT 且 inFlightAtEnd=0
+            Page liveRead = context.newPage();
+            try {
+                liveRead.navigate(baseUrl + "/web/geek/chat?mode=read");
+                liveRead.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome res = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", liveRead, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.SENT, res);
+                var ev = diagSvc.getRecentEvents(1).getFirst();
+                assertEquals(0, ((Number) ev.meta().get("inFlightAtEnd")).intValue());
+                assertEquals("read", ev.meta().get("statusBucket"));
+            } finally {
+                liveRead.close();
+            }
+
+            // 3. 真实回环 + 可见失败图标 icon-fail -> 必须立即识别为 FAILED 并记录脱敏 bubbleClasses
+            Page liveFail = context.newPage();
+            try {
+                liveFail.navigate(baseUrl + "/web/geek/chat?mode=icon-fail");
+                liveFail.waitForSelector("#imgInput", new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
+                Boss.ImageResumeOutcome res = ReflectionTestUtils.invokeMethod(
+                        boss, "sendImageResume", liveFail, null, null, null);
+                assertEquals(Boss.ImageResumeOutcome.FAILED, res,
+                        "可见 icon-fail 失败图标必须快速识别为 FAILED，不能白等 45 秒");
+                var ev = diagSvc.getRecentEvents(1).getFirst();
+                assertEquals("FAILED", ev.meta().get("outcome"));
+                assertEquals("failed", ev.meta().get("statusBucket"));
+                assertTrue(String.valueOf(ev.meta().get("lastBubbleClasses")).contains("icon-fail"));
+            } finally {
+                liveFail.close();
+            }
+        } finally {
+            context.close();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void bossWaitForChatConnectionReadyPumpsRealChromiumWebSocketFramesWithoutHang(@TempDir Path tempDir) throws Exception {
+        // 1. 纯 JDK RFC-6455 最小回环 WebSocket 服务端：
+        //    - /chatws?mode=delayed-250：握手后延迟 250ms 推送 1 个服务端文本帧
+        //    - /telemetry：握手后立刻狂推 3 帧（用于验证非聊天 WS 不误放行半开 /chatws）
+        //    - /chatws?mode=silent：握手后永不推帧（模拟半开死连）
+        java.net.ServerSocket wsServer = new java.net.ServerSocket(0, 16, java.net.InetAddress.getByName("127.0.0.1"));
+        int wsPort = wsServer.getLocalPort();
+        java.util.concurrent.ExecutorService wsPool = java.util.concurrent.Executors.newCachedThreadPool();
+        java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(true);
+        wsPool.submit(() -> {
+            while (running.get()) {
+                try {
+                    java.net.Socket client = wsServer.accept();
+                    wsPool.submit(() -> handleMinimalTestWebSocket(client));
+                } catch (Exception ignored) {
+                    break;
+                }
+            }
+        });
+
+        com.sun.net.httpserver.HttpServer httpServer = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        int httpPort = httpServer.getAddress().getPort();
+        httpServer.createContext("/web/geek/chat", ex -> {
+            String query = ex.getRequestURI().getQuery() != null ? ex.getRequestURI().getQuery() : "";
+            String html = query.contains("mode=silent")
+                    ? """
+                      <html><body><script>
+                        window.__tel = new WebSocket('ws://127.0.0.1:%d/telemetry');
+                        window.__chat = new WebSocket('ws://127.0.0.1:%d/chatws?mode=silent');
+                      </script></body></html>
+                      """.formatted(wsPort, wsPort)
+                    : """
+                      <html><body><script>
+                        window.__chat = new WebSocket('ws://127.0.0.1:%d/chatws?mode=delayed-250');
+                      </script></body></html>
+                      """.formatted(wsPort);
+            byte[] bytes = html.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ex.getResponseHeaders().add("Content-Type", "text/html; charset=utf-8");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (var os = ex.getResponseBody()) { os.write(bytes); }
+        });
+        httpServer.start();
+
+        BrowserContext context = launchRealPersistentContext(tempDir.resolve("profile-ws-event-wait"), true);
+        try {
+            Boss boss = new Boss(mock(BossService.class), null, null);
+            Class<?> trackerCls = Class.forName("com.zeqi.worker.boss.Boss$BossChatWsTracker");
+            var ctor = trackerCls.getDeclaredConstructor(boolean.class);
+            ctor.setAccessible(true);
+
+            // A. 250ms 后产生真实 WebSocket 首帧 -> 事件驱动等待必须在 < 3000ms 内完成（绝非 Thread.sleep 死等 12s）
+            Page pageOk = context.newPage();
+            AutoCloseable trackerOk = (AutoCloseable) ctor.newInstance(true);
+            try {
+                ReflectionTestUtils.invokeMethod(trackerOk, "attachPage", pageOk);
+                pageOk.navigate("http://127.0.0.1:" + httpPort + "/web/geek/chat?mode=delayed-250");
+                // 等待 WS 对象建立（< 1s）
+                long waitStart = System.nanoTime();
+                while (System.nanoTime() - waitStart < 3_000_000_000L
+                        && !Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(trackerOk, "isWaitingForInitialHandshake", pageOk))) {
+                    pageOk.waitForTimeout(20);
+                    if (Boolean.FALSE.equals(ReflectionTestUtils.invokeMethod(trackerOk, "isHalfOpenDeadWs", pageOk))
+                            && ((Number) ((java.util.Map<?, ?>) ReflectionTestUtils.invokeMethod(trackerOk, "snapshotDetailed", pageOk))
+                            .get("wsFramesRecvBefore")).intValue() > 0) {
+                        break;
+                    }
+                }
+                long t0 = System.nanoTime();
+                ReflectionTestUtils.invokeMethod(boss, "waitForChatConnectionReady", pageOk, trackerOk);
+                long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+                assertTrue(elapsedMs < 3_000L,
+                        "250ms 后到达的真实 WS 首帧必须由事件驱动等待快速解除，绝不可死等 12s，实际耗时=" + elapsedMs + "ms");
+                assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(trackerOk, "isHalfOpenDeadWs", pageOk),
+                        "真实聊天 WS 收到首帧后必须判为健康连接");
+            } finally {
+                trackerOk.close();
+                pageOk.close();
+            }
+
+            // B. 非聊天 /telemetry 狂推帧但 /chatws 静默半开 -> 仍必须识别为半开死连
+            Page pageSilent = context.newPage();
+            AutoCloseable trackerSilent = (AutoCloseable) ctor.newInstance(true);
+            try {
+                ReflectionTestUtils.invokeMethod(trackerSilent, "attachPage", pageSilent);
+                pageSilent.navigate("http://127.0.0.1:" + httpPort + "/web/geek/chat?mode=silent");
+                pageSilent.waitForTimeout(400);
+                assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(trackerSilent, "isHalfOpenDeadWs", pageSilent),
+                        "非聊天 /telemetry 收到帧不得误放行 0 收帧的 /chatws 半开连接");
+            } finally {
+                trackerSilent.close();
+                pageSilent.close();
+            }
+        } finally {
+            running.set(false);
+            try { context.close(); } catch (Exception ignored) {}
+            try { httpServer.stop(0); } catch (Exception ignored) {}
+            try { wsServer.close(); } catch (Exception ignored) {}
+            wsPool.shutdownNow();
+        }
+    }
+
+    private static void handleMinimalTestWebSocket(java.net.Socket socket) {
+        try (socket) {
+            socket.setSoTimeout(5_000);
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(socket.getInputStream(), java.nio.charset.StandardCharsets.UTF_8));
+            String requestLine = reader.readLine();
+            if (requestLine == null) return;
+            String wsKey = null;
+            String line;
+            while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                if (line.toLowerCase(java.util.Locale.ROOT).startsWith("sec-websocket-key:")) {
+                    wsKey = line.substring("sec-websocket-key:".length()).trim();
+                }
+            }
+            if (wsKey == null) return;
+            java.security.MessageDigest sha1 = java.security.MessageDigest.getInstance("SHA-1");
+            String accept = java.util.Base64.getEncoder().encodeToString(
+                    sha1.digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            java.io.OutputStream out = socket.getOutputStream();
+            String handshake = "HTTP/1.1 101 Switching Protocols\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+            out.write(handshake.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.flush();
+
+            if (requestLine.contains("/telemetry")) {
+                byte[] payload = "ping".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                for (int i = 0; i < 3; i++) {
+                    out.write(0x81);
+                    out.write(payload.length);
+                    out.write(payload);
+                    out.flush();
+                }
+                Thread.sleep(2_000);
+            } else if (requestLine.contains("mode=delayed-250")) {
+                Thread.sleep(250);
+                byte[] payload = "ready".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                out.write(0x81);
+                out.write(payload.length);
+                out.write(payload);
+                out.flush();
+                Thread.sleep(2_000);
+            } else {
+                // silent half-open: 保持连接打开但不发任何服务端帧
+                Thread.sleep(2_500);
+            }
+        } catch (Exception ignored) {
+        }
+    }
 }

@@ -1194,6 +1194,7 @@ public class ZhiLian {
             if (findDetailApplyButton(targetPage::locator) != null) {
                 return false;
             }
+            // [PIT-03] 智联失效岗主文档仍返 HTTP 200 且保留 JD 正文，停招提示为无 alt 图片 ic-offline，严禁仅靠状态码或文本正则判活（2026-12-20 真机实证）
             // 仅读取主岗头部/状态/操作区/错误容器信号（含官网无文本图片 img.summary-planes__invalid-text 与 .invalid 复合态），严格排除 JD 正文、推荐区与隐藏节点
             Object scoped = targetPage.evaluate("""
                 () => {

@@ -22,6 +22,8 @@ import com.microsoft.playwright.Page;
 import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Request;
 import com.microsoft.playwright.Response;
+import com.microsoft.playwright.WebSocket;
+import com.microsoft.playwright.WebSocketFrame;
 import com.microsoft.playwright.options.FilePayload;
 import com.microsoft.playwright.options.WaitForSelectorState;
 import lombok.RequiredArgsConstructor;
@@ -3086,7 +3088,16 @@ public class Boss {
                 } catch (Throwable ignored) {}
             });
         } catch (Throwable ignored) {}
-        try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
+        String deliverStage = "detail_navigate";
+        long deliverStartNs = System.nanoTime();
+        try (BossChatNavigator navigator = new BossChatNavigator(detailPage);
+             BossChatWsTracker wsTracker = effectiveSendImgResume
+                     ? new BossChatWsTracker(diagnosticsService != null && diagnosticsService.isDetailedEnabled())
+                     : null) {
+            if (wsTracker != null) {
+                wsTracker.attachPage(detailPage);
+                navigator.setPopupCreatedObserver(wsTracker::attachPage);
+            }
             if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
             detailPage.navigate(detailUrl);
             PlaywrightUtil.sleep(1);
@@ -3097,6 +3108,7 @@ public class Boss {
             }
 
             // 3. 根据开关（或本次手动确认覆盖项）决定是否允许对已沟通过的Boss再次发送消息
+            deliverStage = "find_chat_btn";
             Locator chatBtn = detailPage.locator("a.btn-startchat, a.op-btn-chat");
             Locator chosenChatBtn = null;
             boolean foundChatBtn = false;
@@ -3145,6 +3157,7 @@ public class Boss {
                     return markJobClosedAndSkip(jobId, detailPage, job);
                 }
                 log.warn("未找到可用的沟通按钮，跳过岗位: {}", job.getJobName());
+                recordBossPreChatFailureDiag(deliverStage, "no_chat_btn", null, deliverStartNs, detailPage);
                 try { detailPage.close(); } catch (Exception ignore) {}
                 return NOT_SENT;
             }
@@ -3156,6 +3169,7 @@ public class Boss {
                     return NOT_SENT;
                 }
             }
+            deliverStage = "open_chat";
             final Page originDetailPage = detailPage;
             final long[] lastPostClickClosedCheckNs = { System.nanoTime() };
             final AtomicBoolean closedDetectedDuringOpen = new AtomicBoolean(false);
@@ -3201,8 +3215,10 @@ public class Boss {
                         return markJobClosedAndSkip(jobId, detailPage, job);
                     }
                 }
+                recordBossPreChatFailureDiag(deliverStage, "chat_open_null", null, deliverStartNs, detailPage);
                 return NOT_SENT;
             }
+            deliverStage = "send_greeting";
             detailPage = chat.page();
             block = detectDeliveryBlock(detailPage);
             if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
@@ -3297,7 +3313,7 @@ public class Boss {
             if (sendSuccess && effectiveSendImgResume && !hitLoginExpired
                     && (shouldStopCallback == null || !Boolean.TRUE.equals(shouldStopCallback.get()))) {
                 DeliveryAttempt.imageChat();
-                imageOutcome = sendImageResume(detailPage, navigator, resumeSnapshot, confirmedImage);
+                imageOutcome = sendImageResume(detailPage, navigator, resumeSnapshot, confirmedImage, job, wsTracker);
             }
 
             String imgLogLabel = switch (imageOutcome) {
@@ -3340,6 +3356,9 @@ public class Boss {
             return sendSuccess
                     ? new SingleDeliverResult(true, false, DeliveryBlock.NONE, null, false, false, imageOutcome)
                     : NOT_SENT;
+        } catch (PlaywrightException e) {
+            recordBossPreChatFailureDiag(deliverStage, "playwright_exception", e, deliverStartNs, detailPage);
+            throw e;
         }
     }
 
@@ -3387,6 +3406,40 @@ public class Boss {
             }
         }
         return false;
+    }
+
+    private void recordBossPreChatFailureDiag(
+            String stage,
+            String reason,
+            Throwable error,
+            long startNs,
+            Page targetPage
+    ) {
+        if (diagnosticsService == null) return;
+        try {
+            long elapsedMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("stage", stage != null ? stage : "unknown");
+            meta.put("reason", reason != null ? reason : "unknown");
+            meta.put("elapsedMs", elapsedMs);
+            if (error != null) {
+                meta.put("errorType", error.getClass().getSimpleName());
+            }
+            if (diagnosticsService.isDetailedEnabled()) {
+                meta.put("pageUrlPath", sanitizePagePathForDiag(targetPage));
+                meta.put("otherBossChatTabsOpen", countOtherBossChatTabs(targetPage));
+            }
+            String summary = String.format("Boss 投递前置阶段未完成（stage=%s, reason=%s, elapsed=%dms）",
+                    meta.get("stage"), meta.get("reason"), elapsedMs);
+            diagnosticsService.record(
+                    "boss",
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    "WARN",
+                    "BOSS_DELIVER_PRECHAT_FAIL",
+                    summary,
+                    meta
+            );
+        } catch (Throwable ignored) {}
     }
 
     static boolean isClosedJobText(String text) {
@@ -3612,7 +3665,387 @@ public class Boss {
                 effectiveTrackId != null && effectiveTrackId > 0 ? String.valueOf(effectiveTrackId) : null));
     }
 
-    private record ImageUploadTarget(Page page, Locator input) {}
+    private record ImageUploadTarget(Page page, Locator input, String locateStage) {}
+
+    /**
+     * 轻量级无阻塞 WebSocket 与会话列表就绪追踪器：
+     * 仅统计连接数、断开数、收发帧计数与脱敏后的 WebSocket 路径结构，绝不读取消息正文或 URL 查询参数，
+     * 也绝不在回调中调用任何会触发驱动 RPC 的阻塞方法。
+     */
+    private static final class BossChatWsTracker implements AutoCloseable {
+        private static final class PageState {
+            final Set<WebSocket> openSockets = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Set<WebSocket> attachedSockets = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Set<WebSocket> chatSocketsCreated = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Set<WebSocket> openChatSockets = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Map<WebSocket, Integer> chatFramesRecvBySocket = new IdentityHashMap<>();
+            final List<String> wsHosts = new ArrayList<>();
+            final Set<Request> friendListInFlight = Collections.newSetFromMap(new IdentityHashMap<>());
+            final Set<Request> friendListCompleted = Collections.newSetFromMap(new IdentityHashMap<>());
+            boolean submitted;
+            int wsCreatedBefore;
+            int wsCreatedAfter;
+            int wsOpenAtSubmit;
+            int wsClosedBefore;
+            int wsClosedAfter;
+            int wsErrorsBefore;
+            int wsErrorsAfter;
+            int framesSentBefore;
+            int framesSentAfter;
+            int framesRecvBefore;
+            int framesRecvAfter;
+            int friendListRespBefore;
+            int friendListRespAfter;
+            Consumer<WebSocket> wsListener;
+            Consumer<Request> reqListener;
+            Consumer<Response> respListener;
+            Consumer<Request> doneListener;
+            final Map<WebSocket, Consumer<WebSocket>> closeListeners = new IdentityHashMap<>();
+            final Map<WebSocket, Consumer<String>> errListeners = new IdentityHashMap<>();
+            final Map<WebSocket, Consumer<WebSocketFrame>> sentListeners = new IdentityHashMap<>();
+            final Map<WebSocket, Consumer<WebSocketFrame>> recvListeners = new IdentityHashMap<>();
+        }
+
+        private final boolean captureDetailed;
+        private final Map<Page, PageState> states = new IdentityHashMap<>();
+
+        BossChatWsTracker(boolean captureDetailed) {
+            this.captureDetailed = captureDetailed;
+        }
+
+        synchronized void attachPage(Page page) {
+            if (page == null || page.isClosed() || states.containsKey(page)) {
+                return;
+            }
+            PageState st = new PageState();
+            st.wsListener = ws -> onWebSocketCreated(st, ws);
+            st.reqListener = req -> {
+                if (isFriendListRequest(req)) {
+                    synchronized (BossChatWsTracker.this) {
+                        if (!st.friendListCompleted.contains(req)) {
+                            st.friendListInFlight.add(req);
+                        }
+                    }
+                }
+            };
+            st.respListener = resp -> {
+                if (resp == null) return;
+                Request req = resp.request();
+                if (isFriendListRequest(req)) {
+                    synchronized (BossChatWsTracker.this) {
+                        st.friendListCompleted.add(req);
+                        st.friendListInFlight.remove(req);
+                        if (st.submitted) st.friendListRespAfter++;
+                        else st.friendListRespBefore++;
+                    }
+                }
+            };
+            st.doneListener = req -> {
+                if (req != null) {
+                    synchronized (BossChatWsTracker.this) {
+                        st.friendListCompleted.add(req);
+                        st.friendListInFlight.remove(req);
+                    }
+                }
+            };
+            states.put(page, st);
+            try { page.onWebSocket(st.wsListener); } catch (Throwable ignored) {}
+            try { page.onRequest(st.reqListener); } catch (Throwable ignored) {}
+            try { page.onResponse(st.respListener); } catch (Throwable ignored) {}
+            try { page.onRequestFinished(st.doneListener); } catch (Throwable ignored) {}
+            try { page.onRequestFailed(st.doneListener); } catch (Throwable ignored) {}
+        }
+
+        private static boolean isFriendListRequest(Request req) {
+            if (req == null) return false;
+            try {
+                String url = req.url();
+                return url != null && url.contains("/wapi/zprelation/friend/getGeekFriendList");
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        private static boolean isChatWebSocket(WebSocket ws) {
+            if (ws == null) return false;
+            String rawUrl;
+            try {
+                rawUrl = ws.url();
+            } catch (Throwable ignored) {
+                return false;
+            }
+            if (rawUrl == null || rawUrl.isBlank()) {
+                return false;
+            }
+            String urlNoQuery = rawUrl.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+            String host = extractUrlHost(urlNoQuery);
+            String path = extractUrlPath(urlNoQuery);
+            if (hasPathSegment(path, "chatws") || hasPathSegment(path, "chat") || hasPathSegment(path, "im")) {
+                return true;
+            }
+            return host.endsWith("zhipin.com") && host.startsWith("ws") && hasPathSegment(path, "ws");
+        }
+
+        private static boolean hasPathSegment(String path, String segment) {
+            if (path == null || path.isBlank() || segment == null || segment.isBlank()) {
+                return false;
+            }
+            String normalized = path.startsWith("/") ? path : ("/" + path);
+            if (!normalized.endsWith("/")) {
+                normalized = normalized + "/";
+            }
+            return normalized.contains("/" + segment + "/");
+        }
+
+        private void onWebSocketCreated(PageState st, WebSocket ws) {
+            if (ws == null) return;
+            final boolean isChatWs = isChatWebSocket(ws);
+            synchronized (this) {
+                if (!st.attachedSockets.add(ws)) return;
+                if (st.submitted) st.wsCreatedAfter++;
+                else st.wsCreatedBefore++;
+                boolean closedNow = false;
+                try { closedNow = ws.isClosed(); } catch (Throwable ignored) {}
+                if (!closedNow) {
+                    st.openSockets.add(ws);
+                }
+                if (isChatWs) {
+                    st.chatSocketsCreated.add(ws);
+                    st.chatFramesRecvBySocket.putIfAbsent(ws, 0);
+                    if (!closedNow) {
+                        st.openChatSockets.add(ws);
+                    }
+                }
+                if (captureDetailed && st.wsHosts.size() < 4) {
+                    try {
+                        String raw = Objects.toString(ws.url(), "").split("[?#]", 2)[0];
+                        String host = extractUrlHost(raw);
+                        String path = sanitizePathStructureForDiag(extractUrlPath(raw));
+                        String entry = host + path;
+                        if (!host.isBlank() && !st.wsHosts.contains(entry)) {
+                            st.wsHosts.add(entry);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                Consumer<WebSocket> onClose = closed -> {
+                    synchronized (BossChatWsTracker.this) {
+                        st.openSockets.remove(ws);
+                        st.openChatSockets.remove(ws);
+                        if (st.submitted) st.wsClosedAfter++;
+                        else st.wsClosedBefore++;
+                    }
+                };
+                Consumer<String> onErr = err -> {
+                    synchronized (BossChatWsTracker.this) {
+                        if (st.submitted) st.wsErrorsAfter++;
+                        else st.wsErrorsBefore++;
+                    }
+                };
+                Consumer<WebSocketFrame> onSent = frame -> {
+                    synchronized (BossChatWsTracker.this) {
+                        if (st.submitted) st.framesSentAfter++;
+                        else st.framesSentBefore++;
+                    }
+                };
+                Consumer<WebSocketFrame> onRecv = frame -> {
+                    synchronized (BossChatWsTracker.this) {
+                        if (st.submitted) st.framesRecvAfter++;
+                        else st.framesRecvBefore++;
+                        if (isChatWs) {
+                            st.chatFramesRecvBySocket.merge(ws, 1, Integer::sum);
+                        }
+                    }
+                };
+                st.closeListeners.put(ws, onClose);
+                st.errListeners.put(ws, onErr);
+                st.sentListeners.put(ws, onSent);
+                st.recvListeners.put(ws, onRecv);
+                try { ws.onClose(onClose); } catch (Throwable ignored) {}
+                try { ws.onSocketError(onErr); } catch (Throwable ignored) {}
+                try { ws.onFrameSent(onSent); } catch (Throwable ignored) {}
+                try { ws.onFrameReceived(onRecv); } catch (Throwable ignored) {}
+            }
+        }
+
+        synchronized void markSubmitStart(Page page) {
+            PageState st = states.get(page);
+            if (st == null) return;
+            pruneClosedSocketsLocked(st);
+            st.wsOpenAtSubmit = st.openSockets.size();
+            st.submitted = true;
+        }
+
+        private static boolean hasHealthyOpenChatWsLocked(PageState st) {
+            for (WebSocket ws : st.openChatSockets) {
+                if (ws == null) continue;
+                boolean closed = false;
+                try { closed = ws.isClosed(); } catch (Throwable ignored) {}
+                if (closed) continue;
+                if (st.chatFramesRecvBySocket.getOrDefault(ws, 0) > 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        synchronized boolean isWaitingForInitialHandshake(Page page) {
+            PageState st = states.get(page);
+            if (st == null) return false;
+            pruneClosedSocketsLocked(st);
+            boolean chatWsConnecting = !st.chatSocketsCreated.isEmpty() && !hasHealthyOpenChatWsLocked(st);
+            boolean friendListLoading = !st.friendListInFlight.isEmpty();
+            return chatWsConnecting || friendListLoading;
+        }
+
+        /**
+         * 按当前存活聊天连接独立判断是否已收到服务端帧（排除已关闭旧连接和非聊天 WS 的历史累计帧数误放行）。
+         * 未创建过任何聊天 WS 的本地/模拟页返回 false，不影响离线单测。
+         */
+        synchronized boolean isHalfOpenDeadWs(Page page) {
+            PageState st = states.get(page);
+            if (st == null) return false;
+            pruneClosedSocketsLocked(st);
+            return !st.chatSocketsCreated.isEmpty() && !hasHealthyOpenChatWsLocked(st);
+        }
+
+        synchronized int getWsClosedAfterSubmit(Page page) {
+            PageState st = states.get(page);
+            return st != null ? st.wsClosedAfter : 0;
+        }
+
+        synchronized int getWsFramesSentAfterSubmit(Page page) {
+            PageState st = states.get(page);
+            return st != null ? st.framesSentAfter : 0;
+        }
+
+        synchronized int getWsFramesRecvAfterSubmit(Page page) {
+            PageState st = states.get(page);
+            return st != null ? st.framesRecvAfter : 0;
+        }
+
+        synchronized int getWsOpenCount(Page page) {
+            PageState st = states.get(page);
+            if (st == null) return 0;
+            pruneClosedSocketsLocked(st);
+            return st.openSockets.size();
+        }
+
+        synchronized Map<String, Object> snapshotDetailed(Page page) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            PageState st = states.get(page);
+            if (st == null) {
+                out.put("wsCreatedBefore", 0);
+                out.put("wsCreatedAfter", 0);
+                out.put("wsOpenAtSubmit", 0);
+                out.put("wsOpenAtEnd", 0);
+                out.put("wsClosedBefore", 0);
+                out.put("wsClosedAfter", 0);
+                out.put("wsErrorsAfter", 0);
+                out.put("wsFramesSentBefore", 0);
+                out.put("wsFramesRecvBefore", 0);
+                out.put("wsFramesSentAfter", 0);
+                out.put("wsFramesRecvAfter", 0);
+                out.put("friendListRespBefore", 0);
+                out.put("friendListRespAfter", 0);
+                return out;
+            }
+            pruneClosedSocketsLocked(st);
+            out.put("wsCreatedBefore", st.wsCreatedBefore);
+            out.put("wsCreatedAfter", st.wsCreatedAfter);
+            out.put("wsOpenAtSubmit", st.wsOpenAtSubmit);
+            out.put("wsOpenAtEnd", st.openSockets.size());
+            out.put("wsClosedBefore", st.wsClosedBefore);
+            out.put("wsClosedAfter", st.wsClosedAfter);
+            out.put("wsErrorsBefore", st.wsErrorsBefore);
+            out.put("wsErrorsAfter", st.wsErrorsAfter);
+            out.put("wsFramesSentBefore", st.framesSentBefore);
+            out.put("wsFramesRecvBefore", st.framesRecvBefore);
+            out.put("wsFramesSentAfter", st.framesSentAfter);
+            out.put("wsFramesRecvAfter", st.framesRecvAfter);
+            out.put("friendListRespBefore", st.friendListRespBefore);
+            out.put("friendListRespAfter", st.friendListRespAfter);
+            if (!st.wsHosts.isEmpty()) {
+                out.put("wsHosts", String.join(" | ", st.wsHosts));
+            }
+            return out;
+        }
+
+        private void pruneClosedSocketsLocked(PageState st) {
+            pruneClosedSet(st.openSockets);
+            pruneClosedSet(st.openChatSockets);
+        }
+
+        private static void pruneClosedSet(Set<WebSocket> sockets) {
+            Iterator<WebSocket> it = sockets.iterator();
+            while (it.hasNext()) {
+                WebSocket ws = it.next();
+                try {
+                    if (ws == null || ws.isClosed()) {
+                        it.remove();
+                    }
+                } catch (Throwable ignored) {
+                    it.remove();
+                }
+            }
+        }
+
+        @Override
+        public synchronized void close() {
+            for (Map.Entry<Page, PageState> entry : states.entrySet()) {
+                Page page = entry.getKey();
+                PageState st = entry.getValue();
+                for (Map.Entry<WebSocket, Consumer<WebSocket>> e : st.closeListeners.entrySet()) {
+                    try { e.getKey().offClose(e.getValue()); } catch (Throwable ignored) {}
+                }
+                for (Map.Entry<WebSocket, Consumer<String>> e : st.errListeners.entrySet()) {
+                    try { e.getKey().offSocketError(e.getValue()); } catch (Throwable ignored) {}
+                }
+                for (Map.Entry<WebSocket, Consumer<WebSocketFrame>> e : st.sentListeners.entrySet()) {
+                    try { e.getKey().offFrameSent(e.getValue()); } catch (Throwable ignored) {}
+                }
+                for (Map.Entry<WebSocket, Consumer<WebSocketFrame>> e : st.recvListeners.entrySet()) {
+                    try { e.getKey().offFrameReceived(e.getValue()); } catch (Throwable ignored) {}
+                }
+                try { page.offWebSocket(st.wsListener); } catch (Throwable ignored) {}
+                try { page.offRequest(st.reqListener); } catch (Throwable ignored) {}
+                try { page.offResponse(st.respListener); } catch (Throwable ignored) {}
+                try { page.offRequestFinished(st.doneListener); } catch (Throwable ignored) {}
+                try { page.offRequestFailed(st.doneListener); } catch (Throwable ignored) {}
+            }
+            states.clear();
+        }
+    }
+
+    private static final class ImageReceiptProbeContext {
+        final boolean captureDetailed;
+        final List<String> detailedPostSamples = Collections.synchronizedList(new ArrayList<>());
+        final List<String> uploadRespSamples = Collections.synchronizedList(new ArrayList<>());
+        final List<String> timeline = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger allPostRespSeen = new AtomicInteger(0);
+        final BossChatWsTracker wsTracker;
+        String locateStage = "unknown";
+        long locateMs;
+        long baselineWaitMs;
+        long wsWaitMs;
+        int otherBossChatTabsOpen = -1;
+        String chatHeaderMatch = "not_checked";
+        String pageUrlPath = "";
+        JSONObject detailedFailureProbe;
+
+        ImageReceiptProbeContext(boolean captureDetailed, BossChatWsTracker wsTracker) {
+            this.captureDetailed = captureDetailed;
+            this.wsTracker = wsTracker;
+        }
+
+        void addTimeline(String token) {
+            if (!captureDetailed || token == null || token.isBlank()) return;
+            synchronized (timeline) {
+                if (timeline.size() < 12) {
+                    timeline.add(token);
+                }
+            }
+        }
+    }
 
     private ImageResumeOutcome sendImageResume(
             Page page,
@@ -3620,7 +4053,31 @@ public class Boss {
             ResumeResolutionService.ResolvedResumeSnapshot snapshot,
             byte[] confirmedImage
     ) {
+        return sendImageResume(page, navigator, snapshot, confirmedImage, null, null);
+    }
+
+    private ImageResumeOutcome sendImageResume(
+            Page page,
+            BossChatNavigator navigator,
+            ResumeResolutionService.ResolvedResumeSnapshot snapshot,
+            byte[] confirmedImage,
+            Job expectedJob,
+            BossChatWsTracker externalWsTracker
+    ) {
+        boolean captureDetailed = diagnosticsService != null && diagnosticsService.isDetailedEnabled();
+        BossChatWsTracker localWsTracker = externalWsTracker == null ? new BossChatWsTracker(captureDetailed) : null;
+        BossChatWsTracker wsTracker = externalWsTracker != null ? externalWsTracker : localWsTracker;
+        ImageReceiptProbeContext probeCtx = new ImageReceiptProbeContext(captureDetailed, wsTracker);
         try {
+            if (localWsTracker != null) {
+                localWsTracker.attachPage(page);
+                if (navigator != null) {
+                    for (Page popup : navigator.openedPopups()) {
+                        localWsTracker.attachPage(popup);
+                    }
+                    navigator.setPopupCreatedObserver(localWsTracker::attachPage);
+                }
+            }
             Optional<java.nio.file.Path> resumeImage;
             if (snapshot != null) {
                 resumeImage = Optional.ofNullable(snapshot.imagePath());
@@ -3634,6 +4091,7 @@ public class Boss {
             java.nio.file.Path imagePath = resumeImage.get();
 
             // 仅在尚未找到上传控件时重试定位一次；一旦调用 setInputFiles 提交文件，绝不自动二次提交，防止向同一 HR 重复发送两份图片简历。
+            long locateStartNs = System.nanoTime();
             ImageUploadTarget target = null;
             for (int locateAttempt = 1; locateAttempt <= 2; locateAttempt++) {
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
@@ -3646,47 +4104,103 @@ public class Boss {
                     PlaywrightUtil.sleep(1);
                 }
             }
+            probeCtx.locateMs = Math.max(0L, (System.nanoTime() - locateStartNs) / 1_000_000L);
             if (target == null) {
+                probeCtx.locateStage = "not_found";
+                if (captureDetailed) {
+                    probeCtx.pageUrlPath = sanitizePagePathForDiag(page);
+                    probeCtx.otherBossChatTabsOpen = countOtherBossChatTabs(page);
+                    probeCtx.addTimeline("t0:no_upload_input");
+                }
                 log.error("发送图片简历失败：当前聊天层和重新进入的完整聊天页中均未找到图片上传控件，页面：{}",
                         safePageUrl(page));
+                recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, null, null,
+                        false, false, false, 0, 0, 0, page, probeCtx);
                 return ImageResumeOutcome.FAILED;
             }
 
+            probeCtx.locateStage = target.locateStage();
             Page targetPage = target.page();
-            // 必须等待聊天历史容器就绪并稳定后再记录基线；否则异步延迟加载的历史聊天图片会被误判为本次发送成功。
+            wsTracker.attachPage(targetPage);
+
+            // 必须等待聊天历史容器就绪并稳定后再记录基线；同时在 /web/geek/chat 上等待初始 WebSocket 握手与会话列表请求落定，
+            // 避免在 IM 通道尚未建连或会话切换瞬间抢先传图导致 HTTP 秒传成功但 IM 丢包。
+            long baselineStartNs = System.nanoTime();
             JSONObject beforeState = waitForChatHistoryBaseline(targetPage);
+            long wsWaitStartNs = System.nanoTime();
+            if (waitForChatConnectionReady(targetPage, wsTracker)) {
+                beforeState = waitForChatHistoryBaseline(targetPage);
+            }
+            probeCtx.wsWaitMs = Math.max(0L, (System.nanoTime() - wsWaitStartNs) / 1_000_000L);
+            probeCtx.baselineWaitMs = Math.max(0L, (System.nanoTime() - baselineStartNs) / 1_000_000L);
             Set<String> beforeImageKeys = extractImageKeys(beforeState);
+
+            if (captureDetailed) {
+                probeCtx.pageUrlPath = sanitizePagePathForDiag(targetPage);
+                probeCtx.otherBossChatTabsOpen = countOtherBossChatTabs(targetPage);
+                probeCtx.chatHeaderMatch = probeSanitizedChatHeaderMatch(targetPage, expectedJob);
+                probeCtx.addTimeline(String.format(
+                        "t0:stage=%s,otherChat=%d,hdr=%s,wsOpen=%d",
+                        probeCtx.locateStage,
+                        probeCtx.otherBossChatTabsOpen,
+                        probeCtx.chatHeaderMatch,
+                        wsTracker.getWsOpenCount(targetPage)
+                ));
+            }
+
+            // [PIT-02] 若聊天页已发起 IM WebSocket 但在有界等待后仍未收到任何服务端帧（典型如 ws6 半开卡死），
+            // 严禁继续调用 setInputFiles 向死连接上传图片（否则 HTTP 200 但图片永久卡加载且浪费 45s 复查），直接安全中止。
+            if (wsTracker.isHalfOpenDeadWs(targetPage)) {
+                wsTracker.markSubmitStart(targetPage);
+                probeCtx.addTimeline("t0:ws_half_open_abort");
+                log.warn("Boss 聊天 IM WebSocket 通道未收到任何服务端帧（疑似半开/故障切换中），取消本次自动传图以避免卡死加载态，文件：{}",
+                        imagePath.getFileName());
+                recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, beforeState, null,
+                        false, false, false, 0, 0,
+                        (int) Math.max(0L, probeCtx.wsWaitMs / 1000L),
+                        targetPage, probeCtx);
+                return ImageResumeOutcome.FAILED;
+            }
 
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 return ImageResumeOutcome.FAILED;
             }
             AtomicBoolean observedUploadSuccess = new AtomicBoolean(false);
             AtomicInteger uploadRespSeen = new AtomicInteger(0);
-            AtomicInteger allPostRespSeen = new AtomicInteger(0);
-            List<String> detailedPostSamples = Collections.synchronizedList(new ArrayList<>());
-            boolean captureDetailedPosts = diagnosticsService != null && diagnosticsService.isDetailedEnabled();
             Set<Request> inFlightUploads = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+            Set<Request> completedUploads = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+            // [PIT-01] onRequest 回调严禁调用 req.allHeaders() 等阻塞 RPC，且需配合 completedUploads 防 onResponse 乱序重入（2026-12-20 真机实证）
             Consumer<Request> uploadRequestWatcher = req -> {
-                if (isLikelyImageUploadRequest(req)) {
+                if (isLikelyImageUploadRequestSync(req) && !completedUploads.contains(req)) {
                     inFlightUploads.add(req);
                 }
             };
             Consumer<Response> uploadResponseWatcher = resp -> {
                 if (resp == null) return;
                 Request req = resp.request();
+                if (req != null) {
+                    completedUploads.add(req);
+                    inFlightUploads.remove(req);
+                }
                 if (req != null && ("POST".equalsIgnoreCase(req.method()) || "PUT".equalsIgnoreCase(req.method()))) {
-                    allPostRespSeen.incrementAndGet();
-                    if (captureDetailedPosts && detailedPostSamples.size() < 5) {
+                    probeCtx.allPostRespSeen.incrementAndGet();
+                    if (captureDetailed && probeCtx.detailedPostSamples.size() < 8) {
                         String sample = formatSanitizedPostSample(req, resp.status());
                         if (!sample.isBlank()) {
-                            detailedPostSamples.add(sample);
+                            probeCtx.detailedPostSamples.add(sample);
                         }
                     }
                 }
-                if (isLikelyImageUploadRequest(req)) {
-                    inFlightUploads.remove(req);
+                boolean matchedUpload = isLikelyImageUploadRequestSync(req) || isLikelyImageUploadRequest(req);
+                if (matchedUpload) {
                     uploadRespSeen.incrementAndGet();
                     int status = resp.status();
+                    if (captureDetailed && probeCtx.uploadRespSamples.size() < 4) {
+                        String sample = formatSanitizedPostSample(req, status);
+                        if (!sample.isBlank()) {
+                            probeCtx.uploadRespSamples.add(sample);
+                        }
+                    }
                     if (status >= 200 && status < 400) {
                         observedUploadSuccess.set(true);
                     }
@@ -3694,6 +4208,7 @@ public class Boss {
             };
             Consumer<Request> uploadDoneWatcher = req -> {
                 if (req != null) {
+                    completedUploads.add(req);
                     inFlightUploads.remove(req);
                 }
             };
@@ -3709,6 +4224,7 @@ public class Boss {
             try {
                 targetPage.onRequestFailed(uploadDoneWatcher);
             } catch (Throwable ignored) {}
+            wsTracker.markSubmitStart(targetPage);
             try {
                 try {
                     DeliveryAttempt.upload();
@@ -3732,31 +4248,39 @@ public class Boss {
                         if (hasCandidateAfterErr && afterErr.optBoolean("failed", false)) {
                             log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}",
                                     imagePath.getFileName(), afterErr.optString("status", ""));
+                            if (captureDetailed) {
+                                probeCtx.detailedFailureProbe = probeDetailedImageBubbleAndToast(targetPage);
+                                probeCtx.addTimeline("err:failed_bubble");
+                            }
                             recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, beforeState, afterErr,
                                     afterErr.optBoolean("sending", false), observedUploadSuccess.get(),
                                     false, uploadRespSeen.get(), inFlightUploads.size(), 0,
-                                    allPostRespSeen.get(), detailedPostSamples);
+                                    targetPage, probeCtx);
                             return ImageResumeOutcome.FAILED;
                         }
                         if (hasCandidateAfterErr || hasLocalPreviewAfterErr || !inFlightUploads.isEmpty()) {
                             return waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
                                     observedUploadSuccess, uploadRespSeen, inFlightUploads,
-                                    allPostRespSeen, detailedPostSamples, imagePath.getFileName().toString());
+                                    probeCtx, imagePath.getFileName().toString());
                         }
+                    }
+                    if (captureDetailed) {
+                        probeCtx.detailedFailureProbe = probeDetailedImageBubbleAndToast(targetPage);
+                        probeCtx.addTimeline("err:submit_exception");
                     }
                     recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, beforeState, null,
                             false, observedUploadSuccess.get(), false, uploadRespSeen.get(), inFlightUploads.size(), 0,
-                            allPostRespSeen.get(), detailedPostSamples);
+                            targetPage, probeCtx);
                     return ImageResumeOutcome.UNCONFIRMED;
                 }
                 log.info("已选择图片简历，等待 Boss 确认发送：{}", imagePath.getFileName());
 
-                // 必须等到聊天记录中出现新的本人尾部图片消息，并且上传/发送状态已经结束。
+                // 必须等到聊天记录中出现新的本人尾部图片消息，并且上传/发送状态已经结束且拿到 IM 送达/已读回执。
                 // 这一步完成前不能关闭详情页，否则大图片或网络较慢时上传会被中断。
                 DeliveryAttempt.receipt();
                 ImageResumeOutcome receipt = waitForImageMessageSent(targetPage, beforeState, beforeImageKeys,
                         observedUploadSuccess, uploadRespSeen, inFlightUploads,
-                        allPostRespSeen, detailedPostSamples, imagePath.getFileName().toString());
+                        probeCtx, imagePath.getFileName().toString());
                 if (receipt == ImageResumeOutcome.UNCONFIRMED) {
                     log.warn("图片简历已提交但未在等待窗口内观察到发送回执，不再自动重复上传（避免发重）：{}", imagePath.getFileName());
                 }
@@ -3780,6 +4304,10 @@ public class Boss {
         } catch (Throwable e) {
             log.error("发送图片简历失败：{}", e.getMessage(), e);
             return ImageResumeOutcome.FAILED;
+        } finally {
+            if (localWsTracker != null) {
+                try { localWsTracker.close(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -3791,7 +4319,7 @@ public class Boss {
      * 等待完整聊天 DOM；不等待 URL，避免导航期间 Patchright 持有旧 frame 而出现 Object doesn't exist: frame@...。
      */
     private ImageUploadTarget prepareImageUploadInput(Page page, BossChatNavigator navigator) {
-        ImageUploadTarget currentTarget = waitForImageUploadTarget(page, navigator, 4, false);
+        ImageUploadTarget currentTarget = waitForImageUploadTarget(page, navigator, 4, false, "current_layer");
         if (currentTarget != null) {
             log.info("当前聊天层已找到图片上传控件");
             return currentTarget;
@@ -3825,7 +4353,7 @@ public class Boss {
             log.debug("点击沟通按钮时页面发生切换，将继续检查新聊天页面：{}", clickError.getMessage());
         }
 
-        ImageUploadTarget reopenedTarget = waitForImageUploadTarget(page, navigator, 15, true);
+        ImageUploadTarget reopenedTarget = waitForImageUploadTarget(page, navigator, 15, true, "reopened_chat");
         if (reopenedTarget != null) {
             log.info("重新进入完整聊天页面后已找到图片上传控件");
         }
@@ -3836,7 +4364,8 @@ public class Boss {
             Page page,
             BossChatNavigator navigator,
             int timeoutSeconds,
-            boolean handleConfirmDialog
+            boolean handleConfirmDialog,
+            String locateStage
     ) {
         boolean confirmClicked = false;
         long confirmDeadlineNs = System.nanoTime() + 2_500_000_000L;
@@ -3865,12 +4394,31 @@ public class Boss {
                 }
                 Locator input = findAttachedImageUploadInput(candidate);
                 if (input != null) {
-                    return new ImageUploadTarget(candidate, input);
+                    return new ImageUploadTarget(candidate, input, locateStage);
                 }
+            }
+            // 首次打招呼若明确停留在 /job_detail/ 简化打招呼浮层且无完整聊天容器，1 秒后即可提前切往完整聊天页，避免干等 4 秒。
+            if (!handleConfirmDialog && second >= 1 && candidates.size() == 1
+                    && isLightweightJobDetailOverlay(candidates.get(0))) {
+                break;
             }
             PlaywrightUtil.sleep(1);
         }
         return null;
+    }
+
+    private boolean isLightweightJobDetailOverlay(Page candidate) {
+        if (candidate == null || candidate.isClosed()) return false;
+        try {
+            String url = candidate.url();
+            if (url == null || !url.contains("/job_detail/")) return false;
+            Locator closeBtn = candidate.locator("i.icon-close:visible");
+            if (closeBtn == null || closeBtn.count() <= 0) return false;
+            Locator chatList = candidate.locator(".chat-message .im-list, .chat-record");
+            return chatList == null || chatList.count() == 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private List<Page> collectChatCandidatePages(Page page, BossChatNavigator navigator) {
@@ -4032,6 +4580,277 @@ public class Boss {
         return latest;
     }
 
+    private static final long CHAT_CONN_READY_SLICE_MS = 50L;
+    private static final int CHAT_CONN_READY_MAX_POLLS = 240;
+    private static final long CHAT_CONN_READY_MAX_WAIT_NS = 12_000_000_000L;
+
+    /**
+     * [PIT-02] 在 /web/geek/chat 上，若页面已发起聊天 WebSocket 连接或正在拉取 getGeekFriendList，
+     * 必须通过 Playwright 事件泵（page.waitForTimeout 短切片，严禁纯 Thread.sleep 冻死单线程事件分发）
+     * 有界等待（最长 12 秒，覆盖 ws6 -> ws 故障切换窗口）当前存活聊天连接收到首帧且会话列表落定再选图；
+     * 通道已就绪或无聊天 WebSocket 的离线模拟页在 0ms 直接返回，不增加额外等待（2026-12-20 真机实证）。
+     */
+    private boolean waitForChatConnectionReady(Page page, BossChatWsTracker wsTracker) {
+        if (page == null || page.isClosed() || wsTracker == null) {
+            return false;
+        }
+        String url;
+        try {
+            url = page.url();
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (url == null || !url.contains("/web/geek/chat")) {
+            return false;
+        }
+        boolean waited = false;
+        long deadlineNs = System.nanoTime() + CHAT_CONN_READY_MAX_WAIT_NS;
+        for (int poll = 0; poll < CHAT_CONN_READY_MAX_POLLS && System.nanoTime() < deadlineNs; poll++) {
+            if (page.isClosed() || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                break;
+            }
+            if (!wsTracker.isWaitingForInitialHandshake(page)) {
+                break;
+            }
+            waited = true;
+            long remainingMs = Math.max(1L, (deadlineNs - System.nanoTime()) / 1_000_000L);
+            long sliceMs = Math.min(CHAT_CONN_READY_SLICE_MS, remainingMs);
+            try {
+                page.waitForTimeout(sliceMs);
+            } catch (Throwable ignored) {
+                break;
+            }
+        }
+        return waited;
+    }
+
+    private static String sanitizePagePathForDiag(Page page) {
+        if (page == null) return "";
+        try {
+            String urlNoQuery = Objects.toString(page.url(), "").split("[?#]", 2)[0];
+            return sanitizePathStructureForDiag(extractUrlPath(urlNoQuery));
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 仅在详细诊断模式下统计同一浏览器上下文内其他已打开的 Boss /web/geek/chat 页签数（不读标题或参数）。 */
+    private static int countOtherBossChatTabs(Page currentPage) {
+        if (currentPage == null) return 0;
+        try {
+            com.microsoft.playwright.BrowserContext ctx = currentPage.context();
+            if (ctx == null) return 0;
+            int count = 0;
+            for (Page p : ctx.pages()) {
+                if (p == null || p == currentPage) continue;
+                try {
+                    if (p.isClosed()) continue;
+                    String urlNoQuery = Objects.toString(p.url(), "").split("[?#]", 2)[0];
+                    if (urlNoQuery.contains("/web/geek/chat")) {
+                        count++;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return count;
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /**
+     * 仅在详细诊断模式下于页面端本地比对当前聊天头部与目标公司/岗位是否一致，
+     * 仅返回枚举（matched / company_only / job_only / mismatch / no_header / no_expected），绝不回传原始名称。
+     */
+    private static String probeSanitizedChatHeaderMatch(Page page, Job expectedJob) {
+        if (page == null || page.isClosed()) return "no_header";
+        String expectedCompany = expectedJob != null && expectedJob.getCompanyName() != null
+                ? expectedJob.getCompanyName().trim() : "";
+        String expectedJobName = expectedJob != null && expectedJob.getJobName() != null
+                ? expectedJob.getJobName().trim() : "";
+        if (expectedCompany.isBlank() && expectedJobName.isBlank()) {
+            return "no_expected";
+        }
+        String script = """
+                (arg) => {
+                  const norm = (s) => String(s || '').toLowerCase().replace(/[\\s\\-·•()（）【】\\[\\].,，。]+/g, '');
+                  const headerSelectors = [
+                    '.chat-conversation .top-info',
+                    '.chat-conversation .conversation-hd',
+                    '.chat-record .top-info',
+                    '.message-content-wrap .top-info',
+                    '.boss-info',
+                    '.position-main',
+                    '.chat-position'
+                  ];
+                  const chunks = [];
+                  for (const sel of headerSelectors) {
+                    const nodes = document.querySelectorAll(sel);
+                    for (const n of Array.from(nodes)) {
+                      const txt = (n.textContent || '').trim();
+                      if (txt) chunks.push(txt);
+                    }
+                  }
+                  const headerNorm = norm(chunks.join(' '));
+                  if (!headerNorm) return 'no_header';
+                  const comp = norm(arg.company);
+                  const job = norm(arg.job);
+                  const matchToken = (needle) => {
+                    if (!needle || needle.length < 2) return null;
+                    if (headerNorm.includes(needle)) return true;
+                    const shortNeedle = needle.length > 6 ? needle.slice(0, 6) : needle;
+                    return shortNeedle.length >= 2 && headerNorm.includes(shortNeedle);
+                  };
+                  const cOk = matchToken(comp);
+                  const jOk = matchToken(job);
+                  if (cOk === true && jOk === true) return 'matched';
+                  if (cOk === true && jOk === null) return 'matched';
+                  if (cOk === null && jOk === true) return 'matched';
+                  if (cOk === true) return 'company_only';
+                  if (jOk === true) return 'job_only';
+                  return 'mismatch';
+                }
+                """;
+        try {
+            Map<String, String> arg = Map.of("company", expectedCompany, "job", expectedJobName);
+            for (Frame frame : page.frames()) {
+                if (frame.isDetached()) continue;
+                try {
+                    Object res = frame.evaluate(script, arg);
+                    String val = String.valueOf(res);
+                    if (!"no_header".equals(val)) {
+                        return val;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return "no_header";
+        } catch (Throwable ignored) {
+            return "no_header";
+        }
+    }
+
+    /**
+     * 仅在详细诊断模式且未确认/失败时读取最后一条图片气泡的脱敏结构特征与可见页面提示分类：
+     * 绝不回传原始提示文案、图片地址或消息内容，只返回图片加载布尔、纯 ASCII 类名令牌和固定枚举。
+     */
+    private static JSONObject probeDetailedImageBubbleAndToast(Page page) {
+        if (page == null || page.isClosed()) return null;
+        String script = """
+                () => {
+                  const isVisible = (el) => {
+                    if (!el || !el.isConnected) return false;
+                    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
+                    let cur = el;
+                    while (cur && cur.nodeType === 1) {
+                      if (cur.hidden) return false;
+                      const pcs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+                      if (pcs) {
+                        if (pcs.display === 'none') return false;
+                        const op = parseFloat(pcs.opacity);
+                        if (!Number.isNaN(op) && op <= 0.01) return false;
+                      }
+                      cur = cur.parentElement;
+                    }
+                    if (typeof el.getBoundingClientRect === 'function') {
+                      const r = el.getBoundingClientRect();
+                      if (r.width <= 1 || r.height <= 1) return false;
+                    }
+                    return true;
+                  };
+                  const root = document.querySelector('.chat-message .im-list') || document.querySelector('.chat-record');
+                  let lastImgLoaded = false;
+                  let lastImgWidth = 0;
+                  let bubbleClasses = '';
+                  if (root) {
+                    const own = Array.from(root.querySelectorAll('li.message-item.item-myself'));
+                    const imgItems = own.filter(li => {
+                      const c = li.querySelector('.message-content') || li;
+                      return Boolean(c.querySelector('img:not([class*="emoji"]):not([class*="face"]):not([class*="avatar"])'));
+                    });
+                    const last = imgItems.length > 0 ? imgItems[imgItems.length - 1] : null;
+                    if (last) {
+                      const img = last.querySelector('.message-content img:not([class*="emoji"]):not([class*="face"]):not([class*="avatar"])')
+                        || last.querySelector('img:not([class*="emoji"]):not([class*="face"]):not([class*="avatar"])');
+                      if (img) {
+                        lastImgWidth = Number(img.naturalWidth || 0);
+                        lastImgLoaded = Boolean(img.complete && lastImgWidth > 0);
+                      }
+                      const tokens = new Set();
+                      const nodes = [last, ...Array.from(last.querySelectorAll('*'))].filter(isVisible);
+                      for (const el of nodes) {
+                        const rawCls = typeof el.className === 'string' ? el.className : '';
+                        for (const t of rawCls.split(/\\s+/)) {
+                          const clean = t.replace(/[^A-Za-z0-9_-]/g, '');
+                          if (clean && clean.length <= 32) {
+                            tokens.add(clean);
+                            if (tokens.size >= 16) break;
+                          }
+                        }
+                        if (tokens.size >= 16) break;
+                      }
+                      bubbleClasses = Array.from(tokens).join('|').slice(0, 140);
+                    }
+                  }
+                  const noticeNodes = Array.from(document.querySelectorAll(
+                    '.toast, .boss-toast, .el-message, .boss-popup__content, .dialog-con, .boss-dialog, ' +
+                    '.chat-tip, .message-tip, [role="alert"], [role="dialog"]'
+                  )).filter(isVisible);
+                  let toastCategory = 'none';
+                  let visibleNoticeCount = 0;
+                  for (const n of noticeNodes) {
+                    const txt = (n.textContent || '').trim();
+                    if (!txt) continue;
+                    visibleNoticeCount++;
+                    if (/(回复前|未回复|不可发|不能发|暂不支持发|无法发送图片|限制发送)/.test(txt)) {
+                      toastCategory = 'img_restricted';
+                      break;
+                    }
+                    if (/(频繁|上限|次数已达|明日再试|稍后再试)/.test(txt)) {
+                      toastCategory = 'freq_limit';
+                      break;
+                    }
+                    if (/(发送失败|上传失败|重试|失败)/.test(txt)) {
+                      toastCategory = 'send_fail';
+                      break;
+                    }
+                    if (/(网络|断线|重连|超时|连接)/.test(txt)) {
+                      toastCategory = 'network_err';
+                      break;
+                    }
+                    if (/(登录|验证|安全)/.test(txt)) {
+                      toastCategory = 'login_or_verify';
+                      break;
+                    }
+                    if (toastCategory === 'none') {
+                      toastCategory = 'other_visible_notice';
+                    }
+                  }
+                  return JSON.stringify({
+                    lastImgLoaded,
+                    lastImgWidth,
+                    bubbleClasses,
+                    visibleNoticeCount,
+                    toastCategory
+                  });
+                }
+                """;
+        try {
+            for (Frame frame : page.frames()) {
+                if (frame.isDetached()) continue;
+                try {
+                    Object res = frame.evaluate(script);
+                    JSONObject obj = new JSONObject(String.valueOf(res));
+                    if (!obj.optString("bubbleClasses", "").isBlank()
+                            || obj.optInt("visibleNoticeCount", 0) > 0
+                            || obj.optBoolean("lastImgLoaded", false)) {
+                        return obj;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private static Set<String> extractImageKeys(JSONObject state) {
         Set<String> keys = new HashSet<>();
         if (state == null) return keys;
@@ -4113,6 +4932,23 @@ public class Boss {
         return "送达".equals(s) || "已送达".equals(s);
     }
 
+    // [PIT-02] Boss 图片 HTTP 200 + 乐观气泡不等于 IM 送达，必须观测明确「送达/已读」回执才可判 SENT（2026-12-20 真机实证）
+    static boolean isDeliveredOrReadReceiptStatus(String status) {
+        if (status == null) return false;
+        String s = status.trim();
+        return "送达".equals(s) || "已送达".equals(s) || "已读".equals(s);
+    }
+
+    static String classifyImageStatusBucket(String status, boolean sending, boolean failed) {
+        if (failed) return "failed";
+        if (sending) return "sending";
+        String s = status != null ? status.trim() : "";
+        if ("送达".equals(s) || "已送达".equals(s)) return "delivered";
+        if ("已读".equals(s)) return "read";
+        if (s.isEmpty()) return "empty";
+        return "other";
+    }
+
     private static boolean isCandidateNewTailImage(
             JSONObject beforeState,
             Set<String> beforeKeys,
@@ -4169,7 +5005,16 @@ public class Boss {
             "(?i)content-type\\s*:\\s*image/(?:png|jpe?g|webp|gif|bmp|avif)"
     );
 
+    // [PIT-01] 仅读取本地同步字段（绝不调用会发 RPC 的 req.allHeaders()），供 onRequest 回调安全使用（2026-12-20 真机实证）
+    static boolean isLikelyImageUploadRequestSync(com.microsoft.playwright.Request req) {
+        return isLikelyImageUploadRequest(req, false);
+    }
+
     static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req) {
+        return isLikelyImageUploadRequest(req, true);
+    }
+
+    private static boolean isLikelyImageUploadRequest(com.microsoft.playwright.Request req, boolean allowAllHeadersRpc) {
         if (req == null) return false;
         try {
             String method = req.method();
@@ -4183,9 +5028,9 @@ public class Boss {
             if (!pathOnly.isBlank() && NON_UPLOAD_TELEMETRY_URL.matcher(pathOnly).find()) {
                 return false;
             }
-            // Playwright 中 FormData 自动生成的 multipart/form-data Content-Type 往往仅在 allHeaders() 可见，优先读取并回退 headers()
-            Map<String, String> headers = readRequestHeadersSafely(req);
-            if (hasBinaryUploadContentType(headers)) {
+            // 先使用纯本地同步字段（headers / URL / postDataBuffer）快速判定，避免不必要的驱动 RPC。
+            Map<String, String> syncHeaders = readRequestSyncHeadersSafely(req);
+            if (hasBinaryUploadContentType(syncHeaders)) {
                 return true;
             }
             if (!pathOnly.isBlank() && IMAGE_UPLOAD_PATH.matcher(pathOnly).find()) {
@@ -4194,7 +5039,15 @@ public class Boss {
             if (!host.isBlank() && IMAGE_UPLOAD_HOST.matcher(host).matches()) {
                 return true;
             }
-            return hasImageMagicOrBase64Payload(req);
+            if (hasImageMagicOrBase64Payload(req)) {
+                return true;
+            }
+            // 仅在 onResponse 等非 onRequest 场景、且前面同步特征均未命中时，才回退读取 allHeaders() 补认隐藏 multipart 头。
+            if (allowAllHeadersRpc) {
+                Map<String, String> allHeaders = readRequestAllHeadersSafely(req);
+                return hasBinaryUploadContentType(allHeaders);
+            }
+            return false;
         } catch (Throwable ignored) {
             return false;
         }
@@ -4288,26 +5141,32 @@ public class Boss {
             String host = extractUrlHost(urlNoQuery);
             String path = extractUrlPath(urlNoQuery);
             String safePath = sanitizePathStructureForDiag(path);
-            String ctBucket = "other";
-            Map<String, String> headers = readRequestHeadersSafely(req);
-            if (headers != null) {
-                for (Map.Entry<String, String> entry : headers.entrySet()) {
-                    if ("content-type".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
-                        String ct = entry.getValue().toLowerCase(Locale.ROOT);
-                        if (ct.contains("multipart/form-data")) ctBucket = "multipart";
-                        else if (ct.contains("image/")) ctBucket = "image";
-                        else if (ct.contains("octet-stream")) ctBucket = "bin";
-                        else if (ct.contains("json")) ctBucket = "json";
-                        else if (ct.contains("form-urlencoded")) ctBucket = "form";
-                        else if (ct.startsWith("text/")) ctBucket = "text";
-                        break;
-                    }
-                }
+            Map<String, String> headers = readRequestSyncHeadersSafely(req);
+            String ctBucket = resolveContentTypeBucket(headers);
+            if ("other".equals(ctBucket)) {
+                ctBucket = resolveContentTypeBucket(readRequestAllHeadersSafely(req));
             }
             return req.method().toUpperCase(Locale.ROOT) + " " + status + " " + ctBucket + " " + host + safePath;
         } catch (Throwable ignored) {
             return "";
         }
+    }
+
+    private static String resolveContentTypeBucket(Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) return "other";
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if ("content-type".equalsIgnoreCase(entry.getKey()) && entry.getValue() != null) {
+                String ct = entry.getValue().toLowerCase(Locale.ROOT);
+                if (ct.contains("multipart/form-data")) return "multipart";
+                if (ct.contains("image/")) return "image";
+                if (ct.contains("octet-stream")) return "bin";
+                if (ct.contains("json")) return "json";
+                if (ct.contains("form-urlencoded")) return "form";
+                if (ct.startsWith("text/")) return "text";
+                break;
+            }
+        }
+        return "other";
     }
 
     private static String sanitizePathStructureForDiag(String path) {
@@ -4329,18 +5188,22 @@ public class Boss {
         return sb.isEmpty() ? "/" : sb.toString();
     }
 
-    private static Map<String, String> readRequestHeadersSafely(com.microsoft.playwright.Request req) {
+    private static Map<String, String> readRequestSyncHeadersSafely(com.microsoft.playwright.Request req) {
+        try {
+            return req.headers();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Map<String, String> readRequestAllHeadersSafely(com.microsoft.playwright.Request req) {
         try {
             Map<String, String> all = req.allHeaders();
             if (all != null && !all.isEmpty()) {
                 return all;
             }
         } catch (Throwable ignored) {}
-        try {
-            return req.headers();
-        } catch (Throwable ignored) {
-            return null;
-        }
+        return null;
     }
 
     private static boolean hasBinaryUploadContentType(Map<String, String> headers) {
@@ -4392,8 +5255,8 @@ public class Boss {
             int uploadRespSeen,
             int inFlightAtEnd,
             int elapsedSeconds,
-            int allPostRespSeen,
-            List<String> detailedPostSamples
+            Page targetPage,
+            ImageReceiptProbeContext probeCtx
     ) {
         if (diagnosticsService == null || !diagnosticsService.isEnabled()) {
             return;
@@ -4403,7 +5266,11 @@ public class Boss {
             int afterImg = lastState != null ? lastState.optInt("imageCount", 0) : 0;
             boolean rootFound = lastState != null && lastState.optBoolean("rootFound", false);
             boolean localPreview = lastState != null && lastState.optBoolean("lastImageLocalPreview", false);
-            boolean statusDelivered = lastState != null && isExplicitDeliveredReceiptStatus(lastState.optString("status", ""));
+            String rawStatus = lastState != null ? lastState.optString("status", "") : "";
+            boolean statusDelivered = lastState != null && isDeliveredOrReadReceiptStatus(rawStatus);
+            boolean stateSending = lastState != null && lastState.optBoolean("sending", false);
+            boolean stateFailed = lastState != null && lastState.optBoolean("failed", false);
+            String statusBucket = classifyImageStatusBucket(rawStatus, stateSending, stateFailed);
             if (!diagnosticsService.isDetailedEnabled()) {
                 if (outcome != ImageResumeOutcome.UNCONFIRMED) {
                     return;
@@ -4438,26 +5305,69 @@ public class Boss {
             meta.put("lastImageRemoteUrl", lastState != null && lastState.optBoolean("lastImageRemoteUrl", false));
             meta.put("lastSrcScheme", lastState != null ? lastState.optString("lastSrcScheme", "none") : "none");
             meta.put("statusDelivered", statusDelivered);
-            meta.put("sending", lastState != null && lastState.optBoolean("sending", false));
-            meta.put("failed", lastState != null && lastState.optBoolean("failed", false));
+            meta.put("statusBucket", statusBucket);
+            meta.put("sending", stateSending);
+            meta.put("failed", stateFailed);
             meta.put("observedSending", observedSending);
             meta.put("observedUploadOk", observedUploadOk);
             meta.put("observedPreviewToRemote", observedPreviewToRemote);
             meta.put("uploadRespSeen", uploadRespSeen);
-            meta.put("allPostRespSeen", Math.max(0, allPostRespSeen));
-            if (detailedPostSamples != null && !detailedPostSamples.isEmpty()) {
-                synchronized (detailedPostSamples) {
-                    meta.put("postSamples", String.join(" | ", detailedPostSamples));
+            int allPostRespSeen = probeCtx != null ? Math.max(0, probeCtx.allPostRespSeen.get()) : 0;
+            meta.put("allPostRespSeen", allPostRespSeen);
+            if (probeCtx != null) {
+                meta.put("locateStage", probeCtx.locateStage);
+                meta.put("locateMs", probeCtx.locateMs);
+                meta.put("baselineWaitMs", probeCtx.baselineWaitMs);
+                meta.put("wsWaitMs", probeCtx.wsWaitMs);
+                if (probeCtx.otherBossChatTabsOpen >= 0) {
+                    meta.put("otherBossChatTabsOpen", probeCtx.otherBossChatTabsOpen);
+                }
+                if (probeCtx.chatHeaderMatch != null && !probeCtx.chatHeaderMatch.isBlank()) {
+                    meta.put("chatHeaderMatch", probeCtx.chatHeaderMatch);
+                }
+                if (probeCtx.pageUrlPath != null && !probeCtx.pageUrlPath.isBlank()) {
+                    meta.put("pageUrlPath", probeCtx.pageUrlPath);
+                }
+                if (probeCtx.wsTracker != null) {
+                    meta.putAll(probeCtx.wsTracker.snapshotDetailed(targetPage));
+                }
+                if (!probeCtx.uploadRespSamples.isEmpty()) {
+                    synchronized (probeCtx.uploadRespSamples) {
+                        meta.put("uploadSamples", String.join(" | ", probeCtx.uploadRespSamples));
+                    }
+                }
+                if (!probeCtx.detailedPostSamples.isEmpty()) {
+                    synchronized (probeCtx.detailedPostSamples) {
+                        meta.put("postSamples", String.join(" | ", probeCtx.detailedPostSamples));
+                    }
+                }
+                if (probeCtx.detailedFailureProbe != null) {
+                    meta.put("lastImgLoaded", probeCtx.detailedFailureProbe.optBoolean("lastImgLoaded", false));
+                    meta.put("lastImgWidth", probeCtx.detailedFailureProbe.optInt("lastImgWidth", 0));
+                    String cls = probeCtx.detailedFailureProbe.optString("bubbleClasses", "");
+                    if (!cls.isBlank()) {
+                        meta.put("lastBubbleClasses", cls);
+                    }
+                    meta.put("visibleNoticeCount", probeCtx.detailedFailureProbe.optInt("visibleNoticeCount", 0));
+                    meta.put("toastCategory", probeCtx.detailedFailureProbe.optString("toastCategory", "none"));
+                }
+                if (!probeCtx.timeline.isEmpty()) {
+                    synchronized (probeCtx.timeline) {
+                        meta.put("timeline", String.join(" ; ", probeCtx.timeline));
+                    }
                 }
             }
             meta.put("inFlightAtEnd", inFlightAtEnd);
             meta.put("elapsedSeconds", elapsedSeconds);
             String level = outcome == ImageResumeOutcome.SENT ? "INFO" : "WARN";
             String summary = String.format(
-                    "Boss 图片简历回执=%s（root=%s, img=%d->%d, uploadOk=%s, previewToRemote=%s, delivered=%s, sending=%s, elapsed=%ds）",
+                    "Boss 图片简历回执=%s（root=%s, img=%d->%d, uploadOk=%s, status=%s, inFlight=%d, wsOpen=%s, otherChat=%s, elapsed=%ds）",
                     meta.get("outcome"), rootFound,
                     beforeImg, afterImg,
-                    observedUploadOk, observedPreviewToRemote, statusDelivered, observedSending, elapsedSeconds
+                    observedUploadOk, statusBucket, inFlightAtEnd,
+                    meta.getOrDefault("wsOpenAtEnd", 0),
+                    meta.getOrDefault("otherBossChatTabsOpen", -1),
+                    elapsedSeconds
             );
             diagnosticsService.record(
                     "boss",
@@ -4496,8 +5406,7 @@ public class Boss {
             AtomicBoolean observedUploadSuccess,
             AtomicInteger uploadRespSeen,
             Set<Request> inFlightUploads,
-            AtomicInteger allPostRespSeen,
-            List<String> detailedPostSamples,
+            ImageReceiptProbeContext probeCtx,
             String filename
     ) {
         JSONObject baseline = initialBaseline != null ? initialBaseline : new JSONObject();
@@ -4515,15 +5424,19 @@ public class Boss {
         boolean observedRealClockSleep = false;
         JSONObject lastState = null;
         int stableSeconds = 0;
+        String lastTimelineSig = "";
         for (int second = 1; second <= IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
             if (page.isClosed()) {
                 log.warn("图片简历发送回执未确认：聊天页面在等待期间关闭，文件：{}", filename);
+                if (probeCtx != null) {
+                    probeCtx.addTimeline("t" + second + ":page_closed");
+                }
                 recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, baseline, lastState,
                         observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
                         observedPreviewToRemote,
                         uploadRespSeen != null ? uploadRespSeen.get() : 0,
                         inFlightUploads != null ? inFlightUploads.size() : 0, second,
-                        allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
+                        page, probeCtx);
                 return ImageResumeOutcome.UNCONFIRMED;
             }
 
@@ -4634,17 +5547,40 @@ public class Boss {
                         uploadOk,
                         observedPreviewToRemote
                 );
+                int curUploadResp = uploadRespSeen != null ? uploadRespSeen.get() : 0;
+                int curInFlight = inFlightUploads != null ? inFlightUploads.size() : 0;
+                if (probeCtx != null && probeCtx.captureDetailed) {
+                    String stBucket = classifyImageStatusBucket(status, sending, failed);
+                    int wsClosed = probeCtx.wsTracker != null ? probeCtx.wsTracker.getWsClosedAfterSubmit(page) : 0;
+                    int wsSent = probeCtx.wsTracker != null ? probeCtx.wsTracker.getWsFramesSentAfterSubmit(page) : 0;
+                    int wsRecv = probeCtx.wsTracker != null ? probeCtx.wsTracker.getWsFramesRecvAfterSubmit(page) : 0;
+                    String sig = lastState.optInt("imageCount", 0) + "|" + stBucket + "|" + curUploadResp
+                            + "|" + curInFlight + "|" + wsClosed + "|" + (wsSent > 0 ? 1 : 0) + "|" + (wsRecv > 0 ? 1 : 0);
+                    if (!sig.equals(lastTimelineSig)) {
+                        lastTimelineSig = sig;
+                        probeCtx.addTimeline(String.format(
+                                "t%d:img=%d,st=%s,up=%d,inf=%d,ws=%d/%d/%d",
+                                second, lastState.optInt("imageCount", 0), stBucket,
+                                curUploadResp, curInFlight, wsSent, wsRecv, wsClosed
+                        ));
+                    }
+                }
                 if (hasNewTailImage && failed) {
                     log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}", filename, status);
+                    if (probeCtx != null && probeCtx.captureDetailed) {
+                        probeCtx.detailedFailureProbe = probeDetailedImageBubbleAndToast(page);
+                        probeCtx.addTimeline("t" + second + ":FAILED");
+                    }
                     recordBossImageReceiptDiag(ImageResumeOutcome.FAILED, baseline, lastState,
                             observedSendingTransition, uploadOk, observedPreviewToRemote,
-                            uploadRespSeen != null ? uploadRespSeen.get() : 0,
-                            inFlightUploads != null ? inFlightUploads.size() : 0, second,
-                            allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
+                            curUploadResp, curInFlight, second, page, probeCtx);
                     return ImageResumeOutcome.FAILED;
                 }
-                boolean hasInFlightUpload = inFlightUploads != null && !inFlightUploads.isEmpty();
-                if (hasNewTailImage && !sending && !hasInFlightUpload) {
+                boolean hasInFlightUpload = curInFlight > 0;
+                // 真实 Boss 聊天中 HTTP 秒传（quicklyUpload 200）只代表 CDN 拿到了图，不代表 IM 通道把图片送给了 HR；
+                // 必须同时具备客观上传证据与明确 IM 送达/已读回执，防止未送达的乐观气泡被误判为 SENT（含图简）。
+                boolean hasDeliveryReceipt = isDeliveredOrReadReceiptStatus(status);
+                if (hasNewTailImage && hasDeliveryReceipt && !sending && !hasInFlightUpload) {
                     long nowNs = System.nanoTime();
                     String curStableId = !currentMsgId.isBlank()
                             ? currentMsgId
@@ -4664,11 +5600,12 @@ public class Boss {
                     if (metStableDuration) {
                         log.info("图片简历已出现在本人聊天记录尾部，确认发送完成，文件：{}，状态：{}",
                                 filename, status);
+                        if (probeCtx != null) {
+                            probeCtx.addTimeline("t" + second + ":SENT");
+                        }
                         recordBossImageReceiptDiag(ImageResumeOutcome.SENT, baseline, lastState,
                                 observedSendingTransition, uploadOk, observedPreviewToRemote,
-                                uploadRespSeen != null ? uploadRespSeen.get() : 0,
-                                inFlightUploads != null ? inFlightUploads.size() : 0, second,
-                                allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
+                                curUploadResp, curInFlight, second, page, probeCtx);
                         return ImageResumeOutcome.SENT;
                     }
                 } else {
@@ -4695,12 +5632,16 @@ public class Boss {
                 IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS,
                 filename,
                 formatSanitizedImageStateForLog(lastState));
+        if (probeCtx != null && probeCtx.captureDetailed) {
+            probeCtx.detailedFailureProbe = probeDetailedImageBubbleAndToast(page);
+            probeCtx.addTimeline("t" + IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS + ":UNCONFIRMED");
+        }
         recordBossImageReceiptDiag(ImageResumeOutcome.UNCONFIRMED, baseline, lastState,
                 observedSendingTransition, observedUploadSuccess != null && observedUploadSuccess.get(),
                 observedPreviewToRemote,
                 uploadRespSeen != null ? uploadRespSeen.get() : 0,
                 inFlightUploads != null ? inFlightUploads.size() : 0, IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS,
-                allPostRespSeen != null ? allPostRespSeen.get() : 0, detailedPostSamples);
+                page, probeCtx);
         return ImageResumeOutcome.UNCONFIRMED;
     }
 
@@ -4897,7 +5838,7 @@ public class Boss {
                     }
                     return out.trim();
                   };
-                  const STATUS_TEXT_RE = /^(送达|已送达|已读|上传中|发送中|发送失败|上传失败|重新发送|点击重试)$/;
+                  const STATUS_TEXT_RE = /^(送达|已送达|已读|未读|上传中|发送中|发送失败|上传失败|重新发送|点击重试)$/;
                   const readPseudoStatus = (el) => {
                     if (!isVisibleNode(el) || !window.getComputedStyle) return '';
                     for (const pseudo of ['::before', '::after']) {
@@ -4936,9 +5877,9 @@ public class Boss {
                     .join(' ')
                     .toLowerCase();
                   const messageText = visibleTextOf(last);
-                  const sending = /uploading|sending|upload-progress|send-progress/.test(classText)
+                  const sending = /uploading|sending|upload-progress|send-progress|msg-loading|status-loading/.test(classText)
                     || /上传中|发送中/.test(messageText + status);
-                  const failed = /upload-fail|upload-error|send-fail|send-error|message-fail/.test(classText)
+                  const failed = /upload-fail|upload-error|send-fail|send-error|message-fail|msg-fail|status-fail|icon-fail|fail-icon|icon-error|error-icon|resend|retry/.test(classText)
                     || /上传失败|发送失败|重新发送|点击重试/.test(messageText + status);
 
                   return JSON.stringify({

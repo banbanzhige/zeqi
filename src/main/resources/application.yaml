@@ -7,7 +7,7 @@ spring:
     app:
       name: 择栖 (ZeQi)
       slogan: 良禽择善木而栖
-      version: 1.2.5
+      version: 1.2.6
       description: 择栖 ZeQi · AI 求职决策工作台
   banner:
     charset: UTF-8
@@ -33,7 +33,7 @@ spring:
 # 服务器配置
 server:
   address: ${SERVER_ADDRESS:127.0.0.1}
-  port: ${SERVER_PORT:9527}  # 后端 API 固定端口（别用 9679：落在 Windows Hyper-V 保留段 9628-9727 里，绑不上）
+  port: ${SERVER_PORT:9527}  # [PIT-07] 默认端口避开 Windows Hyper-V 保留段 9628-9727（9679 实机绑不上）（2026-12-14 真机实证）
 
 # 择栖统一运行时配置（一套内核同时适配本地开发 / Tauri 桌面壳 / NAS Docker）
 zeqi:

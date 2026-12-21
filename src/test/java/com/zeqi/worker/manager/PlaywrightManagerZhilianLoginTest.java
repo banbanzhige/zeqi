@@ -317,14 +317,17 @@ class PlaywrightManagerZhilianLoginTest {
     }
 
     @Test
-    void closedHomeObservesUserLoginButSkipsScanPageAndNeverAdoptsEither() {
+    void closedHomeObservesUserLoginButSkipsScanAndGuidePagesAndNeverAdoptsAny() {
         var pm = spy(new PlaywrightManager());
         var context = mock(BrowserContext.class);
         var home = mock(Page.class);
+        var guide = mock(Page.class);
         var user = mock(Page.class);
         var scan = mock(Page.class);
         when(home.isClosed()).thenReturn(true);
-        when(context.pages()).thenReturn(List.of(home, scan, user));
+        when(guide.isClosed()).thenReturn(false);
+        when(guide.url()).thenReturn("http://127.0.0.1:9527/controlled-browser-guide");
+        when(context.pages()).thenReturn(List.of(guide, home, scan, user));
         when(context.cookies()).thenReturn(List.of(cookie("at", "fixture", ".zhaopin.com",
                 System.currentTimeMillis() / 1000L + 3600L)));
         when(user.url()).thenReturn("https://i.zhaopin.com/");
@@ -339,7 +342,11 @@ class PlaywrightManagerZhilianLoginTest {
         assertTrue(pm.isLoggedIn("zhilian"));
         assertNotSame(user, pm.getZhilianPage());
         assertNotSame(scan, pm.getZhilianPage());
+        assertNotSame(guide, pm.getZhilianPage());
         verifyNoInteractions(scan);
+        verify(guide, never()).locator(anyString());
+        verify(guide, never()).onFrameNavigated(any());
+        verify(guide, never()).close();
         verify(user, never()).onFrameNavigated(any());
         verify(user, never()).bringToFront();
         verify(user, never()).close();

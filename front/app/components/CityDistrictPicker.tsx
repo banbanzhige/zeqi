@@ -5,6 +5,12 @@ import Link from 'next/link'
 import { ArrowUpRight, ChevronDown, Globe, MapPin, Search, X } from 'lucide-react'
 import { Label } from '@/components/ui/label'
 import { API_BASE } from '@/lib/api'
+import {
+  TAG_DELIMITER_TEST,
+  TAG_TRAILING_DELIMITER_TEST,
+  mergeTagsCaseInsensitive,
+  splitTagInput,
+} from '@/lib/tag-input'
 import { isImeSafeEnter } from '@/lib/utils'
 
 const OVERSEAS_SEARCH_KEYWORDS = [
@@ -362,17 +368,18 @@ export function SearchableDistrictSelect({
   const isSm = size === 'sm'
   const isNationwide = city.trim() === '全国' || city.trim() === '不限'
 
-  const commitDraft = () => {
+  const commitRaw = (raw: string) => {
     if (isNationwide) return
-    const parts = draft
-      .replace(/，/g, ',')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (parts.length === 0) return
-    onChange(Array.from(new Set([...values, ...parts])))
+    const parts = splitTagInput(raw)
+    if (parts.length === 0) {
+      if (raw) setDraft('')
+      return
+    }
+    onChange(mergeTagsCaseInsensitive(values, parts))
     setDraft('')
   }
+
+  const commitDraft = () => commitRaw(draft)
 
   const toggleItem = (item: string) => {
     if (isNationwide) return
@@ -476,13 +483,39 @@ export function SearchableDistrictSelect({
           onFocus={() => {
             if (!isNationwide) setOpen(true)
           }}
+          onPaste={(e) => {
+            if (isNationwide) return
+            const pasted = e.clipboardData?.getData('text') || ''
+            if (!TAG_DELIMITER_TEST.test(pasted)) return
+            e.preventDefault()
+            const el = e.currentTarget
+            const start = el.selectionStart ?? draft.length
+            const end = el.selectionEnd ?? draft.length
+            commitRaw(`${draft.slice(0, start)}${pasted}${draft.slice(end)}`)
+          }}
           onChange={(e) => {
             if (isNationwide) return
             const val = e.target.value
-            if (val.endsWith(',') || val.endsWith('，')) {
-              const cleaned = val.slice(0, -1).trim()
-              if (cleaned) onChange(Array.from(new Set([...values, cleaned])))
-              setDraft('')
+            if (TAG_DELIMITER_TEST.test(val)) {
+              if (TAG_TRAILING_DELIMITER_TEST.test(val)) {
+                commitRaw(val)
+                return
+              }
+              const lastDelimIdx = Math.max(
+                val.lastIndexOf(','),
+                val.lastIndexOf('，'),
+                val.lastIndexOf('、'),
+                val.lastIndexOf(';'),
+                val.lastIndexOf('；'),
+                val.lastIndexOf('\n'),
+                val.lastIndexOf('\r')
+              )
+              const parts = splitTagInput(val.slice(0, lastDelimIdx))
+              if (parts.length > 0) {
+                onChange(mergeTagsCaseInsensitive(values, parts))
+              }
+              setDraft(val.slice(lastDelimIdx + 1))
+              setOpen(true)
               return
             }
             setDraft(val)

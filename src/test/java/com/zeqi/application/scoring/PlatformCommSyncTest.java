@@ -2643,6 +2643,35 @@ class PlatformCommSyncTest {
         assertEquals("ZHILIAN_IM", imRow.getRawSource());
     }
 
+    @Test
+    void commPreviewDecodesHtmlEntitiesSinglePassAndDoesNotFalselyUnlockDoneThread(@TempDir Path tempDir) {
+        assertEquals("岗位标签写的\"企业内部IT技术支持\"多？",
+                PlatformCommSyncService.decodeBasicHtmlEntities("岗位标签写的&quot;企业内部IT技术支持&quot;多？"));
+        assertEquals("A & B < C > D 'E' F",
+                PlatformCommSyncService.decodeBasicHtmlEntities("A&nbsp;&amp;&nbsp;B &lt; C &gt; D &#39;E&#x27; F"));
+        assertEquals("&quot;",
+                PlatformCommSyncService.decodeBasicHtmlEntities("&amp;quot;"),
+                "必须单遍解码，禁止将 &amp;quot; 二次解码为双引号");
+
+        LocalDateTime ts = LocalDateTime.of(2026, 12, 21, 10, 30);
+        PlatformCommSnapshotEntity existing = new PlatformCommSnapshotEntity();
+        existing.setLastMessagePreview("还是岗位标签写的&quot;企业内部IT技术支持&quot;多？");
+        existing.setLastActivityAt(ts);
+        existing.setFollowupState(PlatformCommSyncService.FOLLOWUP_DONE);
+        existing.setManualFollowupLocked(1);
+
+        FetchedCommItem sameAfterDecode = new FetchedCommItem(
+                "boss", "t-entity", null, "测试公司", "运维助理", "8-10K",
+                "丁先生", "人事专员", "REPLIED", "HR已回复",
+                0, "还是岗位标签写的\"企业内部IT技术支持\"多？", true,
+                ts, "昨天", null, "BOSS_IM", PlatformCommSyncService.CARD_NONE
+        );
+        var res = PlatformCommSyncService.resolveFollowupOnSync(existing, sameAfterDecode, "REPLIED", ts.plusMinutes(5));
+        assertEquals(PlatformCommSyncService.FOLLOWUP_DONE, res.followupState(),
+                "旧库中未解码实体与解码后相同文本不得误判为新消息并解锁已收尾会话");
+        assertTrue(res.manualLocked());
+    }
+
     private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {
         BossJobDataEntity j = new BossJobDataEntity();
         j.setId(id);

@@ -1347,6 +1347,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
     public record ZhilianFeedbackDomHint(String jobNumber, String jobName, String companyName, String jobUrl) {}
 
+    // [PIT-03] 智联反馈行必须锚定 .ji-item 整行容器，禁止用 [class*="ji-item"] 做 closest（会先命中职位链接自身漏抓公司名）（2026-12-20 真机实证）
     public static void collectZhilianScheduleDomHints(Page page, List<ZhilianFeedbackDomHint> sink) {
         if (page == null || sink == null) return;
         try {

@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.5',
+  version: process.env.APP_VERSION || '1.2.6',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,36 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.6',
+    date: '2026-12-21',
+    title: 'Boss 图简秒级送达、择栖专用求职窗口标识、关键词批量拆词与常拒精准调优',
+    summary:
+      '彻底根治 Boss 图片简历发完干等 45 秒与回执误判问题，实测约 5–6 秒自动确认送达；新增择栖专用求职窗口宋瓷天青视觉标识与最左侧本地防顶号提醒页；全面升级关键词/排雷词顿号逗号批量拆词与历史粘连词自动清理，让「近期常拒一键调优」精准提取高频特征词且严防误伤；同步修复「原岗详情」跳列表不弹抽屉与平台动态消息摘要 HTML 实体残留问题。特别感谢 B 站志愿者测试员 @相遇 在近期两个版本中承担大量真机测试与详尽反馈。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '择栖专用求职窗口标识与防顶号提醒页：为择栖专用浏览器加上宋瓷天青顶栏、「择栖专用」标识与最左侧本地提醒页，一眼区分日常浏览器，避免在另一电脑浏览器重复扫码顶掉 Boss / 智联登录态；窗口正忙或打开失败时改为页内轻提示，不再自动跳去日常浏览器（含广西人才网、外聘网安全验证入口）',
+      },
+      {
+        category: 'improve',
+        text: '关键词与排雷词批量拆分及旧词自动清理：求职意向、平台配置、通勤商圈与简历编辑全面支持用顿号、逗号、分号一次粘贴拆成多个词块并自动去重；升级启动后自动拆分此前带分隔符粘连在一起的旧词条，并在输入框补清「按完整词块匹配」提示',
+      },
+      {
+        category: 'improve',
+        text: '近期常拒一键调优建议更精准且防误伤：不再笼统推荐整个行业大类，改为从近期忽略岗位中提取更具体的高频排雷词，并避开已收藏、已投递与自身目标方向词，避免误伤想投的岗位',
+      },
+      {
+        category: 'fix',
+        text: 'Boss 图片简历发完干等超时与送达回执不准：修复勾选「附带图片简历」后经常卡满 45 秒停在「图简待核对」以及图片未真正送达的问题，正常发送实测约 5–6 秒自动确认「含图简」；聊天通道未就绪或异常断连时及时安全中止，不误标、不重复发两张图',
+      },
+      {
+        category: 'fix',
+        text: '「面试与 Offer → 原岗详情」直达与平台动态消息摘要修复：修复多求职方向下点击「原岗详情」跳回列表后未自动弹出详情抽屉的问题，并修复消息预览里偶尔出现引号等未解码符号的问题',
+      },
+    ],
+  },
   {
     version: '1.2.5',
     date: '2026-12-20',

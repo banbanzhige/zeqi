@@ -81,6 +81,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -195,6 +196,7 @@ public class UserResumeService {
     }
 
     /**
+     * [PIT-07] Windows 粗粒度时钟（0.5–15.6ms）同毫秒连续写入会触发乐观锁冲突，updated_at 必须严格单调递增（2026-12-14 真机实证）。
      * 生成严格递增的简历更新时间戳：
      * {@code updated_at} 同时承担预览确认与并发写回的乐观锁版本校验；
      * 在 Windows 粗粒度系统时钟（0.5–15.6ms）或系统时间回拨时，连续写入可能取到相同时间导致冲突漏判。
@@ -3388,15 +3390,18 @@ public class UserResumeService {
 
     private static List<String> normalizeStringTags(List<String> raw, int maxCount, int maxLen) {
         if (raw == null) return new ArrayList<>();
-        Set<String> dedup = new LinkedHashSet<>();
+        Map<String, String> dedup = new LinkedHashMap<>();
         for (String item : raw) {
-            if (item == null) continue;
-            String s = ResumeSanitizer.sanitizeField(CONTROL_CHARS.matcher(item).replaceAll("").trim());
-            if (!s.isEmpty() && !s.contains("[已脱敏") && dedup.size() < maxCount) {
-                dedup.add(s.length() <= maxLen ? s : s.substring(0, maxLen));
+            if (item == null || item.isBlank()) continue;
+            for (String part : PreferenceProfileService.TAG_SPLIT_PATTERN.split(item)) {
+                String s = ResumeSanitizer.sanitizeField(CONTROL_CHARS.matcher(part).replaceAll("").trim());
+                if (!s.isEmpty() && !s.contains("[已脱敏") && dedup.size() < maxCount) {
+                    String clipped = s.length() <= maxLen ? s : s.substring(0, maxLen);
+                    dedup.putIfAbsent(clipped.toLowerCase(Locale.ROOT), clipped);
+                }
             }
         }
-        return new ArrayList<>(dedup);
+        return new ArrayList<>(dedup.values());
     }
 
     private static ParsedResumeDraftDto normalizeUserDraft(ParsedResumeDraftDto in, String fallbackMd) {

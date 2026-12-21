@@ -1,15 +1,19 @@
 package com.zeqi.worker.manager;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.options.Cookie;
+import com.zeqi.application.controller.ControlledBrowserGuideController;
 import com.zeqi.application.controller.CookieController;
 import com.zeqi.application.controller.PlaywrightController;
 import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.service.CookieService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
@@ -17,6 +21,8 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -46,6 +52,8 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         assertEquals("zhilian", PlaywrightManager.validatePlatformJobUrl("https://jobs.zhaopin.com/CC123.htm").platform());
         assertEquals("liepin", PlaywrightManager.validatePlatformJobUrl("https://www.liepin.com/job/1968.shtml").platform());
         assertEquals("51job", PlaywrightManager.validatePlatformJobUrl("https://we.51job.com/pc/search?keyword=test").platform());
+        assertEquals("wpin", PlaywrightManager.validatePlatformJobUrl("https://www.wpinjobs.com/home/jobs/jobs_list.htm").platform());
+        assertEquals("gxrc", PlaywrightManager.validatePlatformJobUrl("https://s.gxrc.com/").platform());
 
         for (String bad : new String[]{
                 null,
@@ -264,7 +272,7 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
     }
 
     @Test
-    void navigationFailureClosesControlledTabAndRequestsSystemBrowserFallback() {
+    void navigationFailureAndBusyNeverRequestSystemBrowserFallbackForRiskVerify() {
         PlaywrightManager mgr = new PlaywrightManager();
         BrowserContext context = initializeBrowser(mgr);
         Page tab = mock(Page.class);
@@ -277,11 +285,229 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
                     .openUrlInControlledBrowser(new MockHttpServletRequest(), Map.of("url", url));
             assertNotNull(resp.getBody());
             assertEquals(Boolean.FALSE, resp.getBody().get("success"));
-            assertEquals(Boolean.TRUE, resp.getBody().get("fallbackToSystemBrowser"));
+            assertEquals(Boolean.FALSE, resp.getBody().get("fallbackToSystemBrowser"),
+                    "安全验证页打开失败时绝不得引导前端回退系统浏览器");
             verify(tab).close();
+
+            // 模拟受控窗口忙碌：返回 BUSY 且 fallbackToSystemBrowser=false，文案不得声称已回退系统浏览器
+            java.util.concurrent.atomic.AtomicInteger queueDepth =
+                    (java.util.concurrent.atomic.AtomicInteger) ReflectionTestUtils.getField(mgr, "playwrightQueueDepth");
+            assertNotNull(queueDepth);
+            queueDepth.set(1);
+            try {
+                var busyResp = new PlaywrightController(mgr)
+                        .openUrlInControlledBrowser(new MockHttpServletRequest(), Map.of("url", url));
+                assertNotNull(busyResp.getBody());
+                assertEquals(Boolean.FALSE, busyResp.getBody().get("success"));
+                assertEquals("BUSY", busyResp.getBody().get("mode"));
+                assertEquals(Boolean.FALSE, busyResp.getBody().get("fallbackToSystemBrowser"));
+                assertFalse(String.valueOf(busyResp.getBody().get("message")).contains("已回退系统浏览器"));
+            } finally {
+                queueDepth.set(0);
+            }
         } finally {
             mgr.destroy();
         }
+    }
+
+    @Test
+    void controlledBrowserGuideControllerServesLoopbackOnlyZeroJsGuidePage() {
+        ControlledBrowserGuideController controller = new ControlledBrowserGuideController();
+
+        MockHttpServletRequest remoteReq = new MockHttpServletRequest();
+        remoteReq.setServerName("192.168.1.20");
+        remoteReq.setRemoteAddr("192.168.1.50");
+        var forbidden = controller.controlledBrowserGuide(remoteReq);
+        assertEquals(HttpStatus.FORBIDDEN, forbidden.getStatusCode());
+
+        MockHttpServletRequest localReq = new MockHttpServletRequest();
+        localReq.setServerName("127.0.0.1");
+        localReq.setRemoteAddr("127.0.0.1");
+        var ok = controller.controlledBrowserGuide(localReq);
+        assertEquals(HttpStatus.OK, ok.getStatusCode());
+        assertEquals("DENY", ok.getHeaders().getFirst("X-Frame-Options"));
+        assertEquals("nosniff", ok.getHeaders().getFirst("X-Content-Type-Options"));
+        assertTrue(String.valueOf(ok.getHeaders().getFirst("Content-Security-Policy"))
+                .contains("default-src 'none'"));
+        String html = ok.getBody();
+        assertNotNull(html);
+        assertTrue(html.contains("<title>" + ControlledBrowserGuideController.GUIDE_TITLE + "</title>"));
+        assertTrue(html.contains("color-scheme"));
+        assertTrue(html.contains("勿在另一电脑浏览器重复登录"), "提醒页应明确说明 PC 网页端单会话互踢，避免用户在另一电脑浏览器重复扫码");
+        assertTrue(html.contains("手机 APP"), "提醒页应引导日常随时沟通优先使用手机 APP");
+        assertFalse(html.contains("独立登录一次"), "R-06 已实证跨浏览器独立登录会顶掉 Boss/智联登录态，严禁再引导在另一电脑浏览器独立登录");
+        assertFalse(html.contains("Cookie"), "面向普通求职者的提醒页应避免 Cookie 等技术术语");
+        assertFalse(html.contains("WebSocket"), "面向普通求职者的提醒页应避免 WebSocket 等技术术语");
+        assertFalse(html.toLowerCase().contains("<script"), "常驻提醒页严禁包含任何脚本");
+    }
+
+    @Test
+    void prepareControlledBrowserProfileVisualIdentityCreatesAndMergesSafely(@TempDir Path tempDir) throws Exception {
+        PlaywrightManager mgr = new PlaywrightManager();
+        ObjectMapper mapper = new ObjectMapper();
+        try {
+            // 1. 全新目录：自动生成宋瓷天青外框色与「择栖专用」配置标识
+            Path freshProfile = tempDir.resolve("fresh-profile");
+            mgr.prepareControlledBrowserProfileVisualIdentity(freshProfile);
+
+            JsonNode prefs = mapper.readTree(freshProfile.resolve("Default").resolve("Preferences").toFile());
+            assertEquals(PlaywrightManager.CONTROLLED_PROFILE_DISPLAY_NAME, prefs.path("profile").path("name").asText());
+            assertFalse(prefs.path("profile").path("using_default_name").asBoolean(true));
+            assertEquals(PlaywrightManager.CONTROLLED_THEME_CELADON_SKCOLOR,
+                    prefs.path("browser").path("theme").path("user_color2").asInt());
+            assertFalse(prefs.path("browser").path("theme").path("follows_system_colors").asBoolean(true));
+            assertEquals(PlaywrightManager.CONTROLLED_THEME_CELADON_SKCOLOR,
+                    prefs.path("autogenerated").path("theme").path("color").asInt());
+
+            JsonNode localState = mapper.readTree(freshProfile.resolve("Local State").toFile());
+            JsonNode defaultCache = localState.path("profile").path("info_cache").path("Default");
+            assertEquals(PlaywrightManager.CONTROLLED_PROFILE_DISPLAY_NAME, defaultCache.path("name").asText());
+            assertFalse(defaultCache.path("is_using_default_name").asBoolean(true));
+
+            // 2. 既有目录且用户自装了主题扩展：保留原配置且不覆盖扩展主题
+            Path existingProfile = tempDir.resolve("existing-profile");
+            Files.createDirectories(existingProfile.resolve("Default"));
+            Files.writeString(existingProfile.resolve("Default").resolve("Preferences"), """
+                    {
+                      "custom_marker": "keep-me",
+                      "extensions": { "theme": { "id": "user-custom-theme" } },
+                      "browser": { "window_placement": { "left": 100, "right": 1100, "top": 50, "bottom": 750 } }
+                    }
+                    """);
+            mgr.prepareControlledBrowserProfileVisualIdentity(existingProfile);
+
+            JsonNode merged = mapper.readTree(existingProfile.resolve("Default").resolve("Preferences").toFile());
+            assertEquals("keep-me", merged.path("custom_marker").asText());
+            assertEquals(1100, merged.path("browser").path("window_placement").path("right").asInt());
+            assertEquals(PlaywrightManager.CONTROLLED_PROFILE_DISPLAY_NAME, merged.path("profile").path("name").asText());
+            assertTrue(merged.path("browser").path("theme").isMissingNode(), "用户自装主题扩展时不应强写 user_color2");
+        } finally {
+            mgr.destroy();
+        }
+    }
+
+    @Test
+    void controlledGuideTabReusesLeftmostBlankAndSurvivesStartupBlankCleanup() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext ctx = initializeBrowser(mgr);
+        try {
+            assertTrue(PlaywrightManager.isControlledGuideUrl("http://127.0.0.1:9527/controlled-browser-guide"));
+            assertTrue(PlaywrightManager.isControlledGuideUrl("http://localhost:19527/controlled-browser-guide"));
+            assertFalse(PlaywrightManager.isControlledGuideUrl("https://www.zhipin.com/controlled-browser-guide"));
+            assertFalse(PlaywrightManager.isControlledGuideUrl("about:blank"));
+            assertFalse(PlaywrightManager.isStartupBlankPageUrl(null), "null URL 不得误判为空白页");
+            assertFalse(PlaywrightManager.isStartupBlankPageUrl(""), "空字符串 URL（含读 URL 异常降级）不得误判为空白页");
+            assertFalse(PlaywrightManager.isStartupBlankPageUrl("   "), "纯空白字符串不得误判为空白页");
+            assertTrue(PlaywrightManager.isStartupBlankPageUrl("about:blank"));
+            assertTrue(PlaywrightManager.isStartupBlankPageUrl("chrome://newtab/"));
+
+            String guideUrl = "http://127.0.0.1:9527/controlled-browser-guide";
+            mgr.setLocalGuideUrlOverrideForTest(guideUrl);
+
+            // 1. 仅复用真实空白页（about:blank），多余真实空白页回收，且提醒页导航离开后立刻失去提醒页身份
+            Page leftmostBlank = mock(Page.class);
+            Page extraBlank = mock(Page.class);
+            java.util.concurrent.atomic.AtomicReference<String> leftmostUrl =
+                    new java.util.concurrent.atomic.AtomicReference<>("about:blank");
+            when(leftmostBlank.isClosed()).thenReturn(false);
+            when(extraBlank.isClosed()).thenReturn(false);
+            when(leftmostBlank.url()).thenAnswer(inv -> leftmostUrl.get());
+            when(extraBlank.url()).thenReturn("about:blank");
+            doAnswer(inv -> {
+                leftmostUrl.set(inv.getArgument(0));
+                return null;
+            }).when(leftmostBlank).navigate(eq(guideUrl), any(Page.NavigateOptions.class));
+
+            ReflectionTestUtils.invokeMethod(mgr, "openOrReuseControlledGuideTabOnPlaywrightThread",
+                    ctx, List.of(leftmostBlank, extraBlank));
+            verify(leftmostBlank).navigate(eq(guideUrl), any(Page.NavigateOptions.class));
+            assertTrue(mgr.isControlledGuidePage(leftmostBlank));
+            assertFalse(mgr.isControlledGuidePage(extraBlank));
+
+            ReflectionTestUtils.invokeMethod(mgr, "closeStartupBlankPagesIfAny");
+            verify(leftmostBlank, never()).close();
+            verify(extraBlank).close();
+
+            // 用户在提醒页手动导航到招聘网站后，必须按实时 URL 重判为非提醒页
+            leftmostUrl.set("https://www.zhipin.com/web/geek/jobs");
+            assertFalse(mgr.isControlledGuidePage(leftmostBlank),
+                    "提醒页被导航离开本地引导地址后，严禁因旧对象引用继续判为提醒页");
+
+            // 2. 启动页均为非空白业务页时，严禁接管 initialPages.get(0) 或将任何非空白页加入回收列表，应新开标签页承载提醒页
+            Page restoredBoss = mock(Page.class);
+            Page restoredZhilian = mock(Page.class);
+            Page freshGuide = mock(Page.class);
+            when(restoredBoss.isClosed()).thenReturn(false);
+            when(restoredZhilian.isClosed()).thenReturn(false);
+            when(freshGuide.isClosed()).thenReturn(false);
+            when(restoredBoss.url()).thenReturn("https://www.zhipin.com/web/geek/jobs");
+            when(restoredZhilian.url()).thenReturn("https://www.zhaopin.com/");
+            when(freshGuide.url()).thenReturn(guideUrl);
+            when(ctx.newPage()).thenReturn(freshGuide);
+
+            ReflectionTestUtils.invokeMethod(mgr, "openOrReuseControlledGuideTabOnPlaywrightThread",
+                    ctx, List.of(restoredBoss, restoredZhilian));
+            verify(restoredBoss, never()).navigate(anyString(), any(Page.NavigateOptions.class));
+            verify(restoredZhilian, never()).navigate(anyString(), any(Page.NavigateOptions.class));
+            verify(freshGuide).navigate(eq(guideUrl), any(Page.NavigateOptions.class));
+
+            ReflectionTestUtils.invokeMethod(mgr, "closeStartupBlankPagesIfAny");
+            verify(restoredBoss, never()).close();
+            verify(restoredZhilian, never()).close();
+            verify(freshGuide, never()).close();
+
+            // 3. URL 读取抛异常或暂时返回空字符串的页面，绝不得被当作空白页接管或关闭
+            Page unreadableUrlPage = mock(Page.class);
+            Page emptyUrlPage = mock(Page.class);
+            Page freshGuide2 = mock(Page.class);
+            when(unreadableUrlPage.isClosed()).thenReturn(false);
+            when(emptyUrlPage.isClosed()).thenReturn(false);
+            when(freshGuide2.isClosed()).thenReturn(false);
+            when(unreadableUrlPage.url()).thenThrow(new PlaywrightException("transient url read error"));
+            when(emptyUrlPage.url()).thenReturn("");
+            when(freshGuide2.url()).thenReturn(guideUrl);
+            when(ctx.newPage()).thenReturn(freshGuide2);
+
+            ReflectionTestUtils.invokeMethod(mgr, "openOrReuseControlledGuideTabOnPlaywrightThread",
+                    ctx, List.of(unreadableUrlPage, emptyUrlPage));
+            verify(unreadableUrlPage, never()).navigate(anyString(), any(Page.NavigateOptions.class));
+            verify(emptyUrlPage, never()).navigate(anyString(), any(Page.NavigateOptions.class));
+            verify(freshGuide2).navigate(eq(guideUrl), any(Page.NavigateOptions.class));
+
+            ReflectionTestUtils.invokeMethod(mgr, "closeStartupBlankPagesIfAny");
+            verify(unreadableUrlPage, never()).close();
+            verify(emptyUrlPage, never()).close();
+            verify(freshGuide2, never()).close();
+
+            // 4. 后台巡检临时页回收绝不误关提醒页
+            mgr.getScanPages().put(freshGuide2, "boss");
+            ReflectionTestUtils.invokeMethod(mgr, "releaseScheduledBackgroundScanPageOnPlaywrightThread",
+                    "boss", freshGuide2);
+            verify(freshGuide2, never()).close();
+        } finally {
+            mgr.destroy();
+        }
+    }
+
+    @Test
+    void writeJsonSafelySkipsOverwriteAndPreservesOriginalFileOnFailure(@TempDir Path tempDir) throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        Path target = tempDir.resolve("Preferences");
+        String originalContent = "{\"profile\":{\"name\":\"original-user\"},\"keep\":true}";
+        Files.writeString(target, originalContent);
+
+        // 将临时文件路径占为非空目录，强制触发写入/替换失败
+        Path blockingTmpDir = tempDir.resolve("Preferences.zeqi.tmp");
+        Files.createDirectories(blockingTmpDir);
+        Files.writeString(blockingTmpDir.resolve("sentinel"), "block");
+
+        var replacement = mapper.createObjectNode();
+        replacement.put("corrupted", true);
+        boolean written = PlaywrightManager.writeJsonSafely(mapper, target, replacement);
+
+        assertFalse(written, "临时文件替换失败时必须返回 false 并跳过外观修改");
+        assertEquals(originalContent, Files.readString(target),
+                "严禁在临时文件替换失败后直接覆写原配置文件，必须原样保留原文件");
     }
 
     private static BrowserContext initializeBrowser(PlaywrightManager manager) {

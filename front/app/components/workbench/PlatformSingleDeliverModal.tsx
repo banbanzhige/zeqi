@@ -152,7 +152,7 @@ export default function PlatformSingleDeliverModal({
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={(e) => handleControlledJobLinkClick(e, job.jobUrl, platform)}
-                title={`在择栖已登录的受控浏览器中打开${desc.shortLabel}原页`}
+                title={`在择栖专用窗口中打开${desc.shortLabel}原页`}
                 className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
               >
                 打开{desc.shortLabel}原页 <ExternalLink className="h-3 w-3" />

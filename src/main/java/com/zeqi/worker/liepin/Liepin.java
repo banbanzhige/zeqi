@@ -1309,7 +1309,7 @@ public class Liepin {
                         Locator actionScope = currentJobCard;
                         Locator button = null;
                         if (splitPaneMode) {
-                            // 2026-12-15 实测基线：登录态搜索页切换为左右分栏，点击左卡后等待右侧 div.search-job-detail-card 切到本岗
+                            // [PIT-05] 猎聘登录前单栏、登录后切换为左右分栏，点击左卡后必须等待右侧 div.search-job-detail-card 切到本岗（2026-12-15 真机实证）
                             Locator detailCard = selectCardAndWaitSplitDetail(currentJobCard, pj.verifiedCardJobId());
                             if (shouldStop()) {
                                 stoppedByUser = true;

@@ -213,7 +213,7 @@ function CommReplyAdvisorEditor({
     try {
       await navigator.clipboard.writeText(draftText.trim())
       setCopied(true)
-      setNotice({ ok: true, text: '已复制回复话术，可粘贴到原平台聊天窗口人工确认后发送' })
+      setNotice({ ok: true, text: '已复制回复话术，可在手机 APP 或择栖专用窗口原聊天页粘贴确认后发送' })
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
       setNotice({ ok: false, text: '剪贴板复制失败，请手动全选复制' })
@@ -475,10 +475,11 @@ function CommReplyAdvisorEditor({
               type="button"
               size="sm"
               onClick={() => void handleOpenChat()}
+              title="在择栖专用窗口打开原聊天页（保持登录态不顶号，日常沟通也推荐手机 APP）"
               className="h-8 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <ExternalLink className="mr-1 h-3.5 w-3.5" />
-              受控浏览器打开原聊天页
+              在择栖专用窗口打开原聊天页
             </Button>
           </div>
         </div>

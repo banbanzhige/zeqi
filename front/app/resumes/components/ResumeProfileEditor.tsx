@@ -18,6 +18,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip } from '@/components/ui/tooltip'
+import { mergeTagsCaseInsensitive, parseTagStringCaseInsensitive, splitTagInput } from '@/lib/tag-input'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   ParsedResumeDraft,
@@ -116,31 +117,13 @@ export default function ResumeProfileEditor({
   const addSkillTag = (kind: 'core' | 'bonus') => {
     const raw = (kind === 'core' ? coreSkillInput : bonusSkillInput).trim()
     if (!raw) return
-    const items = raw
-      .split(/[,，、;\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)
+    const items = splitTagInput(raw)
+    if (items.length === 0) return
     if (kind === 'core') {
-      setCoreSkills((prev) => {
-        const next = [...prev]
-        for (const item of items) {
-          if (!next.some((x) => x.toLowerCase() === item.toLowerCase()) && next.length < 24) {
-            next.push(item)
-          }
-        }
-        return next
-      })
+      setCoreSkills((prev) => mergeTagsCaseInsensitive(prev, items, 24))
       setCoreSkillInput('')
     } else {
-      setBonusSkills((prev) => {
-        const next = [...prev]
-        for (const item of items) {
-          if (!next.some((x) => x.toLowerCase() === item.toLowerCase()) && next.length < 24) {
-            next.push(item)
-          }
-        }
-        return next
-      })
+      setBonusSkills((prev) => mergeTagsCaseInsensitive(prev, items, 24))
       setBonusSkillInput('')
     }
   }
@@ -149,6 +132,20 @@ export default function ResumeProfileEditor({
     const yearsVal = yearsText.trim() !== '' && !Number.isNaN(Number(yearsText)) ? Number(yearsText) : null
     const minVal = salaryMinText.trim() !== '' && !Number.isNaN(Number(salaryMinText)) ? Number(salaryMinText) : null
     const maxVal = salaryMaxText.trim() !== '' && !Number.isNaN(Number(salaryMaxText)) ? Number(salaryMaxText) : null
+    const nextCoreSkills = coreSkillInput.trim()
+      ? mergeTagsCaseInsensitive(coreSkills, splitTagInput(coreSkillInput), 24)
+      : coreSkills
+    const nextBonusSkills = bonusSkillInput.trim()
+      ? mergeTagsCaseInsensitive(bonusSkills, splitTagInput(bonusSkillInput), 24)
+      : bonusSkills
+    if (coreSkillInput.trim()) {
+      setCoreSkills(nextCoreSkills)
+      setCoreSkillInput('')
+    }
+    if (bonusSkillInput.trim()) {
+      setBonusSkills(nextBonusSkills)
+      setBonusSkillInput('')
+    }
 
     const nextDraft: ParsedResumeDraft = {
       ...draft,
@@ -158,8 +155,8 @@ export default function ResumeProfileEditor({
       homeCity: homeCity.trim(),
       expectedSalaryMinK: minVal,
       expectedSalaryMaxK: maxVal,
-      coreSkills,
-      bonusSkills,
+      coreSkills: nextCoreSkills,
+      bonusSkills: nextBonusSkills,
       summaryText: greetingDraft.trim(),
     }
     const ok = await onSaveContent(
@@ -204,11 +201,7 @@ export default function ResumeProfileEditor({
       name,
       role: projRole.trim(),
       period: projPeriod.trim(),
-      techStack: projTechText
-        .split(/[,，、;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .slice(0, 12),
+      techStack: parseTagStringCaseInsensitive(projTechText, 12),
       highlights: projHighlightsText
         .split(/\r?\n/)
         .map((s) => s.replace(/^[-*•]\s*/, '').trim())

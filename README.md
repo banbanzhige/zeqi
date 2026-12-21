@@ -446,6 +446,7 @@ zeqi/
   - **[@Hummin12356](https://github.com/Hummin12356)**：贡献 macOS `.app` / `.dmg` 桌面端打包与真机验签链路（[#17](https://github.com/banbanzhige/zeqi/pull/17)）。
   - **[@Sisyphus-seeker](https://github.com/Sisyphus-seeker)**：修复受限 Windows 环境下系统托盘初始化失败导致的桌面壳闪退问题（[#1](https://github.com/banbanzhige/zeqi/pull/1)）。
 - **产品建议与社区反馈**：
+  - **B 站志愿者测试员 `@相遇`**：在 `v1.2.5` 与 `v1.2.6` 多轮内测期间持续承担大量真机实测、对照验证与问题排查反馈，直接推动攻克 Boss 图片简历秒级送达与半开断连防护、PC 网页端单会话窗口收口、关键词批量拆词与常拒精准调优以及多项交互细节修复。
   - **[@SIGEER2222](https://github.com/SIGEER2222)**：连续提出沟通回复参谋、岗位池防积压水位闸、卡片消息分流、拒岗原因回流与每日跟进简报等 5 项高价值方案建议（[#2](https://github.com/banbanzhige/zeqi/issues/2)–[#6](https://github.com/banbanzhige/zeqi/issues/6)），均已落地正式版本。
   - 同时感谢 **[@bfrontend](https://github.com/bfrontend)**（[#16](https://github.com/banbanzhige/zeqi/issues/16)）以及所有在 GitHub Issues 与 B 站评论区反馈使用体验、提供平台改版线索、分享求职场景与点亮 Star 的朋友们——每一条认真写下的反馈，都在让择栖变得更稳、更顺手。
 

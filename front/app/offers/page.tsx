@@ -2169,7 +2169,7 @@ function OffersWorkbenchInner() {
                         <div className="flex flex-wrap items-center gap-1.5 max-w-full">
                           {selectedItem.jobId != null ? (
                             <Link
-                              href={`${getPlatformDescriptor(selectedItem.platform).routePath}?tab=jobs&jobId=${selectedItem.jobId}`}
+                              href={`${getPlatformDescriptor(selectedItem.platform).routePath}?tab=jobs&jobId=${selectedItem.jobId}${selectedItem.trackId != null && selectedItem.trackId > 0 ? `&trackId=${selectedItem.trackId}` : ''}`}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
                             >
                               原岗详情
@@ -2181,7 +2181,7 @@ function OffersWorkbenchInner() {
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(selectedItem.externalUrl), selectedItem.platform)}
-                              title="在择栖已登录的受控浏览器中打开原平台"
+                              title="在择栖专用窗口中打开原平台（保持登录态不顶号）"
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
                             >
                               原平台查看
@@ -2256,7 +2256,7 @@ function OffersWorkbenchInner() {
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(selectedItem.latestComm?.externalUrl), selectedItem.latestComm?.platform || selectedItem.platform)}
-                                  title="在择栖已登录的受控浏览器中打开沟通页回复"
+                                  title="在择栖专用窗口中打开沟通页回复（日常聊天也推荐手机 APP）"
                                   className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
                                 >
                                   去原平台回复
@@ -4198,8 +4198,8 @@ function OffersWorkbenchInner() {
                         onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(commDrawerSnap.externalUrl), commDrawerSnap.platform)}
                         title={
                           commDrawerSnap.hasDirectDetailUrl === false
-                            ? '该条记录暂缺单岗直达链接，将在受控浏览器打开原平台求职进展列表'
-                            : '在择栖已登录的受控浏览器中查看原平台 JD'
+                            ? '该条记录暂缺单岗直达链接，将在择栖专用窗口打开原平台求职进展列表'
+                            : '在择栖专用窗口中查看原平台 JD'
                         }
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-3 py-2 text-xs text-muted-foreground hover:text-foreground transition-colors"
                       >

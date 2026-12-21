@@ -33,6 +33,13 @@ import { CommuteOriginField } from '@/app/components/CommuteOriginField'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { createSSEWithBackoff } from '@/lib/sse'
+import {
+  TAG_DELIMITER_TEST,
+  TAG_TRAILING_DELIMITER_TEST,
+  hasTagCaseInsensitive,
+  mergeTagsCaseInsensitive,
+  splitTagInput,
+} from '@/lib/tag-input'
 import { isImeSafeEnter } from '@/lib/utils'
 import ResumeParseReviewModal, { AppliedResumeChanges } from './components/ResumeParseReviewModal'
 import ResumeSanitizePreviewModal, { SanitizePreviewTarget } from './components/ResumeSanitizePreviewModal'
@@ -277,6 +284,9 @@ function InlineChipInput({
   optionsHeader,
   dropdownPrefix,
   allowCustom = true,
+  allowBatchSplit = false,
+  resetKey,
+  onDraftChange,
   chipTone = 'emerald',
   maxVisibleChips,
   icon,
@@ -293,6 +303,9 @@ function InlineChipInput({
   optionsHeader?: string
   dropdownPrefix?: React.ReactNode
   allowCustom?: boolean
+  allowBatchSplit?: boolean
+  resetKey?: string | number | null
+  onDraftChange?: (draft: string) => void
   chipTone?: 'emerald' | 'rose'
   maxVisibleChips?: number
   icon?: React.ReactNode
@@ -302,6 +315,21 @@ function InlineChipInput({
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const isComposingRef = useRef(false)
+  const onDraftChangeRef = useRef(onDraftChange)
+  onDraftChangeRef.current = onDraftChange
+
+  const updateDraft = (next: string) => {
+    setDraft(next)
+    onDraftChangeRef.current?.(next)
+  }
+
+  useEffect(() => {
+    setDraft('')
+    setOpen(false)
+    isComposingRef.current = false
+    onDraftChangeRef.current?.('')
+  }, [resetKey])
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -320,29 +348,50 @@ function InlineChipInput({
     return list.filter((item) => item.toLowerCase().includes(q))
   }, [options, draft])
 
-  const commitDraft = () => {
+  const commitRaw = (raw: string) => {
     if (!allowCustom) {
       if (filteredOptions.length > 0 && !values.includes(filteredOptions[0])) {
         onChange([...values, filteredOptions[0]])
-        setDraft('')
+        updateDraft('')
       }
       return
     }
-    const parts = draft
+    if (allowBatchSplit) {
+      const parts = splitTagInput(raw)
+      if (parts.length === 0) {
+        if (raw) updateDraft('')
+        return
+      }
+      onChange(mergeTagsCaseInsensitive(values, parts))
+      updateDraft('')
+      return
+    }
+    const parts = raw
       .replace(/，/g, ',')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
     if (parts.length === 0) return
     onChange(Array.from(new Set([...values, ...parts])))
-    setDraft('')
+    updateDraft('')
   }
 
+  const commitDraft = () => commitRaw(draft)
+
   const toggleItem = (item: string) => {
-    if (values.includes(item)) {
-      onChange(values.filter((v) => v !== item))
+    const matched = allowBatchSplit ? hasTagCaseInsensitive(values, item) : values.includes(item)
+    if (matched) {
+      onChange(
+        allowBatchSplit
+          ? values.filter((v) => v.trim().toLowerCase() !== item.trim().toLowerCase())
+          : values.filter((v) => v !== item)
+      )
     } else {
-      onChange([...values, item])
+      onChange(allowBatchSplit ? mergeTagsCaseInsensitive(values, [item]) : [...values, item])
+    }
+    const q = draft.trim().toLowerCase()
+    if (q && item.toLowerCase().includes(q)) {
+      updateDraft('')
     }
   }
 
@@ -371,6 +420,7 @@ function InlineChipInput({
         {values.length > 0 && (
           <button
             type="button"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => onChange([])}
             className="text-[11px] leading-none text-muted-foreground hover:text-red-500 transition-colors shrink-0"
           >
@@ -406,6 +456,7 @@ function InlineChipInput({
             <span className="truncate">{item}</span>
             <button
               type="button"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={(e) => {
                 e.stopPropagation()
                 onChange(values.filter((v) => v !== item))
@@ -439,18 +490,75 @@ function InlineChipInput({
           onFocus={() => {
             if (hasDropdown) setOpen(true)
           }}
+          onCompositionStart={() => {
+            isComposingRef.current = true
+          }}
+          onCompositionEnd={(e) => {
+            isComposingRef.current = false
+            const val = e.currentTarget.value
+            if (allowCustom && allowBatchSplit && TAG_DELIMITER_TEST.test(val)) {
+              commitRaw(val)
+            }
+          }}
+          onPaste={(e) => {
+            if (!allowCustom || !allowBatchSplit) return
+            const pasted = e.clipboardData?.getData('text') || ''
+            if (!TAG_DELIMITER_TEST.test(pasted)) return
+            e.preventDefault()
+            const el = e.currentTarget
+            const start = el.selectionStart ?? draft.length
+            const end = el.selectionEnd ?? draft.length
+            const combined = `${draft.slice(0, start)}${pasted}${draft.slice(end)}`
+            commitRaw(combined)
+          }}
           onChange={(e) => {
             const val = e.target.value
-            if (allowCustom && (val.endsWith(',') || val.endsWith('，'))) {
-              const cleaned = val.slice(0, -1).trim()
-              if (cleaned) {
-                onChange(Array.from(new Set([...values, cleaned])))
+            if (allowCustom && allowBatchSplit && !isComposingRef.current && TAG_DELIMITER_TEST.test(val)) {
+              if (TAG_TRAILING_DELIMITER_TEST.test(val)) {
+                commitRaw(val)
+                return
               }
-              setDraft('')
+              const lastDelimIdx = Math.max(
+                val.lastIndexOf(','),
+                val.lastIndexOf('，'),
+                val.lastIndexOf('、'),
+                val.lastIndexOf(';'),
+                val.lastIndexOf('；'),
+                val.lastIndexOf('\n'),
+                val.lastIndexOf('\r')
+              )
+              const completedPart = val.slice(0, lastDelimIdx)
+              const remainder = val.slice(lastDelimIdx + 1)
+              const parts = splitTagInput(completedPart)
+              if (parts.length > 0) {
+                onChange(mergeTagsCaseInsensitive(values, parts))
+              }
+              updateDraft(remainder)
+              if (hasDropdown) setOpen(true)
               return
             }
-            setDraft(val)
+            if (allowCustom && !allowBatchSplit && (val.endsWith(',') || val.endsWith('，'))) {
+              const parts = val
+                .replace(/，/g, ',')
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+              if (parts.length > 0) {
+                onChange(Array.from(new Set([...values, ...parts])))
+              }
+              updateDraft('')
+              return
+            }
+            updateDraft(val)
             if (hasDropdown) setOpen(true)
+          }}
+          onBlur={(e) => {
+            if (e.relatedTarget && containerRef.current?.contains(e.relatedTarget as Node)) {
+              return
+            }
+            if (allowCustom && allowBatchSplit && !isComposingRef.current && draft.trim()) {
+              commitRaw(draft)
+            }
           }}
           onKeyDown={(e) => {
             if (isImeSafeEnter(e)) {
@@ -467,7 +575,7 @@ function InlineChipInput({
               ? placeholder
               : singleRow
               ? (allowCustom ? '添加...' : '筛选...')
-              : (allowCustom ? '回车继续添加...' : '输入筛选...')
+              : (allowCustom ? (allowBatchSplit ? '回车或顿号/逗号继续添加...' : '回车继续添加...') : '输入筛选...')
           }
           className={`flex-1 bg-transparent py-1 text-sm outline-none placeholder:text-muted-foreground/65 ${
             singleRow ? 'min-w-[44px]' : 'min-w-[96px]'
@@ -477,6 +585,7 @@ function InlineChipInput({
         {hasDropdown && (
           <button
             type="button"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={(e) => {
               e.stopPropagation()
               setOpen((v) => !v)
@@ -490,7 +599,10 @@ function InlineChipInput({
       </div>
 
       {open && hasDropdown && (
-        <div className="absolute z-40 mt-1 w-full rounded-xl border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-xl p-2.5 max-h-60 overflow-y-auto space-y-2">
+        <div
+          onMouseDown={(e) => e.preventDefault()}
+          className="absolute z-40 mt-1 w-full rounded-xl border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 shadow-xl p-2.5 max-h-60 overflow-y-auto space-y-2"
+        >
           {allOptionsSelected && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
               <span>已全选全部 {options!.length} 项（等价于留空「不限」）</span>
@@ -546,7 +658,7 @@ function InlineChipInput({
             ) : (
               <div className="flex flex-wrap gap-1.5">
                 {filteredOptions.map((opt) => {
-                  const active = values.includes(opt)
+                  const active = allowBatchSplit ? hasTagCaseInsensitive(values, opt) : values.includes(opt)
                   return (
                     <button
                       key={opt}
@@ -683,6 +795,9 @@ export default function PreferencesPage() {
   const trackDraftVersionRef = useRef(0)
   const saveOperationRef = useRef(0)
   const pendingResumeChoice = useRef<{ id: number } | null>(null)
+  const pendingTagDraftsRef = useRef<
+    Partial<Record<'targetRoles' | 'coreSkills' | 'bonusSkills' | 'excludeKeywords', string>>
+  >({})
   const setProfile = (next: PreferenceProfile | null) => {
     if (
       switchingTrackId !== null ||
@@ -892,6 +1007,7 @@ export default function PreferencesPage() {
     }
     setProfileState(p)
     setSavedProfileSnapshot(p)
+    pendingTagDraftsRef.current = {}
     setLoadedProfileTrackId(trackId)
     loadedProfileTrackIdRef.current = trackId
     setHasDirtyProfile(false)
@@ -1203,8 +1319,32 @@ export default function PreferencesPage() {
     ) {
       return false
     }
-    const targetProfile = overrideProfile ?? profile
+    let targetProfile = overrideProfile ?? profile
     if (!targetProfile) return false
+    if (!overrideProfile) {
+      const pending = pendingTagDraftsRef.current
+      const pendingKeys = ['targetRoles', 'coreSkills', 'bonusSkills', 'excludeKeywords'] as const
+      let flushedProfile = targetProfile
+      let hasFlushed = false
+      for (const field of pendingKeys) {
+        const raw = pending[field]
+        if (raw && raw.trim()) {
+          const parts = splitTagInput(raw)
+          if (parts.length > 0) {
+            flushedProfile = {
+              ...flushedProfile,
+              [field]: mergeTagsCaseInsensitive(flushedProfile[field], parts),
+            }
+            hasFlushed = true
+          }
+          pending[field] = ''
+        }
+      }
+      if (hasFlushed) {
+        targetProfile = flushedProfile
+        setProfile(flushedProfile)
+      }
+    }
     // 保存前做全 4 页必填项校验；若有遗漏则自动切到对应分页并高亮提醒
     for (const t of TABS) {
       const { errors, fieldKeys } = validateTab(t.id, targetProfile)
@@ -1350,6 +1490,7 @@ export default function PreferencesPage() {
           if (Array.isArray(data.resumes)) setResumes(data.resumes)
         }
         setSaveNotice({ success: true, text: data.message || '求职岗位配置已保存' })
+        setInsightsRefreshSignal((n) => n + 1)
         return true
       }
       setSaveNotice({ success: false, text: data.message || '保存失败，请稍后重试' })
@@ -1365,7 +1506,8 @@ export default function PreferencesPage() {
   const handleAdoptFeedbackSuggestion = async (suggestion: FeedbackTuningSuggestion): Promise<boolean> => {
     if (!profile || saving || switchingTrackId !== null || selectedTrackId !== selectedTrackIdRef.current) return false
     if (suggestion.actionType === 'INFO') {
-      setActiveTab('filters')
+      const targetTab = suggestion.suggestedValue === 'redlines' ? 'redlines' : 'filters'
+      setActiveTab(targetTab)
       window.scrollTo({ top: 0, behavior: 'smooth' })
       return true
     }
@@ -1395,16 +1537,20 @@ export default function PreferencesPage() {
       } else if (suggestion.actionType === 'ADD_EXCLUDE_KEYWORD') {
         const kw = (suggestion.suggestedValue || '').trim()
         if (kw) {
-          const exists = (nextProfile.excludeKeywords || []).some(
-            (x) => x.trim().toLowerCase() === kw.toLowerCase()
-          )
-          if (!exists) {
-            nextProfile = {
-              ...nextProfile,
-              excludeKeywords: [...(nextProfile.excludeKeywords || []), kw],
-            }
+          nextProfile = {
+            ...nextProfile,
+            excludeKeywords: mergeTagsCaseInsensitive(nextProfile.excludeKeywords || [], [kw]),
           }
         }
+      }
+      // 若当前页面存在未保存草稿，仅将建议合并到草稿而不自动整表覆盖保存，避免顺带提交半成品编辑或冲掉草稿。
+      if (hasUnsavedChanges) {
+        setProfile(nextProfile)
+        setSaveNotice({
+          success: true,
+          text: `已将建议「${suggestion.title}」合并到当前配置草稿，点击右上角保存按钮后生效`,
+        })
+        return true
       }
       const ok = await handleSave(nextProfile)
       if (ok) setInsightsRefreshSignal((n) => n + 1)
@@ -2078,11 +2224,16 @@ export default function PreferencesPage() {
             <CardContent className="space-y-4">
               <InlineChipInput
                 label="目标岗位方向 / 搜索关键词"
-                tip="回车或逗号添加多个关键词，本岗位采集时将按这些词搜索职位。"
+                tip="每个词块按完整词匹配；输入关键词后按回车添加，多个词请用顿号、逗号或分号拆开，支持批量粘贴；本方向采集时将按这些词搜索职位。"
                 required
+                allowBatchSplit
+                resetKey={selectedTrackId}
+                onDraftChange={(val) => {
+                  pendingTagDraftsRef.current.targetRoles = val
+                }}
                 hasError={missingFieldKeys.includes('targetRoles')}
                 values={profile.targetRoles}
-                placeholder="如：电商运营、AI产品经理、Java后端、UI设计、财务分析..."
+                placeholder="输入关键词按回车添加，支持顿号/逗号批量粘贴，如：电商运营"
                 onChange={(next) => {
                   setProfile({ ...profile, targetRoles: next })
                   if (next.length > 0) setMissingFieldKeys((prev) => prev.filter((k) => k !== 'targetRoles'))
@@ -2150,13 +2301,18 @@ export default function PreferencesPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <InlineChipInput
                   label="核心技能 / 能力标签（推荐）"
-                  tip="重点计分项；命中率直接影响岗位匹配分与 JD 高亮，点击输入框可切换行业词库点选或自由回车添加。"
+                  tip="重点计分项；命中率直接影响岗位匹配分与 JD 高亮，可点选词库，或输入后回车、用顿号/逗号/分号批量添加。"
+                  allowBatchSplit
+                  resetKey={selectedTrackId}
+                  onDraftChange={(val) => {
+                    pendingTagDraftsRef.current.coreSkills = val
+                  }}
                   hasError={missingFieldKeys.includes('coreSkills')}
                   values={profile.coreSkills}
-                  placeholder="点击选择行业常用能力，或输入回车添加..."
+                  placeholder="点击选行业常用能力，或输入回车添加（支持顿号/逗号批量粘贴）..."
                   options={activeSkillGroup.skills}
                   dropdownPrefix={industryDropdownSwitcher}
-                  optionsHeader={`${activeSkillGroup.label} · 快捷多选（也可直接输入按回车）：`}
+                  optionsHeader={`${activeSkillGroup.label} · 快捷多选（也可直接输入按回车或批量粘贴）：`}
                   onChange={(next) => {
                     setProfile({ ...profile, coreSkills: next })
                     if (next.length > 0) setMissingFieldKeys((prev) => prev.filter((k) => k !== 'coreSkills'))
@@ -2164,9 +2320,14 @@ export default function PreferencesPage() {
                 />
                 <InlineChipInput
                   label="加分技能（可选）"
-                  tip="非刚需亮点技能，命中后可在综合评分与 JD 核对中加分。"
+                  tip="非刚需亮点技能，命中后可在综合评分与 JD 核对中加分；支持回车或顿号/逗号/分号批量添加。"
+                  allowBatchSplit
+                  resetKey={selectedTrackId}
+                  onDraftChange={(val) => {
+                    pendingTagDraftsRef.current.bonusSkills = val
+                  }}
                   values={profile.bonusSkills}
-                  placeholder="如：AI工具提效、直播投流、SQL、英语六级、CPA..."
+                  placeholder="输入亮点技能按回车添加，支持顿号/逗号批量粘贴，如：SQL"
                   onChange={(next) => setProfile({ ...profile, bonusSkills: next })}
                 />
               </div>
@@ -2514,6 +2675,7 @@ export default function PreferencesPage() {
                 <InlineChipInput
                   label="意向行业"
                   tip="留空表示不限行业，可点击多选或输入自定义行业。"
+                  resetKey={selectedTrackId}
                   values={profile.preferredIndustries}
                   placeholder="留空不限，点击选择或输入筛选行业..."
                   options={catalog.industries}
@@ -2693,11 +2855,17 @@ export default function PreferencesPage() {
             <CardContent className="space-y-3">
               <InlineChipInput
                 label="排雷关键词"
+                tip="每个词块按完整词匹配（如“高压”和“低压”需拆成两个词块）；输入后按回车或用顿号/逗号分隔添加，命中后自动扣分并在推荐理由最前方标红提醒。"
+                allowBatchSplit
+                resetKey={selectedTrackId}
+                onDraftChange={(val) => {
+                  pendingTagDraftsRef.current.excludeKeywords = val
+                }}
                 values={profile.excludeKeywords}
-                placeholder="点击选常见避坑词，或输入回车添加，如：培训贷、电销、出差、单休..."
+                placeholder="点击选常见避坑词，或输入回车添加（支持顿号/逗号批量粘贴），如：出差"
                 options={Array.from(new Set([...activeSkillGroup.excludes, ...QUICK_EXCLUDE_KEYWORDS]))}
                 dropdownPrefix={industryDropdownSwitcher}
-                optionsHeader={`${activeSkillGroup.label} · 常见避坑关键词（点击快捷加入，也可输入按回车）：`}
+                optionsHeader={`${activeSkillGroup.label} · 常见避坑关键词（点击快捷加入，也可输入按回车或批量粘贴）：`}
                 chipTone="rose"
                 onChange={(next) => setProfile({ ...profile, excludeKeywords: next })}
               />

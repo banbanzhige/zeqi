@@ -2,24 +2,29 @@ import { API_BASE } from '@/lib/api'
 
 const FALLBACK_NOTICE_ID = 'controlled-browser-fallback'
 
-function showBrowserLink(url: string) {
+function showControlledNotice(text: string, fallbackUrl?: string) {
+  if (typeof document === 'undefined') return
   document.getElementById(FALLBACK_NOTICE_ID)?.remove()
   const notice = document.createElement('aside')
   notice.id = FALLBACK_NOTICE_ID
-  notice.setAttribute('aria-label', '打开原页')
+  notice.setAttribute('aria-label', '打开原页提示')
   notice.className = 'fixed inset-x-4 bottom-4 z-[100000] flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-border bg-popover px-4 py-2 text-sm text-popover-foreground shadow-lg sm:left-auto'
 
   const message = document.createElement('p')
   message.setAttribute('role', 'alert')
-  message.textContent = '原页未能自动打开'
+  message.textContent = text
+  notice.append(message)
 
-  const link = document.createElement('a')
-  link.href = url
-  link.target = '_blank'
-  link.rel = 'noopener noreferrer'
-  link.className = 'inline-flex min-h-11 items-center rounded px-1 font-semibold underline underline-offset-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2'
-  link.textContent = '用浏览器打开'
-  link.addEventListener('click', () => notice.remove())
+  if (fallbackUrl) {
+    const link = document.createElement('a')
+    link.href = fallbackUrl
+    link.target = '_blank'
+    link.rel = 'noopener noreferrer'
+    link.className = 'inline-flex min-h-11 items-center rounded px-1 font-semibold underline underline-offset-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2'
+    link.textContent = '用浏览器打开'
+    link.addEventListener('click', () => notice.remove())
+    notice.append(link)
+  }
 
   const close = document.createElement('button')
   close.type = 'button'
@@ -27,8 +32,28 @@ function showBrowserLink(url: string) {
   close.textContent = '关闭'
   close.addEventListener('click', () => notice.remove())
 
-  notice.append(message, link, close)
-  document.body.append(notice)
+  notice.append(close)
+  document.body.appendChild(notice)
+}
+
+const CONTROLLED_COMMERCIAL_DOMAINS = [
+  'zhipin.com',
+  'zhaopin.com',
+  'liepin.com',
+  '51job.com',
+  'wpinjobs.com',
+  'gxrc.com',
+]
+
+function isControlledCommercialHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/\.+$/, '')
+  return CONTROLLED_COMMERCIAL_DOMAINS.some(
+    (domain) => lower === domain || lower.endsWith(`.${domain}`)
+  )
+}
+
+function showBrowserLink(url: string, text = '原页未能自动打开') {
+  showControlledNotice(text, url)
 }
 
 function openInSystemBrowser(url: URL) {
@@ -54,9 +79,81 @@ function openInSystemBrowser(url: URL) {
 }
 
 /**
- * 优先在择栖已登录的受控浏览器（抓取浏览器）中打开招聘平台原岗页，
- * 方便用户直接带登录态查看完整岗位详情或与 HR 沟通；
- * 若后端不可达、受控浏览器无法拉起或链接不属于四大招聘平台，自动平滑回退到常规浏览器打开。
+ * 仅用于免登录公开站点或外部非托管链接，在用户自己的系统默认浏览器中打开。
+ * // [PIT-08] Boss 直聘与智联招聘服务端实施 PC 网页端账号级单会话互踢，严禁将商业招聘平台原页/聊天页导流到此函数（2026-12-21 真机实证）
+ */
+export function openInUserBrowser(url?: string | null): void {
+  let target: URL
+  try {
+    target = new URL((url || '').trim())
+  } catch {
+    return
+  }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') return
+  openInSystemBrowser(target)
+}
+
+export interface RiskVerifyOpenResult {
+  opened: boolean
+  message?: string
+}
+
+/**
+ * [T-52] 仅限「安全验证 / 滑块验证恢复采集」场景使用：
+ * 必须在择栖受控浏览器上下文内完成滑块验证才能放行同一采集会话；
+ * 当受控窗口忙碌、超时或失败时严禁自动回退到用户系统浏览器，由调用方明确提示用户在专用窗口中完成验证。
+ */
+export async function openRiskVerifyInControlledBrowser(
+  url?: string | null,
+  platform?: string
+): Promise<RiskVerifyOpenResult> {
+  let target: URL
+  try {
+    target = new URL((url || '').trim())
+  } catch {
+    return { opened: false, message: '验证页链接无效，请直接切到择栖专用窗口完成验证' }
+  }
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+    return { opened: false, message: '验证页链接协议不支持，请直接切到择栖专用窗口完成验证' }
+  }
+
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 8_000)
+  try {
+    const res = await fetch(`${API_BASE}/api/playwright/open-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: target.href, platform }),
+      signal: controller.signal,
+    })
+    const data = await res.json().catch(() => null)
+    if (res.ok && data?.success) {
+      return { opened: true, message: typeof data.message === 'string' ? data.message : undefined }
+    }
+    return {
+      opened: false,
+      message:
+        (typeof data?.message === 'string' && data.message.trim()) ||
+        '未能自动在择栖专用窗口打开验证页，请等待当前任务空闲后重试，或直接切到择栖专用窗口完成验证（请勿在日常浏览器中验证）',
+    }
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    return {
+      opened: false,
+      message: isAbort
+        ? '拉起择栖专用窗口超时，请直接切到择栖专用窗口完成验证后再点击继续采集（请勿在日常浏览器中验证）'
+        : '未能连接择栖专用窗口，请确认后台运行正常后重试，或直接切到择栖专用窗口完成验证（请勿在日常浏览器中验证）',
+    }
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+/**
+ * [T-52] 优先在择栖已登录的专用受控窗口中打开商业招聘平台原岗页或聊天页：
+ * // [PIT-08] Boss 直聘与智联招聘服务端实施 PC 网页端单会话互踢，电脑端必须共用择栖受控窗口登录态，避免在另一电脑浏览器重复扫码导致掉线（2026-12-21 真机实证）
+ * - 免登录公开源（央国企招聘 `soe`）或非六大商业招聘平台域名（后端 400 拒收）直接走系统浏览器；
+ * - 受控窗口忙碌（`BUSY`）、超时或受控打开失败时仅弹出轻提示，严禁静默跳系统浏览器诱导重复登录。
  */
 export async function openInControlledBrowser(url?: string | null, platform?: string): Promise<void> {
   let target: URL
@@ -75,25 +172,46 @@ export async function openInControlledBrowser(url?: string | null, platform?: st
 
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 8_000)
+  let res: Response
+  let data: Record<string, unknown> | null = null
   try {
-    const res = await fetch(`${API_BASE}/api/playwright/open-url`, {
+    res = await fetch(`${API_BASE}/api/playwright/open-url`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: target.href, platform }),
       signal: controller.signal,
     })
-    if (res.ok && (await res.json())?.success) return
-  } catch {
-    // 连接失败时使用系统浏览器。
+    data = await res.json().catch(() => null)
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    if (isAbort) {
+      showControlledNotice('打开择栖专用窗口超时，请稍候重试或直接切到该窗口查看')
+    } else {
+      // 仅在择栖后台不可达时提供需手动点击的兜底链接，绝不自动弹窗跳转
+      showBrowserLink(target.href, '暂未连上择栖后台，未能自动在专用窗口打开')
+    }
+    return
   } finally {
     clearTimeout(timeout)
   }
-  openInSystemBrowser(target)
+
+  if (res.ok && data?.success) return
+
+  // 非六大商业招聘平台域名（例如外部企业官网链接）后端返回 400，交由系统浏览器安全打开
+  if (res.status === 400 && !isControlledCommercialHost(target.hostname)) {
+    openInSystemBrowser(target)
+    return
+  }
+
+  const msg =
+    (typeof data?.message === 'string' && data.message.trim()) ||
+    '择栖专用窗口正忙，请稍候重试或直接切到该窗口查看（请勿在另一电脑浏览器重复登录）'
+  showControlledNotice(msg)
 }
 
 /**
  * 绑定到 `<a href={url} target="_blank">` 的点击事件：
- * 普通左键点击优先走择栖受控浏览器打开；按住 Ctrl / Cmd / Shift 或中键时保留原生打开方式。
+ * 普通左键点击优先走择栖专用受控窗口打开（免登录央国企走系统浏览器）；按住 Ctrl / Cmd / Shift 或中键时保留原生打开方式。
  */
 export function handleControlledJobLinkClick(
   event: {

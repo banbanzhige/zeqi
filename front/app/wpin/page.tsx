@@ -9,7 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { API_BASE } from '@/lib/api'
-import { openInControlledBrowser } from '@/lib/controlled-browser'
+import { openRiskVerifyInControlledBrowser } from '@/lib/controlled-browser'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
@@ -235,12 +235,19 @@ export default function WpinPage() {
             type="button"
             size="sm"
             variant="outline"
-            onClick={() =>
-              void openInControlledBrowser(
+            onClick={() => {
+              setResumeError(null)
+              void openRiskVerifyInControlledBrowser(
                 monitorStatus.riskVerifyUrl || 'https://www.wpinjobs.com/home/jobs/jobs_list.htm',
                 'wpin'
-              )
-            }
+              ).then((result) => {
+                if (!result.opened) {
+                  setResumeError(
+                    result.message || '未能自动打开择栖专用窗口，请直接切到该窗口完成滑块验证后再继续采集'
+                  )
+                }
+              })
+            }}
             className="h-8 text-xs border-rose-500/40 text-rose-700 dark:text-rose-200"
           >
             <ExternalLink className="mr-1 h-3.5 w-3.5" />
