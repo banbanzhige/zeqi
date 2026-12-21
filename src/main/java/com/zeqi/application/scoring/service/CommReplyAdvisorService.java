@@ -252,9 +252,12 @@ public class CommReplyAdvisorService {
         String templateCode = req != null ? clampNullable(req.getTemplateCode(), 40) : null;
         boolean wantAi = req == null || req.getUseAi() == null || Boolean.TRUE.equals(req.getUseAi());
 
+        String effectiveCard = PlatformCommSyncService.effectiveCardType(snap);
+        String incomingPreviewForRisk = PlatformCommSyncService.isConfirmedOutgoing(snap)
+                ? null : snap.getLastMessagePreview();
         List<String> riskTags = detectRiskTags(
-                snap.getCardType(),
-                snap.getLastMessagePreview(),
+                effectiveCard,
+                incomingPreviewForRisk,
                 contextPaste,
                 clampNullable(rawGoal, 400)
         );
@@ -307,9 +310,12 @@ public class CommReplyAdvisorService {
         String contextPaste = clampNullable(req.getContextPaste(), 4000);
         String draftText = req.getDraftText().trim();
         String strategyNotes = clampNullable(req.getStrategyNotes(), 1500);
+        String effectiveCard = PlatformCommSyncService.effectiveCardType(snap);
+        String incomingPreviewForRisk = PlatformCommSyncService.isConfirmedOutgoing(snap)
+                ? null : snap.getLastMessagePreview();
         List<String> riskTags = detectRiskTags(
-                snap.getCardType(),
-                snap.getLastMessagePreview(),
+                effectiveCard,
+                incomingPreviewForRisk,
                 contextPaste,
                 draftText
         );
@@ -346,8 +352,9 @@ public class CommReplyAdvisorService {
             user.append("- 对方职位：").append(snap.getHrTitle().trim()).append('\n');
         }
         user.append("- 沟通状态：").append(PlatformCommSyncService.commStatusLabel(snap.getCommStatus())).append('\n');
-        if (!PlatformCommSyncService.CARD_NONE.equals(PlatformCommSyncService.normalizeCardType(snap.getCardType()))) {
-            user.append("- 识别到的系统卡片事件：").append(PlatformCommSyncService.cardTypeLabel(snap.getCardType())).append('\n');
+        String effectiveCard = PlatformCommSyncService.effectiveCardType(snap);
+        if (!PlatformCommSyncService.CARD_NONE.equals(effectiveCard)) {
+            user.append("- 识别到的系统卡片事件：").append(PlatformCommSyncService.cardTypeLabel(effectiveCard)).append('\n');
         }
         if (isNonBlank(snap.getLastMessagePreview())) {
             user.append("- 最新消息摘要：").append(ResumeSanitizer.sanitizeForExternalAi(snap.getLastMessagePreview())).append('\n');
@@ -546,8 +553,10 @@ public class CommReplyAdvisorService {
     private CommReplyDraftDto toDto(CommReplyDraftEntity entity, PlatformCommSnapshotEntity snap) {
         List<String> tags = readJsonList(entity.getRiskTagsJson());
         if (tags.isEmpty() && Integer.valueOf(1).equals(entity.getIsRisky())) {
-            tags = detectRiskTags(snap != null ? snap.getCardType() : null,
-                    snap != null ? snap.getLastMessagePreview() : null,
+            String effectiveCard = PlatformCommSyncService.effectiveCardType(snap);
+            String incomingPreviewForRisk = snap != null && PlatformCommSyncService.isConfirmedOutgoing(snap)
+                    ? null : (snap != null ? snap.getLastMessagePreview() : null);
+            tags = detectRiskTags(effectiveCard, incomingPreviewForRisk,
                     entity.getContextPaste(), entity.getDraftText());
         }
         return CommReplyDraftDto.builder()

@@ -10,7 +10,9 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -1220,6 +1222,8 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         Set<String> commCols = loadTableColumns(stmt, "platform_comm_snapshot");
+        boolean addedInviteAcked = !commCols.contains("invite_acked");
+        boolean addedInterviewEventKey = !commCols.contains("interview_event_key");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "delivery_event_id", "TEXT");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "card_type", "TEXT NOT NULL DEFAULT 'NONE'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "followup_state", "TEXT NOT NULL DEFAULT 'NONE'");
@@ -1227,6 +1231,13 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "job_availability_status", "TEXT NOT NULL DEFAULT 'UNKNOWN'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "job_availability_note", "TEXT");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "job_availability_checked_at", "TEXT");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "invite_acked", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "interview_evidence", "TEXT");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "interview_event_key", "TEXT");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "interview_event_at", "TEXT");
+        if (addedInviteAcked || addedInterviewEventKey) {
+            backfillLegacyAckedInterviewSnapshots(stmt);
+        }
         stmt.executeUpdate("""
                 UPDATE platform_comm_snapshot
                 SET last_message_from_hr = -1,
@@ -1814,5 +1825,49 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_tsh_last_searched ON targeted_search_history (last_searched_at DESC)");
+    }
+
+    /**
+     * 旧库首次升级补齐 invite_acked / interview_event_key 列时，一次性将“已登记可解析面试排期”或“已进入面试中/终态”
+     * 的历史 INTERVIEW_INVITED 快照回填为 invite_acked = 1，避免旧一面时间过后被普通聊天回复误重亮提醒。
+     */
+    private void backfillLegacyAckedInterviewSnapshots(Statement stmt) throws SQLException {
+        List<Long> idsToAck = new ArrayList<>();
+        try (ResultSet rs = stmt.executeQuery("""
+                SELECT s.id, t.stage, t.next_action_at
+                FROM platform_comm_snapshot s
+                INNER JOIN job_application_tracker t
+                        ON t.platform = s.platform
+                       AND t.job_key = s.matched_job_key
+                WHERE s.comm_status = 'INTERVIEW_INVITED'
+                  AND COALESCE(s.invite_acked, 0) = 0
+                  AND s.interview_event_key IS NULL
+                  AND t.removed_at IS NULL
+                  AND t.stage IN ('INTERVIEW_SCHEDULED', 'INTERVIEWING', 'OFFER', 'REJECTED', 'WITHDRAWN')
+                """)) {
+            while (rs.next()) {
+                long snapId = rs.getLong(1);
+                String stage = rs.getString(2);
+                String nextActionAt = rs.getString(3);
+                if (ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED.equals(stage)) {
+                    if (ApplicationTrackerService.parseFlexibleDateTime(nextActionAt) != null) {
+                        idsToAck.add(snapId);
+                    }
+                } else {
+                    idsToAck.add(snapId);
+                }
+            }
+        }
+        if (idsToAck.isEmpty()) {
+            return;
+        }
+        for (int offset = 0; offset < idsToAck.size(); offset += 500) {
+            List<Long> slice = idsToAck.subList(offset, Math.min(offset + 500, idsToAck.size()));
+            String inClause = slice.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(","));
+            // 同步冻结迁移当时的 last_activity_at 到 interview_event_at 作为历史确认基准，避免后续普通聊天推进覆盖基准
+            stmt.executeUpdate("UPDATE platform_comm_snapshot SET invite_acked = 1, "
+                    + "interview_event_at = COALESCE(interview_event_at, last_activity_at) "
+                    + "WHERE id IN (" + inClause + ") AND COALESCE(invite_acked, 0) = 0");
+        }
     }
 }

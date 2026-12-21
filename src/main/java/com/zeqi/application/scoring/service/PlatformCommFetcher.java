@@ -120,8 +120,35 @@ public interface PlatformCommFetcher {
             String rawSource,
             String cardType,
             String deliveryEventId,
-            NumericReconcileOrigin numericReconcileOrigin
+            NumericReconcileOrigin numericReconcileOrigin,
+            String interviewEvidence,
+            String interviewEventKey,
+            LocalDateTime interviewEventAt
     ) {
+        public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
+                String companyName, String jobName, String salaryText, String hrName, String hrTitle,
+                String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
+                boolean lastMessageFromHr, LocalDateTime lastActivityAt, String lastActivityLabel,
+                String externalUrl, String rawSource, String cardType, String deliveryEventId,
+                NumericReconcileOrigin numericReconcileOrigin, String interviewEvidence) {
+            this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
+                    hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, deliveryEventId,
+                    numericReconcileOrigin, interviewEvidence, null, null);
+        }
+
+        public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
+                String companyName, String jobName, String salaryText, String hrName, String hrTitle,
+                String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
+                boolean lastMessageFromHr, LocalDateTime lastActivityAt, String lastActivityLabel,
+                String externalUrl, String rawSource, String cardType, String deliveryEventId,
+                NumericReconcileOrigin numericReconcileOrigin) {
+            this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
+                    hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, deliveryEventId,
+                    numericReconcileOrigin, null, null, null);
+        }
+
         public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
                 String companyName, String jobName, String salaryText, String hrName, String hrTitle,
                 String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
@@ -129,7 +156,7 @@ public interface PlatformCommFetcher {
                 String externalUrl, String rawSource, String cardType, String deliveryEventId) {
             this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
                     hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
-                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, deliveryEventId, null);
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, deliveryEventId, null, null, null, null);
         }
 
         public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
@@ -139,14 +166,28 @@ public interface PlatformCommFetcher {
                 String externalUrl, String rawSource, String cardType) {
             this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
                     hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
-                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, null, null);
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, null, null, null, null, null);
         }
 
         public FetchedCommItem withNumericReconcileOrigin(NumericReconcileOrigin origin) {
             return new FetchedCommItem(platform, externalThreadKey, externalJobKey, companyName, jobName,
                     salaryText, hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
                     lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType,
-                    deliveryEventId, origin);
+                    deliveryEventId, origin, interviewEvidence, interviewEventKey, interviewEventAt);
+        }
+
+        public FetchedCommItem withInterviewEvidence(String evidence) {
+            return new FetchedCommItem(platform, externalThreadKey, externalJobKey, companyName, jobName,
+                    salaryText, hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
+                    lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType,
+                    deliveryEventId, numericReconcileOrigin, evidence, interviewEventKey, interviewEventAt);
+        }
+
+        public FetchedCommItem withInterviewSignal(String evidence, String eventKey, LocalDateTime eventAt) {
+            return new FetchedCommItem(platform, externalThreadKey, externalJobKey, companyName, jobName,
+                    salaryText, hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
+                    lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType,
+                    deliveryEventId, numericReconcileOrigin, evidence, eventKey, eventAt);
         }
 
         public FetchedCommItem(

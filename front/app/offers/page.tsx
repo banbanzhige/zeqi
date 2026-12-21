@@ -223,6 +223,7 @@ type TrackerChanges = {
   nextActionAt?: string
   salaryNotes?: string
   userNotes?: string
+  unlockStage?: boolean
 }
 
 type CompareItem = {
@@ -2305,13 +2306,22 @@ function OffersWorkbenchInner() {
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
                             {selectedItem.tracker?.manualStageLocked && (
-                              <span
-                                title="已按你的手动选择锁定阶段，后续自动同步不会覆盖"
-                                className="inline-flex items-center gap-1 rounded-full border border-slate-200/80 dark:border-white/12 bg-white/80 dark:bg-white/[0.04] px-2 py-0.5 text-[10.5px] text-muted-foreground"
+                              <button
+                                type="button"
+                                disabled={stageUpdating}
+                                onClick={() =>
+                                  void updateJobStageOrSchedule(
+                                    selectedItem,
+                                    { unlockStage: true },
+                                    '已解除手动阶段锁定，后续同步将恢复自动推进'
+                                  )
+                                }
+                                title="已按你的手动选择锁定阶段，后续自动同步不会覆盖；点击解除锁定"
+                                className="inline-flex items-center gap-1 rounded-full border border-slate-200/80 dark:border-white/12 bg-white/80 dark:bg-white/[0.04] px-2 py-0.5 text-[10.5px] text-muted-foreground hover:border-amber-400/60 hover:text-foreground transition-colors cursor-pointer disabled:opacity-60"
                               >
                                 <Lock className="h-2.5 w-2.5" />
-                                <span>已手动锁定</span>
-                              </span>
+                                <span>已手动锁定 · 解锁</span>
+                              </button>
                             )}
                             <button
                               type="button"
@@ -2381,17 +2391,27 @@ function OffersWorkbenchInner() {
                               type="button"
                               size="sm"
                               disabled={stageUpdating}
-                              onClick={() =>
+                              onClick={() => {
+                                const schedulePatch: TrackerChanges = {}
+                                const nextRound = draftRound.trim()
+                                const nextAt = draftNextAction.trim()
+                                if (selectedItem.tracked) {
+                                  if (nextRound !== (selectedItem.interviewRound || '')) schedulePatch.interviewRound = nextRound
+                                  if (nextAt !== (selectedItem.nextActionAt || '')) schedulePatch.nextActionAt = nextAt
+                                } else {
+                                  if (nextRound) schedulePatch.interviewRound = nextRound
+                                  if (nextAt) schedulePatch.nextActionAt = nextAt
+                                }
+                                if (Object.keys(schedulePatch).length === 0) {
+                                  setEditingSchedule(false)
+                                  return
+                                }
                                 void updateJobStageOrSchedule(
                                   selectedItem,
-                                  {
-                                    stage: selectedItem.tracked ? undefined : 'REPLIED',
-                                    interviewRound: draftRound.trim(),
-                                    nextActionAt: draftNextAction.trim(),
-                                  },
+                                  schedulePatch,
                                   '已更新面试轮次与时间节点'
                                 )
-                              }
+                              }}
                               className="h-8 px-2.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                             >
                               {stageUpdating ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
@@ -2480,16 +2500,19 @@ function OffersWorkbenchInner() {
                               type="button"
                               size="sm"
                               disabled={stageUpdating}
-                              onClick={() =>
+                              onClick={() => {
+                                const offDbPatch: TrackerChanges = {}
+                                const nextSalary = draftOffDbSalaryNotes.trim()
+                                const nextNotes = draftOffDbUserNotes.trim()
+                                if (nextSalary !== (selectedItem.salaryNotes || '')) offDbPatch.salaryNotes = nextSalary
+                                if (nextNotes !== (selectedItem.userNotes || '')) offDbPatch.userNotes = nextNotes
+                                if (Object.keys(offDbPatch).length === 0) return
                                 void updateJobStageOrSchedule(
                                   selectedItem,
-                                  {
-                                    salaryNotes: draftOffDbSalaryNotes.trim(),
-                                    userNotes: draftOffDbUserNotes.trim(),
-                                  },
+                                  offDbPatch,
                                   '已保存跟进备忘'
                                 )
-                              }
+                              }}
                               className="h-8 px-3 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                             >
                               {stageUpdating ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1 h-3.5 w-3.5" />}

@@ -370,4 +370,48 @@ class CommReplyAdvisorAndFollowupTest {
         assertEquals(2, badge.getBadgeNumber());
     }
 
+    @Test
+    void replyAdvisorIgnoresLegacyOutgoingGreetingResumeCardInRiskAndPrompt() {
+        PlatformCommSnapshotMapper snapMapper = mock(PlatformCommSnapshotMapper.class);
+        CommReplyDraftMapper draftMapper = mock(CommReplyDraftMapper.class);
+
+        PlatformCommSnapshotEntity snap = new PlatformCommSnapshotEntity();
+        snap.setId(77L);
+        snap.setPlatform(ScoringModels.PLATFORM_BOSS);
+        snap.setExternalThreadKey("thread-out-77");
+        snap.setCompanyName("示例测试公司");
+        snap.setJobName("测试工程师");
+        snap.setHrName("沈女士");
+        snap.setCommStatus(PlatformCommSyncService.COMM_APPLIED);
+        snap.setLastMessageFromHr(0); // 求职者自己发出的打招呼语
+        snap.setCardType(PlatformCommSyncService.CARD_RESUME_REQUEST); // 模拟历史库中残留的误标
+        snap.setLastMessagePreview("你好，方便的话我发份简历给你看看？");
+
+        when(snapMapper.selectById(77L)).thenReturn(snap);
+        when(draftMapper.selectList(any())).thenReturn(List.of());
+        when(draftMapper.insert(any(CommReplyDraftEntity.class))).thenReturn(1);
+
+        CommReplyAdvisorService service = new CommReplyAdvisorService(
+                snapMapper, draftMapper, null, null, null, null, null);
+        // 1. 0-Key 模式下不得误触发敏感话题红牌
+        CommReplyDraftDto zeroKey = service.generateDraft(77L, CommReplyGenerateRequest.builder().useAi(false).build());
+        assertFalse(zeroKey.isRisky(), "求职者自发招呼语历史误标不得触发敏感话题红牌");
+        assertTrue(zeroKey.getRiskTags().isEmpty());
+
+        // 2. AI 模式下外发 Prompt 不得注入虚假的「索要简历」系统卡片事件
+        AtomicReference<String> capturedPrompt = new AtomicReference<>();
+        service.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            capturedPrompt.set(user);
+            return new AiService.AiChatResult(
+                    "{\"draftText\":\"沈女士您好，方便同步下岗位最新进展吗？\",\"strategyNotes\":\"礼貌跟进即可\"}",
+                    "test-model", "/chat/completions", 50, 20, 70, 100L
+            );
+        });
+        CommReplyDraftDto aiDraft = service.generateDraft(77L, CommReplyGenerateRequest.builder().useAi(true).build());
+        assertFalse(aiDraft.isRisky());
+        assertNotNull(capturedPrompt.get());
+        assertFalse(capturedPrompt.get().contains("识别到的系统卡片事件"), "已清洗的虚假卡片绝不得注入 AI Prompt");
+        assertFalse(capturedPrompt.get().contains("索要简历"), "已清洗的索要简历标签不得进入 AI Prompt");
+    }
+
 }

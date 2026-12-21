@@ -8,9 +8,11 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobApplicationTrackerEntity;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.entity.JobIntelLogEntity;
+import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
 import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.JobIntelLogMapper;
+import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.service.BossService;
@@ -97,8 +99,15 @@ public class ApplicationTrackerService implements ApplicationRunner {
     @Autowired(required = false)
     private JobIntelLogMapper intelLogMapper;
 
+    @Autowired(required = false)
+    private PlatformCommSnapshotMapper snapshotMapper;
+
     public void setAdapterRegistry(PlatformJobAdapterRegistry adapterRegistry) {
         this.adapterRegistry = adapterRegistry;
+    }
+
+    public void setSnapshotMapper(PlatformCommSnapshotMapper snapshotMapper) {
+        this.snapshotMapper = snapshotMapper;
     }
 
     private List<BossJobDataEntity> loadPlatformJobs(String platform) {
@@ -332,6 +341,22 @@ public class ApplicationTrackerService implements ApplicationRunner {
             boolean allowResurrect,
             String rawResumeSentStatus
     ) {
+        return upsertJobTracker(platform, jobId, rawStage, rawInterviewRound, rawNextActionAt,
+                rawSalaryNotes, rawUserNotes, allowResurrect, rawResumeSentStatus, false);
+    }
+
+    public ApplicationTrackerDto upsertJobTracker(
+            String platform,
+            Long jobId,
+            String rawStage,
+            String rawInterviewRound,
+            String rawNextActionAt,
+            String rawSalaryNotes,
+            String rawUserNotes,
+            boolean allowResurrect,
+            String rawResumeSentStatus,
+            boolean unlockStage
+    ) {
         String p = ScoringModels.normalizePlatform(platform);
         BossJobDataEntity job = requireTrackerJob(p, jobId);
         String jobKey = BossService.buildBossJobKey(job);
@@ -358,7 +383,11 @@ public class ApplicationTrackerService implements ApplicationRunner {
                     if (existing != null && existing.getRemovedAt() != null && !allowResurrect) {
                         throw new RemovedTrackerException();
                     }
-                    String stage = requestedStage != null ? requestedStage : existing != null ? existing.getStage() : null;
+                    boolean hasAnyFieldPayload = rawInterviewRound != null || rawNextActionAt != null
+                            || rawSalaryNotes != null || rawUserNotes != null || updateResumeSent;
+                    String stage = requestedStage != null
+                            ? requestedStage
+                            : (existing != null ? existing.getStage() : (hasAnyFieldPayload && !unlockStage ? STAGE_APPLIED : null));
                     if (stage == null) {
                         throw new IllegalArgumentException("请选择跟进阶段");
                     }
@@ -369,6 +398,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
                     String resumeSent = updateResumeSent
                             ? finalRequestedResumeSent
                             : (existing != null ? existing.getResumeSentStatus() : defaultResumeSentStatusForPlatform(p));
+                    boolean scheduledAtSubmitted = rawNextActionAt != null && parseFlexibleDateTime(nextActionAt) != null;
                     if (existing == null) {
                         JobApplicationTrackerEntity entity = newTracker(p, jobKey, job, stage, now);
                         entity.setResumeSentStatus(resumeSent);
@@ -376,16 +406,22 @@ public class ApplicationTrackerService implements ApplicationRunner {
                         entity.setNextActionAt(nextActionAt);
                         entity.setSalaryNotes(salaryNotes);
                         entity.setUserNotes(userNotes);
-                        entity.setManualStageLocked(STAGE_APPLIED.equals(stage) ? 0 : 1);
+                        boolean shouldLock = !unlockStage && requestedStage != null && !STAGE_APPLIED.equals(stage);
+                        entity.setManualStageLocked(shouldLock ? 1 : 0);
                         entity.setStageUpdatedSource(SOURCE_MANUAL);
                         trackerMapper.insert(entity);
+                        if (shouldLock || scheduledAtSubmitted) {
+                            ackExistingInterviewSnapshots(p, jobKey, now);
+                        }
                         return toDto(entity, job.getSalary(), false);
                     }
 
-                    boolean manualStageChanged = !stage.equals(existing.getStage());
+                    boolean manualStageChanged = requestedStage != null && !stage.equals(existing.getStage());
                     boolean stageChanged = existing.getRemovedAt() != null || manualStageChanged;
                     LocalDateTime stageUpdatedAt = stageChanged ? now : existing.getStageUpdatedAt();
-                    int nextManualLocked = manualStageChanged ? 1 : (isManualStageLocked(existing) ? 1 : 0);
+                    int nextManualLocked = manualStageChanged
+                            ? 1
+                            : (unlockStage ? 0 : (isManualStageLocked(existing) ? 1 : 0));
                     String nextStageSource = manualStageChanged ? SOURCE_MANUAL : existing.getStageUpdatedSource();
                     trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
                             .eq("id", existing.getId())
@@ -403,6 +439,9 @@ public class ApplicationTrackerService implements ApplicationRunner {
                             .set("stage_updated_source", nextStageSource)
                             .set("stage_updated_at", stageUpdatedAt)
                             .set("updated_at", now));
+                    if (manualStageChanged || scheduledAtSubmitted) {
+                        ackExistingInterviewSnapshots(p, jobKey, now);
+                    }
 
                     existing.setSourceRowId(job.getId());
                     existing.setCompanyName(job.getCompanyName());
@@ -708,6 +747,72 @@ public class ApplicationTrackerService implements ApplicationRunner {
     }
 
     /**
+     * 安全纠偏因历史文本误判被自动推成「已约面」的跟进记录：
+     * 严格要求同时满足：未移出、当前为 INTERVIEW_SCHEDULED、未人工锁定、无任何面试轮次或时间排期，
+     * 且来源明确为 AUTO_SYNC，或为旧版存量自动推进记录（stage_updated_source 为空且 stage_updated_at 与旧误标快照时间一致）。
+     * 来源无法确证的历史记录保持不动，避免误伤用户手动标记的真实面试。
+     */
+    public boolean healAutoFalseInterviewStage(
+            String platform,
+            String jobKey,
+            String rawHealedStage,
+            LocalDateTime legacySnapshotActivityAt,
+            LocalDateTime nextActivityAt
+    ) {
+        if (trackerMapper == null || jobKey == null || jobKey.isBlank()) return false;
+        String p = ScoringModels.normalizePlatform(platform);
+        String key = jobKey.trim();
+        String healedStage = normalizeStage(rawHealedStage);
+        if (!STAGE_REPLIED.equals(healedStage) && !STAGE_APPLIED.equals(healedStage)) {
+            return false;
+        }
+        // 快速只读预检：绝大多数已跟踪岗位并非 INTERVIEW_SCHEDULED，直接返回避免每轮同步额外占用写事务锁
+        JobApplicationTrackerEntity preCheck = findEntity(p, key);
+        if (preCheck == null || preCheck.getRemovedAt() != null
+                || !STAGE_INTERVIEW_SCHEDULED.equals(normalizeStage(preCheck.getStage()))
+                || isManualStageLocked(preCheck)) {
+            return false;
+        }
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeTrackerWriteLock,
+                () -> {
+                    JobApplicationTrackerEntity existing = findEntity(p, key);
+                    if (existing == null || existing.getRemovedAt() != null) return false;
+                    if (!STAGE_INTERVIEW_SCHEDULED.equals(normalizeStage(existing.getStage()))) return false;
+                    if (isManualStageLocked(existing)) return false;
+                    if (existing.getInterviewRound() != null && !existing.getInterviewRound().isBlank()) return false;
+                    if (existing.getNextActionAt() != null && !existing.getNextActionAt().isBlank()) return false;
+
+                    String source = existing.getStageUpdatedSource();
+                    boolean confirmedAuto = SOURCE_AUTO_SYNC.equals(source)
+                            || (source == null
+                            && legacySnapshotActivityAt != null
+                            && legacySnapshotActivityAt.equals(existing.getStageUpdatedAt()));
+                    if (!confirmedAuto) return false;
+
+                    LocalDateTime now = LocalDateTime.now();
+                    LocalDateTime stageTs = nextActivityAt != null && !nextActivityAt.isAfter(now) ? nextActivityAt : now;
+                    return trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
+                            .eq("id", existing.getId())
+                            .set("stage", healedStage)
+                            .set("stage_updated_source", SOURCE_AUTO_SYNC)
+                            .set("stage_updated_at", stageTs)
+                            .set("updated_at", now)) > 0;
+                }
+        );
+    }
+
+    private void ackExistingInterviewSnapshots(String platform, String jobKey, LocalDateTime now) {
+        if (snapshotMapper == null || jobKey == null || jobKey.isBlank()) return;
+        snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                .eq("platform", ScoringModels.normalizePlatform(platform))
+                .eq("matched_job_key", jobKey.trim())
+                .eq("comm_status", PlatformCommSyncService.COMM_INTERVIEW_INVITED)
+                .set("invite_acked", 1)
+                .set("updated_at", now));
+    }
+    /**
      * 认领平台待认领记录（库外手机直投/沟通岗）进入「面试与 Offer」主跟进列表。
      */
     public ApplicationTrackerDto upsertOffDbTracker(
@@ -876,6 +981,20 @@ public class ApplicationTrackerService implements ApplicationRunner {
             String rawUserNotes,
             String rawResumeSentStatus
     ) {
+        return updateTrackerById(trackerId, rawStage, rawInterviewRound, rawNextActionAt,
+                rawSalaryNotes, rawUserNotes, rawResumeSentStatus, false);
+    }
+
+    public ApplicationTrackerDto updateTrackerById(
+            Long trackerId,
+            String rawStage,
+            String rawInterviewRound,
+            String rawNextActionAt,
+            String rawSalaryNotes,
+            String rawUserNotes,
+            String rawResumeSentStatus,
+            boolean unlockStage
+    ) {
         if (trackerMapper == null || trackerId == null) {
             throw new IllegalArgumentException("请提供有效的跟进记录 ID");
         }
@@ -910,9 +1029,12 @@ public class ApplicationTrackerService implements ApplicationRunner {
                     String salaryNotes = rawSalaryNotes == null ? existing.getSalaryNotes() : clampNullable(rawSalaryNotes, 300);
                     String userNotes = rawUserNotes == null ? existing.getUserNotes() : clampNullable(rawUserNotes, 2000);
                     String resumeSent = updateResumeSent ? finalRequestedResumeSent : existing.getResumeSentStatus();
-                    boolean manualStageChanged = !Objects.equals(stage, existing.getStage());
+                    boolean manualStageChanged = requestedStage != null && !Objects.equals(stage, existing.getStage());
+                    boolean scheduledAtSubmitted = rawNextActionAt != null && parseFlexibleDateTime(nextActionAt) != null;
                     LocalDateTime stageTs = manualStageChanged ? now : existing.getStageUpdatedAt();
-                    int nextManualLocked = manualStageChanged ? 1 : (isManualStageLocked(existing) ? 1 : 0);
+                    int nextManualLocked = manualStageChanged
+                            ? 1
+                            : (unlockStage ? 0 : (isManualStageLocked(existing) ? 1 : 0));
                     String nextStageSource = manualStageChanged ? SOURCE_MANUAL : existing.getStageUpdatedSource();
                     trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
                             .eq("id", trackerId)
@@ -926,6 +1048,9 @@ public class ApplicationTrackerService implements ApplicationRunner {
                             .set("stage_updated_source", nextStageSource)
                             .set("stage_updated_at", stageTs)
                             .set("updated_at", now));
+                    if (manualStageChanged || scheduledAtSubmitted) {
+                        ackExistingInterviewSnapshots(existing.getPlatform(), existing.getJobKey(), now);
+                    }
                     existing.setStage(stage);
                     existing.setResumeSentStatus(resumeSent);
                     existing.setInterviewRound(interviewRound);
@@ -976,26 +1101,51 @@ public class ApplicationTrackerService implements ApplicationRunner {
         return out;
     }
 
+    public record InterviewHandleMarker(boolean terminal, LocalDateTime handledAt) {}
+
     public Set<String> listHandledInterviewInviteKeys() {
-        if (trackerMapper == null) return Collections.emptySet();
+        return listHandledInterviewMarkers().keySet();
+    }
+
+    /**
+     * 返回各岗位当前已处置面试的基准信息：
+     * - OFFER / REJECTED / WITHDRAWN 为终态（不再提示新面试邀约）；
+     * - INTERVIEW_SCHEDULED（已填可解析排期）与 INTERVIEWING 仅记录对应排期/推进时间，
+     *   用于兼容旧库已排期静默，但不压制一面结束后或新一轮正式面试卡片触发的二面提醒。
+     */
+    public Map<String, InterviewHandleMarker> listHandledInterviewMarkers() {
+        if (trackerMapper == null) return Collections.emptyMap();
         List<JobApplicationTrackerEntity> rows = trackerMapper.selectList(
                 new QueryWrapper<JobApplicationTrackerEntity>()
-                        .select("platform", "job_key", "stage", "next_action_at", "manual_stage_locked")
+                        .select("platform", "job_key", "stage", "next_action_at", "stage_updated_at")
                         .isNull("removed_at")
-                        .and(w -> w.in("stage", List.of(STAGE_INTERVIEW_SCHEDULED, STAGE_INTERVIEWING,
-                                        STAGE_OFFER, STAGE_REJECTED, STAGE_WITHDRAWN))
-                                .or().eq("manual_stage_locked", 1)));
-        Set<String> handled = new HashSet<>();
+                        .in("stage", List.of(STAGE_INTERVIEW_SCHEDULED, STAGE_INTERVIEWING,
+                                STAGE_OFFER, STAGE_REJECTED, STAGE_WITHDRAWN)));
+        Map<String, InterviewHandleMarker> markers = new HashMap<>();
         for (JobApplicationTrackerEntity row : rows) {
             if (row == null || row.getJobKey() == null || row.getJobKey().isBlank()) continue;
-            if (!isManualStageLocked(row)
-                    && STAGE_INTERVIEW_SCHEDULED.equals(row.getStage())
-                    && parseFlexibleDateTime(row.getNextActionAt()) == null) {
+            String key = ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getJobKey().trim();
+            String st = row.getStage();
+            if (STAGE_OFFER.equals(st) || STAGE_REJECTED.equals(st) || STAGE_WITHDRAWN.equals(st)) {
+                markers.put(key, new InterviewHandleMarker(true, null));
                 continue;
             }
-            handled.add(ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getJobKey().trim());
+            LocalDateTime scheduled = parseFlexibleDateTime(row.getNextActionAt());
+            if (STAGE_INTERVIEW_SCHEDULED.equals(st)) {
+                if (scheduled == null) {
+                    continue;
+                }
+                markers.put(key, new InterviewHandleMarker(false, scheduled));
+                continue;
+            }
+            if (STAGE_INTERVIEWING.equals(st)) {
+                LocalDateTime stageTs = row.getStageUpdatedAt();
+                LocalDateTime base = scheduled != null && (stageTs == null || scheduled.isAfter(stageTs))
+                        ? scheduled : stageTs;
+                markers.put(key, new InterviewHandleMarker(false, base));
+            }
         }
-        return handled;
+        return markers;
     }
 
     public static boolean isManualStageLocked(JobApplicationTrackerEntity entity) {
@@ -1029,7 +1179,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
         return count;
     }
 
-    private static LocalDateTime parseFlexibleDateTime(String raw) {
+    static LocalDateTime parseFlexibleDateTime(String raw) {
         if (raw == null || raw.isBlank()) return null;
         String clean = raw.trim().replace('/', '-').replace('T', ' ');
         LocalDateTime timestamp = parseActionTimestamp(clean);

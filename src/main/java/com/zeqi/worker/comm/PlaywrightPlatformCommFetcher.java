@@ -66,15 +66,6 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             "(?is)<a[^>]*href=[\"'][^\"']*company-show-\\d+-\\.htm[\"'][^>]*>(.*?)</a>"
     );
     private static final Pattern BOSS_DETAIL_PATH = Pattern.compile("^/job_detail/([A-Za-z0-9_-]+)\\.html/?$");
-    private static final Pattern CARD_INTERVIEW_PATTERN = Pattern.compile(
-            "^(?:\\[\\s*)?(?:面试邀请|视频面试邀请|线下面试邀请|面试通知)(?:\\s*\\])?$"
-                    + "|^\\[\\s*(?:面试邀请|视频面试邀请|线下面试邀请|面试通知)\\s*\\]"
-                    + "|(?:^|[\\s，,。：:])(?:对方)?向您发起了(?:视频|线上|线下|现场|电话)?面试(?:邀请)?"
-                    + "|^(?:收到.{0,6})?面试邀请(?:[·：:\\s]|$)"
-    );
-    private static final Pattern INTERVIEW_CARD_HYPOTHETICAL_PATTERN = Pattern.compile(
-            "[?？]|吗[\\s。!！]*$|如果|合适.{0,6}(?:发|再)|通过.{0,6}(?:发|再)|初筛.{0,6}(?:发|再)|先.{0,8}简历|请提供简历"
-    );
     private static final Pattern CARD_EXCHANGE_CONTACT_PATTERN = Pattern.compile(
             "交换微信|交换电话|请求交换|换微信|联系方式|加您微信|加个微信|发个微信|微信联系"
     );
@@ -1060,7 +1051,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (blocked != null) return blocked;
         if (friendListPayloads.isEmpty()) return missingList(ScoringModels.PLATFORM_BOSS);
 
-        // 轻量只读拉取「有面试」标签集合（不点击任何聊天窗口，不消未读红点）
+        // [PIT-09] 后台同步严禁点进聊天窗或拉取单会话历史（会立刻清未读并触发风控），仅只读拉取「有面试」标签集合与联系人列表最新一条摘要（2026-12-21 真机实证）
         try {
             Object labelJson = page.evaluate("""
                 async () => {
@@ -1150,7 +1141,16 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 // 仅认 Boss 官方「有面试」标签集合或 HR 发出的结构化面试卡片消息（type == 8），严禁凭普通聊天正文关键词推定面试
                 boolean structuredInterviewMsg = confirmedFromHr && lastMsgType == 8 && !isRejectedProgress(preview);
                 boolean interview = !rejected && (officialInterview || structuredInterviewMsg);
-                String cardType = detectReadOnlyCardType(preview, confirmedFromHr ? lastMsgType : 0, interview);
+                String interviewEvidence = !interview ? null
+                        : (structuredInterviewMsg
+                        ? PlatformCommSyncService.EVIDENCE_STRUCTURED_CARD
+                        : PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL);
+                String interviewEventKey = (interview && structuredInterviewMsg)
+                        ? PlatformCommSyncService.buildInterviewEventKey(
+                                "boss-card", activityAt != null ? activityAt.toString() : activityLabel, preview)
+                        : null;
+                LocalDateTime interviewEventAt = interviewEventKey != null ? activityAt : null;
+                String cardType = detectReadOnlyCardType(preview, confirmedFromHr ? lastMsgType : 0, interview, fromHr);
 
                 String commStatus;
                 if (rejected) {
@@ -1186,7 +1186,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         bossDetailUrl,
                         "BOSS_FRIEND_LIST",
                         cardType
-                ));
+                ).withInterviewSignal(interviewEvidence, interviewEventKey, interviewEventAt));
             }
         } catch (Exception e) {
             log.debug("解析 Boss 联系人列表 JSON 失败: {}", e.getMessage());
@@ -1194,23 +1194,48 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         return out;
     }
 
-    private static boolean collectBossInterviewIds(String json, Set<String> sink) {
+    public static boolean collectBossInterviewIds(String json, Set<String> sink) {
         if (isBlank(json) || sink == null) return false;
         try {
             JsonNode root = MAPPER.readTree(json);
             if (root.path("code").asInt(-1) != 0) return false;
-            JsonNode list = root.path("zpData").path("friendList");
-            if (!list.isArray()) list = root.path("zpData").path("result");
+            JsonNode data = root.path("zpData");
+            JsonNode list = data.path("friendList");
+            if (!list.isArray()) list = data.path("result");
             if (!list.isArray()) return false;
+            boolean complete = !isTruthyFlag(data.path("hasMore"))
+                    && !isTruthyFlag(data.path("more"))
+                    && data.path("page").asInt(1) <= 1;
+            int totalCount = data.path("totalCount").asInt(-1);
+            if (totalCount < 0) totalCount = data.path("total").asInt(-1);
+            if (totalCount > list.size()) {
+                complete = false;
+            }
             for (JsonNode n : list) {
+                if (n == null || !n.isObject()) {
+                    complete = false;
+                    continue;
+                }
                 String id = readText(n, "encryptBossId", "encryptUid");
                 String jobId = readText(n, "encryptJobId");
-                if (id != null) sink.add(jobId != null ? jobId + ":" + id : id);
+                if (id == null) {
+                    complete = false;
+                    continue;
+                }
+                sink.add(jobId != null ? jobId + ":" + id : id);
             }
-            return true;
+            return complete;
         } catch (Exception ignored) {
             return false;
         }
+    }
+
+    private static boolean isTruthyFlag(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) return false;
+        if (node.isBoolean()) return node.asBoolean(false);
+        if (node.isNumber()) return node.asInt(0) != 0;
+        String text = node.asText("").trim();
+        return "true".equalsIgnoreCase(text) || "1".equals(text);
     }
 
     // ==================== 2. 智联招聘只读同步 ====================
@@ -1652,7 +1677,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         timeText,
                         jobUrl,
                         "ZHILIAN_FEEDBACK"
-                ));
+                ).withInterviewEvidence(PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus)
+                        ? PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL : null));
             }
         } catch (Exception e) {
             log.debug("解析智联投递反馈 JSON 失败: {}", e.getMessage());
@@ -1676,11 +1702,19 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         buildSyntheticKey("zl-iv", companyName, jobName));
                 if (isBlank(threadKey)) continue;
 
+                String interviewId = readText(item, "interviewId", "id");
                 String interviewTime = readText(item, "interviewTime", "startTime", "interviewDate");
                 String addr = readText(item, "interviewAddress", "address");
                 String statusText = readText(item, "interviewStatusName", "statusName", "stateText");
                 boolean rejected = isRejectedProgress(statusText);
                 String updatedTime = readText(item, "updateTime", "createTime", "inviteTime");
+                LocalDateTime parsedUpdatedAt = parseFlexibleDateTime(updatedTime);
+                // 事件更新时间严格只取接口自身的 updateTime/createTime/inviteTime，绝不用面试举行时间（interviewTime）顶替，
+                // 避免面试改期提前（如 11-10 改至 11-09）被误判为乱序旧通知而漏提醒。
+                LocalDateTime eventAt = parsedUpdatedAt;
+                String eventKey = rejected ? null
+                        : PlatformCommSyncService.buildInterviewEventKey(
+                                "zl-iv", firstNonBlank(interviewId, threadKey), interviewTime, updatedTime);
                 String preview = (rejected ? statusText : "面试邀请")
                         + (!isBlank(interviewTime) ? " · 时间：" + interviewTime : "")
                         + (!isBlank(addr) ? " · 地点：" + addr : "");
@@ -1701,11 +1735,15 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         0,
                         preview,
                         true,
-                        parseFlexibleDateTime(updatedTime),
+                        parsedUpdatedAt,
                         updatedTime,
                         interviewJobUrl,
                         "ZHILIAN_INTERVIEW",
                         rejected ? PlatformCommSyncService.CARD_NONE : PlatformCommSyncService.CARD_INTERVIEW_CARD
+                ).withInterviewSignal(
+                        rejected ? null : PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL,
+                        eventKey,
+                        eventAt
                 ));
             }
         } catch (Exception e) {
@@ -1749,9 +1787,12 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     confirmedFromHr = false;
                     fromHr = unread > 0;
                 }
-                boolean hasInterviewSignal = item.path("showInterviewInviteStatus").asBoolean(false)
-                        || item.path("todayInterview").asBoolean(false)
-                        || (!isBlank(preTitle) && isStructuredInterviewStatusTag(preTitle));
+                // 区分“当前消息本身为结构化面试标签”与“会话级常驻面试布尔标记（showInterviewInviteStatus / todayInterview）”
+                // 常驻标记归为 OFFICIAL_LABEL，不生成新面试事件指纹，避免 HR 发普通文字反复重亮提醒
+                boolean structuredPreTitleMsg = fromHr && !isBlank(preTitle) && isStructuredInterviewStatusTag(preTitle);
+                boolean persistentInterviewFlag = item.path("showInterviewInviteStatus").asBoolean(false)
+                        || item.path("todayInterview").asBoolean(false);
+                boolean hasInterviewSignal = persistentInterviewFlag || structuredPreTitleMsg;
                 boolean rejectedFlag = item.path("inappropriateC").asBoolean(false);
                 String commStatus;
                 if (rejectedFlag) {
@@ -1771,6 +1812,15 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
                 // 智联服务端 jobResumeId > 0 表示该会话已产生真实投递记录，0 仅为先聊聊/HR 主动打招呼（保守判定，防误标已投）
                 boolean hasDeliveredResumeRecord = item.path("jobResumeId").asLong(0L) > 0L;
+                String interviewEvidence = !PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus) ? null
+                        : (structuredPreTitleMsg
+                        ? PlatformCommSyncService.EVIDENCE_STRUCTURED_CARD
+                        : PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL);
+                String interviewEventKey = (PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus) && structuredPreTitleMsg)
+                        ? PlatformCommSyncService.buildInterviewEventKey(
+                                "zl-im", activityAt != null ? activityAt.toString() : timeText, preTitle, preview)
+                        : null;
+                LocalDateTime interviewEventAt = interviewEventKey != null ? activityAt : null;
 
                 out.add(new FetchedCommItem(
                         ScoringModels.PLATFORM_ZHILIAN,
@@ -1790,8 +1840,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                         firstNonBlank(timeText, activityAt != null ? activityAt.format(FLEX_DT_MIN) : null),
                         "https://i.zhaopin.com/im",
                         hasDeliveredResumeRecord ? "ZHILIAN_IM_DELIVERED" : "ZHILIAN_IM",
-                        detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
-                ));
+                        detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus), fromHr)
+                ).withInterviewSignal(interviewEvidence, interviewEventKey, interviewEventAt));
             }
         } catch (Exception e) {
             log.debug("解析智联沟通列表 JSON 失败: {}", e.getMessage());
@@ -2040,6 +2090,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         String normalizedHref = firstNonBlank(resolveSingleJobDetailUrl(ScoringModels.PLATFORM_JOB51, href, jobId),
                 "https://i.51job.com/userset/my_apply.php?type=sh&lang=c");
 
+        LocalDateTime parsedAt = parseFlexibleDateTime(timeText);
+        String eventKey = (fromInterviewTab && PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
+                ? PlatformCommSyncService.buildInterviewEventKey("j51-iv", threadKey, timeText, statusText)
+                : null;
         return new FetchedCommItem(
                 ScoringModels.PLATFORM_JOB51,
                 threadKey,
@@ -2054,10 +2108,15 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 0,
                 firstNonBlank(statusText, fromInterviewTab ? "收到前程无忧面试邀请" : "已投递前程无忧岗位"),
                 PlatformCommSyncService.isStrongProgress(commStatus),
-                parseFlexibleDateTime(timeText),
+                parsedAt,
                 timeText,
                 normalizedHref,
                 fromInterviewTab ? "JOB51_INTERVIEW" : "JOB51_APPLY"
+        ).withInterviewSignal(
+                PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus)
+                        ? PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL : null,
+                eventKey,
+                eventKey != null ? parsedAt : null
         );
     }
 
@@ -2075,13 +2134,14 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     }
 
     /**
-     * 51job 列表行缺失独立状态列时，仅从整行文本识别非面试的明确反馈（拒绝/感兴趣/查阅），绝不凭整行文本推定面试。
+     * 51job 列表行缺失独立状态列时，仅从整行文本识别非面试的明确反馈（拒绝/已回复/感兴趣/查阅），绝不凭整行文本推定面试。
      */
     private static String classifyJob51FallbackStatus(String fullText, boolean fromInterviewTab) {
         if (isRejectedProgress(fullText)) return PlatformCommSyncService.COMM_REJECTED;
         if (fromInterviewTab) return PlatformCommSyncService.COMM_INTERVIEW_INVITED;
         if (isBlank(fullText)) return PlatformCommSyncService.COMM_APPLIED;
         String s = fullText.trim();
+        if (s.contains("HR已回复") || s.contains("企业已回复") || s.contains("已回复")) return PlatformCommSyncService.COMM_REPLIED;
         if (s.contains("HR感兴趣") || s.contains("感兴趣")) return PlatformCommSyncService.COMM_INTERESTED;
         if (s.contains("HR已查阅") || s.contains("已查阅") || s.contains("已查看")) return PlatformCommSyncService.COMM_VIEWED;
         if (s.contains("不合适") || s.contains("已下线") || s.contains("停止招聘")) return PlatformCommSyncService.COMM_REJECTED;
@@ -2239,7 +2299,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                                 activityAt != null ? activityAt.format(FLEX_DT_MIN) : null),
                         liepinUrl,
                         "LIEPIN_IM",
-                        detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
+                        detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus), fromHr)
                 ));
             }
         } catch (Exception e) {
@@ -2294,7 +2354,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     timeText,
                     liepinDomUrl,
                     "LIEPIN_IM_DOM",
-                    detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus))
+                    detectReadOnlyCardType(preview, 0, PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(commStatus), fromHr)
             ));
         }
         return out;
@@ -2409,6 +2469,18 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         return new ArrayList<>(merged.values());
     }
 
+    public static List<FetchedCommItem> mergeZhilianSourcesForTest(
+            List<FetchedCommItem> feedbackItems,
+            List<FetchedCommItem> talkItems,
+            List<FetchedCommItem> interviewItems
+    ) {
+        Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
+        if (feedbackItems != null) feedbackItems.forEach(item -> mergeItem(merged, item));
+        if (talkItems != null) talkItems.forEach(item -> mergeItem(merged, item));
+        if (interviewItems != null) interviewItems.forEach(item -> mergeItem(merged, item));
+        return new ArrayList<>(merged.values());
+    }
+
     private static void mergeItem(Map<String, FetchedCommItem> sink, FetchedCommItem incoming) {
         if (incoming == null || isBlank(incoming.externalThreadKey())) return;
         mergeItem(sink, incoming.externalThreadKey().trim(), incoming);
@@ -2434,6 +2506,38 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 incoming.externalUrl(), prev.externalUrl());
         String source = pickPreferredRawSource(prev.rawSource(), incoming.rawSource(), latest.rawSource());
         String mergedCardType = PlatformCommSyncService.pickHigherPriorityCardType(prev.cardType(), incoming.cardType());
+        String mergedEvidence = PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(status)
+                ? PlatformCommSyncService.pickHigherInterviewEvidence(prev.interviewEvidence(), incoming.interviewEvidence())
+                : null;
+        String mergedEventKey = null;
+        LocalDateTime mergedEventAt = null;
+        if (PlatformCommSyncService.COMM_INTERVIEW_INVITED.equals(status)) {
+            boolean prevHasEv = !isBlank(prev.interviewEventKey());
+            boolean incHasEv = !isBlank(incoming.interviewEventKey());
+            if (prevHasEv && !incHasEv) {
+                mergedEventKey = prev.interviewEventKey();
+                mergedEventAt = prev.interviewEventAt();
+            } else if (!prevHasEv && incHasEv) {
+                mergedEventKey = incoming.interviewEventKey();
+                mergedEventAt = incoming.interviewEventAt();
+            } else if (prevHasEv) {
+                boolean prevDed = PlatformCommSyncService.isDedicatedInterviewEventKey(prev.interviewEventKey());
+                boolean incDed = PlatformCommSyncService.isDedicatedInterviewEventKey(incoming.interviewEventKey());
+                LocalDateTime prevAt = prev.interviewEventAt();
+                LocalDateTime incAt = incoming.interviewEventAt();
+                boolean preferIncoming;
+                // 双方均有有效事件时间且不同时，优先保留更新的面试事件（防止缓存延迟的旧面试列表压过更新的二面聊天卡片）
+                if (prevAt != null && incAt != null && !prevAt.equals(incAt)) {
+                    preferIncoming = incAt.isAfter(prevAt);
+                } else if (prevDed != incDed) {
+                    preferIncoming = incDed;
+                } else {
+                    preferIncoming = incAt != null || prevAt == null;
+                }
+                mergedEventKey = preferIncoming ? incoming.interviewEventKey() : prev.interviewEventKey();
+                mergedEventAt = preferIncoming ? incAt : prevAt;
+            }
+        }
         sink.put(key, new FetchedCommItem(
                 prev.platform(),
                 key,
@@ -2454,27 +2558,30 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 source,
                 mergedCardType,
                 firstNonBlank(incoming.deliveryEventId(), prev.deliveryEventId()),
-                incoming.numericReconcileOrigin() != null ? incoming.numericReconcileOrigin() : prev.numericReconcileOrigin()
+                incoming.numericReconcileOrigin() != null ? incoming.numericReconcileOrigin() : prev.numericReconcileOrigin(),
+                mergedEvidence,
+                mergedEventKey,
+                mergedEventAt
         ));
     }
 
     /**
-     * M4（Issue #4 列表只读版）：仅依据已拦截的列表摘要与消息类型识别卡片事件，严禁点击聊天会话。
+     * M4（Issue #4 列表只读版）：仅依据已拦截的列表摘要、发件人方向与结构化消息类型识别卡片事件，严禁点击聊天会话。
      */
+    // [PIT-09] 列表级只读不可凭自由文本推定面试卡片，且索要简历/换联系方式仅在发件人为 HR 时生效（2026-12-21 真机实证）
     public static String detectReadOnlyCardType(String preview, int bossMsgType, boolean isInterview) {
+        return detectReadOnlyCardType(preview, bossMsgType, isInterview, true);
+    }
+
+    public static String detectReadOnlyCardType(String preview, int bossMsgType, boolean isInterview, boolean fromHr) {
         if (isInterview) {
             return PlatformCommSyncService.CARD_INTERVIEW_CARD;
         }
         String text = preview != null ? preview.trim() : "";
-        if (bossMsgType == 8 && !isRejectedProgress(text)) {
+        if (fromHr && bossMsgType == 8 && !isRejectedProgress(text)) {
             return PlatformCommSyncService.CARD_INTERVIEW_CARD;
         }
-        if (!text.isEmpty()) {
-            if (!isRejectedProgress(text)
-                    && !INTERVIEW_CARD_HYPOTHETICAL_PATTERN.matcher(text).find()
-                    && CARD_INTERVIEW_PATTERN.matcher(text).find()) {
-                return PlatformCommSyncService.CARD_INTERVIEW_CARD;
-            }
+        if (fromHr && !text.isEmpty()) {
             if (CARD_EXCHANGE_CONTACT_PATTERN.matcher(text).find()) {
                 return PlatformCommSyncService.CARD_EXCHANGE_CONTACT;
             }
@@ -3419,6 +3526,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             String plain = cleanHtmlInline(row);
             boolean unread = plain.contains("未查看") || plain.contains("未读");
             String ts = extractDateTimeToken(plain);
+            LocalDateTime parsedWpinAt = parseWpinDateTime(ts);
+            String wpinEventKey = PlatformCommSyncService.buildInterviewEventKey("wpin-iv", jid, ts);
             out.add(new FetchedCommItem(
                     ScoringModels.PLATFORM_WPIN,
                     "wpin:" + jid,
@@ -3433,12 +3542,12 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     unread ? 1 : 0,
                     "收到外聘网面试邀请" + (isBlank(ts) ? "" : "（" + ts + "）"),
                     true,
-                    parseWpinDateTime(ts),
+                    parsedWpinAt,
                     ts,
                     WPIN_ORIGIN + WPIN_INTERVIEW_PATH,
                     "WPIN_INTERVIEW",
                     PlatformCommSyncService.CARD_INTERVIEW_CARD
-            ));
+            ).withInterviewSignal(PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL, wpinEventKey, parsedWpinAt));
         }
         return out;
     }

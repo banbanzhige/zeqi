@@ -804,24 +804,30 @@ public class OfferIntelController {
     @PutMapping("/offers/trackers/{trackerId}")
     public ResponseEntity<Map<String, Object>> updateTrackerById(
             @PathVariable Long trackerId,
-            @RequestBody(required = false) Map<String, String> body
+            @RequestBody(required = false) Map<String, Object> body
     ) {
         if (applicationTrackerService == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("success", false, "message", "投后追踪服务未就绪"));
         }
         try {
-            String stage = body != null ? body.get("stage") : null;
-            String interviewRound = body != null ? body.get("interviewRound") : null;
-            String nextActionAt = body != null ? body.get("nextActionAt") : null;
-            String salaryNotes = body != null ? body.get("salaryNotes") : null;
-            String userNotes = body != null ? body.get("userNotes") : null;
-            String resumeSentStatus = body != null ? body.get("resumeSentStatus") : null;
+            String stage = readBodyString(body, "stage");
+            String interviewRound = readBodyString(body, "interviewRound");
+            String nextActionAt = readBodyString(body, "nextActionAt");
+            String salaryNotes = readBodyString(body, "salaryNotes");
+            String userNotes = readBodyString(body, "userNotes");
+            String resumeSentStatus = readBodyString(body, "resumeSentStatus");
+            boolean unlockStage = readBodyBool(body, "unlockStage");
             var dto = applicationTrackerService.updateTrackerById(
-                    trackerId, stage, interviewRound, nextActionAt, salaryNotes, userNotes, resumeSentStatus);
-            String stageMsg = (stage != null && !stage.isBlank() && dto.isManualStageLocked())
-                    ? "已更新跟进状态为「" + dto.getStageLabel() + "」（已锁定，同步不再覆盖）"
-                    : "已更新跟进状态为「" + dto.getStageLabel() + "」";
+                    trackerId, stage, interviewRound, nextActionAt, salaryNotes, userNotes, resumeSentStatus, unlockStage);
+            String stageMsg;
+            if (unlockStage && (stage == null || stage.isBlank())) {
+                stageMsg = "已解除阶段锁定，后续同步将自动跟进新进展";
+            } else if (stage != null && !stage.isBlank() && dto.isManualStageLocked()) {
+                stageMsg = "已更新跟进状态为「" + dto.getStageLabel() + "」（已锁定，同步不再覆盖）";
+            } else {
+                stageMsg = "已更新跟进状态为「" + dto.getStageLabel() + "」";
+            }
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "tracker", dto,
@@ -835,6 +841,19 @@ public class OfferIntelController {
             log.error("按 ID 更新跟进记录失败: trackerId={}", trackerId, e);
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "更新跟进状态失败"));
         }
+    }
+
+    private static String readBodyString(Map<String, Object> body, String key) {
+        if (body == null || !body.containsKey(key)) return null;
+        Object val = body.get(key);
+        return val == null ? null : String.valueOf(val);
+    }
+
+    private static boolean readBodyBool(Map<String, Object> body, String key) {
+        if (body == null || !body.containsKey(key)) return false;
+        Object val = body.get(key);
+        if (val instanceof Boolean b) return b;
+        return val != null && "true".equalsIgnoreCase(String.valueOf(val).trim());
     }
 
     @DeleteMapping("/offers/trackers/{trackerId}")

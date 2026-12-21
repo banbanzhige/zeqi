@@ -89,6 +89,13 @@ public class PlatformCommSyncService {
     public static final String CARD_RESUME_REQUEST = "RESUME_REQUEST";
     public static final String CARD_INTERVIEW_CARD = "INTERVIEW_CARD";
 
+    public static final String EVIDENCE_STRUCTURED_CARD = "STRUCTURED_CARD";
+    public static final String EVIDENCE_OFFICIAL_LABEL = "OFFICIAL_LABEL";
+
+    public static final int INVITE_ACK_INITIAL = 0;
+    public static final int INVITE_ACK_CONFIRMED = 1;
+    public static final int INVITE_ACK_RETRIGGERED = -1;
+
     public static final String FOLLOWUP_NONE = "NONE";
     public static final String FOLLOWUP_AWAITING_YOU = "AWAITING_YOU";
     public static final String FOLLOWUP_AWAITING_HR = "AWAITING_HR";
@@ -217,6 +224,9 @@ public class PlatformCommSyncService {
         this.syncStateMapper = syncStateMapper;
         this.trackerService = trackerService;
         this.bossService = bossService;
+        if (trackerService != null && snapshotMapper != null) {
+            trackerService.setSnapshotMapper(snapshotMapper);
+        }
     }
 
     public void setAdapterRegistry(PlatformJobAdapterRegistry adapterRegistry) {
@@ -705,21 +715,44 @@ public class PlatformCommSyncService {
         }
         String previousClaim = existing != null ? existing.getClaimStatus() : null;
         String previousStatus = existing != null ? existing.getCommStatus() : null;
-        boolean bossAuthoritativeNonInterview = ScoringModels.PLATFORM_BOSS.equals(platform)
+        String existingEvidence = existing != null ? normalizeInterviewEvidence(existing.getInterviewEvidence()) : null;
+        boolean olderActivity = existing != null && !newApplication && isOlderActivity(item, existing);
+        // 仅允许对未拿到结构化面试卡片证据（STRUCTURED_CARD）的 Boss 记录执行权威非面试纠偏；
+        // 避免 HR 刚发出 type=8 正式面试卡片、尚未进 labelId=4 时，求职者回一句普通消息就把真实面试误降级。
+        boolean bossAuthoritativeNonInterview = !olderActivity
+                && ScoringModels.PLATFORM_BOSS.equals(platform)
                 && authoritativeInterviewSet
-                && !COMM_INTERVIEW_INVITED.equals(commStatus);
+                && !COMM_INTERVIEW_INVITED.equals(commStatus)
+                && !EVIDENCE_STRUCTURED_CARD.equals(existingEvidence);
+        // 猎聘历史上无官方结构化面试接口，仅在存量记录无结构化证据（interview_evidence 为空）且新解析非面试时安全纠偏旧版文本误判。
+        boolean liepinLegacyUnverifiedHeal = !olderActivity
+                && ScoringModels.PLATFORM_LIEPIN.equals(platform)
+                && !COMM_INTERVIEW_INVITED.equals(commStatus)
+                && existing != null
+                && COMM_INTERVIEW_INVITED.equals(previousStatus)
+                && existingEvidence == null
+                && ("LIEPIN_IM".equals(existing.getRawSource()) || "LIEPIN_IM_DOM".equals(existing.getRawSource()));
+        boolean allowInterviewHeal = bossAuthoritativeNonInterview || liepinLegacyUnverifiedHeal;
+        boolean dedicatedInterviewEvent = COMM_INTERVIEW_INVITED.equals(commStatus)
+                && isDedicatedInterviewEventKey(item.interviewEventKey());
+        boolean olderDedicatedInterview = dedicatedInterviewEvent
+                && existing != null
+                && existing.getInterviewEventAt() != null
+                && item.interviewEventAt() != null
+                && item.interviewEventAt().isBefore(existing.getInterviewEventAt());
         // 乱序防回退与显式反馈优先（M3.4）：旧记录不得覆盖较新状态；已拒绝/邀面试等显式反馈不被被动查看覆写；
-        // 但若 Boss 本轮官方「有面试」标签集合权威返回成功且当前会话并不在列，则允许原地纠偏历史文本误标。
+        // 当 Boss 官方「有面试」标签集合未权威返回，或记录已有明确结构化面试卡片证据时，普通消息不得降级既有面试邀约；
+        // 专有面试列表（智联/51job/外聘网）携带独立面试事件时不受聊天时间轴 olderActivity 屏蔽。
         if (existing != null && !newApplication && !isBlank(previousStatus)) {
-            if (isOlderActivity(item, existing)) {
+            if (olderActivity && (!dedicatedInterviewEvent || olderDedicatedInterview || COMM_REJECTED.equals(previousStatus))) {
                 commStatus = normalizeCommStatus(previousStatus);
                 statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
             } else if (COMM_REJECTED.equals(previousStatus) && (COMM_APPLIED.equals(commStatus) || COMM_VIEWED.equals(commStatus))) {
                 commStatus = COMM_REJECTED;
                 statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
             } else if (COMM_INTERVIEW_INVITED.equals(previousStatus)
-                    && !bossAuthoritativeNonInterview
-                    && (COMM_APPLIED.equals(commStatus) || COMM_VIEWED.equals(commStatus))) {
+                    && !allowInterviewHeal
+                    && !COMM_REJECTED.equals(commStatus)) {
                 commStatus = COMM_INTERVIEW_INVITED;
                 statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
             }
@@ -779,6 +812,21 @@ public class PlatformCommSyncService {
         String targetStage = passiveOrInviteOnly ? null : mapCommStatusToTrackerStage(commStatus);
         var outcome = ApplicationTrackerService.OneWayAdvanceOutcome.NOT_TRACKED;
         if (trackerService != null && !keepDismissed && !passiveOrInviteOnly) {
+            // 仅对来源不明的历史旧版存量误判（interview_evidence 为空）同步回正跟进阶段，绝不降级已获结构化/官方标签证实的真实面试
+            if (allowInterviewHeal && existing != null
+                    && COMM_INTERVIEW_INVITED.equals(previousStatus)
+                    && existingEvidence == null) {
+                String healJobKey = firstNonBlank(
+                        keepClaimKey ? matchedKey : (matched != null && hasDirectJobId ? matchedKey : null),
+                        previousKey);
+                if (!isBlank(healJobKey)) {
+                    String healStage = COMM_REJECTED.equals(commStatus)
+                            ? ApplicationTrackerService.STAGE_REPLIED
+                            : targetStage;
+                    trackerService.healAutoFalseInterviewStage(
+                            platform, healJobKey, healStage, existing.getLastActivityAt(), item.lastActivityAt());
+                }
+            }
             if (keepClaimKey) {
                 outcome = trackerService.advanceExistingTrackerOneWay(platform, matchedKey, targetStage, item.lastActivityAt());
             } else if (matched != null && hasDirectJobId) {
@@ -801,7 +849,8 @@ public class PlatformCommSyncService {
                 existing != null ? existing.getSalaryText() : null);
 
         upsertSnapshot(existing, platform, threadKey, externalJobKey, item, matchedKey, matchedRowId,
-                company, title, salary, commStatus, statusLabel, unread, nextClaim, bossAuthoritativeNonInterview, now);
+                company, title, salary, previousStatus, commStatus, statusLabel, unread, nextClaim,
+                allowInterviewHeal, olderActivity, now);
         boolean advanced = outcome == ApplicationTrackerService.OneWayAdvanceOutcome.CREATED
                 || outcome == ApplicationTrackerService.OneWayAdvanceOutcome.ADVANCED;
         return new IngestedItem(advanced, CLAIM_PENDING.equals(nextClaim) && !CLAIM_PENDING.equals(previousClaim),
@@ -1032,6 +1081,43 @@ public class PlatformCommSyncService {
                 ? legacy.getClaimStatus() : primary.getClaimStatus();
         String mergedSource = mergeSnapshotRawSource(primary.getRawSource(), legacy.getRawSource());
         String mergedCard = pickHigherPriorityCardType(primary.getCardType(), legacy.getCardType());
+        boolean primaryInvite = COMM_INTERVIEW_INVITED.equals(primary.getCommStatus());
+        boolean legacyInvite = COMM_INTERVIEW_INVITED.equals(legacy.getCommStatus());
+        int pAck = primary.getInviteAcked() != null ? primary.getInviteAcked() : INVITE_ACK_INITIAL;
+        int lAck = legacy.getInviteAcked() != null ? legacy.getInviteAcked() : INVITE_ACK_INITIAL;
+        int mergedInviteAcked;
+        if (!COMM_INTERVIEW_INVITED.equals(mergedStatus)) {
+            mergedInviteAcked = INVITE_ACK_INITIAL;
+        } else if ((primaryInvite && pAck == INVITE_ACK_RETRIGGERED)
+                || (legacyInvite && lAck == INVITE_ACK_RETRIGGERED)) {
+            mergedInviteAcked = INVITE_ACK_RETRIGGERED;
+        } else if ((!primaryInvite || pAck == INVITE_ACK_CONFIRMED)
+                && (!legacyInvite || lAck == INVITE_ACK_CONFIRMED)) {
+            mergedInviteAcked = INVITE_ACK_CONFIRMED;
+        } else {
+            mergedInviteAcked = INVITE_ACK_INITIAL;
+        }
+        String mergedInterviewEvidence = COMM_INTERVIEW_INVITED.equals(mergedStatus)
+                ? pickHigherInterviewEvidence(primary.getInterviewEvidence(), legacy.getInterviewEvidence())
+                : null;
+        String mergedInterviewEventKey = null;
+        LocalDateTime mergedInterviewEventAt = null;
+        if (COMM_INTERVIEW_INVITED.equals(mergedStatus)) {
+            String pEvKey = trimNullable(primary.getInterviewEventKey());
+            String lEvKey = trimNullable(legacy.getInterviewEventKey());
+            if (pEvKey != null && lEvKey == null) {
+                mergedInterviewEventKey = pEvKey;
+                mergedInterviewEventAt = primary.getInterviewEventAt();
+            } else if (pEvKey == null && lEvKey != null) {
+                mergedInterviewEventKey = lEvKey;
+                mergedInterviewEventAt = legacy.getInterviewEventAt();
+            } else if (pEvKey != null) {
+                boolean preferLegacy = legacy.getInterviewEventAt() != null
+                        && (primary.getInterviewEventAt() == null || legacy.getInterviewEventAt().isAfter(primary.getInterviewEventAt()));
+                mergedInterviewEventKey = preferLegacy ? lEvKey : pEvKey;
+                mergedInterviewEventAt = preferLegacy ? legacy.getInterviewEventAt() : primary.getInterviewEventAt();
+            }
+        }
         boolean legacyLocked = Integer.valueOf(1).equals(legacy.getManualFollowupLocked());
         boolean primaryLocked = Integer.valueOf(1).equals(primary.getManualFollowupLocked());
         int mergedLocked = (primaryLocked || legacyLocked) ? 1 : 0;
@@ -1091,6 +1177,10 @@ public class PlatformCommSyncService {
                 .set("claim_status", mergedClaim)
                 .set(!isBlank(mergedSource), "raw_source", clamp(mergedSource, 40))
                 .set("card_type", mergedCard)
+                .set("invite_acked", mergedInviteAcked)
+                .set("interview_evidence", mergedInterviewEvidence)
+                .set("interview_event_key", mergedInterviewEventKey)
+                .set("interview_event_at", mergedInterviewEventAt)
                 .set("followup_state", mergedFollowup)
                 .set("manual_followup_locked", mergedLocked)
                 .set(!isBlank(mergedMatchedKey), "matched_job_key", mergedMatchedKey)
@@ -2340,8 +2430,8 @@ public class PlatformCommSyncService {
             TriageContext triage = loadTriageContext();
             Set<String> activeTrackerKeys = trackerService != null
                     ? trackerService.listActiveCompositeKeys() : Collections.emptySet();
-            Set<String> handledInviteKeys = trackerService != null
-                    ? trackerService.listHandledInterviewInviteKeys() : Collections.emptySet();
+            Map<String, ApplicationTrackerService.InterviewHandleMarker> handledInviteMarkers = trackerService != null
+                    ? trackerService.listHandledInterviewMarkers() : Collections.emptyMap();
             List<PlatformCommSnapshotEntity> rows = snapshotMapper.selectList(
                     new QueryWrapper<PlatformCommSnapshotEntity>()
                             .ne("claim_status", CLAIM_DISMISSED)
@@ -2367,8 +2457,21 @@ public class PlatformCommSyncService {
                 }
 
                 boolean hasUnread = dto.getUnreadCount() > 0 && !dto.isSuspectedNoise();
+                int ackState = row.getInviteAcked() != null ? row.getInviteAcked() : INVITE_ACK_INITIAL;
+                ApplicationTrackerService.InterviewHandleMarker marker = ck != null ? handledInviteMarkers.get(ck) : null;
+                boolean suppressedByTracker = false;
+                if (marker != null) {
+                    if (marker.terminal()) {
+                        suppressedByTracker = true;
+                    } else if (ackState != INVITE_ACK_RETRIGGERED) {
+                        LocalDateTime inviteAt = row.getLastActivityAt();
+                        LocalDateTime handledAt = marker.handledAt();
+                        suppressedByTracker = handledAt == null || inviteAt == null || !inviteAt.isAfter(handledAt);
+                    }
+                }
                 boolean isInvite = COMM_INTERVIEW_INVITED.equals(dto.getCommStatus())
-                        && (ck == null || !handledInviteKeys.contains(ck));
+                        && ackState != INVITE_ACK_CONFIRMED
+                        && !suppressedByTracker;
                 boolean isAwaitingYou = (FOLLOWUP_AWAITING_YOU.equals(dto.getFollowupState())
                         || FOLLOWUP_NEEDS_HUMAN.equals(dto.getFollowupState()))
                         && !dto.isSuspectedNoise()
@@ -2770,18 +2873,37 @@ public class PlatformCommSyncService {
             String companyName,
             String jobName,
             String salaryText,
+            String previousStatus,
             String commStatus,
             String commStatusLabel,
             int unread,
             String claimStatus,
             boolean clearStaleInterviewCard,
+            boolean olderActivity,
             LocalDateTime now
     ) {
         String preview = clampPreview(item.lastMessagePreview(), 140);
         String extUrl = resolveUpsertExternalUrl(platform, externalJobKey, item.externalUrl(), existing);
+        int sender = lastMessageSender(item);
+        boolean incomingFromHr = sender == MESSAGE_FROM_HR;
+        String incomingEvidence = normalizeInterviewEvidence(item.interviewEvidence());
+        String incomingEventKey = clamp(item.interviewEventKey(), 200);
+        LocalDateTime incomingEventAt = item.interviewEventAt();
+        if (incomingEventKey == null && EVIDENCE_STRUCTURED_CARD.equals(incomingEvidence)
+                && !olderActivity && sender != MESSAGE_FROM_USER) {
+            incomingEventKey = buildInterviewEventKey("card",
+                    item.lastActivityAt() != null ? item.lastActivityAt().toString() : item.lastActivityLabel(),
+                    preview);
+            incomingEventAt = item.lastActivityAt();
+        }
+        // [PIT-09] 列表级只读摘要不点进聊天窗，仅发件人为 HR 的消息可标索要简历/换联系方式卡片（2026-12-21 真机实证）
         String incomingCard = normalizeCardType(item.cardType());
+        if (!incomingFromHr && (CARD_RESUME_REQUEST.equals(incomingCard) || CARD_EXCHANGE_CONTACT.equals(incomingCard))) {
+            incomingCard = CARD_NONE;
+        }
         if (CARD_NONE.equals(incomingCard)) {
-            incomingCard = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(preview, 0, false);
+            incomingCard = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(
+                    preview, 0, COMM_INTERVIEW_INVITED.equals(commStatus), incomingFromHr);
         }
         FollowupResolution followup = resolveFollowupOnSync(existing, item, commStatus, now);
         if (existing == null) {
@@ -2800,7 +2922,7 @@ public class PlatformCommSyncService {
             entity.setCommStatusLabel(commStatusLabel);
             entity.setUnreadCount(unread);
             entity.setLastMessagePreview(preview);
-            entity.setLastMessageFromHr(lastMessageSender(item));
+            entity.setLastMessageFromHr(sender);
             entity.setLastActivityAt(item.lastActivityAt());
             entity.setLastActivityLabel(clamp(item.lastActivityLabel(), 40));
             entity.setExternalUrl(extUrl);
@@ -2808,6 +2930,10 @@ public class PlatformCommSyncService {
             entity.setRawSource(clamp(item.rawSource(), 40));
             entity.setDeliveryEventId(item.deliveryEventId());
             entity.setCardType(incomingCard);
+            entity.setInviteAcked(INVITE_ACK_INITIAL);
+            entity.setInterviewEvidence(COMM_INTERVIEW_INVITED.equals(commStatus) ? incomingEvidence : null);
+            entity.setInterviewEventKey(COMM_INTERVIEW_INVITED.equals(commStatus) ? incomingEventKey : null);
+            entity.setInterviewEventAt(COMM_INTERVIEW_INVITED.equals(commStatus) ? incomingEventAt : null);
             entity.setFollowupState(followup.followupState());
             entity.setManualFollowupLocked(followup.manualLocked() ? 1 : 0);
             entity.setJobAvailabilityStatus(AVAIL_UNKNOWN);
@@ -2817,13 +2943,92 @@ public class PlatformCommSyncService {
             snapshotMapper.insert(entity);
             return;
         }
-        boolean updateMessage = (!isBlank(item.deliveryEventId()) && !item.deliveryEventId().equals(existing.getDeliveryEventId()))
-                || acceptsMessage(existing, item, preview);
+        boolean updateMessage = !olderActivity
+                && ((!isBlank(item.deliveryEventId()) && !item.deliveryEventId().equals(existing.getDeliveryEventId()))
+                || acceptsMessage(existing, item, preview));
         String source = mergeSnapshotRawSource(existing.getRawSource(), item.rawSource());
         String existingCard = normalizeCardType(existing.getCardType());
-        String mergedCard = updateMessage
-                ? incomingCard
-                : (clearStaleInterviewCard && CARD_INTERVIEW_CARD.equals(existingCard) ? incomingCard : existingCard);
+        String mergedCard;
+        if (olderActivity && !(COMM_INTERVIEW_INVITED.equals(commStatus) && isDedicatedInterviewEventKey(incomingEventKey))) {
+            mergedCard = existingCard;
+        } else if (COMM_INTERVIEW_INVITED.equals(commStatus) && !clearStaleInterviewCard) {
+            mergedCard = CARD_INTERVIEW_CARD.equals(existingCard) || CARD_INTERVIEW_CARD.equals(incomingCard)
+                    ? CARD_INTERVIEW_CARD
+                    : (updateMessage ? incomingCard : existingCard);
+        } else if (updateMessage) {
+            mergedCard = incomingCard;
+        } else if (clearStaleInterviewCard && CARD_INTERVIEW_CARD.equals(existingCard)) {
+            mergedCard = incomingCard;
+        } else {
+            mergedCard = existingCard;
+        }
+
+        String existingEventKey = trimNullable(existing.getInterviewEventKey());
+        LocalDateTime existingEventAt = existing.getInterviewEventAt();
+        int existingAck = existing.getInviteAcked() != null ? existing.getInviteAcked() : INVITE_ACK_INITIAL;
+
+        String nextInterviewEvidence;
+        String nextEventKey;
+        LocalDateTime nextEventAt;
+        int nextInviteAcked;
+        if (!COMM_INTERVIEW_INVITED.equals(commStatus)) {
+            nextInterviewEvidence = null;
+            nextEventKey = null;
+            nextEventAt = null;
+            nextInviteAcked = INVITE_ACK_INITIAL;
+        } else if (!COMM_INTERVIEW_INVITED.equals(previousStatus)) {
+            nextInterviewEvidence = incomingEvidence;
+            nextEventKey = incomingEventKey;
+            nextEventAt = incomingEventAt;
+            nextInviteAcked = INVITE_ACK_INITIAL;
+        } else {
+            nextInterviewEvidence = pickHigherInterviewEvidence(existing.getInterviewEvidence(), incomingEvidence);
+            if (incomingEventKey == null) {
+                // 普通聊天/常驻面试标签（Boss labelId=4、智联 showInterviewInviteStatus）不携带独立新事件指纹，
+                // 保持原有面试事件与确认态不变，彻底杜绝普通回复反复误亮或覆盖事件。
+                nextEventKey = existingEventKey;
+                nextEventAt = existingEventAt;
+                nextInviteAcked = existingAck;
+            } else {
+                boolean dedicatedEvent = isDedicatedInterviewEventKey(incomingEventKey);
+                boolean olderInterviewEvent = (existingEventAt != null && incomingEventAt != null
+                        && incomingEventAt.isBefore(existingEventAt))
+                        || (!dedicatedEvent && olderActivity);
+                if (olderInterviewEvent) {
+                    nextEventKey = existingEventKey;
+                    nextEventAt = existingEventAt;
+                    nextInviteAcked = existingAck;
+                } else if (incomingEventKey.equals(existingEventKey)) {
+                    nextEventKey = existingEventKey;
+                    nextEventAt = incomingEventAt != null ? incomingEventAt : existingEventAt;
+                    nextInviteAcked = existingAck;
+                } else {
+                    // 1. 老库迁移已冻结历史确认基准到 existingEventAt，彻底免疫后续普通聊天对 last_activity_at 的改写；
+                    boolean legacyAckedBackfillSameEvent = existingEventKey == null
+                            && existingAck == INVITE_ACK_CONFIRMED
+                            && existingEventAt != null
+                            && incomingEventAt != null
+                            && !incomingEventAt.isAfter(existingEventAt);
+                    // 2. 同一场已确认面试在 10 分钟窗口内跨来源回显（聊天卡片 <-> 专有面试列表）不重复提醒，并优先保留专有指纹
+                    boolean crossSourceSameInterview = existingEventKey != null
+                            && existingAck == INVITE_ACK_CONFIRMED
+                            && (dedicatedEvent != isDedicatedInterviewEventKey(existingEventKey))
+                            && existingEventAt != null
+                            && incomingEventAt != null
+                            && Math.abs(Duration.between(existingEventAt, incomingEventAt).toMinutes()) <= 10;
+                    if (crossSourceSameInterview) {
+                        nextEventKey = dedicatedEvent ? incomingEventKey : existingEventKey;
+                        nextEventAt = dedicatedEvent ? incomingEventAt : existingEventAt;
+                        nextInviteAcked = existingAck;
+                    } else {
+                        nextEventKey = incomingEventKey;
+                        nextEventAt = incomingEventAt != null ? incomingEventAt : existingEventAt;
+                        nextInviteAcked = legacyAckedBackfillSameEvent ? existingAck : INVITE_ACK_RETRIGGERED;
+                    }
+                }
+            }
+        }
+
         boolean upgradeThreadKey = !isBlank(threadKey) && !threadKey.equals(existing.getExternalThreadKey());
         String prevUrl = existing.getExternalUrl() != null ? existing.getExternalUrl().trim() : "";
         String prevFullNum = ZhilianJobKey.extractDetailNumberFromUrl(prevUrl);
@@ -2849,7 +3054,7 @@ public class PlatformCommSyncService {
                 .set("comm_status_label", commStatusLabel)
                 .set("unread_count", unread)
                 .set(updateMessage, "last_message_preview", preview)
-                .set(updateMessage, "last_message_from_hr", lastMessageSender(item))
+                .set(updateMessage, "last_message_from_hr", sender)
                 .set(updateMessage && item.lastActivityAt() != null, "last_activity_at", item.lastActivityAt())
                 .set(updateMessage, "last_activity_label", clamp(item.lastActivityLabel(), 40))
                 .set("external_url", extUrl)
@@ -2857,6 +3062,10 @@ public class PlatformCommSyncService {
                 .set(!isBlank(source), "raw_source", clamp(source, 40))
                 .set(!isBlank(item.deliveryEventId()), "delivery_event_id", item.deliveryEventId())
                 .set("card_type", mergedCard)
+                .set("invite_acked", nextInviteAcked)
+                .set("interview_evidence", nextInterviewEvidence)
+                .set("interview_event_key", nextEventKey)
+                .set("interview_event_at", nextEventAt)
                 .set("followup_state", followup.followupState())
                 .set("manual_followup_locked", followup.manualLocked() ? 1 : 0)
                 .set(clearInvalidAfterUpgrade, "job_availability_status", AVAIL_UNKNOWN)
@@ -3461,11 +3670,70 @@ public class PlatformCommSyncService {
         return toDto(e, null);
     }
 
-    private static PlatformCommSnapshotDto toDto(PlatformCommSnapshotEntity e, LocalJobVisualMeta localMeta) {
-        String cardType = normalizeCardType(e.getCardType());
-        if (CARD_NONE.equals(cardType)) {
-            cardType = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(e.getLastMessagePreview(), 0, false);
+    public static String normalizeInterviewEvidence(String raw) {
+        if (isBlank(raw)) return null;
+        return switch (raw.trim().toUpperCase(Locale.ROOT)) {
+            case EVIDENCE_STRUCTURED_CARD -> EVIDENCE_STRUCTURED_CARD;
+            case EVIDENCE_OFFICIAL_LABEL -> EVIDENCE_OFFICIAL_LABEL;
+            default -> null;
+        };
+    }
+
+    public static String pickHigherInterviewEvidence(String a, String b) {
+        String na = normalizeInterviewEvidence(a);
+        String nb = normalizeInterviewEvidence(b);
+        if (EVIDENCE_STRUCTURED_CARD.equals(na) || EVIDENCE_STRUCTURED_CARD.equals(nb)) {
+            return EVIDENCE_STRUCTURED_CARD;
         }
+        if (EVIDENCE_OFFICIAL_LABEL.equals(na) || EVIDENCE_OFFICIAL_LABEL.equals(nb)) {
+            return EVIDENCE_OFFICIAL_LABEL;
+        }
+        return null;
+    }
+
+    public static String buildInterviewEventKey(String prefix, String... parts) {
+        if (isBlank(prefix)) return null;
+        StringBuilder sb = new StringBuilder(prefix.trim());
+        boolean hasDetail = false;
+        if (parts != null) {
+            for (String part : parts) {
+                String clean = clamp(part, 80);
+                if (clean != null) {
+                    sb.append('|').append(clean);
+                    hasDetail = true;
+                }
+            }
+        }
+        return hasDetail ? clamp(sb.toString(), 200) : null;
+    }
+
+    public static boolean isDedicatedInterviewEventKey(String eventKey) {
+        if (isBlank(eventKey)) return false;
+        String s = eventKey.trim();
+        return s.startsWith("zl-iv|") || s.startsWith("j51-iv|") || s.startsWith("wpin-iv|");
+    }
+
+    /**
+     * 读取视图与回复参谋统一使用的有效卡片类型：
+     * 过滤掉求职者本人发出的招呼语（或未知/被动来源）在历史库中残留的索要简历/换联系方式误标。
+     */
+    public static String effectiveCardType(PlatformCommSnapshotEntity e) {
+        if (e == null) return CARD_NONE;
+        boolean incomingHr = isConfirmedIncoming(e);
+        boolean directionKnownNonHr = !incomingHr && (e.getLastMessageFromHr() != null || isPassiveWpinSource(e.getRawSource()));
+        String cardType = normalizeCardType(e.getCardType());
+        if (directionKnownNonHr && (CARD_RESUME_REQUEST.equals(cardType) || CARD_EXCHANGE_CONTACT.equals(cardType))) {
+            cardType = CARD_NONE;
+        }
+        if (CARD_NONE.equals(cardType) && incomingHr) {
+            cardType = PlaywrightPlatformCommFetcher.detectReadOnlyCardType(
+                    e.getLastMessagePreview(), 0, false, true);
+        }
+        return cardType;
+    }
+
+    private static PlatformCommSnapshotDto toDto(PlatformCommSnapshotEntity e, LocalJobVisualMeta localMeta) {
+        String cardType = effectiveCardType(e);
         boolean locked = Integer.valueOf(1).equals(e.getManualFollowupLocked());
         String followupState = normalizeFollowupState(e.getFollowupState());
         boolean passiveWpin = isPassiveWpinSource(e.getRawSource());

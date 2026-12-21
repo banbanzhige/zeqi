@@ -1732,24 +1732,31 @@ public class ScoringController {
             @PathVariable("platform") String platform,
             @PathVariable Long id,
             @RequestParam(defaultValue = "true") boolean allowResurrect,
-            @RequestBody(required = false) Map<String, String> body
+            @RequestBody(required = false) Map<String, Object> body
     ) {
         Map<String, Object> resp = new LinkedHashMap<>();
         try {
-            String stage = body != null ? body.get("stage") : null;
-            String interviewRound = body != null ? body.get("interviewRound") : null;
-            String nextActionAt = body != null ? body.get("nextActionAt") : null;
-            String salaryNotes = body != null ? body.get("salaryNotes") : null;
-            String userNotes = body != null ? body.get("userNotes") : null;
-            String resumeSentStatus = body != null ? body.get("resumeSentStatus") : null;
+            String stage = readBodyString(body, "stage");
+            String interviewRound = readBodyString(body, "interviewRound");
+            String nextActionAt = readBodyString(body, "nextActionAt");
+            String salaryNotes = readBodyString(body, "salaryNotes");
+            String userNotes = readBodyString(body, "userNotes");
+            String resumeSentStatus = readBodyString(body, "resumeSentStatus");
+            boolean unlockStage = readBodyBool(body, "unlockStage");
             ApplicationTrackerDto dto = applicationTrackerService.upsertJobTracker(
-                    platform, id, stage, interviewRound, nextActionAt, salaryNotes, userNotes, allowResurrect, resumeSentStatus);
+                    platform, id, stage, interviewRound, nextActionAt, salaryNotes, userNotes, allowResurrect,
+                    resumeSentStatus, unlockStage);
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.normalizePlatform(platform));
             resp.put("success", true);
             resp.put("tracker", dto);
-            String stageMsg = (stage != null && !stage.isBlank() && dto.isManualStageLocked())
-                    ? "已更新跟进状态为「" + dto.getStageLabel() + "」（已锁定，同步不再覆盖）"
-                    : "已更新跟进状态为「" + dto.getStageLabel() + "」";
+            String stageMsg;
+            if (unlockStage && (stage == null || stage.isBlank())) {
+                stageMsg = "已解除阶段锁定，后续同步将自动跟进新进展";
+            } else if (stage != null && !stage.isBlank() && dto.isManualStageLocked()) {
+                stageMsg = "已更新跟进状态为「" + dto.getStageLabel() + "」（已锁定，同步不再覆盖）";
+            } else {
+                stageMsg = "已更新跟进状态为「" + dto.getStageLabel() + "」";
+            }
             resp.put("message", stageMsg);
             return ResponseEntity.ok(resp);
         } catch (ApplicationTrackerService.RemovedTrackerException e) {
@@ -1764,6 +1771,19 @@ public class ScoringController {
             resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "更新跟进状态失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
+    }
+
+    private static String readBodyString(Map<String, Object> body, String key) {
+        if (body == null || !body.containsKey(key)) return null;
+        Object val = body.get(key);
+        return val == null ? null : String.valueOf(val);
+    }
+
+    private static boolean readBodyBool(Map<String, Object> body, String key) {
+        if (body == null || !body.containsKey(key)) return false;
+        Object val = body.get(key);
+        if (val instanceof Boolean b) return b;
+        return val != null && "true".equalsIgnoreCase(String.valueOf(val).trim());
     }
 
     /**
