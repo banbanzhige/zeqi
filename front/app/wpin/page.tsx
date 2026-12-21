@@ -243,7 +243,7 @@ export default function WpinPage() {
               ).then((result) => {
                 if (!result.opened) {
                   setResumeError(
-                    result.message || '未能自动打开择栖专用采集窗口，请直接切到该窗口完成滑块验证后再继续采集'
+                    result.message || '未能自动打开择栖专用窗口，请直接切到该窗口完成滑块验证后再继续采集'
                   )
                 }
               })

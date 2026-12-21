@@ -529,6 +529,10 @@ const AnalysisContent = memo(function AnalysisContent({
   const detailRequestRef = useRef(0)
   const latestTargetRef = useRef({ platform, selectedTrackId })
   latestTargetRef.current = { platform, selectedTrackId }
+  const itemsRef = useRef(items)
+  itemsRef.current = items
+  const onFocusJobConsumedRef = useRef(onFocusJobConsumed)
+  onFocusJobConsumedRef.current = onFocusJobConsumed
   useLayoutEffect(() => {
     detailRequestRef.current += 1
   }, [platform, selectedTrackId])
@@ -537,19 +541,19 @@ const AnalysisContent = memo(function AnalysisContent({
     async (
       jobId: number,
       options?: { forceFetch?: boolean; platformOverride?: PlatformId; trackIdOverride?: number | null }
-    ) => {
+    ): Promise<"opened" | "stale" | "failed"> => {
       const request = ++detailRequestRef.current
       setOriginalJdError(null)
       const targetPlatform = options?.platformOverride ?? latestTargetRef.current.platform
       const targetTrackId =
         options && "trackIdOverride" in options ? (options.trackIdOverride ?? null) : (latestTargetRef.current.selectedTrackId ?? null)
       if (!options?.forceFetch) {
-        const existing = items.find((j) => j.id === jobId)
+        const existing = itemsRef.current.find((j) => j.id === jobId)
         if (existing) {
           setExternalDrawerJob(null)
           setDrawerJobId(existing.id)
           setDrawerTab("jd")
-          return
+          return "opened"
         }
       }
       try {
@@ -557,12 +561,12 @@ const AnalysisContent = memo(function AnalysisContent({
         const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/recommendations/${jobId}${trackQs}`)
         if (!res.ok) throw new Error("详情请求失败")
         const payload = await res.json()
-        if (request !== detailRequestRef.current) return
+        if (request !== detailRequestRef.current) return "stale"
         if (
           latestTargetRef.current.platform !== targetPlatform ||
           (latestTargetRef.current.selectedTrackId ?? null) !== targetTrackId
         ) {
-          return
+          return "stale"
         }
         if (payload?.success && payload?.item) {
           const fetchedItem = payload.item as BossJob
@@ -576,16 +580,19 @@ const AnalysisContent = memo(function AnalysisContent({
           )
           setDrawerJobId(jobId)
           setDrawerTab("jd")
+          return "opened"
         } else {
           throw new Error("未找到岗位")
         }
       } catch {
         if (request === detailRequestRef.current) {
           setActionNotice({ success: false, text: "加载岗位详情失败，请重试" })
+          return "failed"
         }
+        return "stale"
       }
     },
-    [items]
+    []
   )
 
   const handleOpenJobDetailById = useCallback(
@@ -595,12 +602,22 @@ const AnalysisContent = memo(function AnalysisContent({
     [fetchJobDetailById]
   )
 
-  // 支持从跨平台关联链接（?tab=jobs&jobId=...）直达打开对应岗位的详情抽屉
+  // 支持从跨平台关联链接（?tab=jobs&jobId=...）直达打开对应岗位的详情抽屉：
+  // 必须在详情真正打开（或明确失败）后再消费 focusJobId；若首帧因异步 boundTracks 就绪触发 selectedTrackId 切换
+  // 而使首帧请求返回 "stale"，依赖 selectedTrackId 的本 effect 会自动以最新轨道重拉一次，避免抽屉被静默吞掉。
   useEffect(() => {
     if (!showJobs || focusJobId == null || !Number.isFinite(focusJobId) || focusJobId <= 0) return
-    void handleOpenJobDetailById(focusJobId)
-    onFocusJobConsumed?.()
-  }, [showJobs, focusJobId, handleOpenJobDetailById, onFocusJobConsumed])
+    let cancelled = false
+    void fetchJobDetailById(focusJobId).then((status) => {
+      if (cancelled) return
+      if (status === "opened" || status === "failed") {
+        onFocusJobConsumedRef.current?.()
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [showJobs, focusJobId, platform, selectedTrackId, fetchJobDetailById])
 
   // 行内「⋯」Portal 菜单 & 可选补充列控制
   const [rowMenu, setRowMenu] = useState<{ job: BossJob; top: number; above: number; right: number } | null>(null)

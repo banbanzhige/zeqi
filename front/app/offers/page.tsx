@@ -2169,7 +2169,7 @@ function OffersWorkbenchInner() {
                         <div className="flex flex-wrap items-center gap-1.5 max-w-full">
                           {selectedItem.jobId != null ? (
                             <Link
-                              href={`${getPlatformDescriptor(selectedItem.platform).routePath}?tab=jobs&jobId=${selectedItem.jobId}`}
+                              href={`${getPlatformDescriptor(selectedItem.platform).routePath}?tab=jobs&jobId=${selectedItem.jobId}${selectedItem.trackId != null && selectedItem.trackId > 0 ? `&trackId=${selectedItem.trackId}` : ''}`}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
                             >
                               原岗详情
