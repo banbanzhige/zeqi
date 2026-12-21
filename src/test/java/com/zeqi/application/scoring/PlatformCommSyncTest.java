@@ -43,6 +43,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -3425,11 +3426,12 @@ class PlatformCommSyncTest {
         assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
                 h.trackerService.getTrackerByJobKey("liepin", BossService.buildBossJobKey(lpJob)).getStage());
 
+        long lpEpochMs = lpTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
         String lpNextJson = """
                 {"flag":1,"data":{"list":[
-                  {"jobId":"lp-legacy-1","imId":"im_lp","compName":"示例猎企乙司","jobTitle":"平台运维","recruiterName":"赵顾问","unreadCount":0,"fromRecruiter":true,"lastMsg":"[面试邀请] 明天下午两点","lastMsgTime":1797836400000}
+                  {"jobId":"lp-legacy-1","imId":"im_lp","compName":"示例猎企乙司","jobTitle":"平台运维","recruiterName":"赵顾问","unreadCount":0,"fromRecruiter":true,"lastMsg":"[面试邀请] 明天下午两点","lastMsgTime":%d}
                 ]}}
-                """;
+                """.formatted(lpEpochMs);
         var lpNextItems = PlaywrightPlatformCommFetcher.parseLiepinSuperchatJson(lpNextJson);
         h.syncService.ingestPlatformBatch("liepin",
                 new FetchedCommBatch("liepin", PlatformCommFetcher.STATUS_SUCCESS, "fixed-lp", 0, lpNextItems, false),
