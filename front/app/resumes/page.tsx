@@ -986,17 +986,18 @@ export default function ResumesCenterPage() {
     }
   }
 
-  const handleRenderMarkdownImage = async () => {
+  const handleRenderMarkdownImage = async (overrideMarkdown?: string) => {
     if (!selectedResume || detail?.resume.id !== selectedResume.id) return
     setImageBusy(true)
     setNotice(null)
     try {
-      const currentSavedMd = detail.draft.structuredMarkdown ?? detail.sanitizedText
-      if (markdownDraft.trim() && markdownDraft.trim() !== currentSavedMd.trim()) {
+      const targetMd = (overrideMarkdown !== undefined ? overrideMarkdown : markdownDraft).trim()
+      const currentSavedMd = (detail.draft.structuredMarkdown ?? detail.sanitizedText ?? '').trim()
+      if (targetMd && targetMd !== currentSavedMd) {
         const saved = await fetch(`${API_BASE}/api/resumes/${selectedResume.id}/content`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ structuredMarkdown: markdownDraft.trim() }),
+          body: JSON.stringify({ structuredMarkdown: targetMd }),
         })
         const savedData = await saved.json().catch(() => ({}))
         if (!saved.ok || !savedData.success) {
@@ -1018,7 +1019,7 @@ export default function ResumesCenterPage() {
       await loadDetail(selectedResume.id)
       setNotice({
         type: 'success',
-        text: data.message || '已按当前编辑的简历正文生成最新 Boss 图片简历！',
+        text: data.message || '已按当前简历正文生成最新 Boss 图片简历！',
       })
     } catch {
       setNotice({ type: 'error', text: '网络异常，正文渲染图片失败。' })
@@ -2703,6 +2704,13 @@ export default function ResumesCenterPage() {
                   onSaveGreeting={async (greeting) => {
                     await handleSaveContent({ summaryText: greeting }, '已保存本岗专属打招呼开场白')
                   }}
+                  onSaveTailoredMarkdown={async (markdown) => {
+                    await handleSaveContent({ structuredMarkdown: markdown }, '已保存岗位定制版简历正文')
+                  }}
+                  onRenderTailoredImage={async (markdown) => {
+                    await handleRenderMarkdownImage(markdown)
+                  }}
+                  onNotice={(n) => setNotice(n)}
                   onRegenerate={handleRegenerateAdvice}
                   onJumpMaster={(mid) => {
                     setSelectedMasterId(mid)

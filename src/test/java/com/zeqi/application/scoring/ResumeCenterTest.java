@@ -1245,6 +1245,114 @@ class ResumeCenterTest {
         assertEquals(1, calls.get());
     }
 
+    @Test
+    void resumeCenterTailorSynthesizesCompleteResumeForNewAndLegacyChecklistRecords() throws Exception {
+        // 1. 当模型仅返回结构化改写建议（不含 tailoredMarkdown）时，后端零编造合成为完整定制版简历而非仅输出建议清单
+        var draft = ParsedResumeDraftDto.builder()
+                .userDegree("本科")
+                .homeCity("上海")
+                .coreSkills(List.of("Java", "Spring Boot", "MySQL"))
+                .bonusSkills(List.of("Redis"))
+                .structuredMarkdown("# 后端开发简历\n## 教育背景\n上海大学 · 软件工程 本科")
+                .projects(List.of(ParsedResumeProjectDto.builder()
+                        .name("订单中台重构")
+                        .role("后端负责人")
+                        .period("2023.03 - 2025.06")
+                        .techStack(List.of("Java", "Spring Boot", "Redis"))
+                        .highlights(List.of("支撑日均 50 万订单稳定履约"))
+                        .build()))
+                .build();
+        var report = ResumeModels.ResumeTailorWorkbenchDto.builder()
+                .targetCompanyName("星图科技")
+                .targetJobTitle("资深Java后端工程师")
+                .targetPositioning("高并发交易与中台架构方向 Java 工程师")
+                .tailoredSummary("5年 Java 后端研发经验，主导订单中台重构并保障高可用履约。")
+                .keywordAlignments(List.of(
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeKeywordAlignmentDto.builder()
+                                .keyword("Redis").status("EMPHASIZE").actionHint("前置突出缓存优化").build(),
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeKeywordAlignmentDto.builder()
+                                .keyword("Rust").status("GAP").actionHint("如实说明未涉及").build()
+                ))
+                .rewriteSuggestions(List.of(
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto.builder()
+                                .section("项目经历")
+                                .projectName("订单中台重构")
+                                .originalFocus("支撑日均50万订单")
+                                .suggestedRewrite("主导订单中台核心链路重构与 Redis 热点缓存治理，日均稳定处理 50 万订单。")
+                                .build()
+                ))
+                .build();
+
+        String synthesized = ResumeTailorService.buildSynthesizedTailoredResumeMarkdown(
+                report, draft, draft.getStructuredMarkdown());
+        assertFalse(ResumeTailorService.isChecklistOnlyMarkdown(synthesized));
+        assertTrue(synthesized.contains("# 个人简历 · 高并发交易与中台架构方向 Java 工程师"));
+        assertTrue(synthesized.contains("订单中台重构"));
+        assertTrue(synthesized.contains("Redis 热点缓存治理"));
+        assertTrue(synthesized.contains("上海大学 · 软件工程 本科"), "必须保留完整原简历教育与履历底稿");
+        assertFalse(synthesized.contains("Rust"), "真实缺口 GAP 词绝不可写入定制版技能栏");
+
+        // 2. 历史仅存「建议清单」的定制记录在读取详情时自动 0-Token 合成完整定制版；用户手动微调保存后则优先展示用户修改版
+        String checklistMd = ResumeTailorService.buildAdviceChecklistMarkdown(report);
+        assertTrue(ResumeTailorService.isChecklistOnlyMarkdown(checklistMd));
+
+        Path tempDir = Files.createTempDirectory("zeqi-tailor-synth-test");
+        try {
+            UserResumeMapper resumeMapper = mock(UserResumeMapper.class);
+            java.util.Map<Long, UserResumeEntity> store = new java.util.LinkedHashMap<>();
+            when(resumeMapper.selectById(any())).thenAnswer(inv -> store.get(inv.getArgument(0)));
+            when(resumeMapper.updateById(any(UserResumeEntity.class))).thenAnswer(inv -> {
+                UserResumeEntity e = inv.getArgument(0);
+                store.put(e.getId(), e);
+                return 1;
+            });
+
+            ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+            runtimeProps.setDataDir(tempDir.toString());
+            UserResumeService service = new UserResumeService(resumeMapper, null, null, null, runtimeProps);
+
+            UserResumeEntity master = new UserResumeEntity();
+            master.setId(10L);
+            master.setTitle("Java母版");
+            master.setResumeKind(ResumeModels.KIND_MASTER);
+            master.setStructuredMarkdown(draft.getStructuredMarkdown());
+            master.setSanitizedText(draft.getStructuredMarkdown());
+            master.setParsedProfileJson(new com.fasterxml.jackson.databind.ObjectMapper()
+                    .registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule())
+                    .writeValueAsString(java.util.Map.of("draft", draft)));
+            master.setUpdatedAt(java.time.LocalDateTime.now().minusHours(2));
+            store.put(10L, master);
+
+            report.setTailoredMarkdown(checklistMd);
+            UserResumeEntity legacyTailored = new UserResumeEntity();
+            legacyTailored.setId(20L);
+            legacyTailored.setParentResumeId(10L);
+            legacyTailored.setTitle("星图科技·资深Java后端工程师（优化建议）");
+            legacyTailored.setResumeKind(ResumeModels.KIND_TAILORED);
+            legacyTailored.setStructuredMarkdown(checklistMd);
+            legacyTailored.setSanitizedText(checklistMd);
+            legacyTailored.setTailorReportJson(new com.fasterxml.jackson.databind.ObjectMapper()
+                    .registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule())
+                    .writeValueAsString(report));
+            legacyTailored.setUpdatedAt(java.time.LocalDateTime.now().minusHours(1));
+            store.put(20L, legacyTailored);
+
+            var detailBeforeEdit = service.getResumeDetail(20L);
+            assertNotNull(detailBeforeEdit.tailorReport());
+            assertTrue(detailBeforeEdit.tailorReport().getTailoredMarkdown().contains("# 个人简历"),
+                    "历史仅保存建议清单的记录读取时必须自动合成为完整定制版简历");
+            assertTrue(detailBeforeEdit.tailorReport().getTailoredMarkdown().contains("上海大学 · 软件工程 本科"));
+
+            var editedDetail = service.updateResumeContent(20L, ResumeModels.UpdateResumeContentRequest.builder()
+                    .structuredMarkdown("# 个人简历 · 手动微调终稿\n## 个人优势\n已补充真实线上指标与联系方式。")
+                    .build());
+            assertTrue(editedDetail.tailorReport().getTailoredMarkdown().contains("手动微调终稿"),
+                    "用户手动微调保存后必须优先展示用户定稿正文");
+        } finally {
+            org.springframework.util.FileSystemUtils.deleteRecursively(tempDir);
+        }
+    }
+
     private static boolean importSuggestion(UserResumeService service, Long parent, ResumeModels.SaveTailoredResumeRequest req) {
         try {
             return service.importJobSuggestion(parent, req);

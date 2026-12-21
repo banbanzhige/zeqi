@@ -2201,16 +2201,18 @@ public class UserResumeService {
         if (req == null) {
             throw new IllegalArgumentException("保存岗位优化建议请求不能为空");
         }
+        UserResumeEntity parent = (parentResumeId != null && parentResumeId > 0)
+                ? userResumeMapper.selectById(parentResumeId)
+                : null;
+        StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
         String rawMd = req.getTailoredMarkdown() != null ? req.getTailoredMarkdown().trim() : "";
         if (rawMd.isBlank() && req.getTailorReport() != null) {
-            rawMd = ResumeTailorService.buildAdviceChecklistMarkdown(req.getTailorReport());
+            String synthesized = synthesizeTailoredMarkdownFromParent(req.getTailorReport(), parent, parentPayload, null);
+            rawMd = !synthesized.isBlank() ? synthesized : ResumeTailorService.buildAdviceChecklistMarkdown(req.getTailorReport());
         }
         if (rawMd.isBlank()) {
             throw new IllegalArgumentException("优化建议正文不能为空");
         }
-        UserResumeEntity parent = (parentResumeId != null && parentResumeId > 0)
-                ? userResumeMapper.selectById(parentResumeId)
-                : null;
         String normPlatform = normalizeTailorPlatform(req.getTargetPlatform());
         Long trackId = req.getTargetTrackId();
         String jobTitle = req.getTargetJobTitle() != null ? req.getTargetJobTitle().trim() : "";
@@ -2231,7 +2233,6 @@ public class UserResumeService {
                 ? truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getSummaryText().trim()), 500)
                 : "";
 
-        StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
         ParsedResumeDraftDto inheritedDraft = parentPayload != null && parentPayload.getDraft() != null
                 ? copyDraftWithMarkdown(parentPayload.getDraft(), sanitizedMd, sanitizedSummary)
                 : ParsedResumeDraftDto.builder().structuredMarkdown(sanitizedMd).summaryText(sanitizedSummary).build();
@@ -3267,8 +3268,22 @@ public class UserResumeService {
         summaryDto.setManuallyEditedText(payload != null && payload.isManuallyEditedText());
         enrichTailoredJobStatus(List.of(summaryDto));
         ResumeModels.ResumeTailorWorkbenchDto tailorReport = parseTailorReport(entity.getTailorReportJson());
-        if (tailorReport != null && tailorReport.getSavedResumeId() == null) {
-            tailorReport.setSavedResumeId(entity.getId());
+        if (tailorReport != null) {
+            if (tailorReport.getSavedResumeId() == null) {
+                tailorReport.setSavedResumeId(entity.getId());
+            }
+            String storedMd = entity.getStructuredMarkdown() != null ? entity.getStructuredMarkdown().trim() : "";
+            if (!storedMd.isBlank() && !ResumeTailorService.isChecklistOnlyMarkdown(storedMd)) {
+                tailorReport.setTailoredMarkdown(storedMd);
+            } else if (ResumeTailorService.isChecklistOnlyMarkdown(tailorReport.getTailoredMarkdown())) {
+                UserResumeEntity parent = entity.getParentResumeId() != null
+                        ? userResumeMapper.selectById(entity.getParentResumeId()) : null;
+                StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
+                String synthesized = synthesizeTailoredMarkdownFromParent(tailorReport, parent, parentPayload, draft);
+                if (!synthesized.isBlank()) {
+                    tailorReport.setTailoredMarkdown(synthesized);
+                }
+            }
         }
         return new ResumeDetailResult(
                 summaryDto,
@@ -3280,6 +3295,27 @@ public class UserResumeService {
                 warnings,
                 tailorReport
         );
+    }
+
+    private static String synthesizeTailoredMarkdownFromParent(
+            ResumeModels.ResumeTailorWorkbenchDto tailorReport,
+            UserResumeEntity parent,
+            StoredParsePayload parentPayload,
+            ParsedResumeDraftDto fallbackDraft
+    ) {
+        ParsedResumeDraftDto sourceDraft = parentPayload != null && parentPayload.getDraft() != null
+                ? parentPayload.getDraft() : fallbackDraft;
+        String sourceText = "";
+        if (parent != null) {
+            String rawParentMd = sourceDraft != null && sourceDraft.getStructuredMarkdown() != null
+                    && !sourceDraft.getStructuredMarkdown().isBlank()
+                    ? sourceDraft.getStructuredMarkdown()
+                    : (parent.getSanitizedText() != null && !parent.getSanitizedText().isBlank()
+                    ? parent.getSanitizedText()
+                    : (parent.getSummaryText() != null ? parent.getSummaryText() : ""));
+            sourceText = ResumeSanitizer.sanitizeResumeForTailoring(rawParentMd, parent.getTitle());
+        }
+        return ResumeTailorService.buildSynthesizedTailoredResumeMarkdown(tailorReport, sourceDraft, sourceText);
     }
 
     private static ResumeModels.ResumeTailorWorkbenchDto parseTailorReport(String json) {

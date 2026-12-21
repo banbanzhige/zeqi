@@ -8,11 +8,16 @@ import {
   CheckCircle2,
   Compass,
   Copy,
+  Download,
+  Eye,
+  FileEdit,
+  FileText,
   Image as ImageIcon,
   ListOrdered,
   Loader2,
   MessageSquareText,
   Pencil,
+  Printer,
   RefreshCw,
   Save,
   Scissors,
@@ -30,6 +35,8 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
 import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
+import { printTailoredResumeMarkdown } from '@/app/boss/analysis/tailored-resume-print'
+import ResumeMarkdownPreview from './ResumeMarkdownPreview'
 import {
   ResumeSummary,
   ResumeTailorWorkbenchResult,
@@ -109,6 +116,9 @@ export default function TailorAdviceBoard({
   onSaveTitle,
   onCancelEditTitle,
   onSaveGreeting,
+  onSaveTailoredMarkdown,
+  onRenderTailoredImage,
+  onNotice,
   onRegenerate,
   onJumpMaster,
   onTriggerImageUpload,
@@ -131,6 +141,9 @@ export default function TailorAdviceBoard({
   onSaveTitle: () => Promise<void>
   onCancelEditTitle: () => void
   onSaveGreeting: (greeting: string) => Promise<void>
+  onSaveTailoredMarkdown?: (markdown: string) => Promise<void>
+  onRenderTailoredImage?: (markdown: string) => Promise<void>
+  onNotice?: (n: { type: 'success' | 'error' | 'warning' | 'info'; text: string }) => void
   onRegenerate: () => Promise<void>
   onJumpMaster: (masterId: number) => void
   onTriggerImageUpload: () => void
@@ -140,6 +153,10 @@ export default function TailorAdviceBoard({
   const savedGreeting = summaryText ?? tailorReport?.tailoredGreeting ?? ''
   const [greetingDraft, setGreetingDraft] = useState(savedGreeting)
   const [greetingSource, setGreetingSource] = useState({ resumeId: resume.id, savedGreeting })
+  const savedTailoredMarkdown = (tailorReport?.tailoredMarkdown || fallbackMarkdown || '').trim()
+  const [tailoredDraft, setTailoredDraft] = useState(savedTailoredMarkdown)
+  const [tailoredSource, setTailoredSource] = useState({ resumeId: resume.id, savedTailoredMarkdown })
+  const [tailoredViewMode, setTailoredViewMode] = useState<'preview' | 'edit'>('preview')
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [confirmDeleteImageOpen, setConfirmDeleteImageOpen] = useState(false)
 
@@ -153,6 +170,12 @@ export default function TailorAdviceBoard({
   if (greetingSource.resumeId !== resume.id || greetingSource.savedGreeting !== savedGreeting) {
     setGreetingSource({ resumeId: resume.id, savedGreeting })
     setGreetingDraft(savedGreeting)
+  }
+
+  if (tailoredSource.resumeId !== resume.id || tailoredSource.savedTailoredMarkdown !== savedTailoredMarkdown) {
+    setTailoredSource({ resumeId: resume.id, savedTailoredMarkdown })
+    setTailoredDraft(savedTailoredMarkdown)
+    setTailoredViewMode('preview')
   }
 
   useEffect(() => {
@@ -200,12 +223,45 @@ export default function TailorAdviceBoard({
 
   const doneCount = doneIndexes.filter((i) => i >= 0 && i < rewrites.length).length
   const greetingDirty = greetingDraft.trim() !== savedGreeting.trim()
+  const tailoredDirty = tailoredDraft.trim() !== savedTailoredMarkdown.trim()
   const customImgUrl =
     resume.hasImageResume && resume.imageUrl ? `${API_BASE}${resume.imageUrl}?v=${imageVersion}` : null
 
+  const exportBaseName = useMemo(() => {
+    const parts = [resume.targetCompanyName, resume.targetJobTitle].filter((v): v is string => Boolean(v && v.trim()))
+    const raw = parts.length > 0 ? `定制简历_${parts.join('_')}` : resume.title || `定制简历_${resume.id}`
+    return raw.replace(/[\\/:*?"<>|]/g, '_').slice(0, 64)
+  }, [resume.targetCompanyName, resume.targetJobTitle, resume.title, resume.id])
+
+  const handlePrintPdf = () => {
+    const content = tailoredDraft.trim()
+    if (!content) return
+    const err = printTailoredResumeMarkdown(exportBaseName, content)
+    if (err) {
+      onNotice?.({ type: 'error', text: err })
+    }
+  }
+
+  const handleDownloadMarkdown = () => {
+    const content = tailoredDraft.trim()
+    if (!content) return
+    try {
+      const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${exportBaseName}.md`
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      URL.revokeObjectURL(url)
+    } catch {
+      onNotice?.({ type: 'error', text: '导出 Markdown 文件失败，请稍后重试' })
+    }
+  }
+
   const copyableAllText = useMemo(() => {
-    if (fallbackMarkdown.trim()) return fallbackMarkdown.trim()
-    if (!tailorReport) return ''
+    if (!tailorReport) return fallbackMarkdown.trim()
     const lines: string[] = []
     lines.push(`# ${resume.title}`)
     if (tailorReport.targetPositioning) lines.push(`\n> 投递定位：${tailorReport.targetPositioning}`)
@@ -332,6 +388,29 @@ export default function TailorAdviceBoard({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {tailoredDraft.trim() && (
+                <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handlePrintPdf}
+                    className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs"
+                  >
+                    <Printer className="mr-1 h-3.5 w-3.5" />
+                    打印 / 存 PDF
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={handleDownloadMarkdown}
+                    className="h-8 rounded-lg text-xs border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                  >
+                    <Download className="mr-1 h-3.5 w-3.5" />
+                    导出 .md
+                  </Button>
+                </>
+              )}
               <Button
                 type="button"
                 size="sm"
@@ -718,6 +797,146 @@ export default function TailorAdviceBoard({
         </Card>
       )}
 
+      {/* 6. 一键合成岗位定制版完整简历预览与导出（零编造合并，支持微调、存 PDF、导出 .md 与生成 Boss 图片简历） */}
+      {tailorReport && tailoredDraft.trim() && (
+        <Card className="border-emerald-500/30 bg-gradient-to-br from-emerald-500/[0.03] to-transparent">
+          <CardHeader className="pb-2.5 flex flex-row flex-wrap items-center justify-between gap-2">
+            <CardTitle className="text-sm flex items-center gap-1.5">
+              <FileText className="h-4 w-4 text-emerald-600" />
+              <span>6. 岗位定制版完整简历预览与导出（零编造合并）</span>
+              <InfoTip
+                maxWidth={340}
+                content="基于你的原版简历与上方改写建议在本地零编造合成，支持直接微调、导出干净 A4 PDF / .md 文件，或一键渲染为该岗位专属 Boss 图片简历。"
+              />
+            </CardTitle>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setTailoredViewMode('preview')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors ${
+                    tailoredViewMode === 'preview'
+                      ? 'bg-white dark:bg-[#171d29] text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Eye className="h-3 w-3" />
+                  预览
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTailoredViewMode('edit')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors ${
+                    tailoredViewMode === 'edit'
+                      ? 'bg-white dark:bg-[#171d29] text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <FileEdit className="h-3 w-3" />
+                  微调正文
+                </button>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                onClick={handlePrintPdf}
+                className="h-7 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-2.5 text-xs"
+              >
+                <Printer className="mr-1 h-3 w-3" />
+                打印 / 存 PDF
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={handleDownloadMarkdown}
+                className="h-7 rounded-lg px-2.5 text-xs"
+              >
+                <Download className="mr-1 h-3 w-3" />
+                导出 .md
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void handleCopy('tailored_resume_md', tailoredDraft)}
+                className="h-7 rounded-lg px-2.5 text-xs"
+              >
+                {copiedKey === 'tailored_resume_md' ? (
+                  <Check className="mr-1 h-3 w-3 text-emerald-600" />
+                ) : (
+                  <Copy className="mr-1 h-3 w-3" />
+                )}
+                {copiedKey === 'tailored_resume_md' ? '已复制' : '复制全文'}
+              </Button>
+              {onRenderTailoredImage && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={imageBusy || saving}
+                  onClick={() => void onRenderTailoredImage(tailoredDraft.trim())}
+                  className="h-7 rounded-lg px-2.5 text-xs border-teal-500/40 text-teal-700 dark:text-teal-300 hover:bg-teal-500/10"
+                >
+                  {imageBusy ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <ImageIcon className="mr-1 h-3 w-3" />}
+                  生成 Boss 图片简历
+                </Button>
+              )}
+              {onSaveTailoredMarkdown && tailoredDirty && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={saving}
+                  onClick={() => void onSaveTailoredMarkdown(tailoredDraft.trim())}
+                  className="h-7 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 text-xs"
+                >
+                  {saving ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
+                  保存微调
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            <p className="text-[11.5px] text-muted-foreground leading-5">
+              已基于原版简历与本岗改写建议零编造合并；投递前请核对真实信息、补回联系方式，并替换橙色标注的
+              <span className="mx-1 rounded bg-amber-100 dark:bg-amber-950/70 px-1 py-0.2 text-amber-900 dark:text-amber-300 font-medium">
+                [待补充真实数据]
+              </span>
+              占位项。
+            </p>
+            {tailoredViewMode === 'preview' ? (
+              <div className="max-h-[460px] overflow-y-auto rounded-xl border border-slate-200/85 dark:border-white/10 bg-white dark:bg-[#111622] p-4 sm:p-5 privacy-mask-strong">
+                <ResumeMarkdownPreview markdown={tailoredDraft} />
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <Textarea
+                  value={tailoredDraft}
+                  onChange={(e) => setTailoredDraft(e.target.value)}
+                  rows={16}
+                  className="font-mono text-xs leading-6 privacy-mask-strong"
+                />
+                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span>修改后点「保存微调」持久化到本机；点「打印 / 存 PDF」或「导出 .md」会立即使用当前编辑内容</span>
+                  {onSaveTailoredMarkdown && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={saving || !tailoredDirty}
+                      onClick={() => void onSaveTailoredMarkdown(tailoredDraft.trim())}
+                      className="h-7 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-2.5 text-xs"
+                    >
+                      {saving ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
+                      保存微调
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       {/* 5. 本岗专属沟通 / 打招呼开场白（Boss 自动对接打招呼弹窗，其他平台支持一键复制） */}
       {(() => {
         const isBossTarget = !resume.targetPlatform || resume.targetPlatform === 'boss'
@@ -800,9 +1019,21 @@ export default function TailorAdviceBoard({
         </summary>
         <div className="mt-3 pt-3 border-t border-border/60 space-y-3">
           <p className="text-[11.5px] text-muted-foreground leading-5">
-            你在 Word / WPS / 超级简历按上述建议改完后，如果导出了一份针对该岗位的专属图片简历，可以在这里挂载；如果不上传，Boss 打招呼时将自动沿用来源原版的配套图片简历。
+            既可以直接点击下方按定制正文一键渲染图片，也可以上传你在 Word / WPS / 超级简历里排版导出的专属图片简历；如果不设置，Boss 打招呼时将自动沿用来源原版的配套图片简历。
           </p>
           <div className="flex flex-wrap items-center gap-2">
+            {onRenderTailoredImage && tailoredDraft.trim() && (
+              <Button
+                type="button"
+                size="sm"
+                disabled={imageBusy || saving}
+                onClick={() => void onRenderTailoredImage(tailoredDraft.trim())}
+                className="h-7.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs"
+              >
+                {imageBusy ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Sparkles className="mr-1 h-3 w-3" />}
+                按定制正文一键生成图片
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"
