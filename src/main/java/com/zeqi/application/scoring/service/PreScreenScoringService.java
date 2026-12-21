@@ -569,13 +569,34 @@ public class PreScreenScoringService {
         return updated;
     }
 
+    /**
+     * 单岗补抓先在写锁外计算不可变分数快照。提交临界区重新核对偏好版本、数据代次和
+     * 同方向的岗位集合，旧快照失效时放弃它并按最新输入重算，绝不把一个方向的结果写入另一方向。
+     */
     private int rescoreJobForTrack(String platform, long rowId, PreferenceProfileDto profile, long trackId) {
         if (profile == null) return 0;
+        String p = ScoringModels.normalizePlatform(platform);
+        long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+        long mutation = ScoringWriteLock.currentMutationVersion();
+        List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+        List<BossJobDataEntity> target = jobs.stream().filter(job -> Objects.equals(job.getId(), rowId)).toList();
+        if (target.isEmpty() || !isCurrentProfile(profile)) return 0;
+        ScoringInputs inputs = scoringInputs(p, jobs);
+        List<JobEvaluationEntity> prepared = new ArrayList<>(1);
+        computeBatch(p, inputs, target, profile, effectiveTrackId, LocalDateTime.now(), prepared::add);
         return runInWriteLockTransaction(() -> {
             if (!isCurrentProfile(profile)) return 0;
-            List<BossJobDataEntity> jobs = loadTrackScoringViews(platform, profile, trackId);
-            List<BossJobDataEntity> target = jobs.stream().filter(job -> Objects.equals(job.getId(), rowId)).toList();
-            return executePlatformRescoreBatch(platform, jobs, target, profile, trackId);
+            List<BossJobDataEntity> latestJobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+            ScoringInputs latestInputs = scoringInputs(p, latestJobs);
+            Map<String, JobEvaluationEntity> existing = loadPreScreenMap(p, effectiveTrackId);
+            // 采集或偏好在计算期间变更，丢弃旧快照并以当前岗位/方向输入重算。
+            if (mutation != ScoringWriteLock.currentMutationVersion() || !inputs.equals(latestInputs)) {
+                List<BossJobDataEntity> latestTarget = latestJobs.stream()
+                        .filter(job -> Objects.equals(job.getId(), rowId)).toList();
+                return executePlatformRescoreBatch(p, latestJobs, latestTarget, profile, effectiveTrackId);
+            }
+            for (JobEvaluationEntity score : prepared) saveScore(score, existing);
+            return prepared.size();
         });
     }
 

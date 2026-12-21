@@ -200,6 +200,22 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
     { action: 'cancel', remember: false, exitId: 'exit-B' },
     { action: 'stop_exit', remember: false, exitId: 'exit-C' },
   ])
+
+  // 四套正式主题都走一遍刷新后的任务中心。用 localStorage 驱动 next-themes，
+  // 不依赖主题菜单当前是否展开，避免把主题走查变成另一个交互脚本。
+  for (const theme of ['celadon', 'whale', 'light', 'dark']) {
+    await page.evaluate(themeName => localStorage.setItem('zeqi-theme-v1', themeName), theme)
+    await page.reload()
+    await page.waitForFunction(themeName => document.documentElement.classList.contains(themeName), theme)
+    assert.equal(await page.locator('body').count(), 1)
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true,
+      `${theme} 主题在窄屏产生横向溢出`)
+    await page.keyboard.press('Alt+p')
+    await page.waitForFunction(() => document.documentElement.classList.contains('privacy-mode'))
+    assert.equal(await page.locator('.privacy-mask').count() > 0, true, `${theme} 主题没有隐私遮蔽节点`)
+    await page.keyboard.press('Alt+p')
+    await page.waitForFunction(() => !document.documentElement.classList.contains('privacy-mode'))
+  }
   assert.deepEqual(errors, [])
 })
 
