@@ -1747,7 +1747,10 @@ public class ScoringController {
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.normalizePlatform(platform));
             resp.put("success", true);
             resp.put("tracker", dto);
-            resp.put("message", "已更新跟进状态为「" + dto.getStageLabel() + "」");
+            String stageMsg = (stage != null && !stage.isBlank() && dto.isManualStageLocked())
+                    ? "已更新跟进状态为「" + dto.getStageLabel() + "」（已锁定，同步不再覆盖）"
+                    : "已更新跟进状态为「" + dto.getStageLabel() + "」";
+            resp.put("message", stageMsg);
             return ResponseEntity.ok(resp);
         } catch (ApplicationTrackerService.RemovedTrackerException e) {
             return ResponseEntity.status(409).body(Map.of("success", false, "message", e.getMessage()));

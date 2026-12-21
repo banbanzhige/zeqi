@@ -835,6 +835,8 @@ public class ScoringSchemaInitializer {
                     stage_updated_at TEXT,
                     removed_at TEXT,
                     resume_sent_status TEXT,
+                    manual_stage_locked INTEGER NOT NULL DEFAULT 0,
+                    stage_updated_source TEXT,
                     created_at TEXT,
                     updated_at TEXT
                 )
@@ -842,17 +844,23 @@ public class ScoringSchemaInitializer {
         boolean hasRemovedAt = false;
         boolean hasTrackerTrackId = false;
         boolean hasResumeSentStatus = false;
+        boolean hasManualStageLocked = false;
+        boolean hasStageUpdatedSource = false;
         try (ResultSet rs = stmt.executeQuery("PRAGMA table_info('job_application_tracker')")) {
             while (rs.next()) {
                 String col = rs.getString("name");
                 if ("removed_at".equals(col)) hasRemovedAt = true;
                 if ("track_id".equals(col)) hasTrackerTrackId = true;
                 if ("resume_sent_status".equals(col)) hasResumeSentStatus = true;
+                if ("manual_stage_locked".equals(col)) hasManualStageLocked = true;
+                if ("stage_updated_source".equals(col)) hasStageUpdatedSource = true;
             }
         }
         if (!hasRemovedAt) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN removed_at TEXT");
         if (!hasTrackerTrackId) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN track_id INTEGER");
         if (!hasResumeSentStatus) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN resume_sent_status TEXT");
+        if (!hasManualStageLocked) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN manual_stage_locked INTEGER NOT NULL DEFAULT 0");
+        if (!hasStageUpdatedSource) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN stage_updated_source TEXT");
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_app_tracker_platform_key ON job_application_tracker(platform, job_key)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_app_tracker_stage ON job_application_tracker(platform, stage, updated_at DESC)");
     }

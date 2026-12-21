@@ -272,6 +272,8 @@ public class OfferDecisionService {
                     .nextActionAt(tr.getNextActionAt())
                     .salaryNotes(tr.getSalaryNotes())
                     .userNotes(tr.getUserNotes())
+                    .manualStageLocked(ApplicationTrackerService.isManualStageLocked(tr))
+                    .stageUpdatedSource(tr.getStageUpdatedSource())
                     .appliedAt(tr.getAppliedAt())
                     .stageUpdatedAt(tr.getStageUpdatedAt())
                     .updatedAt(tr.getUpdatedAt())

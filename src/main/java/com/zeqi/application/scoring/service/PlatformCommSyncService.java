@@ -584,6 +584,7 @@ public class PlatformCommSyncService {
     private IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now, PlatformSyncSession session) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         List<FetchedCommItem> items = batch != null && batch.items() != null ? batch.items() : List.of();
+        boolean authoritativeInterviewSet = batch != null && batch.authoritativeInterviewSet();
         LocalDateTime ts = now != null ? now : LocalDateTime.now();
         LocalJobIndex jobIndex = buildLocalJobIndex(platform);
         Set<String> ambiguousZhilianSuffixes = ScoringModels.PLATFORM_ZHILIAN.equals(platform)
@@ -604,7 +605,7 @@ public class PlatformCommSyncService {
             IngestedItem result = ScoringWriteLock.executeInWriteTransaction(transactionManager,
                     this::primeSnapshotWriteLock, () -> {
                         session.check();
-                        return ingestItem(platform, jobIndex, ambiguousZhilianSuffixes, item, ts);
+                        return ingestItem(platform, jobIndex, ambiguousZhilianSuffixes, item, ts, authoritativeInterviewSet);
                     });
             if (result.advanced()) autoAdvanced++;
             if (result.newPending()) newPending++;
@@ -655,7 +656,8 @@ public class PlatformCommSyncService {
             LocalJobIndex jobIndex,
             Set<String> ambiguousZhilianSuffixes,
             FetchedCommItem item,
-            LocalDateTime now
+            LocalDateTime now,
+            boolean authoritativeInterviewSet
     ) {
         String rawThreadKey = item.externalThreadKey().trim();
         String rawExternalJobKey = trimNullable(item.externalJobKey());
@@ -703,7 +705,11 @@ public class PlatformCommSyncService {
         }
         String previousClaim = existing != null ? existing.getClaimStatus() : null;
         String previousStatus = existing != null ? existing.getCommStatus() : null;
-        // 乱序防回退与显式反馈优先（M3.4）：旧记录不得覆盖较新状态；已拒绝/邀面试等显式反馈不被被动查看覆写
+        boolean bossAuthoritativeNonInterview = ScoringModels.PLATFORM_BOSS.equals(platform)
+                && authoritativeInterviewSet
+                && !COMM_INTERVIEW_INVITED.equals(commStatus);
+        // 乱序防回退与显式反馈优先（M3.4）：旧记录不得覆盖较新状态；已拒绝/邀面试等显式反馈不被被动查看覆写；
+        // 但若 Boss 本轮官方「有面试」标签集合权威返回成功且当前会话并不在列，则允许原地纠偏历史文本误标。
         if (existing != null && !newApplication && !isBlank(previousStatus)) {
             if (isOlderActivity(item, existing)) {
                 commStatus = normalizeCommStatus(previousStatus);
@@ -712,6 +718,7 @@ public class PlatformCommSyncService {
                 commStatus = COMM_REJECTED;
                 statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
             } else if (COMM_INTERVIEW_INVITED.equals(previousStatus)
+                    && !bossAuthoritativeNonInterview
                     && (COMM_APPLIED.equals(commStatus) || COMM_VIEWED.equals(commStatus))) {
                 commStatus = COMM_INTERVIEW_INVITED;
                 statusLabel = firstNonBlank(existing.getCommStatusLabel(), commStatusLabel(commStatus));
@@ -794,7 +801,7 @@ public class PlatformCommSyncService {
                 existing != null ? existing.getSalaryText() : null);
 
         upsertSnapshot(existing, platform, threadKey, externalJobKey, item, matchedKey, matchedRowId,
-                company, title, salary, commStatus, statusLabel, unread, nextClaim, now);
+                company, title, salary, commStatus, statusLabel, unread, nextClaim, bossAuthoritativeNonInterview, now);
         boolean advanced = outcome == ApplicationTrackerService.OneWayAdvanceOutcome.CREATED
                 || outcome == ApplicationTrackerService.OneWayAdvanceOutcome.ADVANCED;
         return new IngestedItem(advanced, CLAIM_PENDING.equals(nextClaim) && !CLAIM_PENDING.equals(previousClaim),
@@ -2767,6 +2774,7 @@ public class PlatformCommSyncService {
             String commStatusLabel,
             int unread,
             String claimStatus,
+            boolean clearStaleInterviewCard,
             LocalDateTime now
     ) {
         String preview = clampPreview(item.lastMessagePreview(), 140);
@@ -2812,7 +2820,10 @@ public class PlatformCommSyncService {
         boolean updateMessage = (!isBlank(item.deliveryEventId()) && !item.deliveryEventId().equals(existing.getDeliveryEventId()))
                 || acceptsMessage(existing, item, preview);
         String source = mergeSnapshotRawSource(existing.getRawSource(), item.rawSource());
-        String mergedCard = updateMessage ? incomingCard : normalizeCardType(existing.getCardType());
+        String existingCard = normalizeCardType(existing.getCardType());
+        String mergedCard = updateMessage
+                ? incomingCard
+                : (clearStaleInterviewCard && CARD_INTERVIEW_CARD.equals(existingCard) ? incomingCard : existingCard);
         boolean upgradeThreadKey = !isBlank(threadKey) && !threadKey.equals(existing.getExternalThreadKey());
         String prevUrl = existing.getExternalUrl() != null ? existing.getExternalUrl().trim() : "";
         String prevFullNum = ZhilianJobKey.extractDetailNumberFromUrl(prevUrl);

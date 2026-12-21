@@ -819,10 +819,13 @@ public class OfferIntelController {
             String resumeSentStatus = body != null ? body.get("resumeSentStatus") : null;
             var dto = applicationTrackerService.updateTrackerById(
                     trackerId, stage, interviewRound, nextActionAt, salaryNotes, userNotes, resumeSentStatus);
+            String stageMsg = (stage != null && !stage.isBlank() && dto.isManualStageLocked())
+                    ? "已更新跟进状态为「" + dto.getStageLabel() + "」（已锁定，同步不再覆盖）"
+                    : "已更新跟进状态为「" + dto.getStageLabel() + "」";
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "tracker", dto,
-                    "message", "已更新跟进状态为「" + dto.getStageLabel() + "」"
+                    "message", stageMsg
             ));
         } catch (ApplicationTrackerService.RemovedTrackerException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("success", false, "message", e.getMessage()));

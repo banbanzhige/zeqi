@@ -182,18 +182,29 @@ public interface PlatformCommFetcher {
             String status,
             String message,
             int unreadTotal,
-            List<FetchedCommItem> items
+            List<FetchedCommItem> items,
+            boolean authoritativeInterviewSet
     ) {
+        public FetchedCommBatch(
+                String platform,
+                String status,
+                String message,
+                int unreadTotal,
+                List<FetchedCommItem> items
+        ) {
+            this(platform, status, message, unreadTotal, items, false);
+        }
+
         public static FetchedCommBatch skippedNotLoggedIn(String platform, String message) {
-            return new FetchedCommBatch(platform, STATUS_NOT_LOGGED_IN, message, 0, List.of());
+            return new FetchedCommBatch(platform, STATUS_NOT_LOGGED_IN, message, 0, List.of(), false);
         }
 
         public static FetchedCommBatch riskPaused(String platform, String message) {
-            return new FetchedCommBatch(platform, STATUS_RISK_PAUSED, message, 0, List.of());
+            return new FetchedCommBatch(platform, STATUS_RISK_PAUSED, message, 0, List.of(), false);
         }
 
         public static FetchedCommBatch error(String platform, String message) {
-            return new FetchedCommBatch(platform, STATUS_ERROR, message, 0, List.of());
+            return new FetchedCommBatch(platform, STATUS_ERROR, message, 0, List.of(), false);
         }
     }
 

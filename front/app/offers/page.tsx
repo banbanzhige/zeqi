@@ -57,6 +57,7 @@ import {
   Inbox,
   Layers,
   Loader2,
+  Lock,
   MessageSquare,
   MessageSquarePlus,
   Plus,
@@ -2302,18 +2303,29 @@ function OffersWorkbenchInner() {
                             })}
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => setEditingSchedule((v) => !v)}
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-primary shrink-0 transition-colors"
-                          >
-                            <CalendarClock className="h-3.5 w-3.5" />
-                            <span>
-                              {selectedItem.interviewRound || selectedItem.nextActionAt ? (
-                                <span className="privacy-mask">{[selectedItem.interviewRound, selectedItem.nextActionAt].filter(Boolean).join(' · ')}</span>
-                              ) : '记面试时间 / 轮次'}
-                            </span>
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {selectedItem.tracker?.manualStageLocked && (
+                              <span
+                                title="已按你的手动选择锁定阶段，后续自动同步不会覆盖"
+                                className="inline-flex items-center gap-1 rounded-full border border-slate-200/80 dark:border-white/12 bg-white/80 dark:bg-white/[0.04] px-2 py-0.5 text-[10.5px] text-muted-foreground"
+                              >
+                                <Lock className="h-2.5 w-2.5" />
+                                <span>已手动锁定</span>
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setEditingSchedule((v) => !v)}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-primary shrink-0 transition-colors"
+                            >
+                              <CalendarClock className="h-3.5 w-3.5" />
+                              <span>
+                                {selectedItem.interviewRound || selectedItem.nextActionAt ? (
+                                  <span className="privacy-mask">{[selectedItem.interviewRound, selectedItem.nextActionAt].filter(Boolean).join(' · ')}</span>
+                                ) : '记面试时间 / 轮次'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
 
                         {isChatFirstPlatform(selectedItem.platform) && selectedItem.tracked && (

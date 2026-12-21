@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react"
-import { CalendarClock, ChevronDown, ChevronUp, Loader2, Mic, Save, Trash2 } from "lucide-react"
+import { CalendarClock, ChevronDown, ChevronUp, Loader2, Lock, Mic, Save, Trash2 } from "lucide-react"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { API_BASE } from "@/lib/api"
@@ -35,6 +35,8 @@ export type ApplicationTracker = {
   salaryNotes?: string | null
   userNotes?: string | null
   hasInterviewPrep?: boolean
+  manualStageLocked?: boolean
+  stageUpdatedSource?: string | null
   appliedAt?: string | null
   stageUpdatedAt?: string | null
   updatedAt?: string | null
@@ -207,7 +209,7 @@ export default function ApplicationTrackerBar({
   const pendingKey = trackerPendingKey(platform, jobId)
   const saving = useSyncExternalStore(subscribeToTrackerWrites, () => pendingTrackerJobs.has(pendingKey), () => false)
   const [errorText, setErrorText] = useState<string | null>(null)
-  const syncSignature = JSON.stringify([platform, jobId, tracker?.stage, tracker?.resumeSentStatus, tracker?.interviewRound,
+  const syncSignature = JSON.stringify([platform, jobId, tracker?.stage, tracker?.manualStageLocked, tracker?.resumeSentStatus, tracker?.interviewRound,
     tracker?.nextActionAt, tracker?.salaryNotes, tracker?.userNotes])
   const nextServerSnapshot = {
     targetKey: pendingKey,
@@ -389,6 +391,15 @@ export default function ApplicationTrackerBar({
               >
                 {pickingStage ? "收起阶段" : "切换阶段"}
               </button>
+              {tracker.manualStageLocked && (
+                <span
+                  title="已按你的手动选择锁定阶段，后续自动同步不会覆盖"
+                  className="inline-flex items-center gap-0.5 rounded-full border border-slate-200/80 dark:border-white/12 bg-white/80 dark:bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  <span>手动锁定</span>
+                </span>
+              )}
             </>
           ) : (
             <>
