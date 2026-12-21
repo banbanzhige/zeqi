@@ -438,8 +438,12 @@ public class ZhilianController {
         Map<String, Object> response = new HashMap<>();
         try {
             Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
+            var savedZhilianConfig = zhilianService.getFirstConfig();
+            boolean readOnly = Boolean.FALSE.equals(requestedAutoDeliver)
+                    || (requestedAutoDeliver == null && !Integer.valueOf(1).equals(
+                    savedZhilianConfig == null ? null : savedZhilianConfig.getAutoDeliver()));
             if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("zhilian")
-                    && !(Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.canJoinReadOnlyScan("zhilian"))) {
+                    && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan("zhilian"))) {
                 response.put("success", false);
                 response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
                 response.put("status", "busy");

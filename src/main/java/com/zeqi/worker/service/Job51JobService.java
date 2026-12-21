@@ -846,7 +846,8 @@ public class Job51JobService implements JobPlatformService {
     }
 
     public boolean shouldStop() {
-        return taskState.isStopping();
+        return taskState.isStopping()
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested());
     }
 
     public long runningForMillis() {

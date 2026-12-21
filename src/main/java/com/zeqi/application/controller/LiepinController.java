@@ -206,8 +206,12 @@ public class LiepinController {
         Map<String, Object> response = new HashMap<>();
         try {
             Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
+            var savedLiepinConfig = liepinService.getFirstConfig();
+            boolean readOnly = Boolean.FALSE.equals(requestedAutoDeliver)
+                    || (requestedAutoDeliver == null && !Integer.valueOf(1).equals(
+                    savedLiepinConfig == null ? null : savedLiepinConfig.getAutoDeliver()));
             if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("liepin")
-                    && !(Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.canJoinReadOnlyScan("liepin"))) {
+                    && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan("liepin"))) {
                 response.put("success", false);
                 response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
                 response.put("status", "busy");

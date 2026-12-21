@@ -620,8 +620,12 @@ public class JobController {
         Map<String, Object> response = new HashMap<>();
         try {
             Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
+            var savedJob51Config = job51Service.getFirstConfig();
+            boolean readOnly = Boolean.FALSE.equals(requestedAutoDeliver)
+                    || (requestedAutoDeliver == null && !Integer.valueOf(1).equals(
+                    savedJob51Config == null ? null : savedJob51Config.getAutoDeliver()));
             if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning(ScoringModels.PLATFORM_JOB51)
-                    && !(Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.canJoinReadOnlyScan(ScoringModels.PLATFORM_JOB51))) {
+                    && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(ScoringModels.PLATFORM_JOB51))) {
                 response.put("success", false);
                 response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
                 response.put("status", "busy");

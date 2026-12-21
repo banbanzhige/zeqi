@@ -62,6 +62,8 @@ public class PlatformMonitorCoordinator {
     }
 
     private boolean maintenanceFrozen;
+    private boolean shutdownRequested;
+    private boolean exitStopRequested;
     private boolean browserMaintenanceLocked;
     private int foregroundBrowserOperations;
     private int activeAnalysisTasks;
@@ -296,6 +298,28 @@ public class PlatformMonitorCoordinator {
 
     public synchronized boolean isMaintenanceFrozen() {
         return maintenanceFrozen;
+    }
+
+    /** Freeze new browser work before Spring begins destroying worker beans. */
+    public synchronized void requestShutdown() {
+        shutdownRequested = true;
+        maintenanceFrozen = true;
+    }
+
+    public synchronized boolean isShutdownRequested() {
+        return shutdownRequested;
+    }
+
+    public synchronized void requestExitStop() {
+        exitStopRequested = true;
+    }
+
+    public synchronized void cancelExitStop() {
+        if (!shutdownRequested) exitStopRequested = false;
+    }
+
+    public synchronized boolean isStopRequested() {
+        return shutdownRequested || exitStopRequested;
     }
 
     public synchronized void unfreezeMaintenance() {

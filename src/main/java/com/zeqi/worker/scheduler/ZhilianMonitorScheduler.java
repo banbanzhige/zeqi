@@ -105,7 +105,9 @@ public class ZhilianMonitorScheduler {
         if (zhilianJobService.isRunning()) {
             return;
         }
-        if (Boolean.TRUE.equals(config.getAutoDeliver()) && monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
+        boolean readOnly = !Boolean.TRUE.equals(config.getAutoDeliver());
+        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)
+                && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(PLATFORM))) {
             lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
             return;
         }
@@ -208,7 +210,11 @@ public class ZhilianMonitorScheduler {
             resp.put("message", "智联任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        if (!Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
+        boolean readOnly = Boolean.FALSE.equals(requestedAutoDeliver)
+                || (requestedAutoDeliver == null && (configService == null
+                || !Boolean.TRUE.equals(configService.getZhilianConfig().getAutoDeliver())));
+        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)
+                && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(PLATFORM))) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;

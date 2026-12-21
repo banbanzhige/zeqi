@@ -106,7 +106,9 @@ public class Job51MonitorScheduler {
         if (job51JobService.isRunning()) {
             return;
         }
-        if (Boolean.TRUE.equals(config.getAutoDeliver()) && monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)) {
+        boolean readOnly = !Boolean.TRUE.equals(config.getAutoDeliver());
+        if (monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)
+                && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(SCORING_PLATFORM))) {
             lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
             return;
         }
@@ -209,7 +211,11 @@ public class Job51MonitorScheduler {
             resp.put("message", "51job 任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        if (!Boolean.FALSE.equals(requestedAutoDeliver) && monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)) {
+        boolean readOnly = Boolean.FALSE.equals(requestedAutoDeliver)
+                || (requestedAutoDeliver == null && (configService == null
+                || !Boolean.TRUE.equals(configService.getJob51Config().getAutoDeliver())));
+        if (monitorCoordinator.isAnotherPlatformRunning(SCORING_PLATFORM)
+                && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(SCORING_PLATFORM))) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;

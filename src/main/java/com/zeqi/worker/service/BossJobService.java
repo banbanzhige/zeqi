@@ -1273,6 +1273,7 @@ public class BossJobService implements JobPlatformService {
     }
 
     public boolean shouldStop() {
-        return taskState.isStopping();
+        return taskState.isStopping()
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested());
     }
 }

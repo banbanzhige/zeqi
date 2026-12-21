@@ -709,6 +709,7 @@ public class WpinCollector {
 
         var targets = new ScoringTargets();
         CollectionResult result = playwrightManager.callWithScanTab(ScoringModels.PLATFORM_WPIN, page -> {
+            try {
             int scanned = 0;
             int newlyInserted = 0;
             int detailFetched = 0;
@@ -912,6 +913,12 @@ public class WpinCollector {
                     .riskVerifyUrl(riskVerifyUrl)
                     .summaryMessage(summary)
                     .build();
+            } catch (RuntimeException failure) {
+                // A detail-page failure must not discard list rows already persisted in this run.
+                // Re-score the saved direction snapshot before propagating the original failure.
+                rescoreCollectedTracks(List.copyOf(targets.tracks), targets.unbound);
+                throw failure;
+            }
         }, () -> stopRequested != null && stopRequested.getAsBoolean());
         // 同一方向的列表和详情合并重评一次，不占用浏览器等待本地计算。
         var ids = List.copyOf(targets.tracks);

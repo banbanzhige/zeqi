@@ -575,22 +575,43 @@ public class PreScreenScoringService {
      */
     private int rescoreJobForTrack(String platform, long rowId, PreferenceProfileDto profile, long trackId) {
         if (profile == null) return 0;
+        try {
+            return rescoreJobForTrackOutsideLock(platform, rowId, profile, trackId);
+        } catch (RuntimeException e) {
+            if (!isSqliteBusyException(e)) throw e;
+            // A busy snapshot during the lock-free read falls back to the existing
+            // transaction retry path instead of losing the single-job rescore.
+            return runInWriteLockTransaction(() -> {
+                if (!isCurrentProfile(profile)) return 0;
+                String p = ScoringModels.normalizePlatform(platform);
+                long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+                List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+                List<BossJobDataEntity> target = jobs.stream().filter(job -> Objects.equals(job.getId(), rowId)).toList();
+                return executePlatformRescoreBatch(p, jobs, target, profile, effectiveTrackId);
+            });
+        }
+    }
+
+    private int rescoreJobForTrackOutsideLock(String platform, long rowId, PreferenceProfileDto profile, long trackId) {
         String p = ScoringModels.normalizePlatform(platform);
         long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
         long mutation = ScoringWriteLock.currentMutationVersion();
+        LocalDateTime preparedAt = LocalDateTime.now();
         List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
         List<BossJobDataEntity> target = jobs.stream().filter(job -> Objects.equals(job.getId(), rowId)).toList();
         if (target.isEmpty() || !isCurrentProfile(profile)) return 0;
         ScoringInputs inputs = scoringInputs(p, jobs);
         List<JobEvaluationEntity> prepared = new ArrayList<>(1);
-        computeBatch(p, inputs, target, profile, effectiveTrackId, LocalDateTime.now(), prepared::add);
+        computeBatch(p, inputs, target, profile, effectiveTrackId, preparedAt, prepared::add);
         return runInWriteLockTransaction(() -> {
             if (!isCurrentProfile(profile)) return 0;
             List<BossJobDataEntity> latestJobs = loadTrackScoringViews(p, profile, effectiveTrackId);
             ScoringInputs latestInputs = scoringInputs(p, latestJobs);
             Map<String, JobEvaluationEntity> existing = loadPreScreenMap(p, effectiveTrackId);
             // 采集或偏好在计算期间变更，丢弃旧快照并以当前岗位/方向输入重算。
-            if (mutation != ScoringWriteLock.currentMutationVersion() || !inputs.equals(latestInputs)) {
+            if (mutation != ScoringWriteLock.currentMutationVersion()
+                    || !preparedAt.toLocalDate().equals(LocalDateTime.now().toLocalDate())
+                    || !inputs.equals(latestInputs)) {
                 List<BossJobDataEntity> latestTarget = latestJobs.stream()
                         .filter(job -> Objects.equals(job.getId(), rowId)).toList();
                 return executePlatformRescoreBatch(p, latestJobs, latestTarget, profile, effectiveTrackId);

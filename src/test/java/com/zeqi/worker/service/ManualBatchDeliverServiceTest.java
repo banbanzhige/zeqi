@@ -12,6 +12,7 @@ import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverItemRequest;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverSnapshot;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -39,6 +40,21 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class ManualBatchDeliverServiceTest {
+
+    @Test
+    void desktopExitTreatsAutomaticScanAsBusyAndRequestsItsSafeStop() {
+        var svc = service("job51", (platform, item) -> Map.of("success", true), p -> 10, ms -> {}, 0, 0);
+        var coordinator = new PlatformMonitorCoordinator();
+        ReflectionTestUtils.setField(svc, "coordinator", coordinator);
+        try (var scan = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.SCAN)) {
+            assertNotNull(scan);
+            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, svc.desktopExit("auto-stop", "prepare"));
+            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, svc.desktopExit("auto-stop", "stop"));
+            assertTrue(coordinator.isStopRequested());
+        } finally {
+            svc.shutdown();
+        }
+    }
 
     @Test
     void registeredGreetingKeepsReviewedOptionsAndIndependentReceipt() throws Exception {

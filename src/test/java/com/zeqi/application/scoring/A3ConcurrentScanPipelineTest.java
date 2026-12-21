@@ -54,8 +54,10 @@ class A3ConcurrentScanPipelineTest {
                                         + "last_seen_at=excluded.last_seen_at,seen_count=jobs.seen_count+1,observation_status=excluded.observation_status")) {
                                     ps.setString(1, platform);
                                     ps.setString(2, key);
-                                    ps.setString(3, "2026-12-21T10:00:00");
-                                    ps.setString(4, "2026-12-21T10:01:00");
+                                    // Incoming rescans deliberately carry a different updated_at.
+                                    // The conflict branch must ignore it and only refresh observation fields.
+                                    ps.setString(3, "2026-12-21T10:02:00");
+                                    ps.setString(4, "2026-12-21T10:02:00");
                                     ps.setInt(5, 1);
                                     ps.setString(6, "ACTIVE");
                                     ps.executeUpdate();
@@ -83,7 +85,7 @@ class A3ConcurrentScanPipelineTest {
                 assertTrue(row.next());
                 assertEquals("2026-12-21T10:00:00", row.getString(1));
                 assertEquals(3, row.getInt(2));
-                assertEquals("2026-12-21T10:01:00", row.getString(3));
+                assertEquals("2026-12-21T10:02:00", row.getString(3));
             }
         }
     }
