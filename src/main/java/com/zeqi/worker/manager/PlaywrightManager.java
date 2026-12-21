@@ -1286,15 +1286,24 @@ public class PlaywrightManager {
             List<String> launchArgs
     ) {
         playwright = createPlaywright();
-        log.info("✓ Playwright引擎已启动 (driver: {})", describeDriver());
+        boolean sandboxEnabled = isChromiumSandboxEnabled();
+        if (!sandboxEnabled) {
+            log.warn("检测到显式开启 ZEQI_BROWSER_NO_SANDBOX=true，已关闭 Chromium 原生沙箱（可能增加招聘平台滑块验证概率）");
+        }
+        log.info("✓ Playwright引擎已启动 (driver: {}, sandbox: {})", describeDriver(), sandboxEnabled);
         return playwright.chromium().launchPersistentContext(userDataDir,
                 new BrowserType.LaunchPersistentContextOptions()
                         .setExecutablePath(candidate.executablePath())
                         .setHeadless(false)     // 无头必被检测
                         .setSlowMo(50)          // 放慢操作速度，便于调试
                         .setViewportSize(null)  // 不锁视口，用窗口实际大小
-                        .setChromiumSandbox(true) // 不加 --no-sandbox：它本身就是自动化特征
+                        .setChromiumSandbox(sandboxEnabled) // 默认 true 不加 --no-sandbox，避免暴露自动化特征
                         .setArgs(launchArgs));
+    }
+
+    boolean isChromiumSandboxEnabled() {
+        ZeQiRuntimeProperties props = getRuntimeProperties();
+        return props.getBrowser() == null || !props.getBrowser().isNoSandbox();
     }
 
     private void attachContextCloseHandler(BrowserContext launched) {

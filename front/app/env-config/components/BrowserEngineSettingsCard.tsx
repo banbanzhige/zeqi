@@ -7,6 +7,7 @@ import {
   Compass,
   FolderLock,
   Loader2,
+  MonitorPlay,
   Network,
   RefreshCw,
   ShieldCheck,
@@ -14,6 +15,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { API_BASE } from '@/lib/api'
+import { requestOpenRemoteBrowser } from '@/lib/remote-browser'
 
 export type BrowserEngineMode =
   | 'BUNDLED_FIRST'
@@ -41,6 +43,8 @@ export interface BrowserSettingsDto {
   proxyModeLabel: string
   osFamily: 'windows' | 'macos' | 'linux'
   runMode: string
+  sandboxDisabled?: boolean
+  remoteBrowserEnabled?: boolean
   customPathExample: string
   envOverrideActive: boolean
   envOverridePath: string
@@ -248,6 +252,8 @@ export default function BrowserEngineSettingsCard() {
   }
 
   const runtime = data?.runtime
+  const isServerMode = data?.runMode === 'SERVER'
+  const bundledBrowser = detectedMap.get('BUNDLED_CHROME')
 
   return (
     <Card className="border-border/80 bg-card/85 shadow-sm">
@@ -379,7 +385,68 @@ export default function BrowserEngineSettingsCard() {
               </div>
             )}
 
-            {/* 1. 浏览器内核选择 */}
+            {/* 1. 浏览器内核选择（SERVER 容器模式收口为内置开源 Chromium 与沙箱状态展示） */}
+            {isServerMode ? (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-foreground">容器内置开源浏览器</span>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 border ${
+                        bundledBrowser?.available
+                          ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${bundledBrowser?.available ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                      <span>{bundledBrowser?.available ? '内置开源 Chromium 已就绪' : '未检测到内置 Chromium'}</span>
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 border ${
+                        data?.sandboxDisabled
+                          ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                          : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                      }`}
+                    >
+                      <ShieldCheck className="h-3 w-3" />
+                      <span>{data?.sandboxDisabled ? '已关闭原生沙箱（ZEQI_BROWSER_NO_SANDBOX）' : '原生沙箱已启用'}</span>
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/75 bg-background/75 p-3.5 text-xs">
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="font-medium text-foreground">
+                      统一使用容器内置开源 Chromium（Xvfb 虚拟图形模式）
+                    </div>
+                    <p className="text-[11.5px] leading-5 text-muted-foreground">
+                      浏览器按需懒启动，登录态持久化在 <code className="font-mono text-[11px]">/data/browser-data</code>。需要扫码登录或处理滑块验证时，可通过网页内嵌的「单端口认证远程浏览器画布」完成操作。
+                    </p>
+                  </div>
+                  {data?.remoteBrowserEnabled && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => requestOpenRemoteBrowser({ title: '远程浏览器扫码画布' })}
+                      className="h-8 text-xs shrink-0"
+                    >
+                      <MonitorPlay className="h-3.5 w-3.5 mr-1.5" />
+                      <span>打开远程画布</span>
+                    </Button>
+                  )}
+                </div>
+
+                {data?.sandboxDisabled && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <div className="text-[11.5px] leading-5">
+                      当前通过环境变量 <code className="font-mono">ZEQI_BROWSER_NO_SANDBOX=true</code> 关闭了 Chromium 原生沙箱，可能增加招聘平台滑块验证概率。如宿主机支持 <code className="font-mono">security_opt: [seccomp:unconfined]</code>，建议移除该开关恢复原生沙箱。
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-foreground">浏览器内核策略</span>
@@ -474,6 +541,7 @@ export default function BrowserEngineSettingsCard() {
                 </span>
               </p>
             </div>
+            )}
 
             {/* 2. 网络连接模式 */}
             <div className="space-y-2 pt-1 border-t border-border/60">

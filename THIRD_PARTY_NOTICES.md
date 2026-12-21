@@ -11,7 +11,7 @@
 | **OpenJDK 21 (jlink JRE)** | 本地后端运行环境 | GPL-2.0 with Classpath Exception | 随便携包完整保留于 `runtime/jre/legal/` 目录 |
 | **Node.js** | 浏览器驱动进程运行时 | MIT | <https://github.com/nodejs/node/blob/main/LICENSE> |
 | **Patchright Core** | 浏览器自动化驱动 | Apache-2.0 | <https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-nodejs> |
-| **Chromium** | 全内置便携版内置开源浏览器 | BSD-3-Clause（Chromium 本体） | `runtime/chrome/LICENSE` · [Chromium 源码](https://github.com/chromium/chromium) · [Windows 便携构建](https://github.com/ungoogled-software/ungoogled-chromium-windows) |
+| **Chromium** | 全内置便携版与官方 Docker 镜像内置开源浏览器 | BSD-3-Clause（Chromium 本体） | `runtime/chrome/LICENSE` · [Chromium 源码](https://github.com/chromium/chromium) · [Windows 便携构建](https://github.com/ungoogled-software/ungoogled-chromium-windows) · [Linux 便携构建](https://github.com/ungoogled-software/ungoogled-chromium-portablelinux) |
 | **Tauri 2** | Windows 轻量桌面壳与系统托盘 | MIT / Apache-2.0 | <https://github.com/tauri-apps/tauri> |
 
 Windows 便携构建来自 ungoogled-chromium Windows 项目。Chromium 随附的第三方组件继续适用各自许可，浏览器中的 `chrome://credits` 列出相关声明。Chromium 及相关组件的版权方、贡献者和商标持有人未对择栖提供背书。

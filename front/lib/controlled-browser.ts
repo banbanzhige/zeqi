@@ -1,4 +1,5 @@
 import { API_BASE } from '@/lib/api'
+import { requestOpenRemoteBrowser } from '@/lib/remote-browser'
 
 const FALLBACK_NOTICE_ID = 'controlled-browser-fallback'
 
@@ -225,6 +226,10 @@ export async function openRiskVerifyInControlledBrowser(
     })
     const data = await res.json().catch(() => null)
     if (res.ok && data?.success) {
+      requestOpenRemoteBrowser({
+        title: '远程受控浏览器 · 安全验证',
+        reason: '验证页已在容器内置浏览器中打开，请在此完成滑块或安全验证后继续采集。',
+      })
       return { opened: true, message: typeof data.message === 'string' ? data.message : undefined }
     }
     return {
@@ -292,7 +297,13 @@ export async function openInControlledBrowser(url?: string | null, platform?: st
     clearTimeout(timeout)
   }
 
-  if (res.ok && data?.success) return
+  if (res.ok && data?.success) {
+    requestOpenRemoteBrowser({
+      title: '远程受控浏览器',
+      reason: '页面已在容器内置浏览器中打开，可在此直接浏览、扫码或完成安全验证。',
+    })
+    return
+  }
 
   // 非六大商业招聘平台域名（例如外部企业官网链接）后端返回 400，交由系统浏览器安全打开
   if (res.status === 400 && !isControlledCommercialHost(target.hostname)) {
@@ -388,7 +399,13 @@ export async function openResearchCheckInControlledBrowser(
     clearTimeout(timeout)
   }
 
-  if (res.ok && data?.success) return
+  if (res.ok && data?.success) {
+    requestOpenRemoteBrowser({
+      title: '远程受控浏览器 · 背调核查',
+      reason: '外部核查页已在容器内置浏览器只读窗口中打开，可直接查看。',
+    })
+    return
+  }
 
   const msg =
     (typeof data?.message === 'string' && data.message.trim()) ||

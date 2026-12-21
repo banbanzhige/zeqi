@@ -19,6 +19,7 @@ import {
   LayoutDashboard,
   ListChecks,
   Lock,
+  MonitorPlay,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -31,7 +32,13 @@ import {
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
+import { RemoteBrowserModalHost } from '@/app/components/RemoteBrowserModal'
 import PresenceStatusBadge from '@/app/components/PresenceStatusBadge'
+import {
+  type RemoteBrowserStatusDto,
+  fetchRemoteBrowserStatus,
+  requestOpenRemoteBrowser,
+} from '@/lib/remote-browser'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
 import { ApronWhaleIcon } from '@/app/components/WhaleThemeArt'
@@ -108,13 +115,16 @@ export default function Sidebar({
   const pathname = usePathname()
   const { theme, setTheme } = useTheme()
   const { privacyMode, togglePrivacyMode } = usePrivacy()
-  const { status: authStatus, lockNow } = useAuthLock()
+  const { status: authStatus, phase: authPhase, lockNow } = useAuthLock()
   const [mounted, setMounted] = useState(false)
 
   // 服务健康状态：up / degraded / down / unknown
   const [health, setHealth] = useState<'up' | 'degraded' | 'down' | 'unknown'>('unknown')
   const [backendVersion, setBackendVersion] = useState<string | null>(null)
   const [backendBuildTime, setBackendBuildTime] = useState<string | null>(null)
+  const [backendRunMode, setBackendRunMode] = useState<string | null>(null)
+  const backendRunModeRef = useRef<string | null>(null)
+  const [remoteBrowserStatus, setRemoteBrowserStatus] = useState<RemoteBrowserStatusDto | null>(null)
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [hasUnreadRelease, setHasUnreadRelease] = useState(false)
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null)
@@ -338,9 +348,17 @@ export default function Sidebar({
         if (typeof data.buildTime === 'string' && data.buildTime.trim()) {
           setBackendBuildTime(data.buildTime.trim())
         }
-        const upd = await fetchUpdateStatus(signal)
-        if (upd) {
-          syncUpdateStatus(upd)
+        const detectedRunMode =
+          typeof data.runMode === 'string' && data.runMode.trim() ? data.runMode.trim().toUpperCase() : null
+        if (detectedRunMode) {
+          backendRunModeRef.current = detectedRunMode
+          setBackendRunMode(detectedRunMode)
+        }
+        if (detectedRunMode !== 'SERVER' && authStatus?.runMode !== 'SERVER') {
+          const upd = await fetchUpdateStatus(signal)
+          if (upd) {
+            syncUpdateStatus(upd)
+          }
         }
         if (!isInitialRun) {
           void fetchOffersBadge()
@@ -355,8 +373,9 @@ export default function Sidebar({
     const startupTimer = window.setTimeout(() => {
       void check()
     }, 600)
-    // 后端启动 5 秒后执行静默更新检查，前端在第 8 秒补拉一次更新状态，避免干等 30 秒轮询
+    // 后端启动 5 秒后执行静默更新检查，前端在第 8 秒补拉一次更新状态，避免干等 30 秒轮询（SERVER 模式跳过）
     const fastUpdateTimer = window.setTimeout(async () => {
+      if (backendRunModeRef.current === 'SERVER' || authStatus?.runMode === 'SERVER') return
       try {
         const upd = await fetchUpdateStatus(AbortSignal.timeout(3000))
         if (upd) {
@@ -372,7 +391,22 @@ export default function Sidebar({
       window.clearTimeout(fastUpdateTimer)
       clearInterval(interval)
     }
-  }, [syncUpdateStatus, fetchOffersBadge])
+  }, [syncUpdateStatus, fetchOffersBadge, authStatus?.runMode])
+
+  // 1.5 检测容器内单端口认证远程浏览器画布是否可用（仅解锁后查询，桌面/开发态返回 available=false 零额外开销）
+  useEffect(() => {
+    if (authPhase !== 'unlocked') return
+    if (backendRunMode && backendRunMode !== 'SERVER') return
+    let active = true
+    void fetchRemoteBrowserStatus().then((st) => {
+      if (active && st) {
+        setRemoteBrowserStatus(st)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [authPhase, backendRunMode])
 
   // 2. 订阅全局工作台 SSE（复用单条连接同步平台登录态 + AI 深度分析队列摘要，释放 1 条常驻 HTTP/1.1 槽位）
   useEffect(() => {
@@ -1208,6 +1242,32 @@ export default function Sidebar({
         </div>
       )}
 
+      {/* 3.5 SERVER 模式远程浏览器画布快捷入口（展开态独立一行，避免挤压底部状态/版本栏） */}
+      {mounted && !collapsed && remoteBrowserStatus?.available && (
+        <div className="shrink-0 px-2.5 pb-2">
+          <button
+            type="button"
+            onClick={() => requestOpenRemoteBrowser({ title: '远程浏览器扫码画布' })}
+            aria-label="打开远程浏览器扫码画布"
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.08] px-3 py-2 text-xs font-medium text-primary hover:bg-primary/[0.15] transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <MonitorPlay className="h-4 w-4 shrink-0" />
+              <span className="truncate">远程浏览器画布</span>
+            </span>
+            <span
+              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                remoteBrowserStatus.streamingActive
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-primary/12 text-primary/80'
+              }`}
+            >
+              {remoteBrowserStatus.streamingActive ? '投屏中' : '按需'}
+            </span>
+          </button>
+        </div>
+      )}
+
       {/* 4. 底部紧凑状态、版本日志入口与主题工具栏 */}
       <div
         className={`shrink-0 border-t border-slate-200/75 dark:border-white/10 ${
@@ -1292,6 +1352,22 @@ export default function Sidebar({
           const currentTheme = THEME_OPTIONS.find((t) => t.id === currentThemeId) || THEME_OPTIONS[0]
           return (
             <div className={collapsed ? 'flex flex-col items-center gap-1.5 shrink-0' : 'flex items-center gap-1.5 shrink-0'}>
+              {collapsed && remoteBrowserStatus?.available && (
+                <Tooltip
+                  content="打开容器内远程浏览器画布（用于扫码登录商业平台或处理滑块验证）"
+                  side="right"
+                >
+                  <button
+                    type="button"
+                    onClick={() => requestOpenRemoteBrowser({ title: '远程浏览器扫码画布' })}
+                    aria-label="打开远程浏览器扫码画布"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-primary/35 bg-primary/10 text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+                  >
+                    <MonitorPlay className="h-3.5 w-3.5" />
+                  </button>
+                </Tooltip>
+              )}
+
               <Tooltip
                 content={
                   privacyMode
@@ -1431,6 +1507,11 @@ export default function Sidebar({
           version: backendVersion,
           buildTime: backendBuildTime,
         }}
+      />
+
+      <RemoteBrowserModalHost
+        status={remoteBrowserStatus}
+        onStatusChange={setRemoteBrowserStatus}
       />
     </aside>
   )

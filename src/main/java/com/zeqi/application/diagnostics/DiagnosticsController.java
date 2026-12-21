@@ -339,6 +339,10 @@ public class DiagnosticsController {
         ResolvedBrowser active = running ? session.browser() : null;
         String activeVersion = running ? session.version() : null;
 
+        boolean sandboxEnabled = runtimeProperties.getBrowser() == null
+                || !runtimeProperties.getBrowser().isNoSandbox();
+        boolean remoteBrowserActive = runtimeProperties.isRemoteBrowserActive();
+
         String status = "OK";
         List<String> suggestions = new ArrayList<>();
         if (!hasCandidates) {
@@ -352,6 +356,12 @@ public class DiagnosticsController {
             if (!nodePresent) {
                 suggestions.add("未找到 Node.js 运行时，抓岗浏览器可能无法启动");
             }
+        }
+        if (!sandboxEnabled) {
+            if ("OK".equals(status)) {
+                status = "WARN";
+            }
+            suggestions.add("当前显式开启了 ZEQI_BROWSER_NO_SANDBOX=true（已关闭 Chromium 原生沙箱），可能增加招聘平台滑块验证概率；如宿主机支持 security_opt: [seccomp:unconfined]，建议关闭该选项以恢复原生沙箱");
         }
 
         List<Map<String, Object>> browserSummaryList = new ArrayList<>();
@@ -374,6 +384,8 @@ public class DiagnosticsController {
         details.put("javaVersion", System.getProperty("java.version", "unknown"));
         details.put("patchrightDriverReady", driverPresent);
         details.put("nodeRuntimeReady", nodePresent);
+        details.put("chromiumSandboxEnabled", sandboxEnabled);
+        details.put("remoteBrowserEnabled", remoteBrowserActive);
         details.put("configuredEngineMode", engineMode.name());
         details.put("configuredEngineModeLabel", engineMode.getLabel());
         details.put("configuredProxyMode", settings.proxyMode().name());

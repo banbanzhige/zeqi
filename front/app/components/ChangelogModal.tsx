@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import BrandLogo from './BrandLogo'
+import { useAuthLock } from './AuthLockProvider'
 import { useDisclaimer } from './DisclaimerGate'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -101,6 +102,8 @@ export default function ChangelogModal({
   onUpdateStatusChange?: (next: UpdateStatusDto | null) => void
 }) {
   const { openReview: openDisclaimerReview } = useDisclaimer()
+  const { status: authStatus } = useAuthLock()
+  const isServerMode = authStatus?.runMode === 'SERVER'
   const [copied, setCopied] = useState(false)
   const [update, setUpdate] = useState<UpdateStatusDto | null>(null)
   const [action, setAction] = useState<'check' | 'download' | 'cancel' | 'NOW' | 'NEXT_BOOT' | 'settings' | 'dismiss' | null>(null)
@@ -138,7 +141,7 @@ export default function ChangelogModal({
 
   const pollMs = effectiveUpdate?.state === 'DOWNLOADING' ? 600 : effectiveUpdate?.busyReason ? 1200 : 2500
   useEffect(() => {
-    if (!open) return
+    if (!open || isServerMode) return
     let stopped = false
     let timer: number
     let controller: AbortController | null = null
@@ -164,7 +167,7 @@ export default function ChangelogModal({
       controller?.abort()
       window.clearTimeout(timer)
     }
-  }, [open, pollMs, syncUpdate])
+  }, [open, isServerMode, pollMs, syncUpdate])
 
   if (!open || typeof document === 'undefined') return null
 
@@ -254,7 +257,7 @@ export default function ChangelogModal({
       `后端版本：${backendTag ?? '未连接'}`,
       ...(effectiveUpdate?.shellVersion ? [`桌面外壳：${formatVersionTag(effectiveUpdate.shellVersion)}`] : []),
       ...(effectiveUpdate?.updateMode ? [`更新模式：${effectiveUpdate.updateMode}`] : []),
-      ...(effectiveUpdate?.runMode ? [`运行模式：${effectiveUpdate.runMode}`] : []),
+      ...(isServerMode ? ['运行模式：SERVER'] : effectiveUpdate?.runMode ? [`运行模式：${effectiveUpdate.runMode}`] : []),
       `服务状态：${backendMeta.statusLabel}`,
       ...(formattedBuildTime ? [`构建时间：${formattedBuildTime}`] : []),
       `采样时间：${new Date().toLocaleString('zh-CN')}`,
@@ -386,6 +389,37 @@ export default function ChangelogModal({
           )}
 
           {/* 在线检查与一键升级主卡片 */}
+          {isServerMode ? (
+            <div className="border-b border-slate-200/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.02] px-5 py-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-teal-500/15 text-teal-700 dark:text-teal-300">
+                    <ShieldCheck className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 leading-snug">
+                      容器服务模式（Docker / NAS）
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                      服务端部署请通过拉取新版镜像升级，业务数据持久化于 <code className="font-mono">/data</code> 数据卷。
+                    </p>
+                  </div>
+                </div>
+                <a
+                  href={releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200/90 dark:border-white/12 bg-white dark:bg-white/[0.06] px-2.5 text-[11.5px] font-medium text-slate-700 dark:text-slate-200 hover:border-teal-400/70 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
+                >
+                  <span>查看发布页</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+              <pre className="overflow-x-auto rounded-lg border border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#0e131d] px-3 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+{`docker compose pull && docker compose up -d`}
+              </pre>
+            </div>
+          ) : (
           <div className="border-b border-slate-200/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.02] px-5 py-3 space-y-2.5">
             {/* 单行左右对称：左（状态圆标 + 主副标题紧贴） | 右（自动检查开关 + 检查更新 + 发布页） */}
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -706,6 +740,7 @@ export default function ChangelogModal({
               </p>
             )}
           </div>
+          )}
         </div>
 
         {/* 3. 独立滚动区：版本迭代记录（默认展开当前版，历史版本可折叠） */}

@@ -67,6 +67,8 @@ public class ZeQiRuntimeProperties {
 
     private BrowserProperties browser = new BrowserProperties();
 
+    private RemoteBrowserProperties remoteBrowser = new RemoteBrowserProperties();
+
     private StaticServerProperties staticServer = new StaticServerProperties();
 
     private UpdateProperties update = new UpdateProperties();
@@ -88,6 +90,42 @@ public class ZeQiRuntimeProperties {
 
         /** 是否在应用启动时即拉起抓岗自动化浏览器（默认 false，改为按需懒启动） */
         private boolean eagerInit = false;
+
+        /**
+         * 显式兜底开关：是否关闭 Chromium 原生沙箱（对应环境变量 ZEQI_BROWSER_NO_SANDBOX）。
+         * 默认 false 保留原生沙箱；仅在极少数禁止 seccomp:unconfined 的封闭 NAS 面板下按需开启。
+         */
+        private boolean noSandbox = false;
+    }
+
+    @Data
+    public static class RemoteBrowserProperties {
+        /** 是否启用容器内认证远程浏览器画布（仅 SERVER 模式且显式开启时生效） */
+        private boolean enabled = false;
+
+        /** 本机回环 x11vnc 监听地址（严禁对外暴露） */
+        private String vncHost = "127.0.0.1";
+
+        /** 本机回环 x11vnc 监听端口 */
+        private int vncPort = 5900;
+
+        /** 本机回环 websockify 监听地址（严禁对外暴露） */
+        private String websockifyHost = "127.0.0.1";
+
+        /** 本机回环 websockify 监听端口 */
+        private int websockifyPort = 6080;
+
+        /** Xvfb 虚拟显示编号 */
+        private String display = ":99";
+
+        /** Xvfb 分辨率配置 */
+        private String screenResolution = "1366x860x24";
+
+        /** 容器内 noVNC 静态资源根目录 */
+        private String novncDir = "/usr/share/novnc";
+
+        /** 无操作自动停止投屏（x11vnc + websockify）的空闲分钟数，不中断 Xvfb 与抓岗浏览器 */
+        private int idleTimeoutMinutes = 15;
     }
 
     @Data
@@ -181,6 +219,12 @@ public class ZeQiRuntimeProperties {
 
     public RunMode getResolvedRunMode() {
         return RunMode.parse(runMode);
+    }
+
+    public boolean isRemoteBrowserActive() {
+        return getResolvedRunMode() == RunMode.SERVER
+                && remoteBrowser != null
+                && remoteBrowser.isEnabled();
     }
 
     public boolean hasExplicitDataDir() {

@@ -39,6 +39,9 @@ import java.util.Set;
 @Order(Ordered.HIGHEST_PRECEDENCE + 50)
 public class AccessAuthFilter extends OncePerRequestFilter {
 
+    /** 仅由服务端 {@link AccessAuthFilter} 鉴权通过后写入的当前会话哈希属性键（供 WebSocket 绑定撤销） */
+    public static final String AUTH_SESSION_HASH_ATTR = "com.zeqi.security.AUTH_SESSION_HASH";
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Set<String> WRITE_METHODS = Set.of("POST", "PUT", "DELETE", "PATCH");
 
@@ -55,6 +58,7 @@ public class AccessAuthFilter extends OncePerRequestFilter {
             FilterChain filterChain
     ) throws ServletException, IOException {
         request.removeAttribute(LocalAccessGuard.AUTH_VERIFIED_ATTR);
+        request.removeAttribute(AUTH_SESSION_HASH_ATTR);
 
         String method = request.getMethod() != null ? request.getMethod().toUpperCase() : "GET";
         if ("OPTIONS".equals(method)) {
@@ -63,7 +67,10 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         }
 
         String path = normalizePath(request);
-        if (!path.startsWith("/api/")) {
+        boolean protectedPath = path.startsWith("/api/")
+                || "/remote-browser".equals(path)
+                || path.startsWith("/remote-browser/");
+        if (!protectedPath) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -131,6 +138,9 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         }
 
         request.setAttribute(LocalAccessGuard.AUTH_VERIFIED_ATTR, Boolean.TRUE);
+        if (authOutcome.sessionTokenHash() != null) {
+            request.setAttribute(AUTH_SESSION_HASH_ATTR, authOutcome.sessionTokenHash());
+        }
         filterChain.doFilter(request, response);
         trackAsyncStreamIfStarted(request, authOutcome.sessionTokenHash());
     }
