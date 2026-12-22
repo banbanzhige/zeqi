@@ -29,7 +29,7 @@ public class PlatformMonitorCoordinator {
     private long sequence;
 
     public PlatformMonitorCoordinator() {
-        policy = new Capacity("AUTO", 1);
+        policy = new Capacity("ALL", 6);
     }
 
     // 兼容操作继续独占。只有逐步派发的读取可以共用浏览器。
@@ -43,6 +43,7 @@ public class PlatformMonitorCoordinator {
         settings = config;
         var value = settings.getConfigValue(CAPACITY_KEY);
         if ("ALL".equals(value)) policy = new Capacity("ALL", 6);
+        else if ("AUTO".equals(value)) policy = new Capacity("AUTO", 1);
         else if (value != null && value.matches("[1-6]")) policy = new Capacity("CUSTOM", Integer.parseInt(value));
     }
 

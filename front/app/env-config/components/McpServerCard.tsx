@@ -13,8 +13,8 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -304,55 +304,43 @@ export default function McpServerCard() {
 
   return (
     <>
-      <Card id="mcp-server-card" className="animate-in fade-in slide-in-from-bottom-5 duration-300">
-        <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
-              <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-                <Plug className="h-4 w-4 text-primary shrink-0" />
-                <span>连接外部 AI 助手（MCP）</span>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-xs font-medium ${
-                    config.enabled
-                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-muted text-muted-foreground'
-                  }`}
-                >
-                  {loading ? '读取中...' : config.enabled ? (config.allowWriteTools ? '已开启 · 9 工具含回写' : '已开启 · 6 工具只读') : '默认关闭'}
-                </span>
-                <InfoTip
-                  maxWidth={380}
-                  content="无需在择栖重复买 API Key。开启后，可用你已有的 Claude Desktop、Cherry Studio、Cursor 或 Antigravity 直连本机择栖，查行情、挑岗位，并把外部深度背调和简历改写建议写回择栖工作台。"
-                />
-              </CardTitle>
-              <p className="text-xs text-muted-foreground leading-relaxed">
-                让外部 AI 助手按「查 · 择 · 研」读取本地求职情报或回写分析建议；永久禁止自动投递、打招呼、读取账号 Cookie 与未脱敏原简历。
-              </p>
-            </div>
-            <div className="flex items-center gap-2.5 shrink-0">
-              <Switch
-                checked={config.enabled}
-                disabled={loading || saving}
-                onCheckedChange={handleToggleEnabled}
-                aria-label="开启本地 MCP 服务"
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => setExpanded((v) => !v)}
-                aria-expanded={expanded}
-                className="gap-1 text-xs text-muted-foreground"
-              >
-                <span>{expanded ? '收起' : '展开配置'}</span>
-                <ChevronDown className={`h-3.5 w-3.5 transition-transform ${expanded ? 'rotate-180' : ''}`} />
-              </Button>
-            </div>
-          </div>
-        </CardHeader>
-
-        {expanded && (
-          <CardContent className="space-y-4 pt-1">
+      <CollapsibleSection
+        id="mcp-server-card"
+        variant="card"
+        open={expanded}
+        onOpenChange={setExpanded}
+        className="animate-in fade-in slide-in-from-bottom-5 duration-300"
+        icon={<Plug className="h-4 w-4 shrink-0" />}
+        title="连接外部 AI 助手（MCP）"
+        badge={
+          <span
+            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              config.enabled
+                ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                : 'bg-muted text-muted-foreground'
+            }`}
+          >
+            {loading ? '读取中...' : config.enabled ? (config.allowWriteTools ? '已开启 · 9 工具含回写' : '已开启 · 6 工具只读') : '默认关闭'}
+          </span>
+        }
+        infoTip={
+          <InfoTip
+            maxWidth={380}
+            content="无需在择栖重复买 API Key。开启后，可用你已有的 Claude Desktop、Cherry Studio、Cursor 或 Antigravity 直连本机择栖，查行情、挑岗位，并把外部深度背调和简历改写建议写回择栖工作台。"
+          />
+        }
+        subtitle="让外部 AI 助手按「查 · 择 · 研」读取本地求职情报或回写分析建议；永久禁止自动投递、打招呼、读取账号 Cookie 与未脱敏原简历。"
+        headerActions={
+          <Switch
+            checked={config.enabled}
+            disabled={loading || saving}
+            onCheckedChange={handleToggleEnabled}
+            aria-label="开启本地 MCP 服务"
+          />
+        }
+        expandLabel="展开配置"
+        collapseLabel="收起"
+      >
             {feedback && (
               <div
                 role="status"
@@ -748,9 +736,7 @@ export default function McpServerCard() {
                 </div>
               )}
             </div>
-          </CardContent>
-        )}
-      </Card>
+      </CollapsibleSection>
 
       {/* 二次风险确认：关闭非简历笔记/聊天预览脱敏 */}
       <ConfirmDialog

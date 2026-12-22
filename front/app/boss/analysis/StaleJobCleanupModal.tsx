@@ -742,7 +742,7 @@ export function StaleJobCleanupModal({
                           </button>
                         )}
                         <Link
-                          href="/env-config?tab=ai-policy"
+                          href="/env-config?tab=collection"
                           onClick={onClose}
                           className="font-semibold text-amber-800 dark:text-amber-200 underline underline-offset-2 hover:opacity-80"
                         >
@@ -1175,7 +1175,7 @@ export function StaleJobCleanupModal({
                         </button>
                       )}
                       <Link
-                        href="/env-config?tab=ai-policy"
+                        href="/env-config?tab=collection"
                         onClick={onClose}
                         className="font-medium text-muted-foreground hover:text-primary hover:underline underline-offset-2"
                       >

@@ -16,7 +16,6 @@ import {
   type Activity, type DeliveryRecord, type Plan, type DigestPlan,
 } from '@/lib/queue-center'
 
-import AiAdvisorPolicyCard from '@/app/env-config/components/AiAdvisorPolicyCard'
 import type { AnalysisTask } from '@/app/boss/analysis/AiDeepReportPanel'
 import CommAutoSyncPopover from '@/app/offers/components/CommAutoSyncPopover'
 import type { CommAutoSyncConfig } from '@/lib/offers-badge'
@@ -508,28 +507,30 @@ export default function QueuesPage() {
       <Section title="岗位巡检" extra={<span className="text-xs text-muted-foreground">立即采集只执行一次，不会投递</span>}>
         {snapshot.activities.map(a => <PlanRow key={a.platform} plan={snapshot.plans[a.platform]} activity={a} act={act} busy={busy} />)}
       </Section>
-      <Section title="浏览器并行设置">
-        <div className="flex flex-wrap items-center justify-between gap-3 py-4 text-sm">
+      <OtherPlans plan={snapshot.notifications?.digest} busy={busy} act={act} deferred={snapshot.syncDeferred} />
+      <Section title="相关全局策略" extra={<span className="text-xs text-muted-foreground">并发与安全阈值已统一收口到「设置」</span>}>
+        <div className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
           <div className="min-w-48 flex-1">
-            <p>同时运行的平台数</p>
-            <p className="mt-1 text-xs text-muted-foreground">默认每次运行一个平台。提高上限后，仅支持并行的采集会同时运行。央国企不占浏览器名额。</p>
+            <p className="font-medium">多平台同时采集与安全上限</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              当前策略：{resource?.capacityMode === 'ALL'
+                ? '尽量并行（最多 6 个平台）'
+                : resource?.capacityMode === 'CUSTOM'
+                  ? (resource.configuredCapacity === 1 ? '单平台串行（1 个平台）' : `自定义 · 最多 ${resource.configuredCapacity} 个平台`)
+                  : '单平台串行（1 个平台）'}
+              {' · '}浏览器占用 {resource?.browserUsed ?? 0} / {resource?.browserCapacity ?? 6}
+            </p>
           </div>
-          <select aria-label="同时运行的平台数" disabled={!!busy} className="rounded-lg border bg-background p-2 text-sm"
-            value={resource?.capacityMode === 'CUSTOM' ? String(resource.configuredCapacity) : resource?.capacityMode ?? 'AUTO'}
-            onChange={e => {
-              const value = e.target.value
-              const body = /^[1-6]$/.test(value) ? { mode: 'CUSTOM', limit: Number(value) } : { mode: value, limit: 6 }
-              void act('capacity', () => queueRequest(QUEUE_API + '/capacity', { method: 'PUT',
-                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), '已保存并行设置')
-            }}>
-            <option value="AUTO">默认 · 1 个平台</option>
-            <option value="ALL">尽量并行（试验）</option>
-            {[1, 2, 3, 4, 5, 6].map(n => <option key={n} value={n}>自定义 · {n} 个平台</option>)}
-          </select>
+          <Link className={button} href="/env-config?tab=collection">前往采集与安全<ChevronRight size={13} /></Link>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+          <div className="min-w-48 flex-1">
+            <p className="font-medium">AI 自动分析与同时分析岗位数</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">管理采到新岗是否自动调用大模型深度分析，以及大模型同时分析的岗位路数。</p>
+          </div>
+          <Link className={button} href="/env-config?tab=ai-policy">前往 AI 策略<ChevronRight size={13} /></Link>
         </div>
       </Section>
-      <AiAdvisorPolicyCard />
-      <OtherPlans plan={snapshot.notifications?.digest} busy={busy} act={act} deferred={snapshot.syncDeferred} />
     </>}
     {snapshot && tab === 'records' && <>
       <Section title="消息发送记录" extra={<Link className="text-xs text-primary" href="/notifications?tab=logs">全部发送记录</Link>}>

@@ -3,8 +3,9 @@
 import { useEffect, useState } from 'react'
 import { AlertTriangle, Loader2, Lock, ShieldAlert, ShieldCheck, Unlock } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card } from '@/components/ui/card'
 import ConfirmDialog from '@/components/ui/confirm-dialog'
+import { InfoTip } from '@/components/ui/tooltip'
 import {
   fetchPlatformLimitsMode,
   PLATFORM_LIMITS_MODE_EVENT,
@@ -135,27 +136,53 @@ export default function UnrestrictedPlatformLimitsCard({
     <>
       {variant === 'card' ? (
         <Card className={unrestricted ? 'border-rose-500/45 bg-rose-500/[0.03]' : undefined}>
-          <CardHeader className="pb-3">
+          <div className="px-6 py-3.5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <CardTitle className="flex items-center gap-2 text-base">
-                {statusIcon}
-                外站采集与投递安全上限
-              </CardTitle>
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+                <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                  {statusIcon}
+                  <span>外站采集与投递安全上限</span>
+                </div>
+                <span
+                  role="status"
+                  className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                    !mode
+                      ? 'bg-muted text-muted-foreground'
+                      : unrestricted
+                        ? 'bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                        : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {statusText}
+                </span>
+                <InfoTip
+                  maxWidth={320}
+                  content={
+                    unrestricted
+                      ? `各平台可设置更高的采集、详情和投递额度。高频操作可能触发验证、限流或封号。${mode?.acknowledgedAt ? `（确认时间：${mode.acknowledgedAt}）` : ''}`
+                      : '采集、详情和投递默认启用安全额度。此设置适用于全部招聘平台。'
+                  }
+                />
+                {mode && !unrestricted && (
+                  <span className="hidden text-xs text-muted-foreground xl:inline">
+                    全平台默认启用安全采集与投递额度
+                  </span>
+                )}
+                {unrestricted && (
+                  <span className="text-xs text-rose-700/90 dark:text-rose-300/90">
+                    高频操作可能触发验证、限流或封号
+                    {mode?.acknowledgedAt ? ` · 确认于 ${mode.acknowledgedAt}` : ''}
+                  </span>
+                )}
+              </div>
               {action}
             </div>
-          </CardHeader>
-          <CardContent className="space-y-2 text-xs leading-5 text-muted-foreground">
-            <p role="status" className="font-medium text-foreground">{statusText}</p>
-            {unrestricted && mode?.acknowledgedAt && <p>确认时间 {mode.acknowledgedAt}</p>}
-            {mode && (
-              <p>
-                {unrestricted
-                  ? '各平台可设置更高的采集、详情和投递额度。高频操作可能触发验证、限流或封号。'
-                  : '采集、详情和投递默认启用安全额度。此设置适用于全部招聘平台。'}
-              </p>
+            {!modalOpen && feedbackMessage && (
+              <div className="mt-2 border-t border-border/60 pt-2">
+                {feedbackMessage}
+              </div>
             )}
-            {!modalOpen && feedbackMessage}
-          </CardContent>
+          </div>
         </Card>
       ) : (
         <div className={`space-y-2 rounded-xl border px-3.5 py-2.5 text-xs ${

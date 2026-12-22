@@ -14,6 +14,7 @@ import {
   BiChevronDown,
   BiCheck,
   BiSlider,
+  BiShieldQuarter,
   BiPalette,
   BiBookOpen,
   BiInfoCircle,
@@ -31,15 +32,15 @@ import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/co
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
 import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
+import CollectionSafetyPanel from './components/CollectionSafetyPanel'
 import McpServerCard from './components/McpServerCard'
-import UnrestrictedPlatformLimitsCard from '@/app/components/UnrestrictedPlatformLimitsCard'
 import SkillCatalogPanel from './components/SkillCatalogPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
 import AboutPanel from './components/AboutPanel'
 import { API_BASE } from '@/lib/api'
 import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
 
-type EnvTab = 'ai' | 'ai-policy' | 'rules' | 'appearance' | 'about'
+type EnvTab = 'ai' | 'ai-policy' | 'collection' | 'rules' | 'appearance' | 'about'
 
 const initialEnvConfig = {
   hookUrl: '',
@@ -163,6 +164,8 @@ export default function EnvConfig() {
       setScrollToAmap(true)
     } else if (t === 'ai-policy' || t === 'policy' || t === 'prompts') {
       setActiveTab('ai-policy')
+    } else if (t === 'collection' || t === 'safety' || t === 'browser') {
+      setActiveTab('collection')
     } else if (t === 'blacklist') {
       window.location.replace('/preferences?tab=redlines')
       return
@@ -686,7 +689,8 @@ export default function EnvConfig() {
     : legacyWebSearchName ? `${legacyWebSearchName} · ${searchConfigured ? '已启用' : '缺少搜索 Key'}`
     : nativeWebSearchEnabled ? `模型原生 · ${searchConfigured ? '已启用' : '待配置模型'}`
     : '已关闭网页搜索'
-  const isInstantSaveTab = activeTab === 'rules' || activeTab === 'appearance' || activeTab === 'about'
+  const isInstantSaveTab =
+    activeTab === 'rules' || activeTab === 'appearance' || activeTab === 'about'
 
   return (
     <div className="space-y-4">
@@ -702,9 +706,9 @@ export default function EnvConfig() {
                 设置
               </h1>
               <InfoTip
-                maxWidth={360}
+                maxWidth={380}
                 label="保存与安全脱敏说明"
-                content="「模型与服务」中的大模型 API、高德 Key 与打招呼模板修改后点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；「行业技能词库」、AI 入池策略与「外观与隐私」均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息发往大模型前自动脱敏。"
+                content="「模型与服务」中的大模型 API、高德 Key 与「AI 策略」中的打招呼模板修改后需点右上角「保存全部配置」持久化（测试按钮直接使用当前输入框内容验证）；「采集与安全」中「多平台同时采集」与「外站采集与投递安全上限」为即改即存，「采集浏览器与网络」修改后需点击该卡片内「保存浏览器与代理设置」生效；「行业技能词库」、AI 深度分析策略与「外观与隐私」均为即改即存。所有密钥仅保存在本地 SQLite，简历敏感信息发往大模型前自动脱敏。"
               />
             </div>
           </>
@@ -734,6 +738,20 @@ export default function EnvConfig() {
             >
               <BiSlider className="text-[15px] shrink-0" />
               <span>AI 策略</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'collection'}
+              onClick={() => {
+                setModelDropdownOpen(false)
+                setActiveTab('collection')
+              }}
+              className={floatingTabButtonClass(activeTab === 'collection', 'teal', true)}
+            >
+              <BiShieldQuarter className="text-[15px] shrink-0" />
+              <span>采集与安全</span>
             </button>
 
             <button
@@ -785,7 +803,13 @@ export default function EnvConfig() {
           </FloatingTabBar>
         }
         right={
-          isInstantSaveTab && !hasChanges ? (
+          activeTab === 'collection' && !hasChanges ? (
+            <Tooltip content="「多平台同时采集」与「外站采集与投递安全上限」即改即存；「采集浏览器与网络」修改后需点击该卡片底部「保存浏览器与代理设置」。">
+              <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-300/70 dark:border-white/15 bg-slate-100/80 dark:bg-white/[0.05] px-3 text-[11.5px] font-medium text-muted-foreground whitespace-nowrap">
+                并发与安全上限即改即存 · 浏览器与代理需单独保存
+              </span>
+            </Tooltip>
+          ) : isInstantSaveTab && !hasChanges ? (
             activeTab === 'about' ? null : (
               <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-3 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
                 <BiCheck className="text-sm shrink-0" />
@@ -1179,11 +1203,8 @@ export default function EnvConfig() {
       {/* ==================== Tab 2：AI 策略与提示词 ==================== */}
       {activeTab === 'ai-policy' && (
         <div className="space-y-5">
-          {/* 1. AI 参谋自动入池策略（全平台共享，即改即存） */}
-          <AiAdvisorPolicyCard />
-
-          {/* 1.5 外站采集与投递安全上限护栏（全平台共享，高风险二次确认解锁） */}
-          <UnrestrictedPlatformLimitsCard variant="card" />
+          {/* 1. AI 深度分析策略（全平台共享，即改即存） */}
+          <AiAdvisorPolicyCard onOpenCollectionTab={() => setActiveTab('collection')} />
 
           {/* 2. 自动打招呼 AI 话术模板与试跑 */}
           <fieldset disabled={loading || saving || !savedGreeting} className="min-w-0">
@@ -1395,7 +1416,10 @@ export default function EnvConfig() {
         </div>
       )}
 
-      {/* ==================== Tab 3：行业技能词库（即改即存） ==================== */}
+      {/* ==================== Tab 3：采集与安全（并发与安全上限即改即存，浏览器与代理需点击卡片内保存） ==================== */}
+      {activeTab === 'collection' && <CollectionSafetyPanel />}
+
+      {/* ==================== Tab 4：行业技能词库（即改即存） ==================== */}
       {activeTab === 'rules' && (
         <div className="space-y-4">
           <SkillCatalogPanel

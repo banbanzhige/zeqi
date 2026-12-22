@@ -44,7 +44,7 @@ public class AiAdvisorService {
     public static final int DEFAULT_DAILY_LIMIT = 10;
     public static final int UNLIMITED_DAILY_LIMIT = 0;
     public static final int SOFT_WARN_DAILY_LIMIT = 50;
-    public static final int DEFAULT_CONCURRENCY = 1;
+    public static final int DEFAULT_CONCURRENCY = 2;
     public static final int MIN_CONCURRENCY = 1;
     public static final int SOFT_WARN_CONCURRENCY = 5;
     public static final int MAX_CONCURRENCY = 32;

@@ -831,7 +831,7 @@ function BatchDeliverDialogContent({
                       {unrestrictedLimits ? "，已解除默认上限" : `，默认最高 ${MAX_MANUAL_BATCH_LIMIT} 岗，`}
                       {!unrestrictedLimits && (
                         <Link
-                          href="/env-config?tab=ai-policy"
+                          href="/env-config?tab=collection"
                           onClick={onClose}
                           className="font-semibold underline underline-offset-2 hover:opacity-80"
                         >

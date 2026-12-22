@@ -204,7 +204,7 @@ class DeliveryJournalTest {
         });
         ReflectionTestUtils.setField(queue, "waitClock", (java.util.function.LongSupplier) clock::get);
         try {
-            assertEquals(1, coordinator.getCoordinatorSnapshot().get("browserCapacity"));
+            assertEquals(6, coordinator.getCoordinatorSnapshot().get("browserCapacity"));
             queue.startBatch("job51", List.of(item(1), item(2), item(3)), "long_run_1", true);
             done(queue);
             assertEquals(3, queue.getStatus("job51").successCount());

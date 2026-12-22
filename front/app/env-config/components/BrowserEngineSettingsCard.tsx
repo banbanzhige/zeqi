@@ -253,9 +253,18 @@ export default function BrowserEngineSettingsCard() {
     <Card className="border-border/80 bg-card/85 shadow-sm">
       <CardHeader className="pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Compass className="h-4 w-4 text-primary" />
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <Compass className="h-4 w-4 text-primary shrink-0" />
             <span>采集浏览器与网络</span>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                dirty
+                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                  : 'bg-muted text-muted-foreground'
+              }`}
+            >
+              {dirty ? '有未保存修改 · 需点底部保存' : '需点击底部保存'}
+            </span>
             <span className="text-xs font-normal text-muted-foreground">
               内核兜底切换 · 独立数据目录 · 代理策略
             </span>
