@@ -2,6 +2,7 @@
 
 import { Fragment, type ReactNode } from 'react'
 import { ExternalLink } from 'lucide-react'
+import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 
 interface DigestMarkdownViewProps {
   markdown: string
@@ -9,19 +10,45 @@ interface DigestMarkdownViewProps {
   emptyText?: string
 }
 
-const RECRUITMENT_DOMAINS = [
-  'zhipin.com', 'zhaopin.com', 'liepin.com', '51job.com', 'wpinjobs.com', 'gxrc.com',
-  'iguopin.com', 'ncss.cn', 'zhiye.com', 'wecruit.hotjob.cn',
+const SOE_PUBLIC_DOMAINS = [
+  'sydw.gxrc.com',
+  'iguopin.com',
+  'ncss.cn',
+  'zhiye.com',
+  'wecruit.hotjob.cn',
 ]
 
-function trustedRecruitmentUrl(raw: string): string | null {
+const CONTROLLED_DOMAIN_PLATFORM: ReadonlyArray<{ domain: string; platform: string }> = [
+  { domain: 'zhipin.com', platform: 'boss' },
+  { domain: 'zhaopin.com', platform: 'zhilian' },
+  { domain: 'liepin.com', platform: 'liepin' },
+  { domain: '51job.com', platform: '51job' },
+  { domain: 'wpinjobs.com', platform: 'wpin' },
+  { domain: 'gxrc.com', platform: 'gxrc' },
+]
+
+function matchesDomain(hostname: string, domain: string): boolean {
+  return hostname === domain || hostname.endsWith(`.${domain}`)
+}
+
+/**
+ * 校验简报内的招聘平台链接，并识别归属平台：
+ * // [PIT-08] 商业登录型平台必须走择栖专用受控窗口打开，严禁走系统默认浏览器诱发重复扫码顶号（2026-12-21 真机实证）
+ * - 免登录公开源（含 sydw.gxrc.com）显式归类为 soe，交由系统浏览器打开，不唤起受控浏览器。
+ */
+function resolveTrustedRecruitmentLink(raw: string): { href: string; platform: string } | null {
   try {
     const url = new URL(raw.trim())
     if (url.protocol !== 'https:' || url.username || url.password || url.port) return null
-    const trusted = RECRUITMENT_DOMAINS.some((domain) =>
-      url.hostname === domain || url.hostname.endsWith(`.${domain}`),
-    )
-    return trusted ? url.href : null
+    const host = url.hostname.toLowerCase().replace(/\.+$/, '')
+    if (SOE_PUBLIC_DOMAINS.some((domain) => matchesDomain(host, domain))) {
+      return { href: url.href, platform: 'soe' }
+    }
+    const controlled = CONTROLLED_DOMAIN_PLATFORM.find(({ domain }) => matchesDomain(host, domain))
+    if (controlled) {
+      return { href: url.href, platform: controlled.platform }
+    }
+    return null
   } catch {
     return null
   }
@@ -42,14 +69,20 @@ function renderInline(text: string): ReactNode[] {
     const token = match[0]
     if (token.startsWith('[')) {
       const m = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)
-      const href = m ? trustedRecruitmentUrl(m[2]) : null
-      if (m && href) {
+      const resolved = m ? resolveTrustedRecruitmentLink(m[2]) : null
+      if (m && resolved) {
         nodes.push(
           <a
             key={`a-${keySeq++}`}
-            href={href}
+            href={resolved.href}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={(e) => handleControlledJobLinkClick(e, resolved.href, resolved.platform)}
+            title={
+              resolved.platform === 'soe'
+                ? '在浏览器中打开官方招聘原页'
+                : '在择栖专用窗口中打开（保持登录态不顶号）'
+            }
             className="inline-flex items-center gap-0.5 font-medium text-primary underline decoration-primary/35 underline-offset-2 hover:decoration-primary transition-colors"
           >
             <span>{m[1]}</span>

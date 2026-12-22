@@ -325,6 +325,102 @@ class NotificationRhythmServiceTest {
         assertFalse(md.contains("/schedule"), md);
     }
 
+    @Test
+    void digestCommRemindersBackfillMissingJobTitleFromLocalJobsAndFallbackToHrIdentity() {
+        var adapter = mock(PlatformJobAdapter.class);
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 22, 14, 0);
+
+        // 即使本地岗位已投递且早于今日窗口，仍应可用于补全历史 Boss 沟通快照缺失的岗位名（覆盖真实 Boss 复合键 岗位ID:招聘者ID）
+        var deliveredCompositeJob = CanonicalJob.builder()
+                .id(88L).platform("boss").jobKey("enc_job_88:boss_r88")
+                .jobName("系统运维工程师")
+                .companyName("甲科技")
+                .deliveryStatus("已投递")
+                .firstSeenAt(now.minusDays(10))
+                .build();
+        var uniquePrefixJob = CanonicalJob.builder()
+                .id(89L).platform("boss").jobKey("enc_job_89:boss_r1")
+                .jobName("Linux运维")
+                .companyName("戊云科")
+                .deliveryStatus("已投递")
+                .firstSeenAt(now.minusDays(9))
+                .build();
+        var ambigJobA = CanonicalJob.builder()
+                .id(90L).platform("boss").jobKey("enc_ambig:boss_a")
+                .jobName("运维岗")
+                .companyName("己网络")
+                .firstSeenAt(now.minusDays(8))
+                .build();
+        var ambigJobB = CanonicalJob.builder()
+                .id(91L).platform("boss").jobKey("enc_ambig:boss_b")
+                .jobName("开发岗")
+                .companyName("己网络")
+                .firstSeenAt(now.minusDays(8))
+                .build();
+        when(adapter.platform()).thenReturn("boss");
+        when(adapter.listAllJobs()).thenReturn(List.of(deliveredCompositeJob, uniquePrefixJob, ambigJobA, ambigJobB));
+
+        PlatformCommSnapshotEntity matchedByCompositeThreadKey = comm("boss", "甲科技", "", "谢先生",
+                PlatformCommSyncService.CLAIM_PENDING, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(5), "https://www.zhipin.com/web/geek/chat");
+        matchedByCompositeThreadKey.setExternalThreadKey("enc_job_88:boss_r88");
+        matchedByCompositeThreadKey.setExternalJobKey("enc_job_88");
+        matchedByCompositeThreadKey.setHrTitle("人事专员");
+
+        PlatformCommSnapshotEntity matchedByUniquePrefix = comm("boss", "戊云科", "", "周女士",
+                PlatformCommSyncService.CLAIM_PENDING, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(5), "https://www.zhipin.com/web/geek/chat");
+        matchedByUniquePrefix.setExternalThreadKey("enc_job_89:boss_r2");
+        matchedByUniquePrefix.setExternalJobKey("enc_job_89");
+
+        PlatformCommSnapshotEntity ambiguousPrefixFallback = comm("boss", "己网络", "", "赵女士",
+                PlatformCommSyncService.CLAIM_PENDING, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(5), "https://www.zhipin.com/web/geek/chat");
+        ambiguousPrefixFallback.setExternalThreadKey("enc_ambig:boss_c");
+        ambiguousPrefixFallback.setExternalJobKey("enc_ambig");
+
+        PlatformCommSnapshotEntity offDbWithHrTitle = comm("boss", "乙网络", null, "李女士",
+                PlatformCommSyncService.CLAIM_PENDING, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(7), "https://www.zhipin.com/web/geek/chat");
+        offDbWithHrTitle.setHrTitle("招聘主管");
+
+        PlatformCommSnapshotEntity offDbHrNameOnly = comm("boss", "丙信息", "   ", "王HR",
+                PlatformCommSyncService.CLAIM_PENDING, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(6), "https://www.zhipin.com/web/geek/chat");
+        offDbHrNameOnly.setHrTitle("HR");
+
+        PlatformCommSnapshotEntity offDbNoMeta = comm("boss", "丁数科", "", "",
+                PlatformCommSyncService.CLAIM_PENDING, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(4), "https://www.zhipin.com/web/geek/chat");
+
+        when(commMapper.selectList(any()))
+                .thenReturn(List.of(
+                        matchedByCompositeThreadKey, matchedByUniquePrefix, ambiguousPrefixFallback,
+                        offDbWithHrTitle, offDbHrNameOnly, offDbNoMeta))
+                .thenReturn(List.of());
+
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of(adapter)), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+
+        var policy = NotificationPolicyDto.builder()
+                .digestIncludeCommReminders(true)
+                .digestIncludeTrackerStale(false)
+                .build();
+        DigestPreviewDto preview = service.buildDailyDigest(now, policy);
+        String md = preview.getMarkdown();
+
+        assertTrue(md.contains("[系统运维工程师](https://www.zhipin.com/web/geek/chat)（甲科技）"), md);
+        assertTrue(md.contains("[Linux运维](https://www.zhipin.com/web/geek/chat)（戊云科）"), md);
+        assertTrue(md.contains("[与赵女士沟通](https://www.zhipin.com/web/geek/chat)（己网络）"), md);
+        assertTrue(md.contains("[与李女士·招聘主管沟通](https://www.zhipin.com/web/geek/chat)（乙网络）"), md);
+        assertTrue(md.contains("[与王HR沟通](https://www.zhipin.com/web/geek/chat)（丙信息）"), md);
+        assertTrue(md.contains("[沟通职位](https://www.zhipin.com/web/geek/chat)（丁数科）"), md);
+        assertFalse(preview.getStealthMarkdown().contains("李女士"));
+        assertFalse(preview.getStealthMarkdown().contains("招聘主管"));
+    }
+
     private static PlatformCommSnapshotEntity comm(
             String platform, String company, String job, String hr,
             String claimStatus, String commStatus, int fromHr, LocalDateTime activityAt, String url

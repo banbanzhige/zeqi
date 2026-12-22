@@ -1145,7 +1145,7 @@ export default function NotificationCenterPanel() {
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground mt-1">
-                点击岗位名可直接跳转对应平台聊天页或原页；未绑定外部通道时，这里就是你的站内每日日报。
+                点击岗位名可直达择栖专用窗口打开聊天页或原页；未绑定外部通道时，这里就是你的站内每日日报。
               </p>
             </div>
 
