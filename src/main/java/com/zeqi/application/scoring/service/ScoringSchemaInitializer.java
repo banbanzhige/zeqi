@@ -124,6 +124,25 @@ public class ScoringSchemaInitializer {
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_manual_delivery_item ON manual_deliver_queue_record(item_id)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_manual_delivery_run ON manual_deliver_queue_record(platform,run_id,position)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_manual_delivery_target ON manual_deliver_queue_record(platform,status,job_key)");
+        // 仅裁剪已终结且无需人工核对的历史记录（保留最近 500 条已结算记录，绝不删待核对/未读异常项）。
+        stmt.executeUpdate("""
+                CREATE TRIGGER IF NOT EXISTS trim_manual_deliver_queue_record AFTER INSERT ON manual_deliver_queue_record
+                BEGIN
+                    DELETE FROM manual_deliver_queue_record
+                    WHERE status NOT IN ('PENDING','SENDING','UNCONFIRMED')
+                      AND (acknowledged = 1 OR (status <> 'FAILED'
+                           AND COALESCE(image_status,'') NOT IN ('FAILED','UNCONFIRMED')
+                           AND COALESCE(result_code,'') NOT IN ('LOGIN','RISK')))
+                      AND rowid <= (
+                        SELECT rowid FROM manual_deliver_queue_record
+                        WHERE status NOT IN ('PENDING','SENDING','UNCONFIRMED')
+                          AND (acknowledged = 1 OR (status <> 'FAILED'
+                               AND COALESCE(image_status,'') NOT IN ('FAILED','UNCONFIRMED')
+                               AND COALESCE(result_code,'') NOT IN ('LOGIN','RISK')))
+                        ORDER BY rowid DESC LIMIT 1 OFFSET 500
+                    );
+                END
+                """);
     }
 
     public static void ensureBossObservationColumns(Statement stmt) throws SQLException {

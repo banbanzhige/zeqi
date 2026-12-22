@@ -866,8 +866,10 @@ public class ManualBatchDeliverService {
                 try {
                     applyResult(entry, result);
                 } catch (RuntimeException failure) {
-                    journalFailed = true;
-                    log.error("旧入口投递回执无法保存，暂停受理，平台 {}", platform);
+                    if (!com.zeqi.application.scoring.service.ScoringWriteLock.isSqliteBusyException(failure)) {
+                        journalFailed = true;
+                    }
+                    log.error("旧入口投递回执无法保存，平台 {}", platform, failure);
                 }
                 lane.legacy = null;
                 lane.nextAttempt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(nextIntervalMillis());
@@ -898,7 +900,9 @@ public class ManualBatchDeliverService {
                 }
             }
         } catch (RuntimeException failure) {
-            journalFailed = true;
+            if (!com.zeqi.application.scoring.service.ScoringWriteLock.isSqliteBusyException(failure)) {
+                journalFailed = true;
+            }
             run.circuitBreakReason = "投递记录无法保存，已停止队列，请先核对";
             log.error("保存队列收尾状态失败", failure);
         } finally {
@@ -1071,7 +1075,10 @@ public class ManualBatchDeliverService {
             log.error("投递队列异常停止，平台 {}", run.platform, failure);
             lane.lock.lock();
             try {
-                if (run.currentJobId != null) journalFailed = true;
+                if (run.currentJobId != null
+                        && !com.zeqi.application.scoring.service.ScoringWriteLock.isSqliteBusyException(failure)) {
+                    journalFailed = true;
+                }
                 run.circuitBreakReason = "投递异常，已暂停本批，请先核对结果";
             } finally { lane.lock.unlock(); }
         } finally {

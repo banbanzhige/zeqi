@@ -165,7 +165,9 @@ public class SoeMonitorScheduler {
                 });
                 currentProgress = progress;
                 result = collectionService.executeRun(
-                        explicitSourceId, explicitTrackId, scanState::isStopping, progress);
+                        explicitSourceId, explicitTrackId,
+                        () -> scanState.isStopping() || (monitorCoordinator != null && monitorCoordinator.isShutdownRequested()),
+                        progress);
                 lastScannedCount = result.getScannedCount();
                 lastNewJobCount = result.getNewJobCount();
                 lastMessage = result.getSummaryMessage();

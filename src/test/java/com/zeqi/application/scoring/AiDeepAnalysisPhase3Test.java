@@ -766,6 +766,46 @@ class AiDeepAnalysisPhase3Test {
     }
 
     @Test
+    void failedAnalysisTasksExposeSanitizedReasonsWithoutLeakingSecrets() throws Exception {
+        TestHarness h = createHarness("analysis_failure_reasons.db", WebSearchService.PROVIDER_NONE, "");
+        h.queueService.setAutoDispatchForTesting(false);
+        BossJobDataEntity job1 = sampleJob(101L, "enc101", "hr1", "甲司", "产品经理", "20K");
+        BossJobDataEntity job2 = sampleJob(102L, "enc102", "hr2", "乙司", "运营专家", "18K");
+        when(h.bossService.getBossJobById(101L)).thenReturn(job1);
+        when(h.bossService.getBossJobById(102L)).thenReturn(job2);
+
+        var t1 = h.queueService.enqueueBossJobs(List.of(101L), false).queuedTasks().getFirst();
+        h.aiDeepService.setLlmCallerForTesting((s, u, j, t) -> {
+            throw new IllegalStateException("HTTP 401 Unauthorized from https://api.secret.test/v1 Bearer sk-secret123456");
+        });
+        assertTrue(h.queueService.processNextQueuedTaskOnce());
+        AnalysisTaskDto dto1 = JobAnalysisQueueService.toDto(h.taskMapper.selectById(t1.getId()));
+        assertEquals(JobAnalysisQueueService.STATUS_FAILED, dto1.getStatus());
+        assertEquals("AI 接口密钥无效或无权限，请检查 API Key", dto1.getErrorMessage());
+        assertFalse(dto1.getErrorMessage().contains("sk-"));
+        assertFalse(dto1.getErrorMessage().contains("secret.test"));
+
+        var t2 = h.queueService.enqueueBossJobs(List.of(102L), false).queuedTasks().getFirst();
+        h.aiDeepService.setLlmCallerForTesting((s, u, j, t) -> {
+            throw new IllegalStateException("上游接口返回状态码 429: rate_limit_exceeded");
+        });
+        assertTrue(h.queueService.processNextQueuedTaskOnce());
+        AnalysisTaskDto dto2 = JobAnalysisQueueService.toDto(h.taskMapper.selectById(t2.getId()));
+        assertEquals("AI 接口限流或余额不足，请稍后重试或检查账户额度", dto2.getErrorMessage());
+
+        // 历史库里残留的原始堆栈/密钥文本在 DTO 层必须兜底脱敏，而重启恢复文案应完整保留
+        JobAnalysisTaskEntity dirty = new JobAnalysisTaskEntity();
+        dirty.setStatus(JobAnalysisQueueService.STATUS_FAILED);
+        dirty.setErrorMessage("java.lang.RuntimeException: key=sk-leak999999");
+        assertEquals("研判未完成，请检查模型配置或稍后重试", JobAnalysisQueueService.toDto(dirty).getErrorMessage());
+
+        JobAnalysisTaskEntity restarted = new JobAnalysisTaskEntity();
+        restarted.setStatus(JobAnalysisQueueService.STATUS_FAILED);
+        restarted.setErrorMessage("服务重启中断，请点击重试");
+        assertEquals("服务重启中断，请点击重试", JobAnalysisQueueService.toDto(restarted).getErrorMessage());
+    }
+
+    @Test
     void customGreetingTakesPrecedenceAndSkipsRuntimeAiCall() {
         AtomicBoolean runtimeAiCalled = new AtomicBoolean(false);
         Boss.DeliveryGreetingDecision custom = Boss.resolveDeliveryGreeting(

@@ -197,6 +197,16 @@ public class SystemLifecycleController {
         } catch (Exception e) {
             log.debug("停机关闭 AI 队列 SSE 失败（忽略）: {}", e.getMessage());
         }
+        try {
+            ctx.getBeansOfType(com.zeqi.worker.wpin.WpinMonitorScheduler.class, false, false).values()
+                    .forEach(com.zeqi.worker.wpin.WpinMonitorScheduler::requestStop);
+            ctx.getBeansOfType(com.zeqi.worker.gxrc.GxrcMonitorScheduler.class, false, false).values()
+                    .forEach(com.zeqi.worker.gxrc.GxrcMonitorScheduler::requestStop);
+            ctx.getBeansOfType(com.zeqi.application.soe.service.SoeMonitorScheduler.class, false, false).values()
+                    .forEach(com.zeqi.application.soe.service.SoeMonitorScheduler::requestStop);
+        } catch (Exception e) {
+            log.debug("停机通知只读采集器停止失败（忽略）: {}", e.getMessage());
+        }
     }
 
     private static String resolveConfiguredToken() {

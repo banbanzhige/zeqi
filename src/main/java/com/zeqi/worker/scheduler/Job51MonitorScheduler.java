@@ -57,6 +57,7 @@ public class Job51MonitorScheduler {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
 
+    private final java.util.concurrent.atomic.AtomicBoolean scanClaimed = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile boolean monitorEnabledSnapshot;
 
     private final com.zeqi.worker.utils.PendingQueueWaterlineGuard waterlineGuard =
@@ -103,7 +104,7 @@ public class Job51MonitorScheduler {
             return;
         }
 
-        if (job51JobService.isRunning()) {
+        if (job51JobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy(SCORING_PLATFORM))) {
             return;
         }
         boolean readOnly = !Boolean.TRUE.equals(config.getAutoDeliver());
@@ -140,49 +141,73 @@ public class Job51MonitorScheduler {
             }
         }
 
-        if (playwrightManager != null && playwrightManager.isUserActiveInControlledBrowser()) {
-            lastMessage = "检测到你正在招聘浏览器中操作，已顺延本轮 51job 定时监控（2 分钟后重试）";
-            nextScanAt = now.plusMinutes(2);
-            log.debug("51job 定时监控避让活跃浏览器操作，顺延至 {}", nextScanAt.format(DT_FMT));
+        if (!scanClaimed.compareAndSet(false, true)) {
             return;
         }
-
-        boolean ready;
-        try {
-            ready = playwrightManager.ensureLoggedInOrWake(PLAYWRIGHT_PLATFORM);
-        } catch (Exception e) {
-            log.warn("定时监控唤醒 51job 抓岗浏览器校验登录态失败: {}", e.getMessage());
-            lastMessage = "51job 抓岗浏览器唤醒失败，跳过本轮定时监控";
-            scheduleNext(config.getMonitorIntervalMinutes());
-            return;
-        }
-        if (!ready) {
-            lastMessage = "51job 未登录，跳过本轮定时监控";
-            if (notificationRhythmService != null) {
-                notificationRhythmService.onPlatformAlertAsync(
-                        SCORING_PLATFORM,
-                        com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
-                        "51job 登录态已失效，定时监控暂时跳过，请打开择栖重新扫码登录。");
+        Job51Config finalConfig = config;
+        dispatchClaimed(() -> {
+            if (playwrightManager != null && playwrightManager.isUserActiveInControlledBrowser()) {
+                lastMessage = "检测到你正在招聘浏览器中操作，已顺延本轮 51job 定时监控（2 分钟后重试）";
+                nextScanAt = LocalDateTime.now().plusMinutes(2);
+                log.debug("51job 定时监控避让活跃浏览器操作，顺延至 {}", nextScanAt.format(DT_FMT));
+                return;
             }
-            scheduleNext(config.getMonitorIntervalMinutes());
-            return;
-        }
 
-        runScanAsync(null, "SCHEDULED", Boolean.TRUE.equals(config.getAutoDeliver()) ? null : Boolean.FALSE, null);
+            boolean ready;
+            try {
+                ready = playwrightManager.ensureLoggedInOrWake(PLAYWRIGHT_PLATFORM);
+            } catch (Exception e) {
+                log.warn("定时监控唤醒 51job 抓岗浏览器校验登录态失败: {}", e.getMessage());
+                lastMessage = "51job 抓岗浏览器唤醒失败，跳过本轮定时监控";
+                scheduleNext(finalConfig.getMonitorIntervalMinutes());
+                return;
+            }
+            if (!ready) {
+                lastMessage = "51job 未登录，跳过本轮定时监控";
+                if (notificationRhythmService != null) {
+                    notificationRhythmService.onPlatformAlertAsync(
+                            SCORING_PLATFORM,
+                            com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
+                            "51job 登录态已失效，定时监控暂时跳过，请打开择栖重新扫码登录。");
+                }
+                scheduleNext(finalConfig.getMonitorIntervalMinutes());
+                return;
+            }
+
+            runScan(null, "SCHEDULED", Boolean.TRUE.equals(finalConfig.getAutoDeliver()) ? null : Boolean.FALSE, null);
+        });
     }
 
-    public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
+    private void dispatchClaimed(Runnable operation) {
+        try {
+            Thread.ofVirtual().name("job51-monitor").start(() -> {
+                try {
+                    operation.run();
+                } catch (Exception e) {
+                    log.warn("51job 监控任务执行异常", e);
+                    lastMessage = "本次 51job 扫描未完成，请稍后重试";
+                } finally {
+                    scanClaimed.set(false);
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            scanClaimed.set(false);
+            throw failure;
+        }
+    }
+
+    public Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
         return triggerScanNow(progressListener, null, (Long) null);
     }
 
-    public synchronized Map<String, Object> triggerScanNow(
+    public Map<String, Object> triggerScanNow(
             Consumer<JobProgressMessage> progressListener,
             Boolean requestedAutoDeliver
     ) {
         return triggerScanNow(progressListener, requestedAutoDeliver, (Long) null);
     }
 
-    public synchronized Map<String, Object> triggerScanNow(
+    public Map<String, Object> triggerScanNow(
             Consumer<JobProgressMessage> progressListener,
             Boolean requestedAutoDeliver,
             Long requestedTrackId
@@ -191,7 +216,7 @@ public class Job51MonitorScheduler {
                 requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null);
     }
 
-    public synchronized Map<String, Object> triggerScanNowForTracks(
+    public Map<String, Object> triggerScanNowForTracks(
             Consumer<JobProgressMessage> progressListener,
             Boolean requestedAutoDeliver,
             List<Long> requestedTrackIds
@@ -206,7 +231,7 @@ public class Job51MonitorScheduler {
             resp.put("message", "请先在「采集方向设置」为 51job 启用要采集的方向");
             return resp;
         }
-        if (job51JobService.isRunning()) {
+        if (job51JobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy(SCORING_PLATFORM))) {
             resp.put("success", false);
             resp.put("message", "51job 任务正在运行中，请稍候或先停止当前任务");
             return resp;
@@ -220,16 +245,28 @@ public class Job51MonitorScheduler {
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;
         }
-        if (!playwrightManager.ensureLoggedInOrWake(PLAYWRIGHT_PLATFORM)) {
+        if (!scanClaimed.compareAndSet(false, true)) {
             resp.put("success", false);
-            resp.put("message", playwrightManager.isPlatformReady(PLAYWRIGHT_PLATFORM)
-                    ? "51job 未登录或会话已失效，请点击登录并扫码后重试"
-                    : "请先在浏览器中登录 51job");
+            resp.put("message", "51job 任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        pausedByRisk = false;
-        pauseReason = null;
-        runScanAsync(progressListener, "MANUAL", requestedAutoDeliver, requestedTrackIds);
+        boolean dispatched = false;
+        try {
+            if (!playwrightManager.ensureLoggedInOrWake(PLAYWRIGHT_PLATFORM)) {
+                resp.put("success", false);
+                resp.put("message", playwrightManager.isPlatformReady(PLAYWRIGHT_PLATFORM)
+                        ? "51job 未登录或会话已失效，请点击登录并扫码后重试"
+                        : "请先在浏览器中登录 51job");
+                return resp;
+            }
+            pausedByRisk = false;
+            pauseReason = null;
+            List<Long> ids = requestedTrackIds == null ? null : List.copyOf(requestedTrackIds);
+            dispatched = true;
+            dispatchClaimed(() -> runScan(progressListener, "MANUAL", requestedAutoDeliver, ids));
+        } finally {
+            if (!dispatched) scanClaimed.set(false);
+        }
         resp.put("success", true);
         resp.put("message", hasMultiIds
                 ? "已启动 51job 指定 " + requestedTrackIds.size() + " 个方向增量快扫"
@@ -450,112 +487,111 @@ public class Job51MonitorScheduler {
         return status;
     }
 
-    private void runScanAsync(Consumer<JobProgressMessage> progressListener, String triggerSource) {
-        runScanAsync(progressListener, triggerSource, null, null);
-    }
-
-    private void runScanAsync(
+    private void runScan(
             Consumer<JobProgressMessage> progressListener,
             String triggerSource,
             Boolean requestedAutoDeliver,
             List<Long> requestedTrackIds
     ) {
+        Job51Config config = configService.getJob51Config();
+        if ("SCHEDULED".equals(triggerSource) && !Boolean.TRUE.equals(config.getMonitorEnabled())) {
+            nextScanAt = null;
+            lastMessage = "51job 定时监控已关闭";
+            return;
+        }
         lastMessage = "正在执行 51job 增量快扫...";
-        Thread.startVirtualThread(() -> {
-            Job51Config config = configService.getJob51Config();
-            java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
-            Consumer<JobProgressMessage> callback = pm -> {
-                if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
-                    deferredSkipMsg.set(pm.getMessage());
-                }
-                if (progressListener != null) {
-                    progressListener.accept(pm);
-                } else if (defaultProgressBroadcaster != null) {
-                    defaultProgressBroadcaster.accept(pm);
-                }
-                log.info("[51job-monitor] {}", pm.getMessage());
-            };
-            Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
-            boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
-            Job51.RunSummary summary = hasMultiIds
-                    ? job51JobService.executeMonitorScanForTracks(callback, triggerSource, requestedAutoDeliver, requestedTrackIds)
-                    : singleTrackId != null
-                    ? job51JobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver, singleTrackId)
-                    : job51JobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver);
+        java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
+        Consumer<JobProgressMessage> callback = pm -> {
+            if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
+                deferredSkipMsg.set(pm.getMessage());
+            }
+            if (progressListener != null) {
+                progressListener.accept(pm);
+            } else if (defaultProgressBroadcaster != null) {
+                defaultProgressBroadcaster.accept(pm);
+            }
+            log.info("[51job-monitor] {}", pm.getMessage());
+        };
+        Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
+        boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
+        Job51.RunSummary summary = hasMultiIds
+                ? job51JobService.executeMonitorScanForTracks(callback, triggerSource, requestedAutoDeliver, requestedTrackIds)
+                : singleTrackId != null
+                ? job51JobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver, singleTrackId)
+                : job51JobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver);
 
-            lastScanAt = LocalDateTime.now();
-            if (summary != null) {
-                lastScannedCount = summary.scannedCount();
-                lastNewJobCount = summary.newJobCount();
-                lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
-                lastDeliveredCount = summary.deliveredCount();
-                if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
-                    lastMessage = "51job 登录态已失效，请重新登录";
-                    if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
-                        notificationRhythmService.onPlatformAlertAsync(
-                                SCORING_PLATFORM,
-                                com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
-                                "51job 定时监控检测到登录态已失效，请打开本机择栖重新登录 51job。");
-                    }
-                    if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
-                        scheduleNext(config.getMonitorIntervalMinutes());
-                    } else {
-                        nextScanAt = null;
-                    }
-                    return;
+        lastScanAt = LocalDateTime.now();
+        if (summary != null) {
+            lastScannedCount = summary.scannedCount();
+            lastNewJobCount = summary.newJobCount();
+            lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
+            lastDeliveredCount = summary.deliveredCount();
+            if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
+                lastMessage = "51job 登录态已失效，请重新登录";
+                if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
+                    notificationRhythmService.onPlatformAlertAsync(
+                            SCORING_PLATFORM,
+                            com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
+                            "51job 定时监控检测到登录态已失效，请打开本机择栖重新登录 51job。");
                 }
-                if (summary.hitSecurityVerify()) {
-                    pausedByRisk = true;
-                    pauseReason = "触发 51job 访问验证，已自动暂停监控，请完成后点击「立即恢复快扫」";
-                    lastMessage = pauseReason;
-                    nextScanAt = null;
-                    if (notificationRhythmService != null) {
-                        notificationRhythmService.onPlatformAlertAsync(
-                                SCORING_PLATFORM,
-                                com.zeqi.application.notification.dto.NotificationModels.EVENT_SECURITY_VERIFY,
-                                pauseReason);
-                    }
-                    return;
-                }
-                if (summary.failedKeywordCount() > 0 && summary.scannedCount() == 0) {
-                    lastMessage = summary.lastError() != null && !summary.lastError().isBlank()
-                            ? "51job 快扫失败：" + summary.lastError()
-                            : "51job 快扫失败：搜索页加载超时或异常";
+                if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+                    scheduleNext(config.getMonitorIntervalMinutes());
                 } else {
-                    lastMessage = String.format("51job 扫描 %d 条，新发现 %d 条，投递 %d 条%s",
-                            summary.scannedCount(), summary.newJobCount(), summary.deliveredCount(),
-                            summary.failedKeywordCount() > 0 ? "（部分关键词异常）" : "");
+                    nextScanAt = null;
                 }
-                if (aiAdvisorService != null && !summary.newJobIds().isEmpty()) {
-                    try {
-                        Map<Long, List<Long>> byTrack = summary.newJobIdsByTrack();
-                        if (byTrack != null && !byTrack.isEmpty()) {
-                            for (var entry : byTrack.entrySet()) {
-                                if (entry.getValue() != null && !entry.getValue().isEmpty()) {
-                                    aiAdvisorService.enqueueNewJobsFromScan(SCORING_PLATFORM, entry.getValue(), entry.getKey());
-                                }
-                            }
-                        } else {
-                            aiAdvisorService.enqueueNewJobsFromScan(SCORING_PLATFORM, summary.newJobIds());
-                        }
-                    } catch (Exception ex) {
-                        log.warn("51job 扫描结束后触发 AI 参谋自动入池异常: {}", ex.getMessage());
-                    }
-                }
-                if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
-                    commAutoSyncScheduler.notifyScanCompleted(SCORING_PLATFORM);
-                }
-            } else {
-                String deferred = deferredSkipMsg.get();
-                lastMessage = deferred != null ? deferred : "本轮 51job 扫描未返回结果（可能未登录或浏览器正忙）";
+                return;
             }
-
-            if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
-                scheduleNext(config.getMonitorIntervalMinutes());
-            } else {
+            if (summary.hitSecurityVerify()) {
+                pausedByRisk = true;
+                pauseReason = "触发 51job 访问验证，已自动暂停监控，请完成后点击「立即恢复快扫」";
+                lastMessage = pauseReason;
                 nextScanAt = null;
+                if (notificationRhythmService != null) {
+                    notificationRhythmService.onPlatformAlertAsync(
+                            SCORING_PLATFORM,
+                            com.zeqi.application.notification.dto.NotificationModels.EVENT_SECURITY_VERIFY,
+                            pauseReason);
+                }
+                return;
             }
-        });
+            if (summary.failedKeywordCount() > 0 && summary.scannedCount() == 0) {
+                lastMessage = summary.lastError() != null && !summary.lastError().isBlank()
+                        ? "51job 快扫失败：" + summary.lastError()
+                        : "51job 快扫失败：搜索页加载超时或异常";
+            } else {
+                lastMessage = String.format("51job 扫描 %d 条，新发现 %d 条，投递 %d 条%s",
+                        summary.scannedCount(), summary.newJobCount(), summary.deliveredCount(),
+                        summary.failedKeywordCount() > 0 ? "（部分关键词异常）" : "");
+            }
+            if (aiAdvisorService != null && !summary.newJobIds().isEmpty()) {
+                try {
+                    Map<Long, List<Long>> byTrack = summary.newJobIdsByTrack();
+                    if (byTrack != null && !byTrack.isEmpty()) {
+                        for (var entry : byTrack.entrySet()) {
+                            if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                                aiAdvisorService.enqueueNewJobsFromScan(SCORING_PLATFORM, entry.getValue(), entry.getKey());
+                            }
+                        }
+                    } else {
+                        aiAdvisorService.enqueueNewJobsFromScan(SCORING_PLATFORM, summary.newJobIds());
+                    }
+                } catch (Exception ex) {
+                    log.warn("51job 扫描结束后触发 AI 参谋自动入池异常: {}", ex.getMessage());
+                }
+            }
+            if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
+                commAutoSyncScheduler.notifyScanCompleted(SCORING_PLATFORM);
+            }
+        } else {
+            String deferred = deferredSkipMsg.get();
+            lastMessage = deferred != null ? deferred : "本轮 51job 扫描未返回结果（可能未登录或浏览器正忙）";
+        }
+
+        if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+            scheduleNext(config.getMonitorIntervalMinutes());
+        } else {
+            nextScanAt = null;
+        }
     }
 
     private void scheduleNext(Integer intervalMinutes) {

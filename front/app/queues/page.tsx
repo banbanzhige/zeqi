@@ -291,9 +291,10 @@ function OtherPlans({ plan, act, busy, deferred }: { plan?: DigestPlan; act: Act
 const eventLabels: Record<string, string> = { HIGH_SCORE_JOB: '高分新岗', AI_UPGRADE_JOB: '研判高分', DAILY_DIGEST: '每日简报',
   LOGIN_EXPIRED: '登录失效', SECURITY_VERIFY: '安全验证', LEGACY_BOT: '运行通知', TEST: '连通测试' }
 
-function AnalysisList({ tasks, busy, act, failed = false }: {
-  tasks: AnalysisTask[]; busy: string; act: Act; failed?: boolean
+function AnalysisList({ tasks, busy, act, trackNames, failed = false }: {
+  tasks: AnalysisTask[]; busy: string; act: Act; trackNames: Record<number, string>; failed?: boolean
 }) {
+  const { confirmAction } = useQueueCenter()
   const [checked, setChecked] = useState<number[]>([])
   const [report, setReport] = useState('')
   const [scope, setScope] = useState('all')
@@ -301,6 +302,10 @@ function AnalysisList({ tasks, busy, act, failed = false }: {
   const visible = tasks.filter(t => scope === 'all' || t.platform + '/' + t.trackId === scope)
   const eligible = visible.filter(t => t.status === (failed ? 'FAILED' : 'QUEUED'))
   const ids = eligible.filter(t => checked.includes(t.id)).map(t => t.id)
+  const trackLabel = (trackId?: number | null) => {
+    if (trackId == null) return '默认方向'
+    return trackNames[trackId] || ('方向 ' + trackId)
+  }
   const run = async () => {
     if (!ids.length || busy) return
     await act('analysis', async () => {
@@ -314,7 +319,13 @@ function AnalysisList({ tasks, busy, act, failed = false }: {
           (dailyLimit ? '已用或已预留 ' + todayQuotaUsed + ' / ' + dailyLimit + ' 个名额。' : '未设置额度上限。') +
           '不符合条件的岗位会跳过。'
       }
-      if (!window.confirm(message)) return
+      const confirmed = await confirmAction({
+        title: failed ? '确认重试 AI 研判' : '确认取消等待任务',
+        message,
+        confirmLabel: failed ? '确认重试' : '确认取消',
+        cancelLabel: '先不操作',
+      })
+      if (!confirmed) return
       const res = await queueRequest<{ changed: number; skipped: Record<string, number> }>(QUEUE_API + '/analysis/selected', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids, action: failed ? 'RETRY' : 'CANCEL' }),
       })
@@ -326,9 +337,9 @@ function AnalysisList({ tasks, busy, act, failed = false }: {
   return <Section title={failed ? '研判未完成' : 'AI 研判'} extra={<button disabled={!!busy || !ids.length} className={button}
     onClick={() => void run()}>{failed ? '重试所选' : '取消等待'}（{ids.length}）</button>}>
     {groups.size > 1 && <div className="py-2"><select aria-label="按求职方向筛选研判" value={scope}
-      className="rounded-lg border bg-background p-2 text-xs" onChange={e => { setScope(e.target.value); setChecked([]) }}>
+      className="privacy-mask rounded-lg border bg-background p-2 text-xs" onChange={e => { setScope(e.target.value); setChecked([]) }}>
       <option value="all">全部方向</option>
-      {Array.from(groups, ([key, task]) => <option key={key} value={key}>{platformTitle(task.platform)} · 方向 {task.trackId ?? '默认'}</option>)}
+      {Array.from(groups, ([key, task]) => <option key={key} value={key}>{platformTitle(task.platform)} · {trackLabel(task.trackId)}</option>)}
     </select></div>}
     {report && <p role="status" className="py-3 text-xs text-primary">{report}</p>}
     {visible.map(task => <div key={task.id} className="flex flex-wrap items-center gap-3 py-3 text-sm">
@@ -337,7 +348,10 @@ function AnalysisList({ tasks, busy, act, failed = false }: {
         onChange={e => setChecked(e.target.checked ? [...ids, task.id] : ids.filter(id => id !== task.id))} />
       <span>{platformTitle(task.platform)}</span>
       <span className="text-xs text-muted-foreground">{task.taskSource === 'AUTO' ? '自动' : task.taskSource === 'MANUAL' ? '手动' : '历史任务'}</span>
-      <span className="privacy-mask min-w-24 flex-1">{task.jobName || '所选岗位'}{task.companyName ? ' · ' + task.companyName : ''}</span>
+      <div className="min-w-24 flex-1">
+        <p className="privacy-mask">{task.jobName || '所选岗位'}{task.companyName ? ' · ' + task.companyName : ''}</p>
+        {failed && task.errorMessage && <p className="privacy-mask mt-0.5 text-xs text-muted-foreground">{task.errorMessage}</p>}
+      </div>
       <span className="text-xs text-muted-foreground">{failed ? '未完成' : task.status === 'QUEUED' ? '排队中' : task.status === 'COLLECTING' ? '收集资料' : '正在研判'}</span>
       {!failed && <button className={button} disabled={!!busy} onClick={() => void act('ai', () => postQueueAction(API_BASE + '/api/scoring/analysis/tasks/' + task.id + '/cancel'), '已请求取消研判')}>取消</button>}
     </div>)}
@@ -351,6 +365,24 @@ export default function QueuesPage() {
   const [busy, setBusy] = useState('')
   const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null)
   const [filter, setFilter] = useState('all')
+  const [trackNames, setTrackNames] = useState<Record<number, string>>({})
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetch(API_BASE + '/api/tracks', { cache: 'no-store', signal: controller.signal })
+      .then(res => res.ok ? res.json() : null)
+      .then((body: { success?: boolean; tracks?: Array<{ id?: number; name?: string }> } | null) => {
+        if (!body?.success || !Array.isArray(body.tracks)) return
+        const names: Record<number, string> = {}
+        for (const track of body.tracks) {
+          if (typeof track.id === 'number' && typeof track.name === 'string' && track.name.trim()) {
+            names[track.id] = track.name.trim()
+          }
+        }
+        setTrackNames(names)
+      })
+      .catch(() => {})
+    return () => controller.abort()
+  }, [])
   const act: Act = async (key, request, success) => {
     if (busy) return false
     setBusy(key)
@@ -463,7 +495,7 @@ export default function QueuesPage() {
           <span className="text-xs text-muted-foreground">{snapshot.notifications.digest.times.join('、')}</span>
         </div>
       </Section>}
-      {activeAi.length > 0 && <AnalysisList tasks={activeAi} busy={busy} act={act} />}
+      {activeAi.length > 0 && <AnalysisList tasks={activeAi} busy={busy} act={act} trackNames={trackNames} />}
       <Section title="最近完成" extra={<button className="text-xs text-primary" onClick={() => switchTab('records')}>全部记录</button>}>
         {history.slice(0, 3).map((run, i) => <div key={i} className="flex flex-wrap items-center gap-3 py-3">
           <PlatformName platform={run.platform} /><p className="flex-1 text-sm">查看 {run.scannedCount} 个岗位，新增 {run.newJobCount} 个</p>
@@ -510,7 +542,7 @@ export default function QueuesPage() {
         </Link>)}
         {!snapshot.notifications?.digest?.recent.length && <p className="py-4 text-sm text-muted-foreground">暂无发送记录</p>}
       </Section>
-      <AnalysisList failed tasks={aiTasks.filter(t => t.status === 'FAILED')} busy={busy} act={act} />
+      <AnalysisList failed tasks={aiTasks.filter(t => t.status === 'FAILED')} busy={busy} act={act} trackNames={trackNames} />
       <Section title="投递记录">
         <DeliveryHistory act={act} busy={busy} />
       </Section>

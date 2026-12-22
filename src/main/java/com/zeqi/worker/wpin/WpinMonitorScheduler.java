@@ -253,13 +253,17 @@ public class WpinMonitorScheduler {
             LocalDateTime runStart = startedAt;
             WpinCollector.CollectionResult result = null;
             PlatformMonitorCoordinator.Run run = null;
+            boolean deferredByBusy = false;
+            java.util.function.BooleanSupplier stopSignal = () -> scanState.isStopping()
+                    || (monitorCoordinator != null && monitorCoordinator.isStopRequested(ScoringModels.PLATFORM_WPIN));
             try {
                 if (monitorCoordinator != null) {
                     currentProgressMessage = "正在等待后台浏览器名额";
                     run = monitorCoordinator.awaitScan(ScoringModels.PLATFORM_WPIN, PlatformMonitorCoordinator.Operation.READ_ONLY_STEP,
-                            scanState::isStopping, java.time.Duration.ofSeconds(20));
+                            stopSignal, java.time.Duration.ofSeconds(20));
                     if (run == null) {
-                        lastMessage = scanState.isStopping() ? "本轮已停止" : "浏览器繁忙，本轮已顺延";
+                        deferredByBusy = !stopSignal.getAsBoolean();
+                        lastMessage = deferredByBusy ? "浏览器繁忙，本轮已顺延（2 分钟后重试）" : "本轮已停止";
                         return;
                     }
                 }
@@ -273,7 +277,7 @@ public class WpinMonitorScheduler {
                 currentProgress = progress;
                 WpinCollector.Collected collected;
                 try {
-                    collected = collector.collectPages(explicitTrackId, fullMode, scanState::isStopping, progress);
+                    collected = collector.collectPages(explicitTrackId, fullMode, stopSignal, progress);
                 } finally {
                     // callWithScanTab 已关闭本轮临时页，评分和通知只保留账号与维护保护。
                     if (run != null) run.releaseBrowser();
@@ -292,7 +296,7 @@ public class WpinMonitorScheduler {
                                 NotificationModels.EVENT_LOGIN_EXPIRED,
                                 "外聘网定时监控检测到登录态已失效，请打开本机择栖重新登录外聘网。");
                     }
-                } else if (!scanState.isStopping() && commAutoSyncScheduler != null) {
+                } else if (!stopSignal.getAsBoolean() && commAutoSyncScheduler != null) {
                     commAutoSyncScheduler.notifyScanCompleted(ScoringModels.PLATFORM_WPIN);
                 }
             } catch (Exception e) {
@@ -300,17 +304,25 @@ public class WpinMonitorScheduler {
                 lastMessage = "外聘网采集异常: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
             } finally {
                 LocalDateTime finished = LocalDateTime.now();
-                lastScanAt = finished;
+                if (!deferredByBusy) {
+                    lastScanAt = finished;
+                }
                 try {
                     WpinConfigDto cfg = wpinService.getConfig();
-                    nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk
-                            ? PlatformMonitorCoordinator.computeNextJitteredRun(finished, cfg.getMonitorIntervalMinutes())
-                            : null;
+                    if (deferredByBusy) {
+                        nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk ? finished.plusMinutes(2) : null;
+                    } else {
+                        nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk
+                                ? PlatformMonitorCoordinator.computeNextJitteredRun(finished, cfg.getMonitorIntervalMinutes())
+                                : null;
+                    }
                 } catch (Exception ignored) {
                     nextScanAt = null;
                 } finally {
                     try {
-                        recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
+                        if (!deferredByBusy) {
+                            recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
+                        }
                         if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_WPIN);
                     } finally {
                         currentProgressMessage = null;

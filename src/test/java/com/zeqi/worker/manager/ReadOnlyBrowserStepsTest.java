@@ -207,6 +207,35 @@ class ReadOnlyBrowserStepsTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void activeLoginWindowRemainsEligibleWhileAnotherPlatformWaitsForBrowserEvents() {
+        org.springframework.test.util.ReflectionTestUtils.setField(manager, "monitorCoordinator", coordinator);
+        var initialized = (java.util.Set<String>) org.springframework.test.util.ReflectionTestUtils.getField(manager, "initializedPlatforms");
+        initialized.add("boss");
+        initialized.add("liepin");
+
+        manager.beginEventWait();
+        try {
+            assertTrue(manager.hasPendingBrowserEvents());
+            assertFalse(manager.hasActiveLoginWindowPlatform(), "未进入主动登录窗口时不应在事件等待期间放行轮询");
+
+            // boss 正占用当前账号（run 已持有 boss），即便标记了登录窗口也不应探查正在采集的平台
+            manager.markLoginInteractionActive("boss");
+            assertFalse(manager.isPlatformInActiveLoginWindow("boss", System.currentTimeMillis()));
+
+            // 猎聘账号空闲且处于主动扫码窗口，并发事件等待期间应放行探测
+            manager.markLoginInteractionActive("liepin");
+            assertTrue(manager.isPlatformInActiveLoginWindow("liepin", System.currentTimeMillis()));
+            assertTrue(manager.hasActiveLoginWindowPlatform());
+
+            manager.clearLoginInteraction("liepin");
+            assertFalse(manager.hasActiveLoginWindowPlatform());
+        } finally {
+            manager.endEventWait();
+        }
+    }
+
     private CountDownLatch blockController() throws InterruptedException {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);

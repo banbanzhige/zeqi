@@ -301,9 +301,14 @@ public final class BackgroundReads {
         } finally {
             var scope = ACTIVE.get();
             if (!Thread.currentThread().isInterrupted()) {
-                scope.manager().runOnPlaywright(() -> {
-                    if (!page.isClosed()) page.evaluate("id => { delete window[id] }", key);
-                });
+                try {
+                    scope.manager().runOnPlaywright(() -> {
+                        if (!page.isClosed()) {
+                            try { page.evaluate("id => { delete window[id] }", key); }
+                            catch (RuntimeException ignored) {}
+                        }
+                    });
+                } catch (RuntimeException ignored) {}
             }
         }
     }

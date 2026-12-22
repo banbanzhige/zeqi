@@ -301,4 +301,55 @@ class DeliveryJournalTest {
             assertEquals(2, calls.get());
         } finally { release.countDown(); queue.shutdown(); }
     }
+
+    @Test
+    void journalTrimTriggerBoundsSettledHistoryWhilePreservingUnconfirmedRows() {
+        var queue = open((platform, request) -> Map.of("success", true));
+        try {
+            var jdbc = new JdbcTemplate(source);
+            jdbc.update("""
+                    INSERT INTO manual_deliver_queue_record(
+                        request_id,run_id,item_id,platform,job_id,job_key,position,status,
+                        result_code,acknowledged,job_closed,created_at,updated_at)
+                    VALUES('unconfirmed_keep','run_u','item_u','job51',999,'key-999',0,'UNCONFIRMED',
+                        'RESTART',0,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')
+                    """);
+            for (int i = 0; i < 515; i++) {
+                jdbc.update("""
+                        INSERT INTO manual_deliver_queue_record(
+                            request_id,run_id,item_id,platform,job_id,job_key,position,status,
+                            result_code,acknowledged,job_closed,created_at,updated_at)
+                        VALUES(?,?,?,?,?,?,0,'SUCCESS','',1,0,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')
+                        """, "settled_" + i, "run_s", "item_" + i, "job51", 1000L + i, "key-s-" + i);
+            }
+            Integer settledCount = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM manual_deliver_queue_record WHERE status='SUCCESS' AND acknowledged=1",
+                    Integer.class);
+            Integer unconfirmedCount = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM manual_deliver_queue_record WHERE request_id='unconfirmed_keep'",
+                    Integer.class);
+            assertEquals(500, settledCount, "已确认终态投递记录应由触发器自动裁剪在 500 条内");
+            assertEquals(1, unconfirmedCount, "待核对 UNCONFIRMED 记录绝不可被历史裁剪误删");
+        } finally { queue.shutdown(); }
+    }
+
+    @Test
+    void transientSqliteBusyDoesNotPermanentlyDisableDeliveryService() {
+        var queue = open((platform, request) -> Map.of("success", true));
+        try {
+            var jdbc = new JdbcTemplate(source);
+            jdbc.execute("CREATE TRIGGER busy_once BEFORE UPDATE ON manual_deliver_queue_record "
+                    + "BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY: database is locked'); END");
+            queue.enqueue("job51", "req_busy_1", item(1));
+            done(queue);
+            assertEquals("CIRCUIT_BROKEN", queue.getStatus("job51").state());
+            assertEquals(0, calls.get(), "写日志撞忙失败时当批必须 fail-closed 停止发送");
+
+            jdbc.execute("DROP TRIGGER busy_once");
+            var receipt = queue.enqueue("job51", "req_after_busy", item(2));
+            done(queue);
+            assertEquals("SUCCESS", queue.getRequest(receipt.requestId()).state());
+            assertEquals(1, calls.get(), "瞬时 SQLITE_BUSY 恢复后不应把整个投递服务永久锁死到重启");
+        } finally { queue.shutdown(); }
+    }
 }

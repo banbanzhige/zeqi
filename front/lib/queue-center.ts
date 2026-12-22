@@ -127,12 +127,24 @@ export function confirmationId() {
   return Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('')
 }
 
+export type QueueConfirmDialog = {
+  title: string
+  message: string
+  confirmLabel: string
+  cancelLabel?: string
+  destructive?: boolean
+}
+
 type Receipt = { requestId: string; itemId: string; runId: string; platform: string; jobId: number }
 type Acceptance = { success?: boolean; receipt?: Receipt; found?: boolean; message?: string; canWait?: boolean }
 const pendingChecks = new Map<string, string>()
 
 // 请求失联后只按原号查单。刷新时只保留编号，不写入招呼语、简历选项或岗位详情。
-export async function enqueue(platform: PlatformId, item: { jobId: number } & Record<string, unknown>) {
+export async function enqueue(
+  platform: PlatformId,
+  item: { jobId: number } & Record<string, unknown>,
+  confirm?: (dialog: QueueConfirmDialog) => Promise<boolean>,
+) {
   const key = 'zeqi:confirm:' + platform + ':' + item.jobId
   const url = batchApi(platform)
   let original = pendingChecks.get(key)
@@ -162,7 +174,16 @@ export async function enqueue(platform: PlatformId, item: { jobId: number } & Re
   if (original) {
     const receipt = await check()
     if (receipt) return receipt
-    if (!window.confirm('后台暂未查到上次请求。是否用原编号再次确认当前内容？同一个编号只会受理一次。')) {
+    const retryMessage = '后台暂未查到上次请求。是否用原编号再次确认当前内容？同一个编号只会受理一次。'
+    const ok = confirm
+      ? await confirm({
+          title: '核对上次投递请求',
+          message: retryMessage,
+          confirmLabel: '再次确认',
+          cancelLabel: '暂不提交',
+        })
+      : window.confirm(retryMessage)
+    if (!ok) {
       throw new Error('已保留原请求编号，未再次提交')
     }
   }
@@ -185,8 +206,18 @@ export async function enqueue(platform: PlatformId, item: { jobId: number } & Re
       return body!.receipt!
     }
     if (result.ok || !body) return reconcile()
-    if (!waitForBrowser && result.status === 409 && body.canWait
-      && window.confirm('浏览器正在处理其他任务。是否排队等待最多 20 秒？超时后不会发送。')) continue
+    if (!waitForBrowser && result.status === 409 && body.canWait) {
+      const waitMessage = '浏览器正在处理其他任务。是否排队等待最多 20 秒？超时后不会发送。'
+      const shouldWait = confirm
+        ? await confirm({
+            title: '浏览器正忙',
+            message: waitMessage,
+            confirmLabel: '排队等待',
+            cancelLabel: '取消',
+          })
+        : window.confirm(waitMessage)
+      if (shouldWait) continue
+    }
     remember(false)
     throw new Error(body.canWait ? '未加入队列，未发送' : body.message || '没有加入队列，请核对岗位')
   }

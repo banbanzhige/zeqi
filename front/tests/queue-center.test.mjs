@@ -33,7 +33,12 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   page.setDefaultTimeout(7000)
   const errors = []
   const writes = []
+  const nativeDialogs = []
   page.on('pageerror', e => errors.push(e.message))
+  page.on('dialog', async d => {
+    nativeDialogs.push(d.message())
+    await d.dismiss()
+  })
   const platforms = ['boss', 'zhilian', 'liepin', 'job51', 'wpin', 'gxrc', 'soe']
   const ids = platforms.map((platform, index) => ({
     platform, snapshot: {
@@ -60,6 +65,16 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
       recent: [{ id: 7, status: 'SENT', eventType: 'DAILY_DIGEST', channelType: 'EMAIL_SMTP', createdAt: '2026-12-20 08:30' }] } },
     latestDeliveries: [issue, ...items], issues: [issue], pendingCount: { runningTasks: 2, needsAction: 1 },
   }
+  const failedAiTasks = [
+    {
+      id: 701, platform: 'boss', trackId: 42, jobName: '活动运营经理', companyName: '星海文化',
+      status: 'FAILED', taskSource: 'MANUAL', errorMessage: 'AI 接口限流或余额不足，请稍后重试或检查账户额度',
+    },
+    {
+      id: 702, platform: 'zhilian', trackId: 43, jobName: '产品经理', companyName: '云舟科技',
+      status: 'FAILED', taskSource: 'AUTO', errorMessage: 'AI 接口密钥无效或无权限，请检查 API Key',
+    },
+  ]
   let reconnects = 0
   await context.route('**/*', async route => {
     const request = route.request()
@@ -75,10 +90,25 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
     }
     if (endpoint === '/api/auth/status') return route.fulfill({ json: { success: true, data: { lockEnabled: false, authenticated: true, runMode: 'DESKTOP' } } })
     if (endpoint === '/api/config/disclaimer') return route.fulfill({ json: { success: true, data: { accepted: true } } })
+    if (endpoint === '/api/tracks') return route.fulfill({ json: {
+      success: true, tracks: [{ id: 42, name: '活动策划' }, { id: 43, name: '产品运营' }],
+    } })
+    if (endpoint === '/api/scoring/analysis/policy') return route.fulfill({ json: {
+      success: true, configured: true, policy: { dailyLimit: 20, todayQuotaUsed: 3 },
+    } })
+    if (endpoint === '/api/queue-center/analysis/selected' && request.method() === 'POST') {
+      const body = request.postDataJSON()
+      writes.push({ endpoint, body })
+      return route.fulfill({ json: { success: true, changed: body.ids.length, skipped: {} } })
+    }
     if (endpoint === '/api/queue-center/stream') {
       reconnects++
       // 主动结束连接，下一次由共享的退避客户端恢复。
-      return route.fulfill({ contentType: 'text/event-stream', body: 'event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n' })
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: 'event: snapshot\ndata: ' + JSON.stringify(snapshot) + '\n\n'
+          + 'event: ai-snapshot\ndata: ' + JSON.stringify({ tasks: failedAiTasks }) + '\n\n',
+      })
     }
     if (endpoint.endsWith('/stream')) return route.fulfill({ status: 204 })
     if (endpoint === '/api/queue-center/overview') return route.fulfill({ json: snapshot })
@@ -169,6 +199,19 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   await byButton('执行记录').click()
   assert.equal(await page.locator('a[href*="logId=7"]').count(), 1)
   await page.getByText('采集结束').first().waitFor()
+  await page.getByText('AI 接口限流或余额不足，请稍后重试或检查账户额度').waitFor()
+  const trackOptions = await page.getByLabel('按求职方向筛选研判').locator('option').allTextContents()
+  assert.ok(trackOptions.some(text => text.includes('活动策划')), '方向筛选应显示真实方向名称而非数字编号')
+  assert.ok(trackOptions.some(text => text.includes('产品运营')), '方向筛选应显示真实方向名称而非数字编号')
+  await page.getByLabel('选择研判任务 701').check()
+  await byButton('重试所选（1）').click()
+  const confirmModal = page.locator('dialog[open]')
+  await confirmModal.waitFor()
+  await confirmModal.getByRole('button', { name: '确认重试', exact: true }).click()
+  await confirmModal.waitFor({ state: 'detached' })
+  await page.getByText('已重新加入 1 项').waitFor()
+  assert.ok(writes.some(w => w.endpoint === '/api/queue-center/analysis/selected' && w.body.action === 'RETRY'))
+  assert.deepEqual(nativeDialogs, [], '不应使用原生 window.confirm 阻塞弹窗')
   await byButton('运行概况').click()
   // 新增插件尚无前端工作台，仍可展示采集状态，不应串到默认平台或编造方向进度。
   ids.push({ platform: 'demo-eight', snapshot: {

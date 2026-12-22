@@ -24,7 +24,8 @@ public class PlatformMonitorCoordinator {
     private com.zeqi.application.service.ConfigService settings;
     private static final String CAPACITY_KEY = "TASK_BROWSER_CONCURRENCY";
     public record Capacity(String mode, int limit) {}
-    private final java.util.ArrayDeque<Object> waiters = new java.util.ArrayDeque<>();
+    private record WaitEntry(Object owner, String key) {}
+    private final java.util.ArrayDeque<WaitEntry> waiters = new java.util.ArrayDeque<>();
     private long sequence;
 
     public PlatformMonitorCoordinator() {
@@ -101,7 +102,7 @@ public class PlatformMonitorCoordinator {
     }
 
     public synchronized boolean deliveryBusy(String platform) {
-        return !waiters.isEmpty() || isAccountBusy(platform) || isBrowserInUse();
+        return hasAnyEligibleWaiter() || isAccountBusy(platform) || isBrowserInUse();
     }
 
     public record Activity(String platform, long runId, Operation operation, boolean usingBrowser,
@@ -182,16 +183,32 @@ public class PlatformMonitorCoordinator {
         return key;
     }
 
+    private boolean hasEarlierEligibleWaiter(Object self) {
+        for (var entry : waiters) {
+            if (entry.owner() == self) return false;
+            // 仅当先排队的账号本身空闲（真正在等浏览器资源）时才阻塞后来者，避免单一账号评分卡死其他平台。
+            if (!accounts.containsKey(entry.key())) return true;
+        }
+        return false;
+    }
+
+    private boolean hasAnyEligibleWaiter() {
+        for (var entry : waiters) {
+            if (!accounts.containsKey(entry.key())) return true;
+        }
+        return false;
+    }
+
     public synchronized boolean canJoinReadOnlyScan(String platform) {
         String key = account(platform);
         var caps = registered.get(key);
-        return (caps == null || caps.isSupportsInterleavedRead()) && waiters.isEmpty()
+        return (caps == null || caps.isSupportsInterleavedRead()) && !hasAnyEligibleWaiter()
                 && available(key, Operation.READ_ONLY_STEP);
     }
 
     public synchronized Run tryAcquire(String platform, Operation operation) {
         String key = account(platform);
-        if (!waiters.isEmpty() && waiters.peekFirst() != Thread.currentThread()) return null;
+        if (hasEarlierEligibleWaiter(Thread.currentThread())) return null;
         var caps = registered.get(key);
         if (operation == Operation.READ_ONLY_STEP && caps != null && !caps.isSupportsInterleavedRead()) {
             operation = Operation.EXCLUSIVE_READ;
@@ -220,9 +237,10 @@ public class PlatformMonitorCoordinator {
         String key = account(platform);
         long deadline = System.nanoTime() + budget.toNanos();
         var thread = Thread.currentThread();
+        var entry = new WaitEntry(thread, key);
         synchronized (this) {
             if (accounts.containsKey(key) || maintenanceFrozen || browserMaintenanceLocked || exitFrozen.getAsBoolean()) return null;
-            waiters.addLast(thread);
+            waiters.addLast(entry);
         }
         try {
             while (!stopped.getAsBoolean() && !thread.isInterrupted() && System.nanoTime() < deadline) {
@@ -235,25 +253,29 @@ public class PlatformMonitorCoordinator {
             }
             return null;
         } finally {
-            synchronized (this) { waiters.remove(thread); }
+            synchronized (this) { waiters.remove(entry); }
         }
     }
 
     /** 等待凭据只属于一个已确认的队首岗位。试领不阻塞，也不回调账号锁。 */
     public final class DeliveryWait implements AutoCloseable {
         private final String key;
-        private DeliveryWait(String key) { this.key = key; }
+        private final WaitEntry entry;
+        private DeliveryWait(String key) {
+            this.key = key;
+            this.entry = new WaitEntry(this, key);
+        }
 
         public boolean ready() {
             synchronized (PlatformMonitorCoordinator.this) {
-                return waiters.peekFirst() == this && available(key, Operation.DELIVERY);
+                return waiters.contains(entry) && !hasEarlierEligibleWaiter(this) && available(key, Operation.DELIVERY);
             }
         }
 
         public Run claim() {
             synchronized (PlatformMonitorCoordinator.this) {
                 if (!ready()) return null;
-                waiters.removeFirst();
+                waiters.remove(entry);
                 var run = new Run(key, Operation.DELIVERY);
                 accounts.put(key, run);
                 return run;
@@ -261,13 +283,13 @@ public class PlatformMonitorCoordinator {
         }
 
         @Override public void close() {
-            synchronized (PlatformMonitorCoordinator.this) { waiters.remove(this); }
+            synchronized (PlatformMonitorCoordinator.this) { waiters.remove(entry); }
         }
     }
 
     public synchronized DeliveryWait queueDelivery(String platform) {
         var ticket = new DeliveryWait(account(platform));
-        waiters.addLast(ticket);
+        waiters.addLast(ticket.entry);
         return ticket;
     }
 
@@ -365,6 +387,10 @@ public class PlatformMonitorCoordinator {
     public synchronized boolean isStopRequested(String platform) {
         var run = accounts.get(account(platform));
         return shutdownRequested || (run != null && run.stopAfterReceipt);
+    }
+
+    public synchronized boolean isShutdownRequested() {
+        return shutdownRequested;
     }
 
     public synchronized void unfreezeMaintenance() {

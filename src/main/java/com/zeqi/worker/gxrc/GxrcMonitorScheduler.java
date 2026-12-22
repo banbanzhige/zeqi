@@ -277,13 +277,17 @@ public class GxrcMonitorScheduler {
         LocalDateTime runStart = startedAt != null ? startedAt : LocalDateTime.now();
         GxrcCollector.CollectionResult result = null;
         PlatformMonitorCoordinator.Run run = null;
+        boolean deferredByBusy = false;
+        java.util.function.BooleanSupplier stopSignal = () -> scanState.isStopping()
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested(ScoringModels.PLATFORM_GXRC));
         try {
             if (monitorCoordinator != null) {
                 currentProgressMessage = "正在等待后台浏览器名额";
                 run = monitorCoordinator.awaitScan(ScoringModels.PLATFORM_GXRC, PlatformMonitorCoordinator.Operation.READ_ONLY_STEP,
-                        scanState::isStopping, java.time.Duration.ofSeconds(20));
+                        stopSignal, java.time.Duration.ofSeconds(20));
                 if (run == null) {
-                    lastMessage = scanState.isStopping() ? "本轮已停止" : "浏览器繁忙，本轮已顺延";
+                    deferredByBusy = !stopSignal.getAsBoolean();
+                    lastMessage = deferredByBusy ? "浏览器繁忙，本轮已顺延（2 分钟后重试）" : "本轮已停止";
                     return;
                 }
             }
@@ -297,7 +301,7 @@ public class GxrcMonitorScheduler {
             currentProgress = progress;
             GxrcCollector.Collected collected;
             try {
-                collected = collector.collectPages(explicitTrackId, fullMode, scanState::isStopping, progress);
+                collected = collector.collectPages(explicitTrackId, fullMode, stopSignal, progress);
             } finally {
                 // callWithScanTab 已关闭本轮临时页，评分和通知只保留账号与维护保护。
                 if (run != null) run.releaseBrowser();
@@ -333,18 +337,26 @@ public class GxrcMonitorScheduler {
             lastMessage = "广西人才网采集异常: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         } finally {
             LocalDateTime finished = LocalDateTime.now();
-            lastScanAt = finished;
+            if (!deferredByBusy) {
+                lastScanAt = finished;
+            }
             try {
                 GxrcConfigDto cfg = gxrcService.getConfig();
                 monitorEnabledSnapshot = cfg.isMonitorEnabled();
-                nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk && (result == null || !result.isStoppedByUser())
-                        ? PlatformMonitorCoordinator.computeNextJitteredRun(finished, cfg.getMonitorIntervalMinutes())
-                        : null;
+                if (deferredByBusy) {
+                    nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk ? finished.plusMinutes(2) : null;
+                } else {
+                    nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk && (result == null || !result.isStoppedByUser())
+                            ? PlatformMonitorCoordinator.computeNextJitteredRun(finished, cfg.getMonitorIntervalMinutes())
+                            : null;
+                }
             } catch (Exception ignored) {
                 nextScanAt = null;
             } finally {
                 try {
-                    recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
+                    if (!deferredByBusy) {
+                        recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
+                    }
                     if (pendingQueueCountService != null) {
                         pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
                     }

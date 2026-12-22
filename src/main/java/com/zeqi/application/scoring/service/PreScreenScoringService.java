@@ -559,6 +559,16 @@ public class PreScreenScoringService {
      */
     private int rescoreJobForTrack(String platform, long rowId, PreferenceProfileDto profile, long trackId) {
         if (profile == null) return 0;
+        if (WRITE_LOCK.isHeldByCurrentThread() || TransactionSynchronizationManager.isActualTransactionActive()) {
+            return runInWriteLockTransaction(() -> {
+                if (!isCurrentProfile(profile)) return 0;
+                String p = ScoringModels.normalizePlatform(platform);
+                long effectiveTrackId = trackId > 0 ? trackId : resolveDefaultTrackId();
+                List<BossJobDataEntity> jobs = loadTrackScoringViews(p, profile, effectiveTrackId);
+                List<BossJobDataEntity> target = jobs.stream().filter(job -> Objects.equals(job.getId(), rowId)).toList();
+                return executePlatformRescoreBatch(p, jobs, target, profile, effectiveTrackId);
+            });
+        }
         try {
             return rescoreJobForTrackOutsideLock(platform, rowId, profile, trackId);
         } catch (RuntimeException e) {

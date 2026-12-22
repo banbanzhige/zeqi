@@ -214,6 +214,38 @@ class ManualMonitorScanTest {
         }
     }
 
+    @Test
+    void queuedDeliveryWaitingOnItsOwnBusyAccountDoesNotHeadOfLineBlockOtherPlatforms() {
+        var coordinator = new PlatformMonitorCoordinator(2);
+        try (var bossPostScan = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.SCAN)) {
+            // Boss 已释放浏览器，但账号槽仍在做扫描后置评分
+            bossPostScan.releaseBrowser();
+            try (var bossDeliveryWait = coordinator.queueDelivery("boss")) {
+                assertEquals(false, bossDeliveryWait.ready(), "Boss 自身账号仍在扫尾，其投递暂不可领取");
+                assertEquals(false, coordinator.deliveryBusy("liepin"), "等待自身账号的 Boss 投递不应队头阻塞猎聘");
+                assertTrue(coordinator.canJoinReadOnlyScan("liepin"), "猎聘应可正常进入只读采集");
+                try (var liepinRead = coordinator.tryAcquire("liepin", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+                    assertTrue(liepinRead != null);
+                }
+                try (var liepinDeliveryWait = coordinator.queueDelivery("liepin")) {
+                    assertTrue(liepinDeliveryWait.ready(), "猎聘账号空闲且浏览器空闲时应立即就绪");
+                    try (var claimed = liepinDeliveryWait.claim()) {
+                        assertTrue(claimed != null && claimed.ownsBrowser());
+                    }
+                }
+            }
+        }
+
+        // 反之，当队列头部的 Boss 投递自身账号空闲、只是在等别的平台归还浏览器时，仍应公平阻止新任务插队
+        try (var zhilianScan = coordinator.tryAcquire("zhilian", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
+             var bossDeliveryWait = coordinator.queueDelivery("boss")) {
+            assertTrue(coordinator.deliveryBusy("liepin"), "公平等待浏览器的投递应阻止其他平台继续插队");
+            assertEquals(false, coordinator.canJoinReadOnlyScan("liepin"));
+            assertEquals(null, coordinator.tryAcquire("liepin", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP));
+            assertEquals(false, bossDeliveryWait.ready());
+        }
+    }
+
     private static org.springframework.http.ResponseEntity<Map<String, Object>> invokeStart(
             String platform, PlaywrightManager playwright, PlatformMonitorCoordinator coordinator) {
         return switch (platform) {

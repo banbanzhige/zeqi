@@ -1,9 +1,10 @@
 'use client'
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePathname } from 'next/navigation'
 import Link from 'next/link'
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Loader2, X } from 'lucide-react'
+import { Button } from '@/components/ui/button'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { notifyOffersBadgeRefresh } from '@/lib/offers-badge'
 import type { PlatformId } from '@/lib/platforms'
@@ -11,7 +12,7 @@ import { isActiveAnalysisTask, mergeAnalysisTasks } from '@/lib/analysis-tasks'
 import {
   DELIVER_ITEM_FINISHED, QUEUE_API, QUEUE_CHANGED, QUEUE_STREAM,
   batchApi, enqueue, imageWarning, isPending, outcomeLabel, postQueueAction, queuePlatform, queueRequest,
-  type Activity, type DeliveryRecord, type QueueSnapshot,
+  type Activity, type DeliveryRecord, type QueueConfirmDialog, type QueueSnapshot,
 } from '@/lib/queue-center'
 import type { AnalysisTask } from '@/app/boss/analysis/AiDeepReportPanel'
 import type { GreetingDeliveryOptions, GreetingTargetJob } from '@/app/boss/components/BossGreetingConfirmModal'
@@ -50,13 +51,15 @@ type QueueContext = {
   activeTask: Sending | null
   isJobSending: (platform: string, id: number) => boolean
   isSubmitting: (platform: string, id: number) => boolean
+  confirmAction: (dialog: QueueConfirmDialog) => Promise<boolean>
   startBossDeliver: (job: GreetingTargetJob, options: GreetingDeliveryOptions) => Promise<StartDeliverResult>
   startPlatformDeliver: (platform: PlatformId, job: SingleDeliverTargetJob) => Promise<StartDeliverResult>
 }
 const unavailable = async () => ({ accepted: false, error: '后台任务尚未就绪' })
 const Context = createContext<QueueContext>({
   snapshot: null, refreshing: false, offline: false, refresh: async () => {}, aiTasks: [], activeTask: null,
-  isJobSending: () => false, isSubmitting: () => false, startBossDeliver: unavailable, startPlatformDeliver: unavailable,
+  isJobSending: () => false, isSubmitting: () => false, confirmAction: async () => false,
+  startBossDeliver: unavailable, startPlatformDeliver: unavailable,
 })
 
 export function useSingleDeliver() { return useContext(Context) }
@@ -79,12 +82,43 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
   const [refreshing, setRefreshing] = useState(false)
   const [submitting, setSubmitting] = useState<Set<string>>(new Set())
   const [notice, setNotice] = useState<DeliveryRecord | null>(null)
+  const [activeConfirm, setActiveConfirm] = useState<{ id: number; dialog: QueueConfirmDialog } | null>(null)
+  const confirmSeq = useRef(0)
+  const confirmQueue = useRef<Array<{ id: number; dialog: QueueConfirmDialog; resolve: (value: boolean) => void }>>([])
   const pending = useRef(new Set<string>())
   const accepted = useRef(new Set<string>())
   const current = useRef<QueueSnapshot | null>(null)
   const results = useRef(new Map<string, string>())
   const request = useRef<AbortController | null>(null)
   const unlocked = phase === 'unlocked'
+
+  const clearConfirmQueue = useCallback(() => {
+    const items = confirmQueue.current.splice(0)
+    setActiveConfirm(null)
+    for (const item of items) {
+      item.resolve(false)
+    }
+  }, [])
+
+  const confirmAction = useCallback((dialog: QueueConfirmDialog) => {
+    if (!unlocked) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      const entry = { id: ++confirmSeq.current, dialog, resolve }
+      confirmQueue.current.push(entry)
+      if (confirmQueue.current.length === 1) {
+        setActiveConfirm({ id: entry.id, dialog: entry.dialog })
+      }
+    })
+  }, [unlocked])
+
+  const resolveConfirm = useCallback((confirmed: boolean) => {
+    const currentItem = confirmQueue.current.shift()
+    const nextItem = confirmQueue.current[0]
+    setActiveConfirm(nextItem ? { id: nextItem.id, dialog: nextItem.dialog } : null)
+    currentItem?.resolve(confirmed)
+  }, [])
+
+  useEffect(() => clearConfirmQueue, [clearConfirmQueue])
 
   const apply = useCallback((next: QueueSnapshot, fromStream = false) => {
     if (!next?.instanceId || !Array.isArray(next.latestDeliveries)) return
@@ -142,6 +176,7 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!unlocked) {
+      clearConfirmQueue()
       current.current = null
       results.current.clear()
       accepted.current.clear()
@@ -192,7 +227,7 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
       document.removeEventListener('visibilitychange', restore)
       window.removeEventListener(QUEUE_CHANGED, restore)
     }
-  }, [apply, refresh, unlocked])
+  }, [apply, clearConfirmQueue, refresh, unlocked])
 
   const live = useMemo(() => (snapshot?.deliveries ?? []).flatMap(({ platform, snapshot: run }) =>
     run.items.filter(isPending).map(item => ({ platform, jobId: item.jobId, status: 'sending' as const }))), [snapshot])
@@ -212,7 +247,7 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
       const receipt = await enqueue(platform, {
         jobId: job.id, jobName: job.jobName, companyName: job.companyName,
         salary: job.salary, trackId: job.trackId, ...options,
-      })
+      }, confirmAction)
       if (!results.current.has(receipt.itemId)) accepted.current.add(receipt.itemId)
       void refresh()
       return { accepted: true }
@@ -223,16 +258,126 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
       pending.current.delete(key)
       setSubmitting(new Set(pending.current))
     }
-  }, [isJobSending, refresh, unlocked])
+  }, [confirmAction, isJobSending, refresh, unlocked])
 
   return <Context.Provider value={{
     snapshot, offline, refreshing, refresh, aiTasks, activeTask: live[0] || null, isJobSending, isSubmitting,
+    confirmAction,
     startBossDeliver: (job, options) => start('boss', job, options),
     startPlatformDeliver: (platform, job) => start(platform, job),
   }}>
     {children}
     {unlocked && <QueueCapsule notice={notice} dismiss={() => setNotice(null)} />}
+    {unlocked && activeConfirm && <QueueConfirmModal key={activeConfirm.id} dialog={activeConfirm.dialog} onResolve={resolveConfirm} />}
   </Context.Provider>
+}
+
+function QueueConfirmModal({
+  dialog,
+  onResolve,
+}: {
+  dialog: QueueConfirmDialog
+  onResolve: (confirmed: boolean) => void
+}) {
+  const ref = useRef<HTMLDialogElement | null>(null)
+  const titleId = useId()
+  const descId = useId()
+  const resolvedRef = useRef(false)
+  const onResolveRef = useRef(onResolve)
+  onResolveRef.current = onResolve
+
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    resolvedRef.current = false
+    el.returnValue = ''
+    if (!el.open) {
+      el.showModal()
+    }
+    const finish = (confirmed: boolean) => {
+      if (resolvedRef.current) return
+      resolvedRef.current = true
+      el.returnValue = ''
+      onResolveRef.current(confirmed)
+    }
+    const handleClose = () => {
+      finish(el.returnValue === 'confirm')
+    }
+    el.addEventListener('close', handleClose)
+
+    let cleanupOutside: (() => void) | undefined
+    if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+      const outside = (e: PointerEvent) => {
+        const r = el.getBoundingClientRect()
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+      }
+      let pressedOutside = false
+      const onDown = (e: PointerEvent) => { pressedOutside = outside(e) }
+      const onUp = (e: PointerEvent) => {
+        if (pressedOutside && outside(e) && el.open) el.close('cancel')
+        pressedOutside = false
+      }
+      el.addEventListener('pointerdown', onDown)
+      el.addEventListener('pointerup', onUp)
+      cleanupOutside = () => {
+        el.removeEventListener('pointerdown', onDown)
+        el.removeEventListener('pointerup', onUp)
+      }
+    }
+
+    return () => {
+      el.removeEventListener('close', handleClose)
+      cleanupOutside?.()
+      if (el.open) {
+        el.close('cancel')
+      }
+    }
+  }, [])
+
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      aria-describedby={descId}
+      {...({ closedby: 'any' } as Record<string, string>)}
+      className="m-auto w-[calc(100vw-2rem)] max-w-[360px] rounded-xl border border-border bg-card p-5 text-card-foreground shadow-xl backdrop:bg-slate-950/45 dark:backdrop:bg-black/65 backdrop:backdrop-blur-[2px]"
+    >
+      <div className="space-y-4">
+        <div className="flex items-start justify-between gap-2">
+          <h1 id={titleId} className="text-[15px] font-semibold text-foreground">
+            {dialog.title}
+          </h1>
+          <form method="dialog">
+            <button
+              type="submit"
+              value="cancel"
+              aria-label="关闭确认弹窗"
+              className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </form>
+        </div>
+        <p id={descId} className="text-xs leading-5 text-muted-foreground">
+          {dialog.message}
+        </p>
+        <form method="dialog" className="flex flex-wrap items-center justify-end gap-2 pt-0.5">
+          <Button type="submit" value="cancel" size="sm" variant="outline" autoFocus className="h-8 rounded-lg px-3 text-xs">
+            {dialog.cancelLabel || '取消'}
+          </Button>
+          <Button
+            type="submit"
+            value="confirm"
+            size="sm"
+            variant={dialog.destructive ? 'destructive' : 'default'}
+            className="h-8 rounded-lg px-3.5 text-xs"
+          >
+            {dialog.confirmLabel}
+          </Button>
+        </form>
+      </div>
+    </dialog>
+  )
 }
 
 export function DeliveryList({ platform, run }: { platform: PlatformId; run: BatchDeliverSnapshot }) {

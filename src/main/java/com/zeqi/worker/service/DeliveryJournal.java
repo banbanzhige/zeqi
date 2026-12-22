@@ -1,6 +1,7 @@
 package com.zeqi.worker.service;
 
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -10,11 +11,13 @@ import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
+import java.util.function.Supplier;
 
 import static com.zeqi.worker.service.ManualBatchDeliverService.*;
 
 /** 本机投递记录。没有可执行的请求体，启动恢复永不调用招聘平台。 */
 final class DeliveryJournal {
+    private static final int WRITE_RETRY_ATTEMPTS = 5;
     private final JdbcTemplate db;
     private final TransactionTemplate transaction;
     private static final String COLUMNS = """
@@ -42,46 +45,76 @@ final class DeliveryJournal {
         } catch (SQLException failure) {
             throw new IllegalStateException("投递记录初始化失败", failure);
         }
-        transaction.executeWithoutResult(tx -> {
-            var now = Instant.now().toString();
-            db.update("""
-                    UPDATE manual_deliver_queue_record SET status='SKIPPED',result_code='RESTART',updated_at=?
-                    WHERE status='PENDING'
-                    """, now);
-            db.update("""
-                    UPDATE manual_deliver_queue_record SET status='UNCONFIRMED',result_code='RESTART',updated_at=?
-                    WHERE status='SENDING'
-                    """, now);
+        runWrite(() -> {
+            transaction.executeWithoutResult(tx -> {
+                var now = Instant.now().toString();
+                db.update("""
+                        UPDATE manual_deliver_queue_record SET status='SKIPPED',result_code='RESTART',updated_at=?
+                        WHERE status='PENDING'
+                        """, now);
+                db.update("""
+                        UPDATE manual_deliver_queue_record SET status='UNCONFIRMED',result_code='RESTART',updated_at=?
+                        WHERE status='SENDING'
+                        """, now);
+            });
+            return null;
         });
     }
 
+    /** 与评分/AI 共用单机 SQLite 写锁并做有限忙重试，避免并发写入撞出瞬时 SQLITE_BUSY。 */
+    private <T> T runWrite(Supplier<T> action) {
+        ScoringWriteLock.LOCK.lock();
+        try {
+            for (int attempt = 1; ; attempt++) {
+                try {
+                    return action.get();
+                } catch (RuntimeException e) {
+                    if (!ScoringWriteLock.isSqliteBusyException(e) || attempt >= WRITE_RETRY_ATTEMPTS) {
+                        throw e;
+                    }
+                    try {
+                        Thread.sleep(20L * attempt);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
+                }
+            }
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
     void accept(List<DeliveryRecord> rows) {
-        transaction.executeWithoutResult(tx -> db.batchUpdate("""
-                INSERT INTO manual_deliver_queue_record
-                  (request_id,run_id,item_id,platform,job_id,job_key,track_id,position,status,created_at,updated_at,confirmation)
-                VALUES (?,?,?,?,?,?,?,?,'PENDING',?,?,?)
-                """, rows, rows.size(), (ps, row) -> {
-            ps.setString(1, row.requestId());
-            ps.setString(2, row.runId());
-            ps.setString(3, row.itemId());
-            ps.setString(4, row.platform());
-            ps.setLong(5, row.jobId());
-            ps.setString(6, row.jobKey());
-            ps.setObject(7, row.trackId());
-            ps.setInt(8, row.position());
-            ps.setString(9, row.createdAt());
-            ps.setString(10, row.updatedAt());
-            ps.setString(11, row.confirmation());
-        }));
+        runWrite(() -> {
+            transaction.executeWithoutResult(tx -> db.batchUpdate("""
+                    INSERT INTO manual_deliver_queue_record
+                      (request_id,run_id,item_id,platform,job_id,job_key,track_id,position,status,created_at,updated_at,confirmation)
+                    VALUES (?,?,?,?,?,?,?,?,'PENDING',?,?,?)
+                    """, rows, rows.size(), (ps, row) -> {
+                ps.setString(1, row.requestId());
+                ps.setString(2, row.runId());
+                ps.setString(3, row.itemId());
+                ps.setString(4, row.platform());
+                ps.setLong(5, row.jobId());
+                ps.setString(6, row.jobKey());
+                ps.setObject(7, row.trackId());
+                ps.setInt(8, row.position());
+                ps.setString(9, row.createdAt());
+                ps.setString(10, row.updatedAt());
+                ps.setString(11, row.confirmation());
+            }));
+            return null;
+        });
     }
 
     void transition(DeliveryRecord r, String previous) {
-        int affected = db.update("""
+        int affected = runWrite(() -> db.update("""
                 UPDATE manual_deliver_queue_record
                 SET status=?,image_status=?,result_code=?,job_closed=?,updated_at=?
                 WHERE platform=? AND run_id=? AND item_id=? AND status=?
                 """, r.status(), r.imageResumeStatus(), r.resultCode(), r.jobClosed(), r.updatedAt(),
-                r.platform(), r.runId(), r.itemId(), previous);
+                r.platform(), r.runId(), r.itemId(), previous));
         if (affected != 1) throw new IllegalStateException("投递记录已变化，请先核对本轮结果");
     }
 
@@ -116,17 +149,19 @@ final class DeliveryJournal {
     }
 
     void acknowledge(String platform, String itemId) {
-        if (db.update("""
+        int affected = runWrite(() -> db.update("""
                 UPDATE manual_deliver_queue_record SET acknowledged=1
                 WHERE platform=? AND item_id=? AND status NOT IN ('PENDING','SENDING','UNCONFIRMED')
-                """, platform, itemId) != 1) throw new IllegalStateException("请先核对整条投递的结果");
+                """, platform, itemId));
+        if (affected != 1) throw new IllegalStateException("请先核对整条投递的结果");
     }
 
     void reconcile(DeliveryRecord r, boolean sent) {
-        if (db.update("""
+        int affected = runWrite(() -> db.update("""
                 UPDATE manual_deliver_queue_record SET status=?, result_code='REVIEWED', acknowledged=1,updated_at=?
                 WHERE platform=? AND item_id=? AND status='UNCONFIRMED'
-                """, sent ? "SUCCESS" : "SKIPPED", Instant.now().toString(), r.platform(), r.itemId()) != 1) {
+                """, sent ? "SUCCESS" : "SKIPPED", Instant.now().toString(), r.platform(), r.itemId()));
+        if (affected != 1) {
             throw new IllegalStateException("该项已核对，请刷新记录");
         }
     }

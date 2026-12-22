@@ -4710,22 +4710,52 @@ public class PlaywrightManager {
         };
     }
 
-    /** 每次最多检查一个平台。六平台轮转，常规探测仍按每个平台约 3 秒一次。 */
-    @Scheduled(fixedDelay = 500)
-    public void scheduledLoginCheck() {
-        if (!isInitialized() || hasPendingBrowserEvents()) return;
-        tryRunOnPlaywright(this::probeNextLogin);
+    boolean isPlatformInActiveLoginWindow(String key, long nowMs) {
+        Long until = loginWindowUntilMs.get(key);
+        if (until == null || until <= nowMs || Boolean.TRUE.equals(loginStatus.get(key))) {
+            return false;
+        }
+        if (monitoringPaused(key) || !initializedPlatforms.contains(key)) {
+            return false;
+        }
+        return monitorCoordinator == null || !monitorCoordinator.isAccountBusy(key);
     }
 
-    private void probeNextLogin() {
-        if (!isInitialized() || hasPendingBrowserEvents()) return;
+    boolean hasActiveLoginWindowPlatform() {
+        if (loginWindowUntilMs.isEmpty()) {
+            return false;
+        }
+        long nowMs = System.currentTimeMillis();
+        for (String key : LOGIN_PLATFORMS) {
+            if (isPlatformInActiveLoginWindow(key, nowMs)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 每次最多检查一个平台。六平台轮转，常规探测仍按每个平台约 3 秒一次；后台并发采集中若有平台正处于主动扫码登录窗口，优先放行该平台的轻量探测。 */
+    @Scheduled(fixedDelay = 500)
+    public void scheduledLoginCheck() {
+        if (!isInitialized()) return;
+        boolean activeLoginOnly = hasPendingBrowserEvents();
+        if (activeLoginOnly && !hasActiveLoginWindowPlatform()) return;
+        tryRunOnPlaywright(() -> probeNextLogin(activeLoginOnly));
+    }
+
+    private void probeNextLogin(boolean activeLoginOnly) {
+        if (!isInitialized()) return;
+        boolean restricted = activeLoginOnly || hasPendingBrowserEvents();
         long now = System.nanoTime();
+        long nowMs = System.currentTimeMillis();
+        long minIntervalNanos = restricted ? TimeUnit.MILLISECONDS.toNanos(1500) : TimeUnit.SECONDS.toNanos(3);
         for (int i = 0; i < LOGIN_PLATFORMS.size(); i++) {
             String key = LOGIN_PLATFORMS.get(loginCursor);
             loginCursor = (loginCursor + 1) % LOGIN_PLATFORMS.size();
             if (monitoringPaused(key) || !initializedPlatforms.contains(key)) continue;
+            if (restricted && !isPlatformInActiveLoginWindow(key, nowMs)) continue;
             Long last = lastLoginChecks.get(key);
-            if (!pendingLoginChecks.contains(key) && last != null && now - last < TimeUnit.SECONDS.toNanos(3)) continue;
+            if (!pendingLoginChecks.contains(key) && last != null && now - last < minIntervalNanos) continue;
             Page page = getPlatformPage(key);
             if (page != null && page.isClosed()) page = null;
             // 主页已关闭时只观察其他智联页的登录证据，绝不接管或导航用户页。

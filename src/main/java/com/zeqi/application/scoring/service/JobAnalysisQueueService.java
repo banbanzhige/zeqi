@@ -14,6 +14,7 @@ import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.mapper.JobAnalysisTaskMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
@@ -53,6 +54,22 @@ public class JobAnalysisQueueService {
     public static final String STATUS_DONE = "DONE";
     public static final String STATUS_FAILED = "FAILED";
     public static final String STATUS_CANCELLED = "CANCELLED";
+    static final String DEFAULT_FAILURE_MESSAGE = "研判未完成，请检查模型配置或稍后重试";
+    private static final java.util.regex.Pattern SENSITIVE_ERROR_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(https?://|bearer\\s+|sk-[a-z0-9_-]{6,}|api[_-]?key\\s*[:=])"
+    );
+    private static final java.util.regex.Pattern HTTP_AUTH_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(?:http|status|状态码|code)[^0-9]{0,8}(401|403)\\b|\\b(401|403)\\s*(unauthorized|forbidden)\\b"
+    );
+    private static final java.util.regex.Pattern HTTP_NOT_FOUND_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(?:http|status|状态码|code)[^0-9]{0,8}404\\b|\\b404\\s*not\\s*found\\b"
+    );
+    private static final java.util.regex.Pattern HTTP_RATE_LIMIT_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(?:http|status|状态码|code)[^0-9]{0,8}429\\b|\\b429\\s*too\\s*many\\s*requests\\b"
+    );
+    private static final java.util.regex.Pattern HTTP_SERVER_ERROR_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(?:http|status|状态码|code)[^0-9]{0,8}(500|502|503|504)\\b|\\b(500|502|503|504)\\s*(bad\\s*gateway|service\\s*unavailable|internal\\s*server\\s*error)\\b"
+    );
 
     static final List<String> ACTIVE_STATUSES = List.of(STATUS_QUEUED, STATUS_COLLECTING, STATUS_ANALYZING);
     private static final int DEFAULT_LIST_LIMIT = 30;
@@ -792,8 +809,9 @@ public class JobAnalysisQueueService {
             markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");
             return true;
         } catch (Exception e) {
-            log.warn("AI 深度分析任务失败，任务编号 {}，错误类型 {}", taskId, e.getClass().getSimpleName());
-            markTaskTerminal(task, STATUS_FAILED, "研判未完成，请检查模型配置或稍后重试");
+            String safeReason = classifyFailureMessage(e);
+            log.warn("AI 深度分析任务失败，任务编号 {}，错误类型 {}，脱敏原因：{}", taskId, e.getClass().getSimpleName(), safeReason);
+            markTaskTerminal(task, STATUS_FAILED, safeReason);
             return true;
         } finally {
             cancelledTaskIds.remove(taskId);
@@ -970,12 +988,111 @@ public class JobAnalysisQueueService {
                 .taskSource(e.getTaskSource())
                 .forceRefreshCompany(Integer.valueOf(1).equals(e.getForceRefreshCompany()))
                 .errorMessage(STATUS_FAILED.equals(e.getStatus()) && e.getErrorMessage() != null
-                        ? "研判未完成，请检查模型配置或稍后重试" : e.getErrorMessage())
+                        ? sanitizeFailureMessage(e.getErrorMessage()) : e.getErrorMessage())
                 .retryCount(e.getRetryCount() != null ? e.getRetryCount() : 0)
                 .createdAt(e.getCreatedAt())
                 .startedAt(e.getStartedAt())
                 .finishedAt(e.getFinishedAt())
                 .build();
+    }
+
+    static String classifyFailureMessage(Throwable throwable) {
+        if (throwable == null) {
+            return DEFAULT_FAILURE_MESSAGE;
+        }
+        StringBuilder combined = new StringBuilder();
+        boolean isTimeout = false;
+        boolean isNetwork = false;
+        boolean isJsonError = false;
+        Throwable cursor = throwable;
+        int depth = 0;
+        while (cursor != null && depth++ < 8) {
+            if (cursor instanceof java.net.SocketTimeoutException || cursor instanceof java.net.http.HttpTimeoutException) {
+                isTimeout = true;
+            }
+            if (cursor instanceof java.net.UnknownHostException
+                    || cursor instanceof java.net.ConnectException
+                    || cursor instanceof java.net.NoRouteToHostException
+                    || cursor instanceof javax.net.ssl.SSLHandshakeException) {
+                isNetwork = true;
+            }
+            if (cursor instanceof com.fasterxml.jackson.core.JsonProcessingException
+                    || cursor instanceof org.json.JSONException) {
+                isJsonError = true;
+            }
+            combined.append(' ').append(cursor.getClass().getSimpleName());
+            if (cursor.getMessage() != null) {
+                combined.append(' ').append(cursor.getMessage());
+            }
+            cursor = cursor.getCause();
+        }
+        String lower = combined.toString().toLowerCase(Locale.ROOT);
+        if ((lower.contains("尚未配置") || lower.contains("未配置"))
+                && (lower.contains("模型") || lower.contains("api_key") || lower.contains("base_url"))) {
+            return "尚未配置 AI 模型，请先前往「设置 → AI 与背调」填写接口信息";
+        }
+        if (HTTP_AUTH_PATTERN.matcher(lower).find()
+                || lower.contains("invalid api key")
+                || lower.contains("incorrect api key")
+                || lower.contains("invalid_api_key")
+                || lower.contains("authentication_error")
+                || lower.contains("unauthorized")) {
+            return "AI 接口密钥无效或无权限，请检查 API Key";
+        }
+        if (HTTP_NOT_FOUND_PATTERN.matcher(lower).find()
+                || lower.contains("model_not_found")
+                || lower.contains("model not found")
+                || lower.contains("does not exist")) {
+            return "模型名称或接口地址不可用，请检查 AI 配置";
+        }
+        if (HTTP_RATE_LIMIT_PATTERN.matcher(lower).find()
+                || lower.contains("rate_limit")
+                || lower.contains("rate limit")
+                || lower.contains("too many requests")
+                || lower.contains("insufficient_quota")
+                || lower.contains("insufficient balance")
+                || lower.contains("余额不足")
+                || lower.contains("额度不足")
+                || lower.contains("限流")) {
+            return "AI 接口限流或余额不足，请稍后重试或检查账户额度";
+        }
+        if (HTTP_SERVER_ERROR_PATTERN.matcher(lower).find()
+                || lower.contains("bad gateway")
+                || lower.contains("service unavailable")
+                || lower.contains("overloaded")
+                || lower.contains("internal server error")) {
+            return "模型服务商暂时异常或繁忙，请稍后重试";
+        }
+        if (isTimeout || lower.contains("timed out") || lower.contains("timeout") || lower.contains("超时")) {
+            return "AI 模型响应超时，请检查网络或代理后重试";
+        }
+        if (isNetwork
+                || lower.contains("connection refused")
+                || lower.contains("connection reset")
+                || lower.contains("err_proxy")
+                || lower.contains("pkix path")) {
+            return "无法连接 AI 模型接口，请检查网络或代理设置";
+        }
+        if (isJsonError || lower.contains("json") || lower.contains("格式异常") || lower.contains("未能解析")) {
+            return "模型返回格式异常，请稍后重试或切换更稳定的模型";
+        }
+        if (lower.contains("sqlite_busy") || lower.contains("database is locked") || lower.contains("sqlite_locked")) {
+            return "本地数据库正忙，请稍候片刻后重试";
+        }
+        String translated = UserFriendlyErrorTranslator.translate(throwable, "AI 研判未完成");
+        return sanitizeFailureMessage(translated);
+    }
+
+    static String sanitizeFailureMessage(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_FAILURE_MESSAGE;
+        }
+        String trimmed = raw.trim();
+        if (!UserFriendlyErrorTranslator.isSafeUserMessage(trimmed)
+                || SENSITIVE_ERROR_PATTERN.matcher(trimmed).find()) {
+            return DEFAULT_FAILURE_MESSAGE;
+        }
+        return trimmed;
     }
 
 }
