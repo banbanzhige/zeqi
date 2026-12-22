@@ -175,7 +175,7 @@ public class UpdateService {
             ObjectProvider<Job51JobService> job51JobServiceProvider,
             ConfigurableApplicationContext applicationContext,
             DataSource dataSource,
-            @Value("${spring.info.app.version:1.2.7}") String fallbackVersion
+            @Value("${spring.info.app.version:1.2.8-beta.1}") String fallbackVersion
     ) {
         this.runtimeProperties = runtimeProperties;
         this.buildPropertiesProvider = buildPropertiesProvider;
