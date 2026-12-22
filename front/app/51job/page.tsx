@@ -737,8 +737,8 @@ export default function Job51Page() {
                       <Send className={`h-4 w-4 shrink-0 ${config.autoDeliver === 1 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'}`} />
                       <span>自动批量申请</span>
                       <InfoTip
-                        maxWidth={340}
-                        content="推荐保持关闭（纯采集模式）：先在「岗位列表」与「AI 参谋」完成 10 维初筛与公司背调，再针对高分岗位手动点「申请职位」二次确认精准投递。"
+                        maxWidth={360}
+                        content="推荐保持关闭（纯采集模式）：先在「岗位列表」与「AI 参谋」完成 10 维初筛与公司背调，再针对高分岗位手动点「申请职位」二次确认精准投递。开启时会自动跳过全局黑名单以及当前方向已开启的硬红线（D 级）岗位。"
                       />
                       {config.autoDeliver === 1 ? (
                         <span className="inline-flex items-center rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-2.5 py-0.5 text-[11px] font-semibold">

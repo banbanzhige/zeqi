@@ -325,6 +325,10 @@ public class Job51JobService implements JobPlatformService {
                 if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
                     job51.setActiveExpectations(expectSvc.listActiveBindingsForExecution(SCORING_PLATFORM, null));
                 }
+                var prefSvc = preferenceProfileServiceProvider != null ? preferenceProfileServiceProvider.getIfAvailable() : null;
+                if (prefSvc != null) {
+                    job51.setActiveTrackProfile(prefSvc.getOrCreateActiveProfile());
+                }
                 job51.setProgressCallback(job51Callback);
                 job51.setShouldStopCallback(() -> cancelled.getAsBoolean()
                         || (scan != null && scan.outbound() && !scan.maySubmit()));
@@ -372,6 +376,7 @@ public class Job51JobService implements JobPlatformService {
                     job51.setConfig(runtimeConfig);
                     job51.setActiveTrackId(track.getId());
                     job51.setActiveTrackName(track.getName());
+                    job51.setActiveTrackProfile(trackProfile);
                     if (expectSvc != null && Boolean.TRUE.equals(runtimeConfig.getEnableExpectFeed())) {
                         job51.setActiveExpectations(expectSvc.listActiveBindingsForExecution(SCORING_PLATFORM, track.getId()));
                     }
@@ -584,10 +589,14 @@ public class Job51JobService implements JobPlatformService {
      * 对指定已入库 51job 岗位执行单条申请并同步投后漏斗。
      */
     public Map<String, Object> deliverSingleJob(Long jobId) {
-        return deliverSingleJob(jobId, () -> false);
+        return deliverSingleJob(jobId, () -> false, false);
     }
 
     Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled) {
+        return deliverSingleJob(jobId, cancelled, true);
+    }
+
+    Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled, boolean enforceGlobalBlacklistGuard) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (jobId == null) {
             result.put("success", false);
@@ -661,7 +670,7 @@ public class Job51JobService implements JobPlatformService {
             job51.prepare();
 
             Job51.SingleDeliverResult deliverRes = playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
-                    () -> job51.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
+                    () -> job51.deliverSingleJob(entity, enforceGlobalBlacklistGuard), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
             boolean alreadyApplied = ok && deliverRes.alreadyApplied();

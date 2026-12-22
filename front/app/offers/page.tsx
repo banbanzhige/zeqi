@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
@@ -23,6 +23,7 @@ import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { OFFERS_BADGE_REFRESH_EVENT, notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
 import CommReplyAdvisorModal, { type CommReplySnapshotRef } from './components/CommReplyAdvisorModal'
+import SponsorModal from '@/app/env-config/components/SponsorModal'
 import {
   isChatFirstPlatform,
   RESUME_SENT_OPTIONS,
@@ -52,11 +53,13 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Coffee,
   ExternalLink,
   FileText,
   Inbox,
   Layers,
   Loader2,
+  Lock,
   MessageSquare,
   MessageSquarePlus,
   Plus,
@@ -222,6 +225,7 @@ type TrackerChanges = {
   nextActionAt?: string
   salaryNotes?: string
   userNotes?: string
+  unlockStage?: boolean
 }
 
 type CompareItem = {
@@ -309,6 +313,8 @@ const STAGE_FILTERS = [
   { key: 'CLOSED', label: '已结束' },
 ] as const
 
+const OFFER_CELEBRATION_SEEN_KEY = 'zeqi_offer_celebration_seen_v1'
+
 const COMM_CLAIM_FILTERS: { key: CommClaimFilter; label: string }[] = [
   { key: 'PENDING', label: '待认领' },
   { key: 'LINKED', label: '已入跟进' },
@@ -324,6 +330,24 @@ function compositeKey(platform: string, jobId: number) {
 
 function offerKey(item: { platform: string; jobKey: string }) {
   return `${item.platform}:${item.jobKey}`
+}
+
+function splitSearchTerms(raw: string): string[] {
+  return raw
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+}
+
+function matchesSearchTerms(terms: string[], fields: Array<string | null | undefined>): boolean {
+  if (terms.length === 0) return true
+  const haystack = fields
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .join(' ')
+    .toLowerCase()
+  if (!haystack) return false
+  return terms.every((term) => haystack.includes(term))
 }
 
 function safeHttpUrl(url?: string | null): string | null {
@@ -427,12 +451,18 @@ function OffersWorkbenchInner() {
   )
   const [stageFilter, setStageFilter] = useState<string>('ALL')
   const [resumeFilter, setResumeFilter] = useState<'ALL' | 'NOT_SENT' | 'UNCONFIRMED' | 'IMAGE_SENT' | 'RESUME_SENT'>('ALL')
+  const [followKeyword, setFollowKeyword] = useState('')
+  const deferredFollowKeyword = useDeferredValue(followKeyword)
+  const followSearchTerms = useMemo(() => splitSearchTerms(deferredFollowKeyword), [deferredFollowKeyword])
+  const hasFollowSearch = followSearchTerms.length > 0
   const [loading, setLoading] = useState(true)
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
   const [detailSubTab, setDetailSubTab] = useState<'intel' | 'negotiation'>('intel')
   const [detailRefreshTick, setDetailRefreshTick] = useState(0)
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
+  const [offerCelebration, setOfferCelebration] = useState<{ companyName: string; jobName: string } | null>(null)
+  const [sponsorModalOpen, setSponsorModalOpen] = useState(false)
   const stageFilterRef = useRef('ALL')
   const workspaceReqSeq = useRef(0)
   const deepLinkConsumed = useRef<string | null>(null)
@@ -472,6 +502,10 @@ function OffersWorkbenchInner() {
   const [syncingTarget, setSyncingTarget] = useState<'ALL' | PlatformId | null>(null)
   const [commClaimFilter, setCommClaimFilter] = useState<CommClaimFilter>('PENDING')
   const [commFollowupFilter, setCommFollowupFilter] = useState<'ALL' | 'AWAITING_YOU' | 'FOLLOWUP_DUE'>('ALL')
+  const [commKeyword, setCommKeyword] = useState('')
+  const deferredCommKeyword = useDeferredValue(commKeyword)
+  const commSearchTerms = useMemo(() => splitSearchTerms(deferredCommKeyword), [deferredCommKeyword])
+  const hasCommSearch = commSearchTerms.length > 0
   const [replyAdvisorSnapshot, setReplyAdvisorSnapshot] = useState<CommReplySnapshotRef | null>(null)
   const [commPlatformFilter, setCommPlatformFilter] = useState<'ALL' | PlatformId>('ALL')
   const commFiltersRef = useRef({ platform: commPlatformFilter, claimStatus: commClaimFilter })
@@ -695,11 +729,44 @@ function OffersWorkbenchInner() {
     return counts
   }, [workspace])
 
-  const filteredFollowItems = useMemo(() => {
+  const followResumeItems = useMemo(() => {
     if (!workspace) return []
     if (resumeFilter === 'ALL') return workspace.items
     return workspace.items.filter((item) => effectiveFollowResumeStatus(item) === resumeFilter)
   }, [workspace, resumeFilter])
+
+  const filteredFollowItems = useMemo(() => {
+    if (followSearchTerms.length === 0) return followResumeItems
+    return followResumeItems.filter((item) =>
+      matchesSearchTerms(followSearchTerms, [
+        item.companyName,
+        item.jobName,
+        item.location,
+        item.platformLabel,
+        item.stageLabel,
+        item.listedSalary,
+        item.interviewRound,
+        item.nextActionAt,
+        item.userNotes,
+        item.salaryNotes,
+        item.tracker?.interviewRound,
+        item.tracker?.userNotes,
+        item.tracker?.salaryNotes,
+        item.latestComm?.hrName,
+        item.latestComm?.hrTitle,
+        item.latestComm?.lastMessagePreview,
+      ])
+    )
+  }, [followResumeItems, followSearchTerms])
+
+  const hasFollowScopeFilters = stageFilter !== 'ALL' || resumeFilter !== 'ALL'
+
+  const resetFollowFiltersKeepSearch = () => {
+    setResumeFilter('ALL')
+    if (stageFilterRef.current !== 'ALL') {
+      selectStageFilter('ALL')
+    }
+  }
 
   const selectedItem = useMemo(() => {
     if (!filteredFollowItems.length) return null
@@ -772,6 +839,18 @@ function OffersWorkbenchInner() {
       }
       setEditingSchedule(false)
       setNotice({ ok: true, text: customSuccessMsg || data.message || '已更新跟进' })
+      const wasOffer = (item.tracker?.stage || '').toUpperCase() === 'OFFER'
+      const becameOffer = typeof changes.stage === 'string' && changes.stage.toUpperCase() === 'OFFER' && !wasOffer
+      if (becameOffer) {
+        try {
+          if (window.localStorage.getItem(OFFER_CELEBRATION_SEEN_KEY) !== '1') {
+            window.localStorage.setItem(OFFER_CELEBRATION_SEEN_KEY, '1')
+            setOfferCelebration({ companyName: item.companyName, jobName: item.jobName })
+          }
+        } catch {
+          // 忽略受限环境下的 localStorage 读取异常
+        }
+      }
       await loadWorkspace()
       notifyOffersBadgeRefresh()
       return true
@@ -797,6 +876,19 @@ function OffersWorkbenchInner() {
     setSelectedPendingIds([])
     setCommFeed(null)
     setCommPlatformFilter(platform)
+  }
+
+  const resetCommFiltersKeepSearch = () => {
+    const needReload =
+      commFiltersRef.current.platform !== 'ALL' || commFiltersRef.current.claimStatus !== 'ALL'
+    setSelectedPendingIds([])
+    setCommFollowupFilter('ALL')
+    if (needReload) {
+      commFiltersRef.current = { platform: 'ALL', claimStatus: 'ALL' }
+      setCommFeed(null)
+      setCommPlatformFilter('ALL')
+      setCommClaimFilter('ALL')
+    }
   }
 
   const loadAutoSyncConfig = useCallback(async () => {
@@ -1007,6 +1099,7 @@ function OffersWorkbenchInner() {
       const claimedJobKey = data.tracker?.jobKey || snap.matchedJobKey || `comm:${snap.externalThreadKey}`
       focusAfterJoin.current = `${snap.platform}:${claimedJobKey}`
       setResumeFilter('ALL')
+      setFollowKeyword('')
       const titleLabel = snap.jobName || snap.companyName || snap.platformLabel
       setNotice({ ok: true, text: `已将「${titleLabel}」纳入跟进，可随时切到「跟进与情报」查看` })
       await Promise.all([
@@ -1104,6 +1197,7 @@ function OffersWorkbenchInner() {
   const handleOpenLinkedSnapshot = (snap: PlatformCommSnapshot) => {
     if (snap.matchedJobKey) focusAfterJoin.current = `${snap.platform}:${snap.matchedJobKey}`
     setResumeFilter('ALL')
+    setFollowKeyword('')
     setMainTab('follow')
     if (stageFilterRef.current === 'ALL') {
       void loadWorkspace('ALL')
@@ -1374,7 +1468,75 @@ function OffersWorkbenchInner() {
     }
   }
 
-  const commDrawerItems = useMemo(() => commFeed?.items ?? [], [commFeed?.items])
+  const commFollowupCounts = useMemo(() => {
+    const feedItems = commFeed?.items ?? []
+    let awaiting = 0
+    let silent = 0
+    for (const s of feedItems) {
+      if (s.followupState === 'AWAITING_YOU' || s.followupState === 'NEEDS_HUMAN') awaiting++
+      else if (s.followupState === 'FOLLOWUP_DUE') silent++
+    }
+    return { awaiting, silent }
+  }, [commFeed?.items])
+
+  const commFollowupItems = useMemo(() => {
+    const baseItems = commFeed?.items ?? []
+    if (commFollowupFilter === 'AWAITING_YOU') {
+      return baseItems.filter((s) => s.followupState === 'AWAITING_YOU' || s.followupState === 'NEEDS_HUMAN')
+    }
+    if (commFollowupFilter === 'FOLLOWUP_DUE') {
+      return baseItems.filter((s) => s.followupState === 'FOLLOWUP_DUE')
+    }
+    return baseItems
+  }, [commFeed?.items, commFollowupFilter])
+
+  const filteredCommItems = useMemo(() => {
+    if (commSearchTerms.length === 0) return commFollowupItems
+    return commFollowupItems.filter((snap) =>
+      matchesSearchTerms(commSearchTerms, [
+        snap.companyName,
+        snap.jobName,
+        snap.hrName,
+        snap.hrTitle,
+        snap.lastMessagePreview,
+        snap.salaryText,
+        snap.matchedTrackName,
+        snap.platformLabel,
+        snap.commStatusLabel,
+        snap.cardTypeLabel,
+      ])
+    )
+  }, [commFollowupItems, commSearchTerms])
+
+  const isPendingCommTab = commClaimFilter === 'PENDING'
+  const commActionableItems = useMemo(
+    () => (isPendingCommTab ? filteredCommItems.filter((s) => !s.suspectedNoise) : filteredCommItems),
+    [isPendingCommTab, filteredCommItems]
+  )
+  const commNoiseItems = useMemo(
+    () => (isPendingCommTab ? filteredCommItems.filter((s) => Boolean(s.suspectedNoise)) : []),
+    [isPendingCommTab, filteredCommItems]
+  )
+  // 搜索时自动展开疑似群发，防止目标会话藏在折叠区里
+  const collapseNoiseByDefault =
+    isPendingCommTab && !hasCommSearch && commNoiseItems.length > 0 && commActionableItems.length > 0
+  const commVisibleItems = useMemo(
+    () => (!collapseNoiseByDefault || showSuspectedNoise ? filteredCommItems : commActionableItems),
+    [collapseNoiseByDefault, showSuspectedNoise, filteredCommItems, commActionableItems]
+  )
+
+  useEffect(() => {
+    const visibleIdSet = new Set(commVisibleItems.map((i) => i.id))
+    setSelectedPendingIds((prev) => {
+      const next = prev.filter((id) => visibleIdSet.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [commVisibleItems])
+
+  const hasCommScopeFilters =
+    commPlatformFilter !== 'ALL' || commClaimFilter !== 'ALL' || commFollowupFilter !== 'ALL'
+
+  const commDrawerItems = commVisibleItems
   const commDrawerIndex = commDrawerSnapId != null
     ? commDrawerItems.findIndex((s) => s.id === commDrawerSnapId)
     : -1
@@ -1585,6 +1747,7 @@ function OffersWorkbenchInner() {
       setNotice({ ok: true, text: `已在跟进中打开「${c.companyName} · ${c.jobName}」` })
       focusAfterJoin.current = offerKey(c)
       setResumeFilter('ALL')
+      setFollowKeyword('')
       if (stageFilterRef.current === 'ALL') {
         await loadWorkspace()
       } else {
@@ -1794,6 +1957,39 @@ function OffersWorkbenchInner() {
         </div>
       )}
 
+      {offerCelebration && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.06] dark:bg-primary/[0.12] px-4 py-2.5 text-xs text-slate-700 dark:text-slate-200 animate-in fade-in slide-in-from-top-2 duration-200"
+        >
+          <div className="min-w-0 flex-1 leading-5">
+            <span className="font-semibold text-primary">恭喜拿到心仪 Offer</span>
+            <span className={privacyMode ? 'privacy-mask ml-1.5 text-slate-600 dark:text-slate-300' : 'ml-1.5 text-slate-600 dark:text-slate-300'}>
+              （{offerCelebration.companyName} · {offerCelebration.jobName}）
+            </span>
+            <span>！愿新旅程顺遂。如果择栖曾帮你省下一点精力，有余力时欢迎随缘请作者喝杯茶（全部功能永久免费）。</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setSponsorModalOpen(true)}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full border border-primary/35 bg-white/90 dark:bg-white/[0.08] px-3 text-[11.5px] font-medium text-primary hover:bg-primary/[0.12] transition-colors cursor-pointer"
+            >
+              <Coffee className="h-3.5 w-3.5" />
+              <span>请喝杯茶</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOfferCelebration(null)}
+              className="opacity-70 hover:opacity-100 p-1 cursor-pointer"
+              aria-label="关闭上岸祝贺提示"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ==================== 视图 1：跟进与情报 ==================== */}
       {mainTab === 'follow' && (
         <div className="space-y-3">
@@ -1889,21 +2085,47 @@ function OffersWorkbenchInner() {
 
           {loading && !workspace ? (
             <Card className="py-14 text-center text-xs text-muted-foreground">正在加载跨平台跟进与情报档案...</Card>
-          ) : !workspace || filteredFollowItems.length === 0 ? (
+          ) : !workspace || followResumeItems.length === 0 ? (
             <Card className="p-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="text-sm font-semibold text-foreground">
-                    {resumeFilter !== 'ALL' ? '当前简历状态筛选下暂无跟进岗位' : '当前筛选下暂无跟进岗位'}
+                    {hasFollowSearch && hasFollowScopeFilters
+                      ? `当前筛选下未找到包含「${deferredFollowKeyword.trim()}」的跟进岗位`
+                      : resumeFilter !== 'ALL'
+                      ? '当前简历状态筛选下暂无跟进岗位'
+                      : '当前筛选下暂无跟进岗位'}
                   </div>
                   <div className="text-xs text-muted-foreground">
-                    {resumeFilter !== 'ALL'
+                    {hasFollowSearch && hasFollowScopeFilters
+                      ? '可清空关键词，或切到全部跟进继续查找。'
+                      : resumeFilter !== 'ALL'
                       ? '可切回「全部」查看该阶段下的所有跟进岗位。'
-                      : '你可以切到「平台动态」只读同步已登录平台的 HR 回复与邀面试并一键纳入，或直接从跨平台岗位库挑选机会。'}
+                      : '你可以切到「平台动态」只读同步已登录平台的 HR 回复与邀面试并一键纳入，或直接从本地岗位库挑选机会。'}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 max-w-full">
-                  {resumeFilter !== 'ALL' ? (
+                  {hasFollowSearch && hasFollowScopeFilters ? (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setFollowKeyword('')}
+                        className="h-8 px-3 text-xs"
+                      >
+                        清空关键词
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={resetFollowFiltersKeepSearch}
+                        className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                      >
+                        在全部跟进中搜索
+                      </Button>
+                    </>
+                  ) : resumeFilter !== 'ALL' ? (
                     <Button
                       type="button"
                       size="sm"
@@ -1932,7 +2154,7 @@ function OffersWorkbenchInner() {
                         className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                       >
                         <Plus className="mr-1 h-3.5 w-3.5" />
-                        从岗位库添加跟进
+                        从本地岗位库添加跟进
                       </Button>
                     </>
                   )}
@@ -1941,10 +2163,91 @@ function OffersWorkbenchInner() {
             </Card>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-              {/* 左侧紧凑跟进列表 + 轻量动线引导（4 列） */}
+              {/* 左侧紧凑跟进列表 + 本地关键词筛选 + 轻量动线引导（4 列） */}
               <div className="lg:col-span-4 space-y-3 min-w-0">
               <Card className="overflow-hidden">
-                <div className="divide-y divide-slate-100 dark:divide-white/[0.07] max-h-[74vh] overflow-y-auto">
+                <div className="border-b border-slate-100 dark:border-white/[0.07] bg-slate-50/55 dark:bg-white/[0.015] p-2.5 space-y-1.5">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                    <Input
+                      type="text"
+                      value={followKeyword}
+                      onChange={(e) => setFollowKeyword(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && followKeyword) {
+                          e.stopPropagation()
+                          setFollowKeyword('')
+                        }
+                      }}
+                      aria-label="在当前跟进列表中搜索"
+                      placeholder="搜公司 / 岗位 / HR / 消息预览 / 备注…"
+                      className={`h-8 pl-8 text-xs rounded-lg bg-white dark:bg-[#171d29] border-slate-200/90 dark:border-white/12 ${
+                        followKeyword ? 'pr-7' : 'pr-3'
+                      }`}
+                    />
+                    {followKeyword && (
+                      <button
+                        type="button"
+                        onClick={() => setFollowKeyword('')}
+                        aria-label="清空搜索词"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {hasFollowSearch && (
+                    <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
+                      <span className="tabular-nums">
+                        命中 {filteredFollowItems.length} / {followResumeItems.length} 条
+                      </span>
+                      {hasFollowScopeFilters && (
+                        <button
+                          type="button"
+                          onClick={resetFollowFiltersKeepSearch}
+                          className="text-primary hover:underline cursor-pointer"
+                        >
+                          在全部跟进中搜
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {filteredFollowItems.length === 0 ? (
+                  <div className="px-4 py-10 text-center space-y-2.5">
+                    <div className="text-xs font-medium text-foreground">
+                      未找到包含「{deferredFollowKeyword.trim()}」的跟进岗位
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {hasFollowScopeFilters
+                        ? '当前仅在已选阶段/简历状态中筛选，可清空关键词或搜全部跟进。'
+                        : '可尝试公司简称、HR 姓氏、消息片段或备注关键词。'}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-center gap-2 pt-0.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setFollowKeyword('')}
+                        className="h-7 px-2.5 text-xs"
+                      >
+                        清空关键词
+                      </Button>
+                      {hasFollowScopeFilters && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={resetFollowFiltersKeepSearch}
+                          className="h-7 px-2.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                        >
+                          在全部跟进中搜索
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                <div className="divide-y divide-slate-100 dark:divide-white/[0.07] max-h-[70vh] overflow-y-auto">
                   {filteredFollowItems.map((item) => {
                     const key = offerKey(item)
                     const active = key === effectiveSelectedKey
@@ -2092,6 +2395,7 @@ function OffersWorkbenchInner() {
                     )
                   })}
                 </div>
+                )}
               </Card>
 
               {/* 左栏少岗时的轻量动线引导（消除大片冷清空白，串联「平台动态 → 跟进与情报」） */}
@@ -2118,7 +2422,9 @@ function OffersWorkbenchInner() {
               {/* 右侧详情与情报/谈薪工作区（8 列） */}
               <Card className="lg:col-span-8 overflow-hidden">
                 {!selectedItem ? (
-                  <div className="py-16 text-center text-xs text-muted-foreground">请在左侧选择一个跟进岗位</div>
+                  <div className="py-16 text-center text-xs text-muted-foreground">
+                    {hasFollowSearch ? '左侧列表暂无匹配岗位，可调整搜索词或清空筛选' : '请在左侧选择一个跟进岗位'}
+                  </div>
                 ) : (
                   <div className="divide-y divide-slate-100 dark:divide-white/[0.07]">
                     {/* 岗位头 + 专属轻量进度栏 */}
@@ -2302,18 +2608,38 @@ function OffersWorkbenchInner() {
                             })}
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => setEditingSchedule((v) => !v)}
-                            className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-primary shrink-0 transition-colors"
-                          >
-                            <CalendarClock className="h-3.5 w-3.5" />
-                            <span>
-                              {selectedItem.interviewRound || selectedItem.nextActionAt ? (
-                                <span className="privacy-mask">{[selectedItem.interviewRound, selectedItem.nextActionAt].filter(Boolean).join(' · ')}</span>
-                              ) : '记面试时间 / 轮次'}
-                            </span>
-                          </button>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {selectedItem.tracker?.manualStageLocked && (
+                              <button
+                                type="button"
+                                disabled={stageUpdating}
+                                onClick={() =>
+                                  void updateJobStageOrSchedule(
+                                    selectedItem,
+                                    { unlockStage: true },
+                                    '已解除手动阶段锁定，后续同步将恢复自动推进'
+                                  )
+                                }
+                                title="已按你的手动选择锁定阶段，后续自动同步不会覆盖；点击解除锁定"
+                                className="inline-flex items-center gap-1 rounded-full border border-slate-200/80 dark:border-white/12 bg-white/80 dark:bg-white/[0.04] px-2 py-0.5 text-[10.5px] text-muted-foreground hover:border-amber-400/60 hover:text-foreground transition-colors cursor-pointer disabled:opacity-60"
+                              >
+                                <Lock className="h-2.5 w-2.5" />
+                                <span>已手动锁定 · 解锁</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setEditingSchedule((v) => !v)}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-primary shrink-0 transition-colors"
+                            >
+                              <CalendarClock className="h-3.5 w-3.5" />
+                              <span>
+                                {selectedItem.interviewRound || selectedItem.nextActionAt ? (
+                                  <span className="privacy-mask">{[selectedItem.interviewRound, selectedItem.nextActionAt].filter(Boolean).join(' · ')}</span>
+                                ) : '记面试时间 / 轮次'}
+                              </span>
+                            </button>
+                          </div>
                         </div>
 
                         {isChatFirstPlatform(selectedItem.platform) && selectedItem.tracked && (
@@ -2369,17 +2695,27 @@ function OffersWorkbenchInner() {
                               type="button"
                               size="sm"
                               disabled={stageUpdating}
-                              onClick={() =>
+                              onClick={() => {
+                                const schedulePatch: TrackerChanges = {}
+                                const nextRound = draftRound.trim()
+                                const nextAt = draftNextAction.trim()
+                                if (selectedItem.tracked) {
+                                  if (nextRound !== (selectedItem.interviewRound || '')) schedulePatch.interviewRound = nextRound
+                                  if (nextAt !== (selectedItem.nextActionAt || '')) schedulePatch.nextActionAt = nextAt
+                                } else {
+                                  if (nextRound) schedulePatch.interviewRound = nextRound
+                                  if (nextAt) schedulePatch.nextActionAt = nextAt
+                                }
+                                if (Object.keys(schedulePatch).length === 0) {
+                                  setEditingSchedule(false)
+                                  return
+                                }
                                 void updateJobStageOrSchedule(
                                   selectedItem,
-                                  {
-                                    stage: selectedItem.tracked ? undefined : 'REPLIED',
-                                    interviewRound: draftRound.trim(),
-                                    nextActionAt: draftNextAction.trim(),
-                                  },
+                                  schedulePatch,
                                   '已更新面试轮次与时间节点'
                                 )
-                              }
+                              }}
                               className="h-8 px-2.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                             >
                               {stageUpdating ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
@@ -2468,16 +2804,19 @@ function OffersWorkbenchInner() {
                               type="button"
                               size="sm"
                               disabled={stageUpdating}
-                              onClick={() =>
+                              onClick={() => {
+                                const offDbPatch: TrackerChanges = {}
+                                const nextSalary = draftOffDbSalaryNotes.trim()
+                                const nextNotes = draftOffDbUserNotes.trim()
+                                if (nextSalary !== (selectedItem.salaryNotes || '')) offDbPatch.salaryNotes = nextSalary
+                                if (nextNotes !== (selectedItem.userNotes || '')) offDbPatch.userNotes = nextNotes
+                                if (Object.keys(offDbPatch).length === 0) return
                                 void updateJobStageOrSchedule(
                                   selectedItem,
-                                  {
-                                    salaryNotes: draftOffDbSalaryNotes.trim(),
-                                    userNotes: draftOffDbUserNotes.trim(),
-                                  },
+                                  offDbPatch,
                                   '已保存跟进备忘'
                                 )
-                              }
+                              }}
                               className="h-8 px-3 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                             >
                               {stageUpdating ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1 h-3.5 w-3.5" />}
@@ -2732,54 +3071,77 @@ function OffersWorkbenchInner() {
                   </button>
                 )
               })}
-              {(() => {
-                const feedItems = commFeed?.items ?? []
-                const awaitingCount = feedItems.filter(
-                  (s) => s.followupState === 'AWAITING_YOU' || s.followupState === 'NEEDS_HUMAN'
-                ).length
-                const silentCount = feedItems.filter((s) => s.followupState === 'FOLLOWUP_DUE').length
-                return (
-                  <>
-                    <span className="mx-0.5 h-3.5 w-px bg-border/80 hidden sm:inline-block" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedPendingIds([])
-                        setCommFollowupFilter((cur) => (cur === 'AWAITING_YOU' ? 'ALL' : 'AWAITING_YOU'))
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                        commFollowupFilter === 'AWAITING_YOU'
-                          ? 'border-rose-500/45 bg-rose-500/12 text-rose-700 dark:text-rose-300 font-semibold'
-                          : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      <span>待我回复</span>
-                      <span className="text-[10.5px] tabular-nums opacity-80">{awaitingCount}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedPendingIds([])
-                        setCommFollowupFilter((cur) => (cur === 'FOLLOWUP_DUE' ? 'ALL' : 'FOLLOWUP_DUE'))
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                        commFollowupFilter === 'FOLLOWUP_DUE'
-                          ? 'border-amber-500/45 bg-amber-500/12 text-amber-700 dark:text-amber-300 font-semibold'
-                          : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      <span>对方沉默</span>
-                      <span className="text-[10.5px] tabular-nums opacity-80">{silentCount}</span>
-                    </button>
-                  </>
-                )
-              })()}
+              <span className="mx-0.5 h-3.5 w-px bg-border/80 hidden sm:inline-block" />
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedPendingIds([])
+                  setCommFollowupFilter((cur) => (cur === 'AWAITING_YOU' ? 'ALL' : 'AWAITING_YOU'))
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                  commFollowupFilter === 'AWAITING_YOU'
+                    ? 'border-rose-500/45 bg-rose-500/12 text-rose-700 dark:text-rose-300 font-semibold'
+                    : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <span>待我回复</span>
+                <span className="text-[10.5px] tabular-nums opacity-80">{commFollowupCounts.awaiting}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedPendingIds([])
+                  setCommFollowupFilter((cur) => (cur === 'FOLLOWUP_DUE' ? 'ALL' : 'FOLLOWUP_DUE'))
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                  commFollowupFilter === 'FOLLOWUP_DUE'
+                    ? 'border-amber-500/45 bg-amber-500/12 text-amber-700 dark:text-amber-300 font-semibold'
+                    : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                <span>对方沉默</span>
+                <span className="text-[10.5px] tabular-nums opacity-80">{commFollowupCounts.silent}</span>
+              </button>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 flex-1 sm:flex-initial justify-end min-w-[220px]">
+              <div className="relative flex-1 sm:w-64 sm:flex-initial">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+                <Input
+                  type="text"
+                  value={commKeyword}
+                  onChange={(e) => setCommKeyword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && commKeyword) {
+                      e.stopPropagation()
+                      setCommKeyword('')
+                    }
+                  }}
+                  aria-label="在当前平台动态中搜索"
+                  placeholder="搜公司 / 岗位 / HR / 消息预览…"
+                  className={`h-8 pl-8 text-xs rounded-full bg-white dark:bg-[#171d29] border-slate-200/90 dark:border-white/12 ${
+                    commKeyword ? 'pr-7' : 'pr-3'
+                  }`}
+                />
+                {commKeyword && (
+                  <button
+                    type="button"
+                    onClick={() => setCommKeyword('')}
+                    aria-label="清空搜索词"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              {hasCommSearch && commFeed && (
+                <span className="text-[11px] text-muted-foreground tabular-nums whitespace-nowrap shrink-0">
+                  命中 {filteredCommItems.length} / {commFollowupItems.length}
+                </span>
+              )}
               <span
                 title="纯只读同步：仅读取列表与投递反馈，绝不代发消息、不点进会话（不消手机未读红点）；单平台 3 分钟冷却，聊天摘要仅存本机。"
-                className="inline-flex items-center justify-center rounded-lg p-1.5 text-muted-foreground/70 hover:text-primary cursor-help transition-colors"
+                className="inline-flex items-center justify-center rounded-lg p-1.5 text-muted-foreground/70 hover:text-primary cursor-help transition-colors shrink-0"
                 aria-label="只读同步安全说明"
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
@@ -2788,7 +3150,7 @@ function OffersWorkbenchInner() {
                 type="button"
                 onClick={() => void loadCommFeed()}
                 aria-label="刷新平台动态"
-                className="rounded-lg p-1.5 text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground"
+                className="rounded-lg p-1.5 text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground shrink-0"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${commLoading ? 'animate-spin' : ''}`} />
               </button>
@@ -2801,7 +3163,7 @@ function OffersWorkbenchInner() {
               <Loader2 className="h-4 w-4 animate-spin" />
               正在加载平台动态...
             </Card>
-          ) : !commFeed || commFeed.items.length === 0 ? (() => {
+          ) : !commFeed || (commFeed.items.length === 0 && !hasCommSearch) ? (() => {
             const singlePlatform = commPlatformFilter !== 'ALL' ? commPlatformFilter : null
             const singleDesc = singlePlatform ? getPlatformDescriptor(singlePlatform) : null
             const syncBlockReason = singlePlatform
@@ -2851,22 +3213,63 @@ function OffersWorkbenchInner() {
                 )}
               </Card>
             )
-          })() : (() => {
-            const isPendingTab = commClaimFilter === 'PENDING'
-            const baseItems = commFeed.items
-            const allItems =
+          })() : filteredCommItems.length === 0 ? (() => {
+            const activeClaimLabel =
+              COMM_CLAIM_FILTERS.find((f) => f.key === commClaimFilter)?.label ?? '当前分类'
+            const scopeParts = [
+              commPlatformFilter !== 'ALL' ? getPlatformDescriptor(commPlatformFilter).displayName : null,
+              commClaimFilter !== 'ALL' ? activeClaimLabel : null,
               commFollowupFilter === 'AWAITING_YOU'
-                ? baseItems.filter((s) => s.followupState === 'AWAITING_YOU' || s.followupState === 'NEEDS_HUMAN')
+                ? '待我回复'
                 : commFollowupFilter === 'FOLLOWUP_DUE'
-                ? baseItems.filter((s) => s.followupState === 'FOLLOWUP_DUE')
-                : baseItems
-            const actionableItems = isPendingTab ? allItems.filter((s) => !s.suspectedNoise) : allItems
-            const noiseItems = isPendingTab ? allItems.filter((s) => Boolean(s.suspectedNoise)) : []
-            const collapseNoiseByDefault = isPendingTab && noiseItems.length > 0 && actionableItems.length > 0
-            const visibleItems =
-              !collapseNoiseByDefault || showSuspectedNoise
-                ? allItems
-                : actionableItems
+                ? '对方沉默'
+                : null,
+            ].filter(Boolean)
+            return (
+              <Card className="py-12 px-6 text-center space-y-2.5">
+                <div className="text-sm font-semibold text-foreground">
+                  {hasCommSearch
+                    ? `未找到包含「${deferredCommKeyword.trim()}」的动态`
+                    : '当前筛选条件下暂无平台动态'}
+                </div>
+                <div className="text-xs text-muted-foreground max-w-md mx-auto">
+                  {hasCommSearch
+                    ? hasCommScopeFilters
+                      ? `当前仅在「${scopeParts.join(' · ')}」中筛选，可清空关键词或切到全部动态继续查找。`
+                      : '已在全部已同步动态中检索公司、岗位、HR 与消息预览，可换个关键词试试。'
+                    : '可取消「待我回复 / 对方沉默」筛选，或切换其他平台/分类查看。'}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {hasCommSearch && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setCommKeyword('')}
+                      className="h-8 px-3 text-xs"
+                    >
+                      清空关键词
+                    </Button>
+                  )}
+                  {hasCommScopeFilters && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={resetCommFiltersKeepSearch}
+                      className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                    >
+                      {hasCommSearch ? '在全部动态中搜索' : '查看全部动态'}
+                    </Button>
+                  )}
+                </div>
+              </Card>
+            )
+          })() : (() => {
+            const isPendingTab = isPendingCommTab
+            const allItems = filteredCommItems
+            const actionableItems = commActionableItems
+            const noiseItems = commNoiseItems
+            const visibleItems = commVisibleItems
             const visibleIds = visibleItems.map((i) => i.id)
             const allVisibleSelected =
               visibleIds.length > 0 && visibleIds.every((id) => selectedPendingIds.includes(id))
@@ -3204,7 +3607,7 @@ function OffersWorkbenchInner() {
                           size="sm"
                           variant="outline"
                           disabled={batchDismissBusy}
-                          onClick={() => void (commFollowupFilter === 'ALL'
+                          onClick={() => void (commFollowupFilter === 'ALL' && !hasCommSearch
                             ? handleBatchDismiss('SUSPECTED_NOISE')
                             : handleBatchDismiss('IDS', noiseItems.map((item) => item.id)))}
                           className="h-7 rounded-lg px-2.5 text-[11.5px] border-slate-300/80 dark:border-white/15 text-muted-foreground hover:border-rose-500/35 hover:text-rose-600 dark:hover:text-rose-300"
@@ -3248,7 +3651,7 @@ function OffersWorkbenchInner() {
                       <button
                         type="button"
                         disabled={batchDismissBusy}
-                        onClick={() => void (commFollowupFilter === 'ALL'
+                        onClick={() => void (commFollowupFilter === 'ALL' && !hasCommSearch
                             ? handleBatchDismiss('SUSPECTED_NOISE')
                             : handleBatchDismiss('IDS', noiseItems.map((item) => item.id)))}
                         className="text-[11.5px] font-medium text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50 cursor-pointer"
@@ -3730,7 +4133,7 @@ function OffersWorkbenchInner() {
             >
               <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 px-5 py-3.5 shrink-0">
                 <div className="celadon-serif text-sm font-semibold text-foreground">
-                  {pickerPurpose === 'compare' ? '选择岗位加入多 Offer 横向对比' : '从跨平台岗位库添加跟进'}
+                  {pickerPurpose === 'compare' ? '选择岗位加入多 Offer 横向对比' : '从本地岗位库添加跟进'}
                 </div>
                 <button
                   type="button"
@@ -3796,9 +4199,26 @@ function OffersWorkbenchInner() {
                       onKeyDown={(e) => {
                         if (isImeSafeEnter(e)) void loadCandidates(pickerQuery, pickerFilter === 'removed')
                       }}
-                      placeholder={pickerFilter === 'removed' ? '在曾移出岗位中搜公司名或岗位名...' : '搜公司名、岗位名或城市...'}
-                      className="h-8 pl-8 text-xs"
+                      placeholder={
+                        pickerFilter === 'removed'
+                          ? '在曾移出岗位中搜公司 / 岗位 / 城市…'
+                          : '在本地岗位库搜公司 / 岗位 / 城市…'
+                      }
+                      className={`h-8 pl-8 text-xs ${pickerQuery ? 'pr-7' : 'pr-3'}`}
                     />
+                    {pickerQuery && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPickerQuery('')
+                          void loadCandidates('', pickerFilter === 'removed')
+                        }}
+                        aria-label="清空搜索词"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-muted-foreground hover:text-foreground hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                   <Button
                     type="button"
@@ -3814,12 +4234,19 @@ function OffersWorkbenchInner() {
 
               <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.07]">
                 {pickerLoading ? (
-                  <div className="py-10 text-center text-xs text-muted-foreground">正在检索跨平台岗位...</div>
+                  <div className="py-10 text-center text-xs text-muted-foreground">正在检索本地岗位库...</div>
                 ) : pickerError ? (
                   <div role="alert" className="py-10 text-center text-xs text-rose-600 dark:text-rose-400">{pickerError}</div>
                 ) : candidates.length === 0 ? (
-                  <div className="py-10 text-center text-xs text-muted-foreground">
-                    {pickerFilter === 'removed' ? '暂无曾移出的跟进岗位' : '未找到匹配岗位'}
+                  <div className="py-10 px-6 text-center space-y-1.5">
+                    <div className="text-xs text-muted-foreground">
+                      {pickerFilter === 'removed' ? '暂无曾移出的跟进岗位' : '本地岗位库中未找到匹配岗位'}
+                    </div>
+                    {pickerFilter !== 'removed' && (
+                      <div className="text-[11px] text-muted-foreground/75">
+                        若该岗位来自手机端沟通且尚未采集入库，可切到「平台动态」搜索并纳入跟进。
+                      </div>
+                    )}
                   </div>
                 ) : (
                   candidates.map((c) => {
@@ -4367,6 +4794,10 @@ function OffersWorkbenchInner() {
         open={offersLoopTour.open}
         steps={offersLoopTourSteps}
         onClose={offersLoopTour.dismiss}
+      />
+      <SponsorModal
+        open={sponsorModalOpen}
+        onClose={() => setSponsorModalOpen(false)}
       />
       {aiConfirmDialog}
     </div>

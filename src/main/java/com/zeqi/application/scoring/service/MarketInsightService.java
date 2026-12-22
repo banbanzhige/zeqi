@@ -2197,11 +2197,7 @@ public class MarketInsightService {
             }
         }
         boolean mixed = trackId != null && BossRecommendationService.hasMixedPublishedVersions(allJobs, byKey);
-        boolean useBlacklist = profile == null || profile.getHardVetoRules() == null
-                || profile.getHardVetoRules().isVetoBlacklist();
-        Set<String> companies = bossService != null && useBlacklist ? bossService.getBlackCompanies() : Set.of();
-        Set<String> jobs = bossService != null && useBlacklist ? bossService.getBlackJobs() : Set.of();
-        Set<String> recruiters = bossService != null && useBlacklist ? bossService.getBlackRecruiters() : Set.of();
+        BossService.BlacklistSnapshot blacklist = BossService.fetchLiveBlacklistSnapshot(bossService);
         Map<String, String> gradeMap = new HashMap<>();
         Map<String, Double> scoreMap = new HashMap<>();
         for (BossJobDataEntity job : allJobs) {
@@ -2212,7 +2208,7 @@ public class MarketInsightService {
             var summary = BossRecommendationService.applyLiveBlacklistGuard(
                     BossRecommendationService.toSummaryDto(row), job,
                     row != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(row.getPromptVersion()),
-                    useBlacklist, companies, jobs, recruiters);
+                    true, blacklist);
             if (summary == null || (mixed && !summary.isVetoTriggered())) continue;
             if (summary.getGrade() != null) gradeMap.put(key, summary.getGrade());
             if (summary.getTotalScore() != null) scoreMap.put(key, summary.getTotalScore());

@@ -555,11 +555,15 @@ class CrossPlatformMetadataAndScoringTest {
                 .hardVetoRules(new HardVetoRules())
                 .build();
         BossJobDataEntity view = canonical.toScoringView();
-        // 缺少招聘人职级时绝不凭姓氏误触发招聘人黑名单
-        JobEvaluationEntity notVetoedBySurname = scoring.evaluateSingleJob(
+        // 招聘人黑名单同时支持 HR 姓名与职位：未命中的词不误伤，明确拉黑对应 HR 姓名或职位均触发一票否决
+        JobEvaluationEntity notVetoedByOtherRecruiter = scoring.evaluateSingleJob(
+                ScoringModels.PLATFORM_GXRC, view, profile,
+                Set.of(), Set.of(), Set.of("猎头"), null, List.of(), now);
+        assertEquals(0, notVetoedByOtherRecruiter.getVetoTriggered());
+        JobEvaluationEntity vetoedByHrName = scoring.evaluateSingleJob(
                 ScoringModels.PLATFORM_GXRC, view, profile,
                 Set.of(), Set.of(), Set.of("陈经理"), null, List.of(), now);
-        assertEquals(0, notVetoedBySurname.getVetoTriggered());
+        assertEquals(1, vetoedByHrName.getVetoTriggered());
 
         // 命中公司、岗位、招聘人职级三类全局黑名单均触发一票否决
         assertEquals(1, scoring.evaluateSingleJob(

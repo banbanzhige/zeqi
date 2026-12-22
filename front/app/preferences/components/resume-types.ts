@@ -65,6 +65,7 @@ export type ResumeSummary = {
   targetJobTitle?: string | null
   targetCompanyName?: string | null
   targetJobSalary?: string | null
+  targetJobUrl?: string | null
   targetJobStatusBucket?: 'PENDING' | 'DELIVERED' | 'INTERVIEW' | 'CLOSED' | 'CUSTOM' | string
   targetJobStatusLabel?: string | null
   targetJobClosed?: boolean

@@ -99,28 +99,13 @@ public class AiAdvisorService {
                 ? bossService.getBossJobById(id) : null;
     }
 
-    private Set<String> loadBlackCompanies(String platform) {
+    private BossService.BlacklistSnapshot loadBlacklistSnapshot(String platform) {
         String p = ScoringModels.normalizePlatform(platform);
         if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            return adapterRegistry.getRequired(p).getBlackCompanies();
+            return com.zeqi.application.scoring.platform.PlatformJobAdapter.blacklistSnapshotOf(
+                    adapterRegistry.getRequired(p));
         }
-        return bossService != null ? bossService.getBlackCompanies() : Set.of();
-    }
-
-    private Set<String> loadBlackJobs(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            return adapterRegistry.getRequired(p).getBlackJobs();
-        }
-        return bossService != null ? bossService.getBlackJobs() : Set.of();
-    }
-
-    private Set<String> loadBlackRecruiters(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            return adapterRegistry.getRequired(p).getBlackRecruiters();
-        }
-        return bossService != null ? bossService.getBlackRecruiters() : Set.of();
+        return BossService.fetchLiveBlacklistSnapshot(bossService);
     }
 
     @Autowired
@@ -708,9 +693,7 @@ public class AiAdvisorService {
                     .filter(j -> JobTrackService.jobBelongsToTrack(j, requestedTrackId, defaultTrackId, trackKws))
                     .toList();
         }
-        Set<String> blackCompanies = loadBlackCompanies(normPlatform);
-        Set<String> blackJobs = loadBlackJobs(normPlatform);
-        Set<String> blackRecruiters = loadBlackRecruiters(normPlatform);
+        BossService.BlacklistSnapshot blacklist = loadBlacklistSnapshot(normPlatform);
 
         List<Map.Entry<Long, Double>> scored = new ArrayList<>();
         for (BossJobDataEntity job : allJobs) {
@@ -718,7 +701,7 @@ public class AiAdvisorService {
             if (BossService.isPlatformClosed(job) || BossService.isUserIgnored(job)) {
                 continue;
             }
-            if (!BossRecommendationService.liveBlacklistHits(job, blackCompanies, blackJobs, blackRecruiters).isEmpty()) continue;
+            if (!BossRecommendationService.liveBlacklistHits(job, blacklist).isEmpty()) continue;
             if (onlyUndelivered && !"未投递".equals(job.getDeliveryStatus())) {
                 continue;
             }

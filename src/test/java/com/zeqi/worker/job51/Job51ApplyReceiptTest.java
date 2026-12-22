@@ -435,9 +435,9 @@ class Job51ApplyReceiptTest {
         worker.setConfig(new Job51Config());
 
         Class<?> pageJobClass = Class.forName("com.zeqi.worker.job51.Job51$PageJob");
-        var ctor = pageJobClass.getDeclaredConstructor(int.class, Long.class, String.class, String.class, String.class, boolean.class, boolean.class);
+        var ctor = pageJobClass.getDeclaredConstructor(int.class, Long.class, String.class, String.class, String.class, boolean.class, boolean.class, Job51Entity.class);
         ctor.setAccessible(true);
-        Object pj = ctor.newInstance(0, 150030L, "后端开发", "测试科技", "未投递", false, true);
+        Object pj = ctor.newInstance(0, 150030L, "后端开发", "测试科技", "未投递", false, true, null);
 
         var method = Job51.class.getDeclaredMethod("applySingleVerifiedCheckboxCard", Locator.class, pageJobClass, int.class);
         method.setAccessible(true);
@@ -896,9 +896,9 @@ class Job51ApplyReceiptTest {
         worker1.setConfig(new Job51Config());
 
         Class<?> pageJobClass = Class.forName("com.zeqi.worker.job51.Job51$PageJob");
-        var ctor = pageJobClass.getDeclaredConstructor(int.class, Long.class, String.class, String.class, String.class, boolean.class, boolean.class);
+        var ctor = pageJobClass.getDeclaredConstructor(int.class, Long.class, String.class, String.class, String.class, boolean.class, boolean.class, Job51Entity.class);
         ctor.setAccessible(true);
-        Object pj1 = ctor.newInstance(0, 188020L, "后端开发", "测试科技", "未投递", false, true);
+        Object pj1 = ctor.newInstance(0, 188020L, "后端开发", "测试科技", "未投递", false, true, null);
         var applyCheckboxMethod = Job51.class.getDeclaredMethod("applySingleVerifiedCheckboxCard", Locator.class, pageJobClass, int.class);
         applyCheckboxMethod.setAccessible(true);
 
@@ -1360,5 +1360,255 @@ class Job51ApplyReceiptTest {
         verify(checkbox, never()).evaluate(anyString());
         verify(checkbox, never()).evaluate(anyString(), any());
         verify(svc2, never()).reserveDeliverAttempt(anyLong());
+    }
+
+    @Test
+    void job51BlacklistFailsClosedRefreshesLiveAndDefersMissingJd() {
+        com.zeqi.application.service.BossService failingBoss = mock(com.zeqi.application.service.BossService.class);
+        when(failingBoss.getBlackCompanies()).thenReturn(java.util.Set.of("现东家"));
+        when(failingBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackJobContents()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackRecruiters()).thenThrow(new RuntimeException("sqlite busy"));
+
+        java.util.List<String> notices = new java.util.ArrayList<>();
+        Job51 failingWorker = new Job51(mock(Job51Service.class));
+        failingWorker.setBossService(failingBoss);
+        failingWorker.setProgressCallback((msg, cur, tot) -> notices.add(msg));
+        failingWorker.prepare();
+
+        Job51Entity job = new Job51Entity();
+        job.setCompName("现东家科技");
+        job.setJobTitle("Java工程师");
+        job.setJobDescription("正常岗位描述");
+        assertTrue(failingWorker.isBlacklistUnavailable());
+        assertEquals(1, notices.size());
+        assertTrue(failingWorker.evaluateAutoDeliverBlockReasons(job).stream()
+                .anyMatch(r -> r.contains("全局黑名单读取失败")));
+
+        java.util.concurrent.atomic.AtomicBoolean added = new java.util.concurrent.atomic.AtomicBoolean(false);
+        com.zeqi.application.service.BossService liveBoss = mock(com.zeqi.application.service.BossService.class);
+        when(liveBoss.getBlackCompanies()).thenAnswer(inv -> added.get() ? java.util.Set.of("现东家") : java.util.Set.of());
+        when(liveBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(liveBoss.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(liveBoss.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        Job51 liveWorker = new Job51(mock(Job51Service.class));
+        liveWorker.setBossService(liveBoss);
+        liveWorker.prepare();
+        assertTrue(liveWorker.evaluateAutoDeliverBlockReasons(job).isEmpty());
+        added.set(true);
+        assertTrue(liveWorker.evaluateAutoDeliverBlockReasons(job).stream()
+                .anyMatch(r -> r.contains("命中公司黑名单")));
+
+        Job51Entity noJdJob = new Job51Entity();
+        noJdJob.setCompName("正规科技");
+        noJdJob.setJobTitle("Java工程师");
+        noJdJob.setJobDescription("");
+        assertTrue(liveWorker.evaluateAutoDeliverBlockReasons(noJdJob).stream()
+                .anyMatch(r -> r.contains("岗位正文尚未获取")));
+    }
+
+    @Test
+    void blacklistUpdatedDuringCardScrollAbortsBeforeReserveAndClick() {
+        Job51Service svc = mock(Job51Service.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Job51Entity saved = new Job51Entity();
+        saved.setJobId(189101L);
+        saved.setJobTitle("后端开发");
+        saved.setCompName("现东家科技有限公司");
+        saved.setJobDescription("负责后端核心系统研发");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(saved, true, false));
+        when(svc.getJob51ById(189101L)).thenReturn(saved);
+
+        java.util.concurrent.atomic.AtomicLong blVersion = new java.util.concurrent.atomic.AtomicLong(1L);
+        java.util.concurrent.atomic.AtomicBoolean blAddedDuringScroll = new java.util.concurrent.atomic.AtomicBoolean(false);
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlacklistVersion()).thenAnswer(inv -> blVersion.get());
+        when(bossSvc.loadLiveBlacklistSnapshot()).thenAnswer(inv -> new com.zeqi.application.service.BossService.BlacklistSnapshot(
+                blAddedDuringScroll.get() ? java.util.Set.of("现东家科技") : java.util.Set.of(),
+                java.util.Set.of(),
+                java.util.Set.of(),
+                java.util.Set.of(),
+                blVersion.get()
+        ));
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> url = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(page.url()).thenAnswer(inv -> url.get());
+        when(page.navigate(anyString(), any())).thenAnswer(inv -> {
+            url.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator card = visibleLocator("后端开发", "joblist-item");
+        when(card.locator(anyString())).thenReturn(empty);
+        when(card.getAttribute("data-jobid")).thenReturn("189101");
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+        Locator applyBtn = visibleLocator("投递", "btn apply");
+        ElementHandle btnHandle = mock(ElementHandle.class);
+        when(btnHandle.textContent()).thenReturn("投递");
+        when(btnHandle.evaluate(anyString())).thenReturn(true);
+        // 模拟滚动到按钮期间用户将该公司加入黑名单（版本号 1 -> 2）
+        doAnswer(inv -> {
+            blAddedDuringScroll.set(true);
+            blVersion.set(2L);
+            return null;
+        }).when(btnHandle).scrollIntoViewIfNeeded();
+        when(applyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandle);
+        when(card.locator("button.btn.apply")).thenReturn(applyBtn);
+        when(page.locator("div.joblist-item:visible")).thenReturn(card);
+        when(page.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='")))).thenReturn(card);
+
+        Job51Config cfg = new Job51Config();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java"));
+        cfg.setFullMaxScan(1);
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(cfg);
+        worker.setBossService(bossSvc);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary = worker.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertEquals(0, summary.deliveredCount(), "滚动期间新增屏蔽公司后，本条绝不能投递成功");
+        }
+        verify(svc, never()).reserveDeliverAttempt(anyLong());
+        verify(btnHandle, never()).click(any());
+        verify(svc, never()).markDelivered(anyLong());
+    }
+
+    @Test
+    void job51BatchSingleDeliverRechecksGlobalBlacklistAfterDetailEnrich() {
+        Job51Service svc = mock(Job51Service.class);
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlackCompanies()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(bossSvc.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://jobs.51job.com/chengdu/189201.html");
+
+        Locator jdLoc = mock(Locator.class);
+        when(jdLoc.count()).thenReturn(1);
+        when(jdLoc.first()).thenReturn(jdLoc);
+        when(jdLoc.textContent()).thenReturn("岗位入职须签署招转培协议。");
+        when(page.locator(".job_msg")).thenReturn(jdLoc);
+
+        Locator applyBtn = visibleLocator("申请职位", "apply-btn-new");
+        ElementHandle btnHandle = mock(ElementHandle.class);
+        when(applyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandle);
+        when(page.locator(argThat(s -> s != null && s.contains("apply-btn-new")))).thenReturn(applyBtn);
+
+        Job51Entity entity = new Job51Entity();
+        entity.setJobId(189201L);
+        entity.setJobTitle("Java实习生");
+        entity.setCompName("某普通公司");
+        entity.setJobLink("https://jobs.51job.com/chengdu/189201.html");
+        entity.setDelivered(0);
+        entity.setDeliveryStatus("未投递");
+        entity.setJobDescription("");
+
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(new Job51Config());
+        worker.setBossService(bossSvc);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.SingleDeliverResult res = worker.deliverSingleJob(entity, true);
+            assertFalse(res.success());
+            assertTrue(res.skipped());
+            assertTrue(res.message().contains("招转培"));
+        }
+        verify(svc, times(1)).updateDetailFields(eq(189201L), contains("招转培"), any(), any(), any());
+        verify(svc, never()).recordDeliverAttempt();
+        verify(btnHandle, never()).click(any());
+    }
+
+    @Test
+    void blacklistUpdatedDuringClickAndCheckButtonProbeAbortsClick() {
+        Job51Service svc = mock(Job51Service.class);
+        when(svc.reserveDeliverAttempt(anyLong())).thenReturn(true);
+        Job51Entity saved = new Job51Entity();
+        saved.setJobId(189301L);
+        saved.setJobTitle("后端开发");
+        saved.setCompName("现东家科技有限公司");
+        saved.setJobDescription("负责后端核心系统研发");
+        saved.setDelivered(0);
+        saved.setDeliveryStatus("未投递");
+        when(svc.upsertObservedJob(any(), anyString(), anyBoolean()))
+                .thenReturn(new Job51Service.UpsertObservationResult(saved, true, false));
+        when(svc.getJob51ById(189301L)).thenReturn(saved);
+
+        java.util.concurrent.atomic.AtomicLong blVersion = new java.util.concurrent.atomic.AtomicLong(1L);
+        java.util.concurrent.atomic.AtomicBoolean blAddedLate = new java.util.concurrent.atomic.AtomicBoolean(false);
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlacklistVersion()).thenAnswer(inv -> blVersion.get());
+        when(bossSvc.loadLiveBlacklistSnapshot()).thenAnswer(inv -> new com.zeqi.application.service.BossService.BlacklistSnapshot(
+                blAddedLate.get() ? java.util.Set.of("现东家科技") : java.util.Set.of(),
+                java.util.Set.of(),
+                java.util.Set.of(),
+                java.util.Set.of(),
+                blVersion.get()
+        ));
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        java.util.concurrent.atomic.AtomicReference<String> url = new java.util.concurrent.atomic.AtomicReference<>("");
+        when(page.url()).thenAnswer(inv -> url.get());
+        when(page.navigate(anyString(), any())).thenAnswer(inv -> {
+            url.set(inv.getArgument(0, String.class));
+            return null;
+        });
+
+        Locator card = visibleLocator("后端开发", "joblist-item");
+        when(card.locator(anyString())).thenReturn(empty);
+        when(card.getAttribute("data-jobid")).thenReturn("189301");
+        ElementHandle cardHandle = mock(ElementHandle.class);
+        when(card.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(cardHandle);
+        Locator applyBtn = visibleLocator("投递", "btn apply");
+        ElementHandle btnHandle = mock(ElementHandle.class);
+        java.util.concurrent.atomic.AtomicInteger textReadCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        // 模拟滚动与额度预留都通过后，进入 clickAndCheck 最后一次读取按钮状态时新增屏蔽公司（版本号 1 -> 2）
+        when(btnHandle.textContent()).thenAnswer(inv -> {
+            if (textReadCount.incrementAndGet() >= 2) {
+                blAddedLate.set(true);
+                blVersion.set(2L);
+            }
+            return "投递";
+        });
+        when(btnHandle.evaluate(anyString())).thenReturn(true);
+        when(applyBtn.elementHandle(any(Locator.ElementHandleOptions.class))).thenReturn(btnHandle);
+        when(card.locator("button.btn.apply")).thenReturn(applyBtn);
+        when(page.locator("div.joblist-item:visible")).thenReturn(card);
+        when(page.locator(argThat(s -> s != null && s.startsWith("[data-zeqi-job51-card='")))).thenReturn(card);
+
+        Job51Config cfg = new Job51Config();
+        cfg.setAutoDeliver(true);
+        cfg.setKeywords(java.util.List.of("Java"));
+        cfg.setFullMaxScan(1);
+        Job51 worker = new Job51(svc);
+        worker.setPage(page);
+        worker.setConfig(cfg);
+        worker.setBossService(bossSvc);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            Job51.RunSummary summary = worker.execute(Job51.ExecutionMode.FULL_DELIVERY, true);
+            assertEquals(0, summary.deliveredCount(), "clickAndCheck 内最后一次状态核验期间新增黑名单必须拦截点击");
+        }
+        verify(btnHandle, never()).click(any());
+        verify(svc, never()).markDelivered(anyLong());
     }
 }

@@ -8,6 +8,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   FileEdit,
   GitCompareArrows,
   Image as ImageIcon,
@@ -25,8 +26,12 @@ import {
 } from '@/app/preferences/components/resume-types'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { InfoTip } from '@/components/ui/tooltip'
+import { Select } from '@/components/ui/select'
+import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import { openInControlledBrowser } from '@/lib/controlled-browser'
+import { getPlatformOnlineResumeUrl } from '@/lib/platforms'
+import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
 
 type ToolTab = 'compare' | 'advantage'
 
@@ -38,10 +43,20 @@ type OnlineResumeToolsCardProps = {
   aiConfigured: boolean
   supportedSyncPlatforms: string[]
   syncBusy?: boolean
-  onSyncPlatformResume?: (platform: string) => void
+  onSyncPlatformResume?: (platform: string, opts?: { keepCurrentView?: boolean }) => Promise<boolean> | boolean | void
   onJumpToEditor?: () => void
   onJumpToAssets?: () => void
   onImportLocalFile?: () => void
+}
+
+function parseCheckedIndexes(raw: string | null): number[] {
+  if (!raw) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed.filter((v): v is number => typeof v === 'number') : []
+  } catch {
+    return []
+  }
 }
 
 function severityBadgeClass(severity: string): string {
@@ -112,6 +127,8 @@ export default function OnlineResumeToolsCard({
   const [selectedTrackId, setSelectedTrackId] = useState<string>('')
 
   const [comparing, setComparing] = useState(false)
+  const [rechecking, setRechecking] = useState(false)
+  const [previousScore, setPreviousScore] = useState<number | null>(null)
   const [compareReport, setCompareReport] = useState<OnlineResumeCompareReport | null>(null)
   const [compareError, setCompareError] = useState<string | null>(null)
 
@@ -121,10 +138,13 @@ export default function OnlineResumeToolsCard({
 
   const compareRequestSeq = useRef(0)
   const advantageRequestSeq = useRef(0)
+  const recheckingRef = useRef(false)
+  const lastSelectedKeyRef = useRef<string>('')
 
   const clearCompare = () => {
     compareRequestSeq.current++
     setComparing(false)
+    setPreviousScore(null)
     setCompareReport(null)
     setCompareError(null)
   }
@@ -138,8 +158,15 @@ export default function OnlineResumeToolsCard({
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
 
-  // 切换选中母版时自动同步对比双方默认项并清空旧报告，防止串版本展示
+  // 切换选中母版时自动同步对比双方默认项并清空旧报告，防止串版本展示（重新同步复检期间保留上下文）
   useEffect(() => {
+    const key = `${selectedResume.id}:${selectedResume.platformSyncSource ?? ''}:${selectedResume.updatedAt ?? ''}`
+    const resumeChanged = lastSelectedKeyRef.current !== key
+    if (!resumeChanged) return
+    lastSelectedKeyRef.current = key
+
+    if (recheckingRef.current) return
+
     clearCompare()
     clearAdvantage()
 
@@ -165,6 +192,22 @@ export default function OnlineResumeToolsCard({
     [localMasters, selectedLocalId]
   )
 
+  const checklistStorageKey = `zeqi_online_compare_checked_${effectiveOnline?.id ?? 0}_${effectiveLocal?.id ?? 0}_${effectiveOnline?.updatedAt ?? ''}_${effectiveLocal?.updatedAt ?? ''}_${compareReport?.consistencyScore ?? 0}_${compareReport?.checklist.length ?? 0}`
+  const [savedChecklistRaw, setSavedChecklistRaw] = useLocalStorageValue(checklistStorageKey)
+  const checkedIndexes = useMemo(() => parseCheckedIndexes(savedChecklistRaw), [savedChecklistRaw])
+  const checkedCount = useMemo(() => {
+    const total = compareReport?.checklist.length ?? 0
+    return checkedIndexes.filter((idx) => idx >= 0 && idx < total).length
+  }, [checkedIndexes, compareReport?.checklist.length])
+
+  const toggleChecklistItem = (idx: number) => {
+    setSavedChecklistRaw((raw) => {
+      const prev = parseCheckedIndexes(raw)
+      const next = prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx]
+      return JSON.stringify(next)
+    })
+  }
+
   const aiActive = useAi && aiConfigured
 
   const handleCopy = async (key: string, text: string) => {
@@ -178,7 +221,10 @@ export default function OnlineResumeToolsCard({
     }
   }
 
-  const handleRunCompare = async (effectiveUseAi: boolean) => {
+  const handleRunCompare = async (
+    effectiveUseAi: boolean,
+    opts?: { previousScoreSnapshot?: number | null }
+  ) => {
     if (comparing || !effectiveOnline || !effectiveLocal) return
     const seq = ++compareRequestSeq.current
     setComparing(true)
@@ -199,11 +245,33 @@ export default function OnlineResumeToolsCard({
         setCompareError(data.message || `一致性体检失败（HTTP ${res.status}）`)
         return
       }
+      if (opts && 'previousScoreSnapshot' in opts) {
+        setPreviousScore(opts.previousScoreSnapshot ?? null)
+      } else {
+        setPreviousScore(null)
+      }
       setCompareReport(data.report as OnlineResumeCompareReport)
     } catch {
       if (seq === compareRequestSeq.current) setCompareError('无法连接后端服务，请稍后重试。')
     } finally {
       if (seq === compareRequestSeq.current) setComparing(false)
+    }
+  }
+
+  const handleResyncAndRecheck = async (effectiveUseAi: boolean) => {
+    const plat = effectiveOnline?.platformSyncSource
+    if (!plat || !onSyncPlatformResume || rechecking || comparing || syncBusy) return
+    const prevScoreSnapshot = compareReport?.consistencyScore ?? null
+    setRechecking(true)
+    recheckingRef.current = true
+    setCompareError(null)
+    try {
+      const synced = await onSyncPlatformResume(plat, { keepCurrentView: true })
+      if (synced === false) return
+      await handleRunCompare(effectiveUseAi, { previousScoreSnapshot: prevScoreSnapshot })
+    } finally {
+      recheckingRef.current = false
+      setRechecking(false)
     }
   }
 
@@ -237,13 +305,20 @@ export default function OnlineResumeToolsCard({
   }
 
   const primarySyncPlatform = supportedSyncPlatforms[0] || 'boss'
+  const onlinePlatform = effectiveOnline?.platformSyncSource || ''
+  const onlinePlatformUrl = getPlatformOnlineResumeUrl(onlinePlatform)
+  const canResyncOnline = Boolean(
+    onlinePlatform && onSyncPlatformResume && supportedSyncPlatforms.includes(onlinePlatform)
+  )
+  const advantagePlatform = selectedResume.platformSyncSource || effectiveOnline?.platformSyncSource || ''
+  const advantagePlatformUrl = getPlatformOnlineResumeUrl(advantagePlatform)
 
   return (
-    <Card className="overflow-hidden border-teal-500/20 bg-gradient-to-b from-teal-500/[0.035] via-transparent to-transparent">
+    <Card className="overflow-hidden border-primary/20 bg-gradient-to-b from-primary/[0.03] via-transparent to-transparent">
       <CardContent className="p-4 sm:px-5 space-y-3.5">
         {/* 能力 ②：零文件上手闭环提示条（仅当全库均为平台同步在线简历、尚未上传本地文档时展现） */}
         {isZeroFileMode && effectiveOnline && (
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#00BEBD]/30 bg-[#00BEBD]/[0.07] dark:bg-[#00BEBD]/[0.1] px-3.5 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-primary/25 bg-primary/[0.06] px-3.5 py-2.5 text-xs">
             <div className="flex items-start gap-2 min-w-0 flex-1">
               <PlatformBrandLogo
                 platform={effectiveOnline.platformSyncSource || 'boss'}
@@ -302,7 +377,7 @@ export default function OnlineResumeToolsCard({
         {/* 顶部标题 + 轻量双功能切换 */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
-            <Sparkles className="h-4 w-4 text-teal-600 dark:text-teal-400 shrink-0" />
+            <Sparkles className="h-4 w-4 text-primary shrink-0" />
             <h3 className="text-sm font-semibold text-foreground">在线简历实战工具</h3>
             <InfoTip
               maxWidth={340}
@@ -313,7 +388,7 @@ export default function OnlineResumeToolsCard({
           <div
             role="tablist"
             aria-label="在线简历实战工具切换"
-            className="inline-flex rounded-xl border border-slate-200/85 dark:border-white/12 bg-slate-100/70 dark:bg-white/[0.04] p-0.5 text-xs"
+            className="inline-flex rounded-xl border border-border/80 bg-muted/50 p-0.5 text-xs"
           >
             <button
               type="button"
@@ -322,7 +397,7 @@ export default function OnlineResumeToolsCard({
               onClick={() => setActiveTab('compare')}
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition-colors cursor-pointer ${
                 activeTab === 'compare'
-                  ? 'bg-white dark:bg-[#1a2232] text-teal-700 dark:text-teal-300 shadow-xs'
+                  ? 'bg-card text-primary shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -336,7 +411,7 @@ export default function OnlineResumeToolsCard({
               onClick={() => setActiveTab('advantage')}
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium transition-colors cursor-pointer ${
                 activeTab === 'advantage'
-                  ? 'bg-white dark:bg-[#1a2232] text-teal-700 dark:text-teal-300 shadow-xs'
+                  ? 'bg-card text-primary shadow-xs'
                   : 'text-muted-foreground hover:text-foreground'
               }`}
             >
@@ -393,62 +468,65 @@ export default function OnlineResumeToolsCard({
               </div>
             ) : (
               <>
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-white/[0.02] px-3 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border/80 bg-card/85 px-3.5 py-2.5 text-xs">
                   {onlineResumes.length > 1 ? (
-                    <div className="inline-flex items-center gap-1.5 min-w-[160px] max-w-[230px]">
+                    <div className="inline-flex items-center gap-2 shrink-0">
                       <PlatformBrandLogo
                         platform={effectiveOnline?.platformSyncSource || 'boss'}
                         className="h-4 w-4 rounded-[3px] shrink-0"
                       />
-                      <select
+                      <Select
                         aria-label="选择平台在线简历"
-                        value={effectiveOnline?.id ?? ''}
+                        value={String(effectiveOnline?.id ?? '')}
                         onChange={(e) => {
                           clearCompare()
                           setSelectedOnlineId(Number(e.target.value) || null)
                         }}
-                        className="h-8 min-w-0 flex-1 rounded-lg border border-teal-500/25 bg-teal-500/10 px-2 text-xs font-medium text-teal-800 dark:text-teal-200 focus:outline-none focus:ring-2 focus:ring-teal-500/40 privacy-mask-strong"
+                        className="h-9 w-[220px] rounded-xl border-primary/30 bg-primary/[0.06] hover:bg-primary/[0.1] px-3 pr-8 text-xs font-medium text-primary privacy-mask-strong"
                       >
                         {onlineResumes.map((r, index) => (
-                          <option key={r.id} value={r.id}>
+                          <option key={r.id} value={String(r.id)}>
                             {formatPlatformShort(r.platformSyncSource || 'boss')} · {privacyMode ? `在线简历 ${index + 1}` : r.title}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     </div>
                   ) : (
-                    <div className="inline-flex items-center gap-1.5 rounded-lg bg-teal-500/10 border border-teal-500/20 px-2.5 py-1 text-teal-800 dark:text-teal-200 font-medium max-w-full">
+                    <div className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-primary/10 border border-primary/25 px-3 text-primary font-medium max-w-full">
                       <PlatformBrandLogo
                         platform={effectiveOnline?.platformSyncSource || 'boss'}
                         className="h-3.5 w-3.5 rounded-[2px] shrink-0"
                       />
-                      <span className="truncate max-w-[160px] privacy-mask-strong">
+                      <span className="truncate max-w-[180px] privacy-mask-strong">
                         {effectiveOnline?.title}
                       </span>
                     </div>
                   )}
 
-                  <span className="text-muted-foreground font-medium">对照</span>
+                  <span className="text-muted-foreground font-medium shrink-0">对照</span>
 
                   <label htmlFor={localSelectId} className="sr-only">
                     选择本地母版简历
                   </label>
-                  <select
-                    id={localSelectId}
-                    value={effectiveLocal?.id ?? ''}
-                    onChange={(e) => {
-                      clearCompare()
-                      setSelectedLocalId(Number(e.target.value) || null)
-                    }}
-                    className="h-8 min-w-[160px] max-w-[260px] flex-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#111827] px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40 privacy-mask-strong"
-                  >
-                    {localMasters.map((m, index) => (
-                      <option key={m.id} value={m.id}>
-                        {privacyMode ? `本地母版 ${index + 1}` : m.title}
-                        {m.active ? '（默认）' : ''}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="w-[290px] max-w-full">
+                    <Select
+                      id={localSelectId}
+                      aria-label="选择本地母版简历"
+                      value={String(effectiveLocal?.id ?? '')}
+                      onChange={(e) => {
+                        clearCompare()
+                        setSelectedLocalId(Number(e.target.value) || null)
+                      }}
+                      className="h-9 w-full rounded-xl px-3 pr-8 text-xs bg-muted/35 hover:bg-card privacy-mask-strong"
+                    >
+                      {localMasters.map((m, index) => (
+                        <option key={m.id} value={String(m.id)}>
+                          {privacyMode ? `本地母版 ${index + 1}` : m.title}
+                          {m.active ? '（默认）' : ''}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
 
                   <Button
                     type="button"
@@ -466,7 +544,7 @@ export default function OnlineResumeToolsCard({
                         void handleRunCompare(false)
                       }
                     }}
-                    className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 text-xs shrink-0 ml-auto"
+                    className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shrink-0 ml-auto"
                   >
                     {comparing ? (
                       <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -490,10 +568,13 @@ export default function OnlineResumeToolsCard({
                   </div>
                 )}
 
-                {compareReport && (
-                  <div className="space-y-3 rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/85 dark:bg-white/[0.02] p-3.5">
-                    {/* 总结栏 */}
-                    <div className="flex flex-wrap items-start justify-between gap-2">
+                {compareReport && (() => {
+                  const scoreDelta =
+                    previousScore != null ? compareReport.consistencyScore - previousScore : null
+                  return (
+                  <div className="space-y-3 rounded-xl border border-border/80 bg-card/90 p-3.5">
+                    {/* 总结栏 + 闭环直达平台修改与复检 */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span
                           className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-bold tabular-nums ${scorePillClass(
@@ -502,11 +583,75 @@ export default function OnlineResumeToolsCard({
                         >
                           一致性 {compareReport.consistencyScore} / 100
                         </span>
-                        <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+                        {scoreDelta != null && (
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+                              scoreDelta > 0
+                                ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                                : scoreDelta < 0
+                                ? 'border-amber-500/30 bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                                : 'border-border bg-muted text-muted-foreground'
+                            }`}
+                          >
+                            {scoreDelta > 0
+                              ? `较上次 +${scoreDelta} 分`
+                              : scoreDelta < 0
+                              ? `较上次 ${scoreDelta} 分`
+                              : '较上次持平'}
+                          </span>
+                        )}
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
                           {compareReport.mode === 'AI_ENHANCED'
                             ? `AI 深度清单${compareReport.modelUsed ? ` · ${compareReport.modelUsed}` : ''}`
                             : '0-Key 本地规则比对'}
                         </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {onlinePlatformUrl && (
+                          <Tooltip
+                            content={`在择栖专用窗口打开 ${formatPlatformShort(onlinePlatform)} 在线简历页，避免在另一浏览器登录导致掉线`}
+                          >
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => void openInControlledBrowser(onlinePlatformUrl, onlinePlatform)}
+                              className="h-8 rounded-xl px-2.5 text-xs border-primary/30 text-primary hover:bg-primary/10 hover:text-primary shadow-none"
+                            >
+                              <span>去 {formatPlatformShort(onlinePlatform)} 修改在线简历</span>
+                              <ExternalLink className="ml-1 h-3 w-3 shrink-0" />
+                            </Button>
+                          </Tooltip>
+                        )}
+                        {canResyncOnline && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={rechecking || comparing || syncBusy}
+                            onClick={() => {
+                              if (aiActive) {
+                                confirmAiAction({
+                                  title: `确认重新同步 ${formatPlatformShort(onlinePlatform)} 并复检？`,
+                                  description: '将先只读同步最新在线简历（本机脱敏），再调用大模型重新比对一致性得分。',
+                                  confirmLabel: '确认同步并复检',
+                                  onConfirm: () => void handleResyncAndRecheck(true),
+                                })
+                              } else {
+                                void handleResyncAndRecheck(false)
+                              }
+                            }}
+                            className="h-8 rounded-xl px-2.5 text-xs shadow-none"
+                          >
+                            {rechecking ? (
+                              <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="mr-1 h-3.5 w-3.5 text-primary" />
+                            )}
+                            {rechecking ? '同步复检中...' : '我已改完，重新同步复检'}
+                          </Button>
+                        )}
                       </div>
                     </div>
 
@@ -547,22 +692,50 @@ export default function OnlineResumeToolsCard({
                       </div>
                     )}
 
-                    {/* 1 分钟同步清单 */}
+                    {/* 1 分钟同步清单（可逐条打勾追踪进度） */}
                     {compareReport.checklist.length > 0 && (
                       <div className="space-y-2">
-                        <div className="text-[11px] font-semibold text-muted-foreground">
-                          1 分钟同步更新清单（严格零编造，可一键复制粘贴回平台）
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-[11px] font-semibold text-muted-foreground">
+                            1 分钟同步更新清单（严格零编造，复制粘贴回平台后可打勾标记）
+                          </div>
+                          <span className="text-[11px] font-semibold text-primary tabular-nums">
+                            已回平台更新 {checkedCount} / {compareReport.checklist.length} 项
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                          <div
+                            className="h-full rounded-full bg-primary transition-all duration-300"
+                            style={{
+                              width: `${
+                                compareReport.checklist.length
+                                  ? Math.round((checkedCount / compareReport.checklist.length) * 100)
+                                  : 0
+                              }%`,
+                            }}
+                          />
                         </div>
                         <div className="space-y-2">
                           {compareReport.checklist.map((item, idx) => {
                             const copyId = `cmp-${idx}`
+                            const isChecked = checkedIndexes.includes(idx)
                             return (
                               <div
                                 key={idx}
-                                className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/75 dark:bg-white/[0.02] p-3 space-y-1.5"
+                                className={`rounded-xl border p-3 space-y-1.5 transition-all ${
+                                  isChecked
+                                    ? 'border-emerald-500/35 bg-emerald-500/[0.03] opacity-75'
+                                    : 'border-border/80 bg-muted/25'
+                                }`}
                               >
                                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                  <div className="flex items-center gap-1.5 min-w-0">
+                                  <label className="flex items-center gap-2 min-w-0 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={() => toggleChecklistItem(idx)}
+                                      className="h-4 w-4 rounded accent-primary shrink-0 cursor-pointer"
+                                    />
                                     <span
                                       className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold shrink-0 ${severityBadgeClass(
                                         item.severity
@@ -573,14 +746,19 @@ export default function OnlineResumeToolsCard({
                                     <span className="text-xs font-semibold text-foreground truncate">
                                       {item.section}
                                     </span>
-                                  </div>
+                                    {isChecked && (
+                                      <span className="text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
+                                        已更新
+                                      </span>
+                                    )}
+                                  </label>
                                   {item.suggestedCopy && (
                                     <Button
                                       type="button"
                                       size="sm"
                                       variant="outline"
                                       onClick={() => void handleCopy(copyId, item.suggestedCopy)}
-                                      className="h-6.5 rounded-lg px-2 text-[11px]"
+                                      className="h-7 rounded-lg px-2 text-[11px] shadow-none"
                                     >
                                       {copiedKey === copyId ? (
                                         <>
@@ -596,9 +774,9 @@ export default function OnlineResumeToolsCard({
                                     </Button>
                                   )}
                                 </div>
-                                <p className="text-[11.5px] text-muted-foreground leading-5 privacy-mask-strong">{item.gap}</p>
+                                <p className="text-[11.5px] text-muted-foreground leading-5 pl-6 privacy-mask-strong">{item.gap}</p>
                                 {item.suggestedCopy && (
-                                  <div className="rounded-lg border border-teal-500/20 bg-white dark:bg-[#0f1623] px-2.5 py-2 text-xs leading-5 text-foreground privacy-mask-strong">
+                                  <div className="ml-6 rounded-lg border border-primary/20 bg-card px-2.5 py-2 text-xs leading-5 text-foreground privacy-mask-strong">
                                     {item.suggestedCopy}
                                   </div>
                                 )}
@@ -609,7 +787,8 @@ export default function OnlineResumeToolsCard({
                       </div>
                     )}
                   </div>
-                )}
+                  )
+                })()}
               </>
             )}
           </div>
@@ -618,27 +797,30 @@ export default function OnlineResumeToolsCard({
         {/* ==================== Panel 2: HR 第一眼黄金区（150 字「个人优势」） ==================== */}
         {activeTab === 'advantage' && (
           <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-white/[0.02] px-3 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-border/80 bg-card/85 px-3.5 py-2.5 text-xs">
               <label htmlFor={trackSelectId} className="text-muted-foreground font-medium whitespace-nowrap">
                 面向方向
               </label>
-              <select
-                id={trackSelectId}
-                value={selectedTrackId}
-                onChange={(e) => {
-                  clearAdvantage()
-                  setSelectedTrackId(e.target.value)
-                }}
-                className="h-8 min-w-[160px] max-w-[260px] flex-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#111827] px-2.5 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-teal-500/40"
-              >
-                <option value="">自动按当前简历主方向</option>
-                {tracks.map((t) => (
-                  <option key={t.id} value={String(t.id)}>
-                    {t.name}
-                    {t.isDefault ? '（默认）' : ''}
-                  </option>
-                ))}
-              </select>
+              <div className="min-w-[210px] max-w-[320px] flex-1">
+                <Select
+                  id={trackSelectId}
+                  aria-label="面向方向"
+                  value={selectedTrackId}
+                  onChange={(e) => {
+                    clearAdvantage()
+                    setSelectedTrackId(e.target.value)
+                  }}
+                  className="h-9 w-full rounded-xl px-3 pr-8 text-xs bg-muted/35 hover:bg-card"
+                >
+                  <option value="">自动按当前简历主方向</option>
+                  {tracks.map((t) => (
+                    <option key={t.id} value={String(t.id)}>
+                      {t.name}
+                      {t.isDefault ? '（默认）' : ''}
+                    </option>
+                  ))}
+                </Select>
+              </div>
 
               <Button
                 type="button"
@@ -656,7 +838,7 @@ export default function OnlineResumeToolsCard({
                     void handleRunOptimizeAdvantage(false)
                   }
                 }}
-                className="h-8 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 text-xs shrink-0 ml-auto"
+                className="h-9 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3.5 text-xs shrink-0 ml-auto"
               >
                 {optimizing ? (
                   <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
@@ -696,15 +878,29 @@ export default function OnlineResumeToolsCard({
                       4 项首屏速读体检
                       {advantageResult.targetTrackName ? ` · 面向「${advantageResult.targetTrackName}」` : ''}
                     </span>
-                    <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
+                    <span className="rounded-full bg-muted px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">
                       {advantageResult.mode === 'AI_POLISHED'
                         ? `AI 零编造双版本${advantageResult.modelUsed ? ` · ${advantageResult.modelUsed}` : ''}`
                         : '0-Key 本地精炼版'}
                     </span>
                   </div>
-                  <span className="text-[11px] text-muted-foreground tabular-nums">
-                    当前原文：{advantageResult.currentCharCount} 字
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                      当前原文：{advantageResult.currentCharCount} 字
+                    </span>
+                    {advantagePlatformUrl && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void openInControlledBrowser(advantagePlatformUrl, advantagePlatform)}
+                        className="h-7 rounded-lg px-2.5 text-[11px] border-primary/30 text-primary hover:bg-primary/10 hover:text-primary shadow-none"
+                      >
+                        <span>去 {formatPlatformShort(advantagePlatform)} 粘贴更新</span>
+                        <ExternalLink className="ml-1 h-3 w-3 shrink-0" />
+                      </Button>
+                    )}
+                  </div>
                 </div>
 
                 {/* 4 项体检结论 */}
@@ -751,14 +947,14 @@ export default function OnlineResumeToolsCard({
                     return (
                       <div
                         key={idx}
-                        className="flex flex-col justify-between gap-2.5 rounded-xl border border-teal-500/25 bg-slate-50/70 dark:bg-[#0f1623]/80 p-3"
+                        className="flex flex-col justify-between gap-2.5 rounded-xl border border-primary/25 bg-muted/25 p-3"
                       >
                         <div className="space-y-2">
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
                             <div className="flex items-center gap-1.5">
                               <span className="text-xs font-bold text-foreground">{ver.label}</span>
                               {ver.styleTag && (
-                                <span className="rounded-full bg-teal-500/12 text-teal-800 dark:text-teal-300 px-2 py-0.5 text-[10.5px] font-medium">
+                                <span className="rounded-full bg-primary/10 text-primary px-2 py-0.5 text-[10.5px] font-medium">
                                   {ver.styleTag}
                                 </span>
                               )}
@@ -767,14 +963,14 @@ export default function OnlineResumeToolsCard({
                               className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums ${
                                 inSweetSpot
                                   ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                                  : 'bg-slate-200/70 dark:bg-white/10 text-muted-foreground'
+                                  : 'bg-muted text-muted-foreground'
                               }`}
                             >
                               {ver.charCount} 字
                             </span>
                           </div>
 
-                          <p className="rounded-lg border border-slate-200/70 dark:border-white/10 bg-white dark:bg-[#141c2b] p-2.5 text-xs leading-6 text-foreground whitespace-pre-wrap privacy-mask-strong">
+                          <p className="rounded-lg border border-border/75 bg-card p-2.5 text-xs leading-6 text-foreground whitespace-pre-wrap privacy-mask-strong">
                             {ver.text}
                           </p>
 
@@ -783,7 +979,7 @@ export default function OnlineResumeToolsCard({
                               {ver.highlights.map((hl, hIdx) => (
                                 <span
                                   key={hIdx}
-                                  className="rounded-md bg-slate-200/60 dark:bg-white/[0.06] px-2 py-0.5 text-[10.5px] text-muted-foreground"
+                                  className="rounded-md bg-muted px-2 py-0.5 text-[10.5px] text-muted-foreground"
                                 >
                                   {hl}
                                 </span>
@@ -797,7 +993,7 @@ export default function OnlineResumeToolsCard({
                           size="sm"
                           variant="outline"
                           onClick={() => void handleCopy(copyId, ver.text)}
-                          className="h-8 w-full rounded-lg border-teal-500/35 text-teal-800 dark:text-teal-200 hover:bg-teal-500/10 text-xs font-medium"
+                          className="h-8 w-full rounded-lg border-primary/30 text-primary hover:bg-primary/10 hover:text-primary text-xs font-medium shadow-none"
                         >
                           {copiedKey === copyId ? (
                             <>

@@ -1144,7 +1144,8 @@ class ScoringPhase1ATest {
             started.countDown();
             assertTrue(release.await(5, TimeUnit.SECONDS));
             return call.callRealMethod();
-        }).when(scorer).evaluateSingleJob(any(), any(), any(), any(), any(), any(), any(), any(), any());
+        }).when(scorer).evaluateSingleJob(any(), any(), any(), any(BossService.BlacklistSnapshot.class),
+                any(), any(), any());
         try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
             var scoring = executor.submit(() -> scorer.rescoreAfterScan("boss", profile, null));
             try {
@@ -1158,6 +1159,25 @@ class ScoringPhase1ATest {
             assertEquals(1, scoring.get(3, TimeUnit.SECONDS));
         }
         verify(mapper).insert(any(JobEvaluationEntity.class));
+    }
+
+    @Test
+    void scanRecomputesWhenOnlyTheJobContentBlacklistChangesBeforeCommit() {
+        var data = mock(BossService.class);
+        var mapper = mock(JobEvaluationMapper.class);
+        var scorer = new PreScreenScoringService(data, mapper);
+        var row = new BossJobDataEntity();
+        row.setEncryptId("live-content");
+        row.setJobDescription("入职前需参加招转培课程");
+        when(data.listAllBossJobs()).thenReturn(List.of(row));
+        when(data.getBlackJobContents()).thenReturn(Set.of(), Set.of("招转培"));
+        var profile = PreferenceProfileDto.builder().weights(ScoringModels.defaultPresets().getFirst().getWeights())
+                .hardVetoRules(new HardVetoRules()).build();
+        assertEquals(1, scorer.rescoreAfterScan("boss", profile, 1L));
+        var written = org.mockito.ArgumentCaptor.forClass(JobEvaluationEntity.class);
+        verify(mapper).insert(written.capture());
+        assertEquals(1, written.getValue().getVetoTriggered());
+        assertTrue(written.getValue().getVetoReasonsJson().contains("招转培"));
     }
 
     @Test
@@ -1889,6 +1909,122 @@ class ScoringPhase1ATest {
         assertSame(cleanProfile, affected.get(7L));
         assertFalse(affected.containsKey(8L), "两张关键词配置表均无变化的方向不得误纳入");
         verify(trackMapper, times(1)).update(isNull(), any());
+    }
+
+    @Test
+    void unifiedBlacklistScopeNegationGuardRecruiterNameAndAutoDeliverRedlines() {
+        // 1. 新建硬红线默认值：主观类（外包/猎头代招/单休/超学历）默认关闭，不替需要外包过渡的用户一刀切
+        HardVetoRules freshDefaults = new HardVetoRules();
+        assertTrue(freshDefaults.isVetoBlacklist());
+        assertTrue(freshDefaults.isVetoBelowFloorSalary());
+        assertFalse(freshDefaults.isVetoOutsource(), "默认应关闭外包红线，由用户在引导或偏好中按需开启");
+        assertFalse(freshDefaults.isVetoHeadhunter());
+        assertFalse(freshDefaults.isVetoSingleRest());
+        assertFalse(freshDefaults.isVetoDegreeMismatch());
+
+        // 2. 岗位标题黑名单不误杀正文背景词，岗位正文严查黑名单可命中正文雷词并跳过否定句
+        BossJobDataEntity salesDataJob = new BossJobDataEntity();
+        salesDataJob.setCompanyName("正规互联网公司");
+        salesDataJob.setJobName("数据分析师");
+        salesDataJob.setJobLabels("[\"SQL\",\"Python\"]");
+        salesDataJob.setJobDescription("负责销售数据分析与 BI 看板建设，无销售性质，非外包，但培训贷勿扰；需签署招转培协议。");
+        salesDataJob.setHrName("张代招");
+        salesDataJob.setHrPosition("招聘经理");
+
+        // 只配「岗位标题」黑名单“销售” -> 绝不误杀“销售数据分析”
+        assertEquals(List.of(), BossRecommendationService.liveBlacklistHits(
+                salesDataJob, Set.of(), Set.of("销售"), Set.of(), Set.of()));
+        // 配「岗位正文严查」黑名单“外包” -> 正文写“非外包”自动跳过
+        assertEquals(List.of(), BossRecommendationService.liveBlacklistHits(
+                salesDataJob, Set.of(), Set.of(), Set.of("外包"), Set.of()));
+        // 配「岗位正文严查」黑名单“招转培” -> 精准命中并标注正文黑名单
+        assertEquals(List.of("命中岗位正文黑名单（招转培）"), BossRecommendationService.liveBlacklistHits(
+                salesDataJob, Set.of(), Set.of(), Set.of("招转培"), Set.of()));
+        assertEquals("命中岗位正文黑名单", BossRecommendationService.stripBlacklistHitDetail("命中岗位正文黑名单（招转培）"));
+        assertTrue(BossRecommendationService.isBlacklistVetoReason("命中岗位正文黑名单（招转培）"));
+
+        // 3. 招聘者黑名单同时匹配 HR 姓名与职位（且大小写不敏感）
+        assertEquals(List.of("命中招聘者黑名单（张代招）"), BossRecommendationService.liveBlacklistHits(
+                salesDataJob, Set.of(), Set.of(), Set.of(), Set.of("张代招")));
+        assertEquals(List.of("命中招聘者黑名单（招聘经理）"), BossRecommendationService.liveBlacklistHits(
+                salesDataJob, Set.of(), Set.of(), Set.of(), Set.of("招聘经理")));
+
+        // 4. 外包/派遣与猎头/代招精准信号（覆盖人才派遣/岗位代招，不误杀 HR 岗位、出差派遣与管理外包团队，含否定句保护）
+        assertTrue(PreScreenScoringService.hasPositiveOutsourceSignal("XX人才派遣公司", "客服", "常规岗位"));
+        assertTrue(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "软件开发", "本岗位为派遣制用工"));
+        assertTrue(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "软件开发", "本岗位为劳务派遣制"));
+        assertTrue(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "普工", "招派遣工，包吃住"));
+        assertFalse(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "软件开发", "本岗位非劳务派遣制"));
+        assertFalse(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "软件开发", "本岗位非劳务派遣"));
+        assertFalse(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "实施工程师", "根据项目需要出差派遣学习交流"));
+        assertFalse(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "运维主管", "负责工单派遣工作"));
+        assertFalse(PreScreenScoringService.hasPositiveOutsourceSignal("某科技", "运维主管", "负责工单派遣及外包团队管理"));
+
+        assertTrue(PreScreenScoringService.hasPositiveHeadhunterSignal("某人力服务", "代招Java开发", "招聘顾问", "王女士", "受银行委托代招", ""));
+        assertTrue(PreScreenScoringService.hasPositiveHeadhunterSignal("某科技", "架构师", "RPO招聘顾问", "李明", "核心研发", ""));
+        assertFalse(PreScreenScoringService.hasPositiveHeadhunterSignal("某自研科技", "人力资源专员", "HRBP", "陈女士", "企业直招非代招，负责对接猎头渠道与供应商管理", ""));
+
+        // 4.5 英文与数字关键词同时具备词边界与否定语义保护（如 996 / RPO）
+        BossJobDataEntity negatedAsciiJob = new BossJobDataEntity();
+        negatedAsciiJob.setCompanyName("正规自研公司");
+        negatedAsciiJob.setJobName("后端工程师");
+        negatedAsciiJob.setJobDescription("企业直招，非RPO，无需996，岗位编号19960。");
+        assertEquals(List.of(), BossRecommendationService.liveBlacklistHits(
+                negatedAsciiJob, Set.of(), Set.of(), Set.of("996", "RPO"), Set.of()),
+                "否定句中的英文与数字关键词（非RPO / 无需996）与数字子串（19960）均不应误杀");
+        assertFalse(PreScreenScoringService.matchesExcludeKeyword("企业直招，非rpo，无需996", "996"));
+        assertFalse(PreScreenScoringService.matchesExcludeKeyword("企业直招，非rpo，无需996", "RPO"));
+        assertTrue(PreScreenScoringService.matchesExcludeKeyword("岗位要求接受996工作制", "996"));
+        assertFalse(PreScreenScoringService.matchesExcludeKeyword("岗位编号19960", "996"));
+
+        // 5. 自动投递统一拦截：全局黑名单无条件拦截；硬红线尊重用户各方向开关；缺失正文按需暂缓自动投递
+        BossJobDataEntity agencyJob = new BossJobDataEntity();
+        agencyJob.setCompanyName("某某劳务派遣有限公司");
+        agencyJob.setJobName("代招Java开发");
+        agencyJob.setSalary("10-12K");
+        agencyJob.setJobDescription("受客户委托代招，劳务派遣用工");
+        agencyJob.setHrName("李顾问");
+        agencyJob.setHrPosition("项目经理");
+
+        // 即使档案为空或关闭了外包/猎头开关，公司黑名单依然强制拦截自动投递
+        PreferenceProfileDto permissiveProfile = PreferenceProfileDto.builder()
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        List<String> blacklistBlocks = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                agencyJob, permissiveProfile, Set.of("劳务派遣"), Set.of(), Set.of(), Set.of());
+        assertFalse(blacklistBlocks.isEmpty(), "全局黑名单必须在自动投递前无条件拦截");
+
+        // 未加黑名单且未开启外包/猎头红线 -> 允许需要外包过渡的用户自动投递
+        List<String> allowedForOutsourceUser = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                agencyJob, permissiveProfile, Set.of(), Set.of(), Set.of(), Set.of());
+        assertTrue(allowedForOutsourceUser.isEmpty(), "用户未开启外包/猎头红线且未加黑名单时不应误拦");
+
+        // 用户主动开启外包 + 猎头代招红线 -> 自动投递自动跳过
+        PreferenceProfileDto strictProfile = PreferenceProfileDto.builder()
+                .hardVetoRules(HardVetoRules.builder().vetoOutsource(true).vetoHeadhunter(true).build())
+                .build();
+        List<String> redlineBlocks = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                agencyJob, strictProfile, Set.of(), Set.of(), Set.of(), Set.of());
+        assertEquals(2, redlineBlocks.size(), "开启外包与猎头代招红线后自动投递必须跳过并给出两项红线原因");
+
+        // 启用正文黑名单或依赖正文的红线时，尚未拿到正文的岗位仅采集、暂缓自动投递
+        BossJobDataEntity noJdJob = new BossJobDataEntity();
+        noJdJob.setCompanyName("普通科技公司");
+        noJdJob.setJobName("Java开发工程师");
+        noJdJob.setSalary("15-20K");
+        noJdJob.setJobDescription("");
+        List<String> deferredByContentBlacklist = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                noJdJob, permissiveProfile, Set.of(), Set.of(), Set.of("招转培"), Set.of());
+        assertTrue(deferredByContentBlacklist.stream().anyMatch(r -> r.contains("岗位正文尚未获取")),
+                "启用正文黑名单时，缺失正文的岗位必须暂缓自动投递: " + deferredByContentBlacklist);
+        List<String> deferredByOutsourceRedline = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                noJdJob, strictProfile, Set.of(), Set.of(), Set.of(), Set.of());
+        assertTrue(deferredByOutsourceRedline.stream().anyMatch(r -> r.contains("岗位正文尚未获取")),
+                "开启外包/猎头等正文红线时，缺失正文的岗位必须暂缓自动投递: " + deferredByOutsourceRedline);
+        List<String> allowedWhenNoJdRulesEnabled = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                noJdJob, permissiveProfile, Set.of(), Set.of(), Set.of(), Set.of());
+        assertTrue(allowedWhenNoJdRulesEnabled.isEmpty(),
+                "未配置正文黑名单且未开启正文红线时，不应误拦缺失正文的岗位");
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(

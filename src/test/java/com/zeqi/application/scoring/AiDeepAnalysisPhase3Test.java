@@ -1550,6 +1550,14 @@ class AiDeepAnalysisPhase3Test {
         when(h.bossService.getBlackCompanies()).thenReturn(Set.of(jUnanalyzedS.getCompanyName()));
         assertTrue(advisorService.getPolicy().getEligibleJobIds().isEmpty(), "新增黑名单应立即排除尚未重算的 S 岗");
         assertEquals(0, advisorService.enqueueNewJobsFromScan(List.of(403L)).get("queuedCount"));
+
+        // 恢复公司黑名单、改用岗位正文黑名单，验证 AI 参谋候选入池同步拦截正文雷词
+        when(h.bossService.getBlackCompanies()).thenReturn(Set.of());
+        jUnanalyzedS.setJobDescription("高薪Java后端，入职前需参加招转培实训。");
+        when(h.bossService.getBlackJobContents()).thenReturn(Set.of("招转培"));
+        assertTrue(advisorService.getPolicy().getEligibleJobIds().isEmpty(), "新增岗位正文黑名单必须立即拦截未重算的 S 岗入池");
+        assertEquals(0, advisorService.enqueueNewJobsFromScan(List.of(403L)).get("queuedCount"));
+
         assertEquals("AUTO", tasks.getFirst().getTaskSource());
         ReflectionTestUtils.setField(h.queueService, "advisor", advisorService);
         when(h.configService.getConfigValue(AiAdvisorService.CFG_AUTO_ENABLED)).thenReturn("0");
@@ -1557,6 +1565,7 @@ class AiDeepAnalysisPhase3Test {
         assertTrue(h.queueService.processNextQueuedTaskOnce());
         assertEquals("CANCELLED", h.taskMapper.selectById(tasks.getFirst().getId()).getStatus());
         assertEquals(0, h.queueService.advisorQuotaUsed(LocalDateTime.now()));
+        assertEquals(List.of(404L), advisorService.getPolicy().getEligibleJobIds(), "取消后仅未命中黑名单的 A 岗重新成为候选");
     }
 
     @Test

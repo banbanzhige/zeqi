@@ -149,6 +149,11 @@ public class BossPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public Set<String> getBlackJobContents() {
+        return bossService.getBlackJobContents();
+    }
+
+    @Override
     public Set<String> getBlackRecruiters() {
         return bossService.getBlackRecruiters();
     }

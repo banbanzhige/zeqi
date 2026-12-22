@@ -80,6 +80,22 @@ public class ZhilianJobDataEntity {
     @TableField("job_description")
     private String jobDescription;
 
+    /**
+     * 持久化正文完整性标记：1=已获取完整岗位正文（内嵌完整 JD 或详情页补抓成功），0=仅列表摘要/缺失正文，null=历史旧记录。
+     * 与 last_detail_fetched_at（仅记录详情尝试冷却时间）严格分离，避免补抓失败把摘要误判为完整正文。
+     */
+    @TableField("jd_complete")
+    private Integer jdComplete;
+
+    public Boolean getDescriptionSummaryOnly() {
+        if (jdComplete == null) return null;
+        return jdComplete == 0;
+    }
+
+    public void setDescriptionSummaryOnly(Boolean summaryOnly) {
+        this.jdComplete = summaryOnly == null ? null : (summaryOnly ? 0 : 1);
+    }
+
     @TableField("job_labels")
     private String jobLabels;
 

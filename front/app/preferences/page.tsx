@@ -49,6 +49,7 @@ import CreateJobTrackModal, { type CreateJobTrackPayload } from './components/Cr
 import DuplicateJobTrackModal, { type DuplicateJobTrackPayload } from './components/DuplicateJobTrackModal'
 import TrackBindingBar, { type TrackMetaDraft } from './components/TrackBindingBar'
 import PersonalBaselineCard, { type SavePersonalBaselinePayload } from './components/PersonalBaselineCard'
+import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
 import FeedbackInsightsCard, { type FeedbackTuningSuggestion } from './components/FeedbackInsightsCard'
 import {
   INDUSTRY_SKILL_GROUPS,
@@ -154,8 +155,8 @@ const REMOTE_OPTIONS = [
 ]
 
 const QUICK_EXCLUDE_KEYWORDS = [
-  '电销', '客服', '销售', '纯运维', '出差', '传统ERP',
-  '培训贷', '付费培训', '招转培', '无底薪',
+  '出差', '加班', '轮班', '倒班', '夜班', '大小周',
+  '驻点', '客服', '纯运维', '传统ERP',
 ]
 
 const TABS = [
@@ -1133,7 +1134,9 @@ export default function PreferencesPage() {
               initialId = urlTrackId
             }
             const urlTab = urlParams.get('tab')
-            if (urlTab && TABS.some((t) => t.id === urlTab)) {
+            if (urlTab === 'blacklist') {
+              setActiveTab('redlines')
+            } else if (urlTab && TABS.some((t) => t.id === urlTab)) {
               setActiveTab(urlTab as TabId)
             }
           }
@@ -2040,6 +2043,10 @@ export default function PreferencesPage() {
               cities={catalog.cities}
               saving={savingBaseline}
               onSaveBaseline={handleSavePersonalBaseline}
+              onJumpToBlacklist={() => {
+                setActiveTab('redlines')
+                window.scrollTo({ top: 0, behavior: 'smooth' })
+              }}
             />
             <Button
               onClick={() => void handleSave()}
@@ -2845,58 +2852,39 @@ export default function PreferencesPage() {
       {/* ================= Tab 4: 避坑与红线 ================= */}
       {activeTab === 'redlines' && (
         <div className="space-y-4">
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-base flex items-center gap-1.5">
-                <span>负向排雷词</span>
-                <InfoTip content="命中排雷词自动扣分并在推荐理由最前方标红提醒，点击输入框可切换行业词库快捷加入。" />
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              <InlineChipInput
-                label="排雷关键词"
-                tip="每个词块按完整词匹配（如“高压”和“低压”需拆成两个词块）；输入后按回车或用顿号/逗号分隔添加，命中后自动扣分并在推荐理由最前方标红提醒。"
-                allowBatchSplit
-                resetKey={selectedTrackId}
-                onDraftChange={(val) => {
-                  pendingTagDraftsRef.current.excludeKeywords = val
-                }}
-                values={profile.excludeKeywords}
-                placeholder="点击选常见避坑词，或输入回车添加（支持顿号/逗号批量粘贴），如：出差"
-                options={Array.from(new Set([...activeSkillGroup.excludes, ...QUICK_EXCLUDE_KEYWORDS]))}
-                dropdownPrefix={industryDropdownSwitcher}
-                optionsHeader={`${activeSkillGroup.label} · 常见避坑关键词（点击快捷加入，也可输入按回车或批量粘贴）：`}
-                chipTone="rose"
-                onChange={(next) => setProfile({ ...profile, excludeKeywords: next })}
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
-                <span>
-                  全站永久屏蔽（如<strong>现东家 / 关联集团</strong>防撞、拉黑特定公司或 HR）请在全局黑名单管理；上方排雷词仅作软扣分，下方硬红线开关按方向直接判 D 级。工位浏览按 <kbd className="rounded bg-black/10 dark:bg-white/10 px-1.5 py-0.5 font-mono text-[10px]">Alt+P</kbd> 可一键隐私打码。
-                </span>
-                <Link
-                  href="/env-config?tab=blacklist"
-                  className="inline-flex items-center gap-1 font-semibold text-amber-800 dark:text-amber-200 hover:underline shrink-0"
-                >
-                  管理全局黑名单
-                  <ArrowRight className="h-3 w-3" />
-                </Link>
-              </div>
-            </CardContent>
-          </Card>
+          {/* 1. 全局黑名单（所有方向共享 · 硬屏蔽） */}
+          <GlobalBlacklistPanel />
 
+          {/* 2. 一票否决硬红线（仅当前方向 · 判 D 级且自动投递跳过） */}
           <Card>
             <CardHeader className="pb-3">
-              <CardTitle className="text-base flex items-center gap-1.5">
-                <span>一票否决硬红线</span>
-                <InfoTip content="命中已启用红线的岗位直接判为 D 级（红线避坑），不会被高薪拉回高分。" />
-              </CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-base flex flex-wrap items-center gap-2">
+                  <span>一票否决硬红线</span>
+                  <span className="rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 px-2.5 py-0.5 text-[11px] font-medium">
+                    仅当前方向
+                  </span>
+                  <InfoTip
+                    maxWidth={360}
+                    content="命中已开启红线的岗位直接判为 D 级（红线避坑），不会被高薪拉回高分，开启自动投递时也会自动跳过；手动浏览仍可查看并自行决定。不同求职方向可按需独立开关（例如正式岗开启排除外包，过渡方向保持关闭）。"
+                  />
+                </CardTitle>
+                <span className="text-[11px] text-muted-foreground">修改后点右上角「保存」生效</span>
+              </div>
             </CardHeader>
             <CardContent>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                 {[
-                  { key: 'vetoBlacklist' as const, title: '命中黑名单（公司/职位/招聘者）', desc: '命中你在平台维护的黑名单项时直接触发红线' },
-                  { key: 'vetoOutsource' as const, title: '排除外包 / 驻场 / 劳务派遣', desc: '公司名、职位名或 JD 明确含外包/驻场字样' },
-                  { key: 'vetoHeadhunter' as const, title: '排除猎头代招岗位', desc: '招聘者职位包含“猎头”时触发红线' },
+                  {
+                    key: 'vetoOutsource' as const,
+                    title: '排除外包 / 驻场 / 劳务派遣',
+                    desc: '公司名、岗位标题或说明明确为外包、驻场、劳务派遣/人才派遣时触发红线（自动跳过“非外包/管理外包团队/出差派遣”）；接受外包过渡请保持关闭',
+                  },
+                  {
+                    key: 'vetoHeadhunter' as const,
+                    title: '排除猎头 / 代招岗位',
+                    desc: '招聘者为猎头/RPO，或岗位明确标明猎头代招时触发红线（不误伤正常企业 HR 岗位与“非代招”直招岗）',
+                  },
                   {
                     key: 'vetoBelowFloorSalary' as const,
                     title: '薪资上限低于底薪红线',
@@ -2906,7 +2894,11 @@ export default function PreferencesPage() {
                         ? `挂牌最高月薪低于 ${profile.hardFloorSalaryK}K 时触发红线`
                         : '设置底薪红线（K）后生效，留空则不触发底薪淘汰',
                   },
-                  { key: 'vetoSingleRest' as const, title: '排除明确单休岗位', desc: 'JD 明确写明“单休”时直接判红线' },
+                  {
+                    key: 'vetoSingleRest' as const,
+                    title: '排除明确单休岗位',
+                    desc: '岗位标题、标签或说明明确写明“单休”时直接判红线（自动跳过“无单休”）',
+                  },
                   {
                     key: 'vetoDegreeMismatch' as const,
                     title: '严格按学历红线拦截',
@@ -2930,7 +2922,11 @@ export default function PreferencesPage() {
                           onChange={(e) =>
                             setProfile({
                               ...profile,
-                              hardVetoRules: { ...profile.hardVetoRules, [item.key]: e.target.checked },
+                              hardVetoRules: {
+                                ...profile.hardVetoRules,
+                                vetoBlacklist: true,
+                                [item.key]: e.target.checked,
+                              },
                             })
                           }
                           className="h-4 w-4 shrink-0 accent-red-500"
@@ -2942,6 +2938,49 @@ export default function PreferencesPage() {
                   )
                 })}
               </div>
+            </CardContent>
+          </Card>
+
+          {/* 3. 扣分提醒词（仅当前方向 · 软扣分标红，不拦截投递） */}
+          <Card>
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-base flex flex-wrap items-center gap-2">
+                  <span>扣分提醒词</span>
+                  <span className="rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 px-2.5 py-0.5 text-[11px] font-medium">
+                    仅当前方向
+                  </span>
+                  <span className="rounded-full bg-slate-100 dark:bg-white/10 text-muted-foreground px-2.5 py-0.5 text-[11px] font-medium">
+                    仅降分标红 · 不拦截投递
+                  </span>
+                  <InfoTip
+                    maxWidth={360}
+                    content="命中后在评分里扣分并在推荐理由最前方标红提醒，不会直接判 D 级，也不会拦截自动投递；适合放“出差、加班、轮班”这类扣分但可酌情考虑的词。绝对不想投的公司或雷词请添加到上方「全局黑名单」。"
+                  />
+                </CardTitle>
+                <span className="text-[11px] text-muted-foreground">修改后点右上角「保存」生效</span>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-2.5">
+              <InlineChipInput
+                label="软避坑关键词"
+                tip="每个词块按完整词匹配（如“高压”和“低压”需拆成两个词块）；自动跳过“无需出差/不加班”等否定句，命中后仅降分标红提醒，不拦截投递。"
+                allowBatchSplit
+                resetKey={selectedTrackId}
+                onDraftChange={(val) => {
+                  pendingTagDraftsRef.current.excludeKeywords = val
+                }}
+                values={profile.excludeKeywords}
+                placeholder="输入想扣分提醒的词后回车（支持顿号/逗号批量粘贴），如：出差、加班、轮班"
+                options={Array.from(new Set([...activeSkillGroup.excludes, ...QUICK_EXCLUDE_KEYWORDS]))}
+                dropdownPrefix={industryDropdownSwitcher}
+                optionsHeader={`${activeSkillGroup.label} · 常见扣分提醒词（点击快捷加入，绝对屏蔽请加到上方全局黑名单）：`}
+                chipTone="rose"
+                onChange={(next) => setProfile({ ...profile, excludeKeywords: next })}
+              />
+              <p className="text-[11.5px] text-muted-foreground">
+                提示：这里仅做扣分与标红提醒；需要绝对不投的公司名、岗位雷词或 HR，请直接加到最上方的「全局黑名单」。
+              </p>
             </CardContent>
           </Card>
 

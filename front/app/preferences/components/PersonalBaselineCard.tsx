@@ -52,6 +52,7 @@ type Props = {
   saving: boolean
   externalOpenSignal?: number
   onSaveBaseline: (payload: SavePersonalBaselinePayload) => Promise<boolean>
+  onJumpToBlacklist?: () => void
 }
 
 /**
@@ -65,6 +66,7 @@ export default function PersonalBaselineCard({
   saving,
   externalOpenSignal = 0,
   onSaveBaseline,
+  onJumpToBlacklist,
 }: Props) {
   const [open, setOpen] = useState(false)
   const [lastOpenSignal, setLastOpenSignal] = useState(0)
@@ -74,7 +76,6 @@ export default function PersonalBaselineCard({
   const [districtsDraft, setDistrictsDraft] = useState((baseline.preferredDistricts || []).join(', '))
   const [remotePreference, setRemotePreference] = useState(baseline.remotePreference || 'ANY')
   const [applyCityToAllTracks, setApplyCityToAllTracks] = useState(true)
-  const [vetoBlacklist, setVetoBlacklist] = useState(Boolean(baseline.hardVetoRules?.vetoBlacklist))
   const [vetoOutsource, setVetoOutsource] = useState(Boolean(baseline.hardVetoRules?.vetoOutsource))
   const [vetoHeadhunter, setVetoHeadhunter] = useState(Boolean(baseline.hardVetoRules?.vetoHeadhunter))
   const [vetoSingleRest, setVetoSingleRest] = useState(Boolean(baseline.hardVetoRules?.vetoSingleRest))
@@ -88,7 +89,6 @@ export default function PersonalBaselineCard({
     setDistrictsDraft((baseline.preferredDistricts || []).join(', '))
     setRemotePreference(baseline.remotePreference || 'ANY')
     setApplyCityToAllTracks(true)
-    setVetoBlacklist(Boolean(baseline.hardVetoRules?.vetoBlacklist))
     setVetoOutsource(Boolean(baseline.hardVetoRules?.vetoOutsource))
     setVetoHeadhunter(Boolean(baseline.hardVetoRules?.vetoHeadhunter))
     setVetoSingleRest(Boolean(baseline.hardVetoRules?.vetoSingleRest))
@@ -136,7 +136,7 @@ export default function PersonalBaselineCard({
       remotePreference,
       applyCityToAllTracks,
       hardVetoRules: {
-        vetoBlacklist,
+        vetoBlacklist: true,
         vetoOutsource,
         vetoHeadhunter,
         vetoBelowFloorSalary: Boolean(baseline.hardVetoRules?.vetoBelowFloorSalary),
@@ -312,17 +312,16 @@ export default function PersonalBaselineCard({
                 </div>
               </div>
 
-              {/* 3. 通用硬红线 */}
+              {/* 3. 通用硬红线（保存后一键同步至所有方向） */}
               <div className="space-y-2">
                 <Label className="text-xs font-semibold flex items-center gap-1">
                   <ShieldAlert className="h-3.5 w-3.5 text-rose-500" />
-                  通用避坑红线{trackCount > 1 ? '（全岗位共享）' : ''}
+                  通用避坑红线{trackCount > 1 ? '（保存后同步至全部方向）' : ''}
                 </Label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {[
-                    { checked: vetoBlacklist, set: setVetoBlacklist, label: '命中黑名单公司/岗位/HR' },
                     { checked: vetoOutsource, set: setVetoOutsource, label: '排除外包 / 驻场 / 劳务派遣' },
-                    { checked: vetoHeadhunter, set: setVetoHeadhunter, label: '排除猎头代招岗位' },
+                    { checked: vetoHeadhunter, set: setVetoHeadhunter, label: '排除猎头 / 代招岗位' },
                     { checked: vetoSingleRest, set: setVetoSingleRest, label: '排除明确单休岗位' },
                     { checked: vetoDegreeMismatch, set: setVetoDegreeMismatch, label: '严格按学历红线拦截（超学历直接判 D）' },
                   ].map((item) => (
@@ -345,14 +344,28 @@ export default function PersonalBaselineCard({
                   ))}
                 </div>
 
-                <Link
-                  href="/env-config?tab=blacklist"
-                  onClick={() => setOpen(false)}
-                  className="flex items-center justify-between rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs text-amber-800 dark:text-amber-200 hover:bg-amber-500/10 transition-colors"
-                >
-                  <span>管理现东家 / 公司屏蔽黑名单</span>
-                  <ArrowRight className="h-3.5 w-3.5 shrink-0" />
-                </Link>
+                {onJumpToBlacklist ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpen(false)
+                      onJumpToBlacklist()
+                    }}
+                    className="w-full flex items-center justify-between rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs text-amber-800 dark:text-amber-200 hover:bg-amber-500/10 transition-colors cursor-pointer"
+                  >
+                    <span>管理全局黑名单（屏蔽公司 / 岗位 / HR）</span>
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                  </button>
+                ) : (
+                  <Link
+                    href="/preferences?tab=redlines"
+                    onClick={() => setOpen(false)}
+                    className="flex items-center justify-between rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-xs text-amber-800 dark:text-amber-200 hover:bg-amber-500/10 transition-colors"
+                  >
+                    <span>管理全局黑名单（屏蔽公司 / 岗位 / HR）</span>
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0" />
+                  </Link>
+                )}
               </div>
 
               {/* 4. 高级：岗位久未出现提醒天数（默认折叠） */}

@@ -989,22 +989,17 @@ export default function BossJobDetailDrawer({
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0 pl-6 sm:pl-0">
-                  {showBlacklistLink && (
-                    <Link
-                      href="/env-config?tab=blacklist"
-                      onClick={onClose}
-                      className="inline-flex items-center gap-0.5 rounded-md border border-red-500/30 bg-white/75 dark:bg-black/25 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:text-red-200 hover:bg-white dark:hover:bg-black/40 transition-colors"
-                    >
-                      管理黑名单
-                    </Link>
-                  )}
-                  {showRedlineLink && (
+                  {(showBlacklistLink || showRedlineLink) && (
                     <Link
                       href={redlineHref}
                       onClick={onClose}
                       className="inline-flex items-center gap-0.5 rounded-md border border-red-500/30 bg-white/75 dark:bg-black/25 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:text-red-200 hover:bg-white dark:hover:bg-black/40 transition-colors"
                     >
-                      调整红线
+                      {showBlacklistLink && showRedlineLink
+                        ? "管理黑名单与红线"
+                        : showBlacklistLink
+                          ? "管理黑名单"
+                          : "调整红线"}
                     </Link>
                   )}
                 </div>

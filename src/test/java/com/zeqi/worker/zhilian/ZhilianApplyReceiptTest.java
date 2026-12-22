@@ -1205,4 +1205,347 @@ class ZhilianApplyReceiptTest {
         verify(notFoundSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
         verify(notFoundSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
+
+    @Test
+    void autoDeliverGuardEnforcesGlobalBlacklistAndEnabledTrackRedlines() {
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlackCompanies()).thenReturn(java.util.Set.of("人力资源"));
+        when(bossSvc.getBlackJobs()).thenReturn(java.util.Set.of("电销"));
+        when(bossSvc.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(bossSvc.getBlackRecruiters()).thenReturn(java.util.Set.of("李代招"));
+
+        ZhiLian worker = new ZhiLian(zhilianSvc);
+        worker.setConfig(new ZhilianConfig());
+        worker.setBossService(bossSvc);
+        worker.setActiveTrackProfile(com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto.builder()
+                .hardVetoRules(com.zeqi.application.scoring.dto.ScoringModels.HardVetoRules.builder()
+                        .vetoOutsource(true)
+                        .vetoHeadhunter(true)
+                        .build())
+                .build());
+        worker.prepare();
+
+        ZhilianJobDataEntity hrAgency = new ZhilianJobDataEntity();
+        hrAgency.setCompanyName("某某人力资源服务有限公司");
+        hrAgency.setJobTitle("客服专员");
+        assertFalse(worker.evaluateAutoDeliverBlockReasons(hrAgency).isEmpty(), "公司黑名单必须拦截智联自动投递");
+
+        ZhilianJobDataEntity scamContent = new ZhilianJobDataEntity();
+        scamContent.setCompanyName("某普通公司");
+        scamContent.setJobTitle("Java实习生");
+        scamContent.setJobDescription("入职前需签署招转培协议");
+        assertFalse(worker.evaluateAutoDeliverBlockReasons(scamContent).isEmpty(), "正文黑名单必须拦截智联自动投递");
+
+        ZhilianJobDataEntity recruiterHit = new ZhilianJobDataEntity();
+        recruiterHit.setCompanyName("某普通公司");
+        recruiterHit.setJobTitle("后端开发");
+        recruiterHit.setHrName("李代招");
+        assertFalse(worker.evaluateAutoDeliverBlockReasons(recruiterHit).isEmpty(), "HR 姓名黑名单必须拦截智联自动投递");
+
+        ZhilianJobDataEntity proxyJob = new ZhilianJobDataEntity();
+        proxyJob.setCompanyName("某科技公司");
+        proxyJob.setJobTitle("银行代招Java开发");
+        proxyJob.setJobDescription("受银行委托代招，人才派遣用工");
+        assertEquals(2, worker.evaluateAutoDeliverBlockReasons(proxyJob).size(), "开启外包与猎头代招红线时自动投递应跳过");
+
+        ZhilianJobDataEntity cleanJob = new ZhilianJobDataEntity();
+        cleanJob.setCompanyName("某自研科技公司");
+        cleanJob.setJobTitle("Java后端工程师");
+        cleanJob.setJobDescription("企业直招，非外包，非代招，无招转培");
+        cleanJob.setHrName("王经理");
+        cleanJob.setHrTitle("技术负责人");
+        assertTrue(worker.evaluateAutoDeliverBlockReasons(cleanJob).isEmpty(), "合规直招岗位应正常放行");
+
+        // 缺失正文且启用正文黑名单时暂缓自动投递（防止先投后抓详情导致漏检）
+        ZhilianJobDataEntity missingJdJob = new ZhilianJobDataEntity();
+        missingJdJob.setCompanyName("某普通公司");
+        missingJdJob.setJobTitle("Java开发");
+        missingJdJob.setJobDescription("");
+        assertTrue(worker.evaluateAutoDeliverBlockReasons(missingJdJob).stream()
+                        .anyMatch(r -> r.contains("岗位正文尚未获取")),
+                "缺失正文且存在正文黑名单/红线时必须暂缓智联自动投递");
+    }
+
+    @Test
+    void blacklistReadFailureFailsClosedAndMidScanAdditionTakesEffectImmediately() {
+        // 1. 任意一类黑名单读取异常时，绝不能清空放行，必须降级纯采集并拦截全部自动投递且只提示一次
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        com.zeqi.application.service.BossService failingBoss = mock(com.zeqi.application.service.BossService.class);
+        when(failingBoss.getBlackCompanies()).thenReturn(java.util.Set.of("现东家科技"));
+        when(failingBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackJobContents()).thenReturn(java.util.Set.of());
+        when(failingBoss.getBlackRecruiters()).thenThrow(new RuntimeException("sqlite read error"));
+
+        java.util.List<String> notices = new java.util.ArrayList<>();
+        ZhiLian failingWorker = new ZhiLian(zhilianSvc);
+        failingWorker.setConfig(new ZhilianConfig());
+        failingWorker.setBossService(failingBoss);
+        failingWorker.setProgressCallback((msg, cur, tot) -> notices.add(msg));
+        failingWorker.prepare();
+
+        assertTrue(failingWorker.isBlacklistUnavailable(), "黑名单读取失败必须置位降级标记");
+        assertEquals(1, notices.size(), "降级提示应立即通知用户一次");
+        ZhilianJobDataEntity employerJob = new ZhilianJobDataEntity();
+        employerJob.setCompanyName("现东家科技有限公司");
+        employerJob.setJobTitle("后端研发");
+        employerJob.setJobDescription("正常岗位说明");
+        java.util.List<String> failClosedReasons = failingWorker.evaluateAutoDeliverBlockReasons(employerJob);
+        assertTrue(failClosedReasons.stream().anyMatch(r -> r.contains("全局黑名单读取失败")),
+                "读取异常后必须 fail-closed 暂停自动投递，绝不可放行现东家: " + failClosedReasons);
+        assertEquals(1, notices.size(), "后续重复判定不应刷屏重复发送降级提示");
+
+        // 2. 扫描中途新增黑名单无需重启扫描，下一次自动投递校验立即生效
+        AtomicBoolean midScanAdded = new AtomicBoolean(false);
+        com.zeqi.application.service.BossService liveBoss = mock(com.zeqi.application.service.BossService.class);
+        when(liveBoss.getBlackCompanies()).thenAnswer(inv -> midScanAdded.get() ? java.util.Set.of("现东家科技") : java.util.Set.of());
+        when(liveBoss.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(liveBoss.getBlackJobContents()).thenReturn(java.util.Set.of());
+        when(liveBoss.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        ZhiLian liveWorker = new ZhiLian(zhilianSvc);
+        liveWorker.setConfig(new ZhilianConfig());
+        liveWorker.setBossService(liveBoss);
+        liveWorker.prepare();
+
+        assertTrue(liveWorker.evaluateAutoDeliverBlockReasons(employerJob).isEmpty(), "新增前应放行");
+        midScanAdded.set(true);
+        java.util.List<String> immediateBlocks = liveWorker.evaluateAutoDeliverBlockReasons(employerJob);
+        assertTrue(immediateBlocks.stream().anyMatch(r -> r.contains("命中公司黑名单")),
+                "扫描中途新增屏蔽公司必须在下一次投递前立即拦截: " + immediateBlocks);
+    }
+
+    @Test
+    void zhilianSummaryOnlyIsDeferredAndFullDescAlwaysBeatsLongerSummary() {
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlackCompanies()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(bossSvc.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        ZhiLian worker = new ZhiLian(zhilianSvc);
+        worker.setConfig(new ZhilianConfig());
+        worker.setBossService(bossSvc);
+        worker.prepare();
+
+        String apiJson = """
+                {
+                  "code": 200,
+                  "data": {
+                    "list": [
+                      {
+                        "number": "CC_EMPTY_1",
+                        "name": "运营专员",
+                        "companyName": "普通科技A",
+                        "positionURL": "https://jobs.zhaopin.com/CC_EMPTY_1.htm"
+                      },
+                      {
+                        "number": "CC_FULL_SCAM_2",
+                        "name": "运营专员",
+                        "companyName": "普通科技B",
+                        "positionURL": "https://jobs.zhaopin.com/CC_FULL_SCAM_2.htm",
+                        "jobDetailData": { "position": { "desc": { "description": "岗位要求：入职前须签署招转培协议。" } } }
+                      },
+                      {
+                        "number": "CC_SUMMARY_ONLY_3",
+                        "name": "运营专员",
+                        "companyName": "普通科技C",
+                        "positionURL": "https://jobs.zhaopin.com/CC_SUMMARY_ONLY_3.htm",
+                        "jobSummary": "负责运营……"
+                      },
+                      {
+                        "number": "CC_FULL_SHORTER_4",
+                        "name": "运营专员",
+                        "companyName": "普通科技D",
+                        "positionURL": "https://jobs.zhaopin.com/CC_FULL_SHORTER_4.htm",
+                        "jobSummary": "这里是平台拼接的一段非常长非常长的列表摘要描述用于介绍公司福利氛围和通勤路线等等信息超过完整正文长度",
+                        "jobDetailData": { "position": { "desc": { "description": "须接受招转培" } } }
+                      }
+                    ]
+                  }
+                }
+                """;
+
+        var parsed = ZhiLian.parseSearchApiJson(apiJson);
+        ZhilianJobDataEntity emptyJd = parsed.get("CC_EMPTY_1");
+        ZhilianJobDataEntity fullScam = parsed.get("CC_FULL_SCAM_2");
+        ZhilianJobDataEntity summaryOnly = parsed.get("CC_SUMMARY_ONLY_3");
+        ZhilianJobDataEntity fullShorterThanSummary = parsed.get("CC_FULL_SHORTER_4");
+
+        // 1. 正文为空 -> 暂缓自动投递
+        assertTrue(worker.evaluateAutoDeliverBlockReasons(emptyJd).stream()
+                .anyMatch(r -> r.contains("岗位正文尚未获取")));
+        // 2. 完整正文含招转培 -> 准确拦截
+        assertTrue(worker.evaluateAutoDeliverBlockReasons(fullScam).stream()
+                .anyMatch(r -> r.contains("招转培")));
+        // 3. 仅有列表摘要「负责运营……」 -> 标注 summaryOnly、允许进入详情补抓、且暂缓依赖正文的自动投递
+        assertEquals(Boolean.TRUE, summaryOnly.getDescriptionSummaryOnly());
+        assertTrue(ZhiLian.isEligibleForZhilianDetail(summaryOnly, false, false,
+                java.time.LocalDateTime.now().minusHours(24), java.util.Set.of()),
+                "仅拿到列表摘要的岗位必须允许进入详情补抓队列");
+        assertTrue(worker.evaluateAutoDeliverBlockReasons(summaryOnly).stream()
+                .anyMatch(r -> r.contains("岗位正文尚未获取")),
+                "仅有列表摘要时绝不可误判为完整正文而放行自动投递");
+        // 4. 完整正文短于摘要但含「须接受招转培」 -> 完整正文无条件优先，绝不被更长摘要覆盖，准确拦截
+        assertEquals("须接受招转培", fullShorterThanSummary.getJobDescription());
+        assertEquals(Boolean.FALSE, fullShorterThanSummary.getDescriptionSummaryOnly());
+        assertTrue(worker.evaluateAutoDeliverBlockReasons(fullShorterThanSummary).stream()
+                .anyMatch(r -> r.contains("招转培")),
+                "完整正文即使短于列表摘要也必须优先保留并命中正文黑名单");
+    }
+
+    @Test
+    void batchSingleDeliverRechecksGlobalBlacklistAfterEnrichingDetailWhileManualSinglePreservesUserChoice() {
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlackCompanies()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(bossSvc.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CCL8890000001J90000000099.htm");
+        when(page.evaluate(anyString())).thenAnswer(inv -> {
+            String js = inv.getArgument(0, String.class);
+            if (js != null && js.contains("啊哦，页面不小心走丢了")) return false;
+            return "";
+        });
+
+        Locator jdLoc = mock(Locator.class);
+        when(jdLoc.count()).thenReturn(1);
+        when(jdLoc.first()).thenReturn(jdLoc);
+        when(jdLoc.textContent()).thenReturn("岗位入职须签署招转培协议，培训三个月后安排上岗。");
+        when(page.locator(".describtion-card__detail-content")).thenReturn(jdLoc);
+
+        Locator applyBtn = visibleLocator("立即投递", "a-button");
+        ElementHandle applyHandle = bindAction(page, applyBtn);
+
+        ZhilianJobDataEntity missingJdEntity = new ZhilianJobDataEntity();
+        missingJdEntity.setId(889L);
+        missingJdEntity.setJobId("CCL8890000001J90000000099");
+        missingJdEntity.setJobTitle("Java实习生");
+        missingJdEntity.setCompanyName("某普通公司");
+        missingJdEntity.setJobLink("https://www.zhaopin.com/jobdetail/CCL8890000001J90000000099.htm");
+        missingJdEntity.setDeliveryStatus("未投递");
+        missingJdEntity.setJobDescription("");
+
+        ZhiLian worker = new ZhiLian(zhilianSvc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        worker.setBossService(bossSvc);
+        worker.prepare();
+
+        // 1. 批量队列投递（enforceGlobalBlacklistGuard=true）：补抓详情后发现「招转培」必须跳过且绝不点击
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult batchRes = worker.deliverSingleJob(missingJdEntity, true);
+            assertFalse(batchRes.success());
+            assertTrue(batchRes.skipped(), "批量投递补抓正文命中黑名单必须返回 skipped=true 跳过而非报错熔断");
+            assertTrue(batchRes.message().contains("招转培"));
+        }
+        verify(zhilianSvc, times(1)).updateDetailFields(eq(889L), contains("招转培"), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(zhilianSvc, never()).recordDeliverAttempt();
+        verify(applyHandle, never()).click(any());
+
+        // 2. 用户在单岗详情主动点「立即投递」（默认 enforceGlobalBlacklistGuard=false）：保留用户自主决定权
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            worker.deliverSingleJob(missingJdEntity);
+        }
+        verify(zhilianSvc, times(1)).recordDeliverAttempt();
+        verify(applyHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
+    }
+
+    @Test
+    void batchSingleDeliverProtectsFreshJdOnDbWriteFailureAndSkipsWhenJdStillMissing() {
+        // 场景 A：详情页提取到短正文「须接受招转培」，写库抛异常且库内回读返回更长旧摘要 -> 本次抓到的真实正文优先，依然拦截跳过
+        ZhilianService zhilianSvc = mock(ZhilianService.class);
+        doThrow(new RuntimeException("sqlite busy"))
+                .when(zhilianSvc)
+                .updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        ZhilianJobDataEntity staleDbRow = new ZhilianJobDataEntity();
+        staleDbRow.setId(890L);
+        staleDbRow.setJobId("CCL8900000001J90000000090");
+        staleDbRow.setJobTitle("Java实习生");
+        staleDbRow.setCompanyName("某普通公司");
+        staleDbRow.setJobDescription("这是一段非常长非常长的数据库历史旧摘要用于描述公司福利和日常工作不包含敏感词");
+        staleDbRow.setJdComplete(0);
+        when(zhilianSvc.getZhilianJobById(890L)).thenReturn(staleDbRow);
+
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlackCompanies()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobs()).thenReturn(java.util.Set.of());
+        when(bossSvc.getBlackJobContents()).thenReturn(java.util.Set.of("招转培"));
+        when(bossSvc.getBlackRecruiters()).thenReturn(java.util.Set.of());
+
+        Page page = mock(Page.class);
+        Locator empty = emptyLocator();
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.url()).thenReturn("https://www.zhaopin.com/jobdetail/CCL8900000001J90000000090.htm");
+        when(page.evaluate(anyString())).thenAnswer(inv -> {
+            String js = inv.getArgument(0, String.class);
+            if (js != null && js.contains("啊哦，页面不小心走丢了")) return false;
+            return "";
+        });
+
+        Locator jdLoc = mock(Locator.class);
+        when(jdLoc.count()).thenReturn(1);
+        when(jdLoc.first()).thenReturn(jdLoc);
+        when(jdLoc.textContent()).thenReturn("须接受招转培");
+        when(page.locator(".describtion-card__detail-content")).thenReturn(jdLoc);
+
+        Locator applyBtn = visibleLocator("立即投递", "a-button");
+        ElementHandle applyHandle = bindAction(page, applyBtn);
+
+        ZhilianJobDataEntity entity = new ZhilianJobDataEntity();
+        entity.setId(890L);
+        entity.setJobId("CCL8900000001J90000000090");
+        entity.setJobTitle("Java实习生");
+        entity.setCompanyName("某普通公司");
+        entity.setJobLink("https://www.zhaopin.com/jobdetail/CCL8900000001J90000000090.htm");
+        entity.setDeliveryStatus("未投递");
+        entity.setJobDescription(staleDbRow.getJobDescription());
+        entity.setJdComplete(0);
+
+        ZhiLian worker = new ZhiLian(zhilianSvc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        worker.setBossService(bossSvc);
+        worker.prepare();
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(entity, true);
+            assertFalse(res.success());
+            assertTrue(res.skipped(), "写库异常回读旧摘要时，刚抓取的完整正文必须保持最高优先级并跳过投递");
+            assertTrue(res.message().contains("招转培"));
+        }
+        verify(zhilianSvc, never()).recordDeliverAttempt();
+        verify(applyHandle, never()).click(any());
+
+        // 场景 B：启用正文黑名单时，详情页完全抓不到正文 -> 批量投递跳过并提示单岗核对，单岗手动投递仍放行
+        when(page.locator(".describtion-card__detail-content")).thenReturn(empty);
+        when(zhilianSvc.getZhilianJobById(890L)).thenReturn(null);
+        ZhilianJobDataEntity emptyJdEntity = new ZhilianJobDataEntity();
+        emptyJdEntity.setId(890L);
+        emptyJdEntity.setJobId("CCL8900000001J90000000090");
+        emptyJdEntity.setJobTitle("Java实习生");
+        emptyJdEntity.setCompanyName("某普通公司");
+        emptyJdEntity.setJobLink("https://www.zhaopin.com/jobdetail/CCL8900000001J90000000090.htm");
+        emptyJdEntity.setDeliveryStatus("未投递");
+        emptyJdEntity.setJobDescription("");
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult batchNoJd = worker.deliverSingleJob(emptyJdEntity, true);
+            assertFalse(batchNoJd.success());
+            assertTrue(batchNoJd.skipped(), "批量投递开启正文黑名单且详情页抓不到正文时必须跳过");
+            assertTrue(batchNoJd.message().contains("未获取到完整岗位正文"));
+        }
+        verify(applyHandle, never()).click(any());
+
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            worker.deliverSingleJob(emptyJdEntity, false);
+        }
+        verify(applyHandle, times(1)).click(any(ElementHandle.ClickOptions.class));
+    }
 }

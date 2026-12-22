@@ -167,8 +167,14 @@ public class Liepin {
             String companyName,
             String deliveryStatus,
             boolean skipAutoDeliver,
-            Long verifiedCardJobId
-    ) {}
+            Long verifiedCardJobId,
+            LiepinEntity snapshot
+    ) {
+        PageJob(int index, Long jobId, String jobTitle, String companyName,
+                String deliveryStatus, boolean skipAutoDeliver, Long verifiedCardJobId) {
+            this(index, jobId, jobTitle, companyName, deliveryStatus, skipAutoDeliver, verifiedCardJobId, null);
+        }
+    }
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final Pattern JOB_ID_URL_PATTERN = Pattern.compile("/(?:job|a)/(\\d+)");
@@ -204,6 +210,19 @@ public class Liepin {
 
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.StarredJobService starredJobService;
+
+    @Autowired(required = false)
+    @Setter
+    private com.zeqi.application.service.BossService bossService;
+
+    @Setter
+    private com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto activeTrackProfile;
+
+    private com.zeqi.application.service.BossService.BlacklistSnapshot blacklistSnapshot =
+            com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+    private long loadedBlacklistVersion = -1L;
+    private boolean blacklistUnavailable = false;
+    private boolean blacklistDegradeNotified = false;
 
     public interface ProgressCallback {
         void onProgress(String message, Integer current, Integer total);
@@ -266,6 +285,11 @@ public class Liepin {
         this.starredWatchKeysLoaded = false;
         this.activeSourceExpectId = null;
         this.activeSourceExpectLabel = null;
+        this.blacklistSnapshot = com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+        this.loadedBlacklistVersion = -1L;
+        this.blacklistUnavailable = false;
+        this.blacklistDegradeNotified = false;
+        refreshBlacklistOrDegrade();
         if (liepinService != null) {
             try {
                 initialBaselineRun = liepinService.countAllJobs() == 0;
@@ -276,6 +300,134 @@ public class Liepin {
             }
         }
         log.info("猎聘准备工作完成（autoDeliver={}）", config != null && Boolean.TRUE.equals(config.getAutoDeliver()));
+    }
+
+    private com.zeqi.application.service.BossService.BlacklistSnapshot refreshBlacklistOrDegrade() {
+        if (blacklistUnavailable) {
+            return null;
+        }
+        if (bossService == null) {
+            blacklistSnapshot = com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+            return blacklistSnapshot;
+        }
+        try {
+            com.zeqi.application.service.BossService.BlacklistSnapshot latest =
+                    com.zeqi.application.service.BossService.fetchLiveBlacklistSnapshot(bossService);
+            long prevVersion = loadedBlacklistVersion;
+            blacklistSnapshot = latest != null ? latest : com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+            loadedBlacklistVersion = blacklistSnapshot.version();
+            if (prevVersion > 0L && loadedBlacklistVersion > 0L && prevVersion != loadedBlacklistVersion) {
+                log.info("猎聘检测到全局黑名单已更新（版本 v{} -> v{}）：公司({}) 招聘者({}) 职位标题({}) 岗位正文({})",
+                        prevVersion, loadedBlacklistVersion,
+                        blacklistSnapshot.companies().size(),
+                        blacklistSnapshot.recruiters().size(),
+                        blacklistSnapshot.jobs().size(),
+                        blacklistSnapshot.jobContents().size());
+            }
+            return blacklistSnapshot;
+        } catch (Exception e) {
+            blacklistUnavailable = true;
+            log.warn("猎聘读取全局黑名单失败，为防止误投已屏蔽对象，本轮已自动降级为纯采集模式（暂停自动沟通）: {}", e.getMessage());
+            if (!blacklistDegradeNotified) {
+                blacklistDegradeNotified = true;
+                sendProgress("读取全局黑名单失败，已自动降级为纯采集模式并暂停自动沟通", 0, 0);
+            }
+            return null;
+        }
+    }
+
+    boolean isBlacklistUnavailable() {
+        return blacklistUnavailable;
+    }
+
+    List<String> evaluateAutoDeliverBlockReasons(LiepinEntity entity) {
+        if (entity == null) return List.of();
+        com.zeqi.application.service.BossService.BlacklistSnapshot live = refreshBlacklistOrDegrade();
+        if (blacklistUnavailable || live == null) {
+            return List.of("全局黑名单读取失败，已降级为纯采集并暂停自动沟通");
+        }
+        com.zeqi.application.scoring.platform.CanonicalJob canonical =
+                com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter.toCanonical(entity);
+        if (canonical == null) return List.of();
+        return com.zeqi.application.scoring.service.PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                canonical.toScoringView(), activeTrackProfile, live);
+    }
+
+    private com.zeqi.application.service.BossService.BlacklistSnapshot refreshBlacklistSnapshotIfChanged() {
+        if (blacklistUnavailable) {
+            return null;
+        }
+        if (bossService == null) {
+            return blacklistSnapshot != null ? blacklistSnapshot : com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+        }
+        try {
+            long liveVer = bossService.getBlacklistVersion();
+            if (liveVer > 0L && loadedBlacklistVersion == liveVer && blacklistSnapshot != null) {
+                return blacklistSnapshot;
+            }
+        } catch (Exception e) {
+            return refreshBlacklistOrDegrade();
+        }
+        return refreshBlacklistOrDegrade();
+    }
+
+    private List<String> recheckAutoDeliverBlocksBeforeClick(LiepinEntity entity) {
+        if (entity == null) return List.of();
+        com.zeqi.application.service.BossService.BlacklistSnapshot live = refreshBlacklistSnapshotIfChanged();
+        if (blacklistUnavailable || live == null) {
+            return List.of("全局黑名单读取失败，已降级为纯采集并暂停自动沟通");
+        }
+        com.zeqi.application.scoring.platform.CanonicalJob canonical =
+                com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter.toCanonical(entity);
+        if (canonical == null) return List.of();
+        return com.zeqi.application.scoring.service.PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                canonical.toScoringView(), activeTrackProfile, live);
+    }
+
+    private SingleDeliverResult checkBatchGlobalBlacklistBeforeDeliver(LiepinEntity candidate, LiepinEntity original) {
+        if (candidate == null) return null;
+        com.zeqi.application.service.BossService.BlacklistSnapshot live = refreshBlacklistOrDegrade();
+        if (blacklistUnavailable || live == null) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(original),
+                    "读取全局黑名单失败，已跳过本次批量沟通（防止误投已屏蔽对象）", DeliveryBlock.NONE, true);
+        }
+        com.zeqi.application.scoring.platform.CanonicalJob canonical =
+                com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter.toCanonical(candidate);
+        if (canonical == null) return null;
+        com.zeqi.application.entity.BossJobDataEntity view = canonical.toScoringView();
+        List<String> hits = com.zeqi.application.scoring.service.BossRecommendationService.liveBlacklistHits(view, live);
+        if (!hits.isEmpty()) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(original),
+                    "补抓岗位详情后命中全局黑名单（" + String.join("；", hits) + "），已自动跳过沟通",
+                    DeliveryBlock.NONE, true);
+        }
+        if (live.hasJobContentRules() && isBlank(view.getJobDescription())) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(original),
+                    "未获取到完整岗位正文，因已配置正文严查黑名单已自动跳过（请点开岗位单岗核对）",
+                    DeliveryBlock.NONE, true);
+        }
+        return null;
+    }
+
+    private static LiepinEntity copyEntityForDetailCheck(LiepinEntity src) {
+        LiepinEntity copy = new LiepinEntity();
+        if (src == null) return copy;
+        copy.setJobId(src.getJobId());
+        copy.setJobTitle(src.getJobTitle());
+        copy.setJobLink(src.getJobLink());
+        copy.setJobSalaryText(src.getJobSalaryText());
+        copy.setJobArea(src.getJobArea());
+        copy.setCompName(src.getCompName());
+        copy.setCompIndustry(src.getCompIndustry());
+        copy.setCompScale(src.getCompScale());
+        copy.setFinancingStage(src.getFinancingStage());
+        copy.setCompanyAddress(src.getCompanyAddress());
+        copy.setIntroduce(src.getIntroduce());
+        copy.setHrName(src.getHrName());
+        copy.setHrTitle(src.getHrTitle());
+        copy.setJobDescription(src.getJobDescription());
+        copy.setJobLabels(src.getJobLabels());
+        return copy;
     }
 
     /** 兼容旧调用，返回本轮确认发起沟通的数量 */
@@ -478,6 +630,10 @@ public class Liepin {
      * 对指定已入库猎聘岗位执行单条「聊一聊」（带滚动后停止守卫 + 精确三态回执核验，不盲判成功）。
      */
     public SingleDeliverResult deliverSingleJob(LiepinEntity entity) {
+        return deliverSingleJob(entity, false);
+    }
+
+    public SingleDeliverResult deliverSingleJob(LiepinEntity entity, boolean enforceGlobalBlacklistGuard) {
         if (entity == null || entity.getJobId() == null) {
             return new SingleDeliverResult(false, "未投递", "岗位记录不存在");
         }
@@ -527,9 +683,25 @@ public class Liepin {
             }
 
             // 顺手补抓一次详情 JD
+            LiepinEntity postEnrichCandidate = copyEntityForDetailCheck(entity);
             try {
-                enrichDetailFromCurrentPage(page, entity.getJobId());
+                enrichDetailFromCurrentPage(page, entity.getJobId(), postEnrichCandidate);
             } catch (Exception ignored) {}
+
+            if (enforceGlobalBlacklistGuard) {
+                LiepinEntity dbRefreshed = liepinService != null && entity.getJobId() != null
+                        ? liepinService.getLiepinJobById(entity.getJobId()) : null;
+                if (dbRefreshed != null && isBlank(postEnrichCandidate.getJobDescription())
+                        && !isBlank(dbRefreshed.getJobDescription())) {
+                    postEnrichCandidate.setJobDescription(dbRefreshed.getJobDescription());
+                }
+                SingleDeliverResult blacklisted = checkBatchGlobalBlacklistBeforeDeliver(postEnrichCandidate, entity);
+                if (blacklisted != null) {
+                    log.info("猎聘批量沟通补抓详情后跳过（{}）：{} - {} (jobId={})",
+                            blacklisted.message(), entity.getCompName(), entity.getJobTitle(), entity.getJobId());
+                    return blacklisted;
+                }
+            }
 
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消沟通");
@@ -552,6 +724,14 @@ public class Liepin {
                     || !isDetailPageMatchingJob(safeUrl(page), entity.getJobId())) return changedDetail(entity);
             if (shouldStop()) return new SingleDeliverResult(false, safeDeliveryStatus(entity),
                     "已停止，未发起沟通", DeliveryBlock.NONE, true);
+            if (enforceGlobalBlacklistGuard) {
+                SingleDeliverResult preClickBlocked = checkBatchGlobalBlacklistBeforeDeliver(postEnrichCandidate, entity);
+                if (preClickBlocked != null) {
+                    log.info("猎聘批量沟通点击前黑名单变更跳过（{}）：{} - {} (jobId={})",
+                            preClickBlocked.message(), entity.getCompName(), entity.getJobTitle(), entity.getJobId());
+                    return preClickBlocked;
+                }
+            }
             if (liepinService != null) {
                 liepinService.recordDeliverAttempt();
             }
@@ -1313,7 +1493,8 @@ public class Liepin {
                             saved.getCompName(),
                             effStatus,
                             ignoredOrClosed,
-                            verifiedCardJobId
+                            verifiedCardJobId,
+                            saved
                     ));
                 }
             } else if (!apiSnapshot.isEmpty()) {
@@ -1377,6 +1558,15 @@ public class Liepin {
                     }
                     if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver()
                             || (pj.jobId() != null && closedThisRound.contains(pj.jobId()))) {
+                        continue;
+                    }
+                    LiepinEntity latestEntity = pj.jobId() != null && liepinService != null
+                            ? liepinService.getLiepinJobById(pj.jobId()) : null;
+                    if (latestEntity == null) latestEntity = pj.snapshot();
+                    List<String> blockReasons = evaluateAutoDeliverBlockReasons(latestEntity);
+                    if (!blockReasons.isEmpty()) {
+                        log.info("猎聘自动沟通跳过（{}）：{} - {} (jobId={})",
+                                String.join("；", blockReasons), pj.companyName(), pj.jobTitle(), pj.jobId());
                         continue;
                     }
                     if (pj.verifiedCardJobId() == null) {
@@ -1499,6 +1689,12 @@ public class Liepin {
                                 || !isChatHandleStillActionable(clickedHandle, splitPaneMode, pj.verifiedCardJobId(), pj.jobId())) {
                             continue;
                         }
+                        List<String> lateBlocks = recheckAutoDeliverBlocksBeforeClick(latestEntity);
+                        if (!lateBlocks.isEmpty()) {
+                            log.info("猎聘自动沟通临门跳过（{}）：{} - {} (jobId={})",
+                                    String.join("；", lateBlocks), pj.companyName(), pj.jobTitle(), pj.jobId());
+                            continue;
+                        }
                         if (!liepinService.reserveDeliverAttempt(dailyCap)) {
                             isLimit = true;
                             log.info("猎聘自动沟通尝试已达今日自定义上限 {}", dailyCap);
@@ -1510,6 +1706,12 @@ public class Liepin {
                         }
                         if (!isAutoChatTargetStillValid(currentJobCard, splitPaneMode ? actionScope : null, pj.verifiedCardJobId())
                                 || !isChatHandleStillActionable(clickedHandle, splitPaneMode, pj.verifiedCardJobId(), pj.jobId())) {
+                            continue;
+                        }
+                        List<String> finalBlocks = recheckAutoDeliverBlocksBeforeClick(latestEntity);
+                        if (!finalBlocks.isEmpty()) {
+                            log.info("猎聘自动沟通点击前跳过（{}）：{} - {} (jobId={})",
+                                    String.join("；", finalBlocks), pj.companyName(), pj.jobTitle(), pj.jobId());
                             continue;
                         }
 
@@ -1791,7 +1993,11 @@ public class Liepin {
     }
 
     private boolean enrichDetailFromCurrentPage(Page detailPage, Long jobId) {
-        if (detailPage == null || jobId == null || liepinService == null) return false;
+        return enrichDetailFromCurrentPage(detailPage, jobId, null);
+    }
+
+    private boolean enrichDetailFromCurrentPage(Page detailPage, Long jobId, LiepinEntity enrichedTarget) {
+        if (detailPage == null || (jobId == null && enrichedTarget == null)) return false;
         ParsedLiepinDetail htmlParsed = new ParsedLiepinDetail(null, null, null, null, null, null, null);
         try {
             htmlParsed = parseDetailHtml(BackgroundReads.read(detailPage::content));
@@ -1855,10 +2061,21 @@ public class Liepin {
         }
         if (BackgroundReads.active() && !BackgroundReads.read(() -> isDetailPageMatchingJob(safeUrl(detailPage), jobId))) return false;
         BackgroundReads.checkActive();
-        if (isBlank(industry) && isBlank(scale) && isBlank(financing)) {
-            liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson);
-        } else {
-            liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson, industry, scale, financing);
+        if (enrichedTarget != null) {
+            if (!isBlank(jd)) enrichedTarget.setJobDescription(jd);
+            if (!isBlank(address)) enrichedTarget.setCompanyAddress(address);
+            if (!isBlank(introduce)) enrichedTarget.setIntroduce(introduce);
+            if (!isBlank(welfareLabelsJson)) enrichedTarget.setJobLabels(welfareLabelsJson);
+            if (!isBlank(industry)) enrichedTarget.setCompIndustry(industry);
+            if (!isBlank(scale)) enrichedTarget.setCompScale(scale);
+            if (!isBlank(financing)) enrichedTarget.setFinancingStage(financing);
+        }
+        if (jobId != null && liepinService != null) {
+            if (isBlank(industry) && isBlank(scale) && isBlank(financing)) {
+                liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson);
+            } else {
+                liepinService.updateDetailFields(jobId, jd, address, introduce, welfareLabelsJson, industry, scale, financing);
+            }
         }
         return true;
     }

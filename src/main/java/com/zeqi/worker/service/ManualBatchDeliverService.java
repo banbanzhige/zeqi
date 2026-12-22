@@ -1222,11 +1222,10 @@ public class ManualBatchDeliverService {
             return "岗位已进入投后跟进，未重复发送";
         }
 
-        Set<String> blackRecruiters = adapter.getBlackRecruiters();
-        if (PlatformJobAdapter.matchesAnyBlacklist(job.getCompanyName(), adapter.getBlackCompanies())
-                || PlatformJobAdapter.matchesAnyBlacklist(job.getJobName(), adapter.getBlackJobs())
-                || PlatformJobAdapter.matchesAnyBlacklist(job.getHrPosition(), blackRecruiters)
-                || PlatformJobAdapter.matchesAnyBlacklist(job.getHrName(), blackRecruiters)) {
+        if (!com.zeqi.application.scoring.service.BossRecommendationService.liveBlacklistHits(
+                current,
+                PlatformJobAdapter.blacklistSnapshotOf(adapter)
+        ).isEmpty()) {
             return "岗位命中黑名单，未发送";
         }
         return null;

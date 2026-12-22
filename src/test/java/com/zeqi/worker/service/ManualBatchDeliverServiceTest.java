@@ -1,5 +1,7 @@
 package com.zeqi.worker.service;
 
+import com.microsoft.playwright.Page;
+import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformCapabilities;
@@ -8,7 +10,12 @@ import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.Job51Service;
+import com.zeqi.application.service.PlatformRiskCooldown;
+import com.zeqi.worker.boss.Boss;
+import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.utils.DeliveryBlock;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverItemRequest;
 import com.zeqi.worker.service.ManualBatchDeliverService.BatchDeliverSnapshot;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
@@ -29,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.LongStream;
 import org.sqlite.SQLiteDataSource;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -37,6 +45,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ManualBatchDeliverServiceTest {
@@ -169,6 +178,39 @@ class ManualBatchDeliverServiceTest {
             assertEquals("UNCONFIRMED", done.items().getFirst().imageResumeStatus());
             assertEquals(3L, done.items().getFirst().trackId());
         } finally { queue.shutdown(); }
+    }
+
+    @Test
+    void queuedBossGreetingRechecksBlacklistInTheWorkerAndHonoursCancellation() {
+        var browser = mock(PlaywrightManager.class);
+        var data = mock(BossService.class);
+        var worker = mock(Boss.class);
+        @SuppressWarnings("unchecked")
+        ObjectProvider<Boss> provider = mock(ObjectProvider.class);
+        when(provider.getObject()).thenReturn(worker);
+        var jobs = new BossJobService(browser, mock(ConfigService.class), data, mock(PlatformRiskCooldown.class),
+                provider, null, null);
+        var plugin = new PlatformDeliveryExecutors().bossDeliveryExecutor(jobs, data);
+        var job = new BossJobDataEntity();
+        job.setId(42L);
+        when(data.getBossJobById(42L)).thenReturn(job);
+        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(Page.class));
+        when(browser.isLoggedIn("boss")).thenReturn(true);
+        var cancelled = new AtomicBoolean();
+        var calls = new AtomicInteger();
+        when(browser.callTrackingLoginExpiry(eq("boss"), any(), any())).thenAnswer(call -> {
+            if (calls.incrementAndGet() == 2) cancelled.set(true);
+            return call.<java.util.concurrent.Callable<?>>getArgument(1).call();
+        });
+        var request = bossItem(42);
+        when(worker.deliverSingleJobWithResult(job, request.customGreeting(), false, false, null, 1L,
+                request.expectedResume(), true)).thenReturn(new Boss.SingleDeliverResult(false, false,
+                DeliveryBlock.NONE, "命中正文黑名单", true, false, Boss.ImageResumeOutcome.NOT_REQUESTED));
+
+        assertEquals("命中正文黑名单", plugin.deliver(request, cancelled::get).get("message"));
+        assertEquals("已停止，未发送", plugin.deliver(request, cancelled::get).get("message"));
+        verify(worker).deliverSingleJobWithResult(job, request.customGreeting(), false, false, null, 1L,
+                request.expectedResume(), true);
     }
 
     @Test
@@ -879,6 +921,51 @@ class ManualBatchDeliverServiceTest {
             svc.startBatch("zhilian", List.of(zhilianItem(2)), nextRunId);
             awaitTerminal(svc, "zhilian");
             assertEquals(2, invokerCalls.get());
+        } finally {
+            svc.shutdown();
+        }
+    }
+
+    @Test
+    void skipsJobContentAndRecruiterNameBlacklistWhileKeepingSafeTitleJobs() throws Exception {
+        PlatformJobAdapter adapter = liveAdapter("zhilian");
+        when(adapter.getBlackCompanies()).thenReturn(Set.of());
+        when(adapter.getBlackJobs()).thenReturn(Set.of("销售"));
+        when(adapter.getBlackJobContents()).thenReturn(Set.of("招转培"));
+        when(adapter.getBlackRecruiters()).thenReturn(Set.of("王代招"));
+
+        // 岗位 1：标题正常但正文含「招转培」 -> 命中正文黑名单跳过
+        when(adapter.getJobById(1L)).thenReturn(CanonicalJob.builder()
+                .platform("zhilian").id(1L).jobKey("z1").companyName("某科技").jobName("Java开发")
+                .jobDescription("入职前需参加招转培课程").deliveryStatus("未投递").build());
+        // 岗位 2：HR 姓名命中招聘者黑名单 -> 跳过
+        when(adapter.getJobById(2L)).thenReturn(CanonicalJob.builder()
+                .platform("zhilian").id(2L).jobKey("z2").companyName("某公司").jobName("后端开发")
+                .hrName("王代招").hrPosition("人事专员").deliveryStatus("未投递").build());
+        // 岗位 3：正文提“销售数据分析”且无销售任务 -> 标题黑名单「销售」绝不误杀，正常发送
+        when(adapter.getJobById(3L)).thenReturn(CanonicalJob.builder()
+                .platform("zhilian").id(3L).jobKey("z3").companyName("某自研").jobName("数据分析师")
+                .jobDescription("负责销售数据分析，非招转培").hrName("陈女士").hrPosition("HRBP").deliveryStatus("未投递").build());
+
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(adapter));
+        ApplicationTrackerService tracker = mock(ApplicationTrackerService.class);
+        List<Long> executed = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        ManualBatchDeliverService svc = DeliveryTestFixture.create(
+                (platform, item) -> {
+                    executed.add(item.jobId());
+                    return Map.of("success", true, "message", "已提交申请");
+                },
+                platform -> 10, ms -> {}, 0, 0,
+                registry, tracker
+        );
+        try {
+            svc.startBatch("zhilian", List.of(zhilianItem(1), zhilianItem(2), zhilianItem(3)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "zhilian");
+            assertEquals("COMPLETED", done.state());
+            assertEquals(1, done.successCount());
+            assertEquals(2, done.skippedCount());
+            assertEquals(List.of(3L), executed);
         } finally {
             svc.shutdown();
         }

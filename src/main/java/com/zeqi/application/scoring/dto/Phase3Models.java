@@ -418,6 +418,8 @@ public final class Phase3Models {
         private String salaryNotes;
         private String userNotes;
         private boolean hasInterviewPrep;
+        private boolean manualStageLocked;
+        private String stageUpdatedSource;
         private LocalDateTime appliedAt;
         private LocalDateTime stageUpdatedAt;
         private LocalDateTime updatedAt;

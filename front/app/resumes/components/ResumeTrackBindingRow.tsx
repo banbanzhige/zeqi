@@ -20,6 +20,7 @@ type Props = {
   tracks: JobTrack[]
   roleTags: string[]
   busyTrackId?: number | null
+  borderless?: boolean
   onToggleTrackBinding: (track: JobTrack, bind: boolean) => Promise<void> | void
   onAddCustomTag: (tag: string) => Promise<void> | void
   onRemoveCustomTag: (tag: string) => Promise<void> | void
@@ -35,6 +36,7 @@ export default function ResumeTrackBindingRow({
   tracks,
   roleTags,
   busyTrackId = null,
+  borderless = false,
   onToggleTrackBinding,
   onAddCustomTag,
   onRemoveCustomTag,
@@ -114,7 +116,11 @@ export default function ResumeTrackBindingRow({
   }
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-border/60">
+    <div
+      className={`flex flex-wrap items-center gap-1.5 ${
+        borderless ? '' : 'pt-2.5 border-t border-border/60'
+      }`}
+    >
       <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground mr-0.5 shrink-0">
         <Tag className="h-3 w-3" />
         <span>适用方向</span>
@@ -140,7 +146,7 @@ export default function ResumeTrackBindingRow({
                 ? `已关联「${track.name}」（生效平台：${platformsText}）· 点击 × 可取消关联`
                 : `已关联「${track.name}」· 点击 × 可取消关联`
             }
-            className="inline-flex items-center gap-1.5 rounded-full border border-[#00BEBD]/35 bg-[#00BEBD]/10 px-2.5 py-0.5 text-[11px] font-medium text-[#007a79] dark:text-[#2dd4bf]"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-primary/25 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary"
           >
             <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${color.dot}`} />
             <span className="max-w-[140px] truncate">{track.name}</span>
@@ -186,10 +192,10 @@ export default function ResumeTrackBindingRow({
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex h-6 items-center gap-1 rounded-full border border-dashed px-2.5 text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+        className={`inline-flex h-6 items-center gap-1 rounded-lg border border-dashed px-2.5 text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
           open
             ? 'border-primary bg-primary/10 text-primary'
-            : 'border-teal-500/45 bg-teal-500/[0.04] text-teal-700 dark:text-teal-300 hover:bg-teal-500/10 hover:border-teal-500/70'
+            : 'border-primary/40 bg-primary/[0.04] text-primary hover:bg-primary/10 hover:border-primary/65'
         }`}
       >
         <Plus className="h-3 w-3 shrink-0" />

@@ -6,6 +6,7 @@ import com.zeqi.application.entity.ZhilianConfigEntity;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.mapper.ZhilianConfigMapper;
 import com.zeqi.application.mapper.ZhilianJobDataMapper;
+import com.zeqi.application.mapper.ZhilianOptionMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobAnalysisTaskEntity;
 import com.zeqi.application.scoring.mapper.JobAnalysisTaskMapper;
@@ -638,6 +639,164 @@ class ZhilianWorkbenchP5B1Test {
         assertNotNull(eval);
         assertEquals(ScoringModels.PLATFORM_ZHILIAN, eval.getPlatform());
         assertTrue(eval.getTotalScore() >= 70.0, "匹配良好的智联岗位应得到高规则分，实际=" + eval.getTotalScore());
+    }
+
+    @Test
+    void zhilianSummaryFlagPersistsAcrossSqliteReloadFailedDetailAttemptAndShorterFullJd() throws Exception {
+        Path dbPath = tempDir.resolve("zhilian_jd_complete_persist.db");
+        DataSource ds = createSqliteDataSource(dbPath);
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE zhilian_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id VARCHAR(64),
+                        job_title VARCHAR(200),
+                        job_link VARCHAR(300),
+                        salary VARCHAR(100),
+                        location VARCHAR(100),
+                        experience VARCHAR(100),
+                        degree VARCHAR(100),
+                        company_name VARCHAR(200),
+                        delivery_status VARCHAR(20) DEFAULT '未投递',
+                        create_time DATETIME,
+                        update_time DATETIME
+                    )
+                    """);
+            stmt.execute("CREATE TABLE zhilian_config (id INTEGER PRIMARY KEY AUTOINCREMENT, keywords TEXT, city_code TEXT, salary TEXT)");
+        }
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(ZhilianJobDataMapper.class);
+        cfg.addMapper(ZhilianConfigMapper.class);
+        cfg.addMapper(ZhilianOptionMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var factory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSession = new SqlSessionTemplate(factory);
+
+        ZhilianService zhilianService = new ZhilianService(
+                sqlSession.getMapper(ZhilianConfigMapper.class),
+                sqlSession.getMapper(ZhilianOptionMapper.class),
+                sqlSession.getMapper(ZhilianJobDataMapper.class),
+                ds
+        );
+        com.zeqi.application.service.BossService bossSvc = mock(com.zeqi.application.service.BossService.class);
+        when(bossSvc.getBlackCompanies()).thenReturn(Set.of());
+        when(bossSvc.getBlackJobs()).thenReturn(Set.of());
+        when(bossSvc.getBlackJobContents()).thenReturn(Set.of("招转培"));
+        when(bossSvc.getBlackRecruiters()).thenReturn(Set.of());
+
+        ZhiLian worker = new ZhiLian(zhilianService);
+        worker.setConfig(new com.zeqi.worker.zhilian.ZhilianConfig());
+        worker.setBossService(bossSvc);
+        worker.prepare();
+
+        // 1. 首次采集到普通长摘要（无省略号结尾）并入真实 SQLite
+        String summaryApi = """
+                {"code":200,"data":{"list":[{
+                  "number":"CC_PERSIST_1",
+                  "name":"运营专员",
+                  "companyName":"星辰普通科技",
+                  "positionURL":"https://jobs.zhaopin.com/CC_PERSIST_1.htm",
+                  "jobSummary":"这是一段非常长非常长的平台自动拼接的普通岗位摘要描述信息介绍办公环境和团队氛围等等内容"
+                }]}}
+                """;
+        ZhilianJobDataEntity parsedSummary = ZhiLian.parseSearchApiJson(summaryApi).get("CC_PERSIST_1");
+        assertEquals(Integer.valueOf(0), parsedSummary.getJdComplete());
+        var firstUpsert = zhilianService.upsertObservedJob(parsedSummary, "运营", false);
+        Long rowId = firstUpsert.entity().getId();
+        assertNotNull(rowId);
+
+        // 2. 从 SQLite 重新读取 -> jd_complete=0 完整保留，依然暂缓自动投递
+        ZhilianJobDataEntity reloaded1 = zhilianService.getZhilianJobById(rowId);
+        assertEquals(Integer.valueOf(0), reloaded1.getJdComplete());
+        assertTrue(org.springframework.test.util.ReflectionTestUtils.<List<String>>invokeMethod(
+                        worker, "evaluateAutoDeliverBlockReasons", reloaded1)
+                .stream().anyMatch(r -> r.contains("岗位正文尚未获取")),
+                "从 SQLite 重读后摘要标记不能丢失，必须继续暂缓自动投递");
+
+        // 3. 模拟详情页补抓失败（仅写 last_detail_fetched_at）-> 重读后仍为 jd_complete=0，绝不能误判完整并放行
+        zhilianService.touchDetailAttempted(rowId);
+        ZhilianJobDataEntity afterFailedFetch = zhilianService.getZhilianJobById(rowId);
+        assertNotNull(afterFailedFetch.getLastDetailFetchedAt());
+        assertEquals(Integer.valueOf(0), afterFailedFetch.getJdComplete(), "详情补抓失败绝不能把 jd_complete 置为 1");
+        assertTrue(org.springframework.test.util.ReflectionTestUtils.<List<String>>invokeMethod(
+                        worker, "evaluateAutoDeliverBlockReasons", afterFailedFetch)
+                .stream().anyMatch(r -> r.contains("岗位正文尚未获取")),
+                "补抓失败后仍必须暂缓自动投递");
+        assertTrue(ZhiLian.isEligibleForZhilianDetail(afterFailedFetch, false, false,
+                        LocalDateTime.now().plusHours(1), Set.of()),
+                "冷却期过后仍允许重新进入详情补抓队列");
+
+        // 4. 下一轮复扫仍只拿到摘要 -> 保持 jd_complete=0，继续暂缓
+        ZhilianJobDataEntity rescanSummary = ZhiLian.parseSearchApiJson(summaryApi).get("CC_PERSIST_1");
+        var secondUpsert = zhilianService.upsertObservedJob(rescanSummary, "运营", false);
+        assertEquals(Integer.valueOf(0), secondUpsert.entity().getJdComplete());
+        assertTrue(org.springframework.test.util.ReflectionTestUtils.<List<String>>invokeMethod(
+                        worker, "evaluateAutoDeliverBlockReasons", secondUpsert.entity())
+                .stream().anyMatch(r -> r.contains("岗位正文尚未获取")));
+
+        // 5. 随后收到更短但包含「招转培」的完整正文 -> 无条件覆盖旧长摘要、落库 jd_complete=1 并精准命中黑名单
+        String shorterFullApi = """
+                {"code":200,"data":{"list":[{
+                  "number":"CC_PERSIST_1",
+                  "name":"运营专员",
+                  "companyName":"星辰普通科技",
+                  "positionURL":"https://jobs.zhaopin.com/CC_PERSIST_1.htm",
+                  "jobSummary":"这是一段非常长非常长的平台自动拼接的普通岗位摘要描述信息介绍办公环境和团队氛围等等内容",
+                  "jobDetailData":{"position":{"desc":{"description":"须接受招转培"}}}
+                }]}}
+                """;
+        ZhilianJobDataEntity parsedFull = ZhiLian.parseSearchApiJson(shorterFullApi).get("CC_PERSIST_1");
+        zhilianService.upsertObservedJob(parsedFull, "运营", false);
+        ZhilianJobDataEntity reloadedFull = zhilianService.getZhilianJobById(rowId);
+        assertEquals("须接受招转培", reloadedFull.getJobDescription(), "更短的完整正文必须覆盖更长的旧摘要");
+        assertEquals(Integer.valueOf(1), reloadedFull.getJdComplete());
+        assertTrue(org.springframework.test.util.ReflectionTestUtils.<List<String>>invokeMethod(
+                        worker, "evaluateAutoDeliverBlockReasons", reloadedFull)
+                .stream().anyMatch(r -> r.contains("招转培")),
+                "覆盖后的完整正文必须命中招转培黑名单");
+
+        // 6. 智联收藏岗位补抓详情：缺失正文补全后必须写入 jd_complete=1，已有完整正文不被覆盖，仅有摘要可升级为完整正文
+        ZhilianJobDataEntity favBlank = new ZhilianJobDataEntity();
+        favBlank.setJobId("CC_FAV_BLANK_1");
+        favBlank.setJobTitle("智联收藏岗位");
+        favBlank.setCompanyName("未知公司");
+        favBlank.setDeliveryStatus("未投递");
+        zhilianService.insertZhilianJob(favBlank);
+        assertNull(zhilianService.getZhilianJobById(favBlank.getId()).getJdComplete());
+
+        var fetchedFavDetail = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedJobDetail(
+                com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_SUCCESS, "ok",
+                "CC_FAV_BLANK_1", null, "运营主管", "清禾科技", "10-15K", "杭州", "3-5年", "本科",
+                null, null, null, null, null, null, null,
+                "完整岗位职责：负责全渠道运营、数据复盘与用户增长策略执行。", null, null);
+        zhilianService.fillMissingFavoriteJobDetail(favBlank.getId(), fetchedFavDetail);
+        ZhilianJobDataEntity favReloaded = zhilianService.getZhilianJobById(favBlank.getId());
+        assertEquals("完整岗位职责：负责全渠道运营、数据复盘与用户增长策略执行。", favReloaded.getJobDescription());
+        assertEquals(Integer.valueOf(1), favReloaded.getJdComplete(), "收藏岗位补抓完整正文后必须写入 jd_complete=1");
+        assertNotNull(favReloaded.getLastDetailFetchedAt());
+
+        var secondFavDetail = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedJobDetail(
+                com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_SUCCESS, "ok",
+                "CC_FAV_BLANK_1", null, null, null, null, null, null, null,
+                null, null, null, null, null, null, null,
+                "另一段不应覆盖已有完整正文的文本内容", null, null);
+        zhilianService.fillMissingFavoriteJobDetail(favBlank.getId(), secondFavDetail);
+        assertEquals("完整岗位职责：负责全渠道运营、数据复盘与用户增长策略执行。",
+                zhilianService.getZhilianJobById(favBlank.getId()).getJobDescription(),
+                "已有完整正文时收藏补抓绝不能覆盖");
+
+        // 7. 仅有摘要（jd_complete=0）的记录经收藏补抓拿到完整正文后，应升级为完整正文并置 jd_complete=1
+        ZhilianJobDataEntity favSummaryOnly = ZhiLian.parseSearchApiJson(summaryApi.replace("CC_PERSIST_1", "CC_FAV_SUM_1"))
+                .get("CC_FAV_SUM_1");
+        var sumUpsert = zhilianService.upsertObservedJob(favSummaryOnly, "运营", false);
+        assertEquals(Integer.valueOf(0), zhilianService.getZhilianJobById(sumUpsert.entity().getId()).getJdComplete());
+        zhilianService.fillMissingFavoriteJobDetail(sumUpsert.entity().getId(), fetchedFavDetail);
+        ZhilianJobDataEntity upgradedFav = zhilianService.getZhilianJobById(sumUpsert.entity().getId());
+        assertEquals("完整岗位职责：负责全渠道运营、数据复盘与用户增长策略执行。", upgradedFav.getJobDescription());
+        assertEquals(Integer.valueOf(1), upgradedFav.getJdComplete(), "仅有摘要的记录补抓完整正文后必须升级为 jd_complete=1");
     }
 
     private DataSource createSqliteDataSource(Path dbPath) {

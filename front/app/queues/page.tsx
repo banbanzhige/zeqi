@@ -83,6 +83,7 @@ function PlanRow({ plan, activity, act, busy }: {
   const [interval, setIntervalText] = useState('')
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
+  const sameTime = !!from && from === to
   const url = QUEUE_API + '/plans/' + platform
   const save = (patch: Partial<Plan>) => act(platform, () => queueRequest(url, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
@@ -120,13 +121,17 @@ function PlanRow({ plan, activity, act, busy }: {
             {plan.enabled ? <CirclePause size={14} /> : <CalendarClock size={14} />}{plan.enabled ? '暂停计划' : '开启计划'}
           </button>}
         <button className={button} disabled={!!busy} aria-expanded={editing} onClick={() => {
-          const [a, b] = (plan.activeHours ?? '').split('-')
-          setFrom(a); setTo(b); setIntervalText(String(plan.intervalMinutes)); setEditing(!editing)
+          const [a, b] = (plan.activeHours ?? '').replaceAll('：', ':').split(/[-–—－～~至]/)
+          setFrom(a?.trim().padStart(5, '0') || '')
+          setTo(b?.trim().padStart(5, '0') || '')
+          setIntervalText(String(plan.intervalMinutes))
+          setEditing(!editing)
         }}><Settings2 size={14} />调整</button>
       </div>
     </div>
     {editing && <form className="mt-4 rounded-xl bg-muted/50 p-4" onSubmit={async e => {
       e.preventDefault()
+      if (sameTime) return
       if (await save({ intervalMinutes: Number(interval), activeHours: from + '-' + to })) setEditing(false)
     }}>
       <div className="grid gap-3 sm:grid-cols-3">
@@ -138,9 +143,11 @@ function PlanRow({ plan, activity, act, busy }: {
         <label className="text-xs">结束时间<input required type="time" className={field} value={to} onChange={e => setTo(e.target.value)} /></label>
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <p className="flex-1 text-xs text-muted-foreground">可设置 {plan.minMinutes}～{plan.maxMinutes} 分钟，支持跨午夜。保存不会改变开关或中断本轮。</p>
+        {sameTime
+          ? <p role="alert" className="flex-1 text-xs text-destructive">开始时间和结束时间不能相同，全天运行请选择 00:00 至 23:59。</p>
+          : <p className="flex-1 text-xs text-muted-foreground">可设置 {plan.minMinutes}～{plan.maxMinutes} 分钟，支持跨午夜。保存不会改变开关或中断本轮。</p>}
         <button type="button" className={button} onClick={() => setEditing(false)}>取消</button>
-        <button disabled={!!busy} type="submit" className={primary}><Check size={14} />保存调整</button>
+        <button disabled={!!busy || sameTime} type="submit" className={primary}><Check size={14} />保存调整</button>
       </div>
     </form>}
   </div>

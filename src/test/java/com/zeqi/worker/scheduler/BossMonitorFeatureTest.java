@@ -319,9 +319,29 @@ class BossMonitorFeatureTest {
         assertTrue(BossMonitorScheduler.isWithinActiveHours("22:00-02:00", LocalTime.of(1, 15)));
         assertFalse(BossMonitorScheduler.isWithinActiveHours("22:00-02:00", LocalTime.of(12, 0)));
 
-        // 非法或空格式兜底允许
         assertTrue(BossMonitorScheduler.isWithinActiveHours("", LocalTime.of(3, 0)));
-        assertTrue(BossMonitorScheduler.isWithinActiveHours("invalid", LocalTime.of(3, 0)));
+        assertFalse(BossMonitorScheduler.isWithinActiveHours("invalid", LocalTime.of(3, 0)));
+    }
+
+    @Test
+    void scheduleAndAdmissionInterpretTheSameWindow() {
+        var now = LocalDateTime.of(2026, 12, 20, 21, 45);
+        for (String range : List.of("9:00至21:00", "09：00～21：00", "09:00–21:00", "09:00 - 21:00")) {
+            assertFalse(BossMonitorScheduler.isWithinActiveHours(range, now.toLocalTime()));
+            var due = PlatformMonitorCoordinator.nextActiveTime(range, now, null);
+            assertEquals(LocalDateTime.of(2026, 12, 21, 9, 0), due);
+            assertTrue(PlatformMonitorCoordinator.isWithinActiveHours(range, due.toLocalTime()));
+        }
+        for (String invalid : List.of("09:00-bad", "24:00-09:00", "00:00-00:00", "12:30-12:30", "09:00-21:00-")) {
+            assertFalse(PlatformMonitorCoordinator.isWithinActiveHours(invalid, LocalTime.MIDNIGHT));
+            assertFalse(BossMonitorScheduler.isWithinActiveHours(invalid, now.toLocalTime()));
+            assertNull(PlatformMonitorCoordinator.nextActiveTime(invalid, now, null));
+        }
+        var legacy = new BossConfig();
+        legacy.setMonitorActiveHours("00:00-00:00");
+        assertEquals("00:00-23:59", legacy.getMonitorActiveHours());
+        assertTrue(PlatformMonitorCoordinator.isWithinActiveHours(legacy.getMonitorActiveHours(), LocalTime.MAX));
+        assertEquals(now, PlatformMonitorCoordinator.nextActiveTime(legacy.getMonitorActiveHours(), now, null));
     }
 
     @Test

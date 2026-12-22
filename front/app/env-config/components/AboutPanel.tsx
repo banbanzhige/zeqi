@@ -4,17 +4,18 @@ import { useEffect, useState } from 'react'
 import {
   Activity,
   Check,
+  Coffee,
   Copy,
   FileArchive,
   FileText,
   MessageSquare,
   RefreshCw,
-  User,
 } from 'lucide-react'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
 import AnonymousPresenceRow from './AnonymousPresenceRow'
 import DiagnosticsModal, { type DiagnosticsModalTab } from './DiagnosticsModal'
+import SponsorModal from './SponsorModal'
 import { API_BASE } from '@/lib/api'
 import { copyFreshText } from '@/lib/copy-fresh-text'
 import { BRAND, formatVersionTag } from '@/lib/brand'
@@ -146,6 +147,7 @@ export default function AboutPanel() {
   const [copyError, setCopyError] = useState<string | null>(null)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsModalTab>('self-check')
+  const [sponsorOpen, setSponsorOpen] = useState(false)
   const [presenceStatus, setPresenceStatus] = useState<PresenceStatusDto | null>(null)
 
   useEffect(() => {
@@ -402,16 +404,15 @@ export default function AboutPanel() {
 
       {/* 3. 底部 2x2 居中大留白入口卡片 */}
       <section className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-        <a
-          href={`https://github.com/${BRAND.author}`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={`${cardSurface} group flex flex-col items-center justify-center gap-1.5 px-6 py-7 text-center hover:border-primary/35 hover:shadow-sm transition-all`}
+        <button
+          type="button"
+          onClick={() => setSponsorOpen(true)}
+          className={`${cardSurface} group flex flex-col items-center justify-center gap-1.5 px-6 py-7 text-center hover:border-primary/35 hover:shadow-sm transition-all cursor-pointer`}
         >
-          <User className="h-5 w-5 text-slate-600 dark:text-slate-300 group-hover:text-primary transition-colors" />
-          <span className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">主作者</span>
-          <span className="text-xs text-slate-500 dark:text-slate-400">{BRAND.author}</span>
-        </a>
+          <Coffee className="h-5 w-5 text-primary transition-transform group-hover:scale-105" />
+          <span className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">请作者喝杯茶</span>
+          <span className="text-xs text-slate-500 dark:text-slate-400">随缘支持择栖维护 · {BRAND.author}</span>
+        </button>
 
         <a
           href={BRAND.repoUrl}
@@ -464,6 +465,11 @@ export default function AboutPanel() {
         open={diagnosticsOpen}
         initialTab={diagnosticsTab}
         onClose={() => setDiagnosticsOpen(false)}
+      />
+
+      <SponsorModal
+        open={sponsorOpen}
+        onClose={() => setSponsorOpen(false)}
       />
     </div>
   )

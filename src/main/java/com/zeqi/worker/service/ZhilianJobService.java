@@ -326,6 +326,10 @@ public class ZhilianJobService implements JobPlatformService {
                 if (expectSvc != null && Boolean.TRUE.equals(baseConfig.getEnableExpectFeed())) {
                     zhilian.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, null));
                 }
+                var prefSvc = preferenceProfileServiceProvider != null ? preferenceProfileServiceProvider.getIfAvailable() : null;
+                if (prefSvc != null) {
+                    zhilian.setActiveTrackProfile(prefSvc.getOrCreateActiveProfile());
+                }
                 zhilian.setProgressCallback(zhilianCallback);
                 zhilian.setShouldStopCallback(() -> cancelled.getAsBoolean()
                         || (scan != null && scan.outbound() && !scan.maySubmit()));
@@ -372,6 +376,7 @@ public class ZhilianJobService implements JobPlatformService {
                     zhilian.setConfig(runtimeConfig);
                     zhilian.setActiveTrackId(track.getId());
                     zhilian.setActiveTrackName(track.getName());
+                    zhilian.setActiveTrackProfile(trackProfile);
                     if (expectSvc != null && Boolean.TRUE.equals(runtimeConfig.getEnableExpectFeed())) {
                         zhilian.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
                     }
@@ -564,10 +569,14 @@ public class ZhilianJobService implements JobPlatformService {
      * 对指定已入库智联岗位执行单条申请并同步投后漏斗。
      */
     public Map<String, Object> deliverSingleJob(Long jobId) {
-        return deliverSingleJob(jobId, () -> false);
+        return deliverSingleJob(jobId, () -> false, false);
     }
 
     Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled) {
+        return deliverSingleJob(jobId, cancelled, true);
+    }
+
+    Map<String, Object> deliverSingleJob(Long jobId, java.util.function.BooleanSupplier cancelled, boolean enforceGlobalBlacklistGuard) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (jobId == null) {
             result.put("success", false);
@@ -639,7 +648,7 @@ public class ZhilianJobService implements JobPlatformService {
             zhilian.prepare();
 
             ZhiLian.SingleDeliverResult deliverRes = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                    () -> zhilian.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
+                    () -> zhilian.deliverSingleJob(entity, enforceGlobalBlacklistGuard), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
             boolean alreadyApplied = ok && deliverRes.alreadyApplied();

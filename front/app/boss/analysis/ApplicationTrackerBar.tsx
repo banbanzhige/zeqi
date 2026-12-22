@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react"
-import { CalendarClock, ChevronDown, ChevronUp, Loader2, Mic, Save, Trash2 } from "lucide-react"
+import { CalendarClock, ChevronDown, ChevronUp, Loader2, Lock, Mic, Save, Trash2 } from "lucide-react"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { API_BASE } from "@/lib/api"
@@ -35,6 +35,8 @@ export type ApplicationTracker = {
   salaryNotes?: string | null
   userNotes?: string | null
   hasInterviewPrep?: boolean
+  manualStageLocked?: boolean
+  stageUpdatedSource?: string | null
   appliedAt?: string | null
   stageUpdatedAt?: string | null
   updatedAt?: string | null
@@ -207,7 +209,7 @@ export default function ApplicationTrackerBar({
   const pendingKey = trackerPendingKey(platform, jobId)
   const saving = useSyncExternalStore(subscribeToTrackerWrites, () => pendingTrackerJobs.has(pendingKey), () => false)
   const [errorText, setErrorText] = useState<string | null>(null)
-  const syncSignature = JSON.stringify([platform, jobId, tracker?.stage, tracker?.resumeSentStatus, tracker?.interviewRound,
+  const syncSignature = JSON.stringify([platform, jobId, tracker?.stage, tracker?.manualStageLocked, tracker?.resumeSentStatus, tracker?.interviewRound,
     tracker?.nextActionAt, tracker?.salaryNotes, tracker?.userNotes])
   const nextServerSnapshot = {
     targetKey: pendingKey,
@@ -249,27 +251,68 @@ export default function ApplicationTrackerBar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncSignature])
 
-  const submitTracker = async (overrideStage?: ApplicationStage, overrideResumeSent?: string) => {
+  const submitTracker = async (
+    overrideStage?: ApplicationStage,
+    overrideResumeSent?: string,
+    unlockStage?: boolean
+  ) => {
     const targetPlatform = platform
     const targetJobId = jobId
     if (pendingTrackerJobs.has(trackerPendingKey(targetPlatform, targetJobId))) return
-    const resumeOnly = overrideResumeSent !== undefined && overrideStage === undefined
-    const targetStage = overrideStage || stage
+    const unlockOnly = Boolean(unlockStage) && overrideStage === undefined && overrideResumeSent === undefined
+    const resumeOnly = overrideResumeSent !== undefined && overrideStage === undefined && !unlockStage
+    const stageOnly = overrideStage !== undefined && overrideResumeSent === undefined && !unlockStage
+    const notesOnly = overrideStage === undefined && overrideResumeSent === undefined && !unlockStage
+    if (stageOnly && Boolean(tracker) && overrideStage === tracker?.stage) {
+      setPickingStage(false)
+      return
+    }
     const nextResumeSent = overrideResumeSent !== undefined ? overrideResumeSent : resumeSentStatus
+    const buildNotePatch = (): Record<string, string> => {
+      const patch: Record<string, string> = {}
+      const trimmedRound = interviewRound.trim()
+      const trimmedNext = nextActionAt.trim()
+      const trimmedSalary = salaryNotes.trim()
+      const trimmedUser = userNotes.trim()
+      if (tracker) {
+        if (trimmedRound !== (tracker.interviewRound || "")) patch.interviewRound = trimmedRound
+        if (trimmedNext !== (tracker.nextActionAt || "")) patch.nextActionAt = trimmedNext
+        if (trimmedSalary !== (tracker.salaryNotes || "")) patch.salaryNotes = trimmedSalary
+        if (trimmedUser !== (tracker.userNotes || "")) patch.userNotes = trimmedUser
+      } else {
+        if (trimmedRound) patch.interviewRound = trimmedRound
+        if (trimmedNext) patch.nextActionAt = trimmedNext
+        if (trimmedSalary) patch.salaryNotes = trimmedSalary
+        if (trimmedUser) patch.userNotes = trimmedUser
+      }
+      return patch
+    }
+    let payload: Record<string, string | boolean>
+    if (unlockOnly) {
+      payload = { unlockStage: true }
+    } else if (resumeOnly) {
+      payload = { resumeSentStatus: nextResumeSent }
+    } else if (notesOnly) {
+      // 仅保存笔记时（无论本地是否已有 tracker）绝不传 stage，也只提交实际改动的笔记字段，
+      // 避免并发场景下回退后台刚同步的面试阶段或清空其他入口已填写的排期
+      const notePatch = buildNotePatch()
+      if (Object.keys(notePatch).length === 0) return
+      payload = notePatch
+    } else if (stageOnly) {
+      payload = tracker
+        ? { stage: overrideStage! }
+        : { stage: overrideStage!, ...buildNotePatch() }
+    } else {
+      payload = {
+        ...(overrideStage !== undefined ? { stage: overrideStage } : {}),
+        ...buildNotePatch(),
+        ...(overrideResumeSent !== undefined ? { resumeSentStatus: nextResumeSent } : {}),
+      }
+    }
     try {
       setTrackerWritePending(targetPlatform, targetJobId, true)
       setErrorText(null)
-      const payload: Record<string, string> = resumeOnly
-        ? { resumeSentStatus: nextResumeSent }
-        : {
-            stage: targetStage,
-            interviewRound: interviewRound.trim(),
-            nextActionAt: nextActionAt.trim(),
-            salaryNotes: salaryNotes.trim(),
-            userNotes: userNotes.trim(),
-            ...(overrideResumeSent !== undefined ? { resumeSentStatus: nextResumeSent } : {}),
-          }
-      const query = resumeOnly ? "?allowResurrect=false" : ""
+      const query = unlockOnly || resumeOnly || (notesOnly && Boolean(tracker)) ? "?allowResurrect=false" : ""
       const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/jobs/${targetJobId}/tracker${query}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -280,16 +323,18 @@ export default function ApplicationTrackerBar({
         setErrorText(data.message || "更新投后跟进状态失败")
         return
       }
-      if (!resumeOnly) {
-        setStage(targetStage)
-      } else if (data.tracker?.stage) {
+      if (data.tracker?.stage) {
         setStage(data.tracker.stage as ApplicationStage)
+      } else if (overrideStage !== undefined) {
+        setStage(overrideStage)
       }
       if (overrideResumeSent !== undefined) {
         setResumeSentStatus(nextResumeSent)
       }
       setPickingStage(false)
-      const fallbackMsg = overrideResumeSent !== undefined
+      const fallbackMsg = unlockOnly
+        ? "已解除手动阶段锁定，后续同步将恢复自动推进"
+        : overrideResumeSent !== undefined
         ? `已更新简历状态为「${resumeSentBadgeMeta(nextResumeSent)?.label || "未标注"}」`
         : "已更新投后跟进"
       onChanged?.(targetJobId, data.tracker || null, overrideResumeSent !== undefined ? fallbackMsg : (data.message || fallbackMsg))
@@ -327,10 +372,13 @@ export default function ApplicationTrackerBar({
     }
   }
 
+  const hasNoteDraft = Boolean(
+    interviewRound.trim() || nextActionAt.trim() || salaryNotes.trim() || userNotes.trim()
+  )
+
   const hasDetailChanges =
     Boolean(tracker) &&
-    (stage !== tracker?.stage ||
-      interviewRound.trim() !== (tracker?.interviewRound || "") ||
+    (interviewRound.trim() !== (tracker?.interviewRound || "") ||
       nextActionAt.trim() !== (tracker?.nextActionAt || "") ||
       salaryNotes.trim() !== (tracker?.salaryNotes || "") ||
       userNotes.trim() !== (tracker?.userNotes || ""))
@@ -389,6 +437,18 @@ export default function ApplicationTrackerBar({
               >
                 {pickingStage ? "收起阶段" : "切换阶段"}
               </button>
+              {tracker.manualStageLocked && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void submitTracker(undefined, undefined, true)}
+                  title="已按你的手动选择锁定阶段，后续自动同步不会覆盖；点击解除锁定"
+                  className="inline-flex items-center gap-0.5 rounded-full border border-slate-200/80 dark:border-white/12 bg-white/80 dark:bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-muted-foreground hover:border-amber-400/60 hover:text-foreground transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  <span>手动锁定 · 解锁</span>
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -598,7 +658,7 @@ export default function ApplicationTrackerBar({
               </button>
               <button
                 type="button"
-                disabled={saving || (Boolean(tracker) && !hasDetailChanges)}
+                disabled={saving || (Boolean(tracker) ? !hasDetailChanges : !hasNoteDraft)}
                 onClick={() => void submitTracker()}
                 className="inline-flex items-center gap-1 rounded-md bg-violet-600 hover:bg-violet-700 text-white px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
               >

@@ -1,7 +1,151 @@
 /**
  * R3：将岗位定制版简历 Markdown 安全渲染为纯净 A4 打印页并拉起浏览器打印 / 另存为 PDF。
  * 零第三方依赖，所有文本严格 HTML 转义，防止 XSS 注入。
+ * 支持本机浏览器本地存储的「导出抬头联系方式」，仅在打印/存 PDF 最后一步还原脱敏占位符，绝不外发至 AI。
  */
+
+export const LOCAL_PRINT_CONTACT_STORAGE_KEY = "zeqi_resume_print_contact_v1"
+
+export interface LocalPrintContact {
+  name: string
+  phone: string
+  email: string
+  wechat: string
+  city: string
+}
+
+export const EMPTY_LOCAL_PRINT_CONTACT: LocalPrintContact = {
+  name: "",
+  phone: "",
+  email: "",
+  wechat: "",
+  city: "",
+}
+
+export function parseLocalPrintContact(raw: string | null): LocalPrintContact {
+  if (!raw) return { ...EMPTY_LOCAL_PRINT_CONTACT }
+  try {
+    const parsed = JSON.parse(raw) as Partial<LocalPrintContact>
+    return {
+      name: typeof parsed.name === "string" ? parsed.name.trim() : "",
+      phone: typeof parsed.phone === "string" ? parsed.phone.trim() : "",
+      email: typeof parsed.email === "string" ? parsed.email.trim() : "",
+      wechat: typeof parsed.wechat === "string" ? parsed.wechat.trim() : "",
+      city: typeof parsed.city === "string" ? parsed.city.trim() : "",
+    }
+  } catch {
+    return { ...EMPTY_LOCAL_PRINT_CONTACT }
+  }
+}
+
+export function loadLocalPrintContact(): LocalPrintContact {
+  if (typeof window === "undefined") return { ...EMPTY_LOCAL_PRINT_CONTACT }
+  try {
+    return parseLocalPrintContact(window.localStorage.getItem(LOCAL_PRINT_CONTACT_STORAGE_KEY))
+  } catch {
+    return { ...EMPTY_LOCAL_PRINT_CONTACT }
+  }
+}
+
+export function saveLocalPrintContact(contact: LocalPrintContact): LocalPrintContact {
+  const cleaned: LocalPrintContact = {
+    name: contact.name.trim(),
+    phone: contact.phone.trim(),
+    email: contact.email.trim(),
+    wechat: contact.wechat.trim(),
+    city: contact.city.trim(),
+  }
+  if (typeof window !== "undefined") {
+    try {
+      if (hasLocalPrintContact(cleaned)) {
+        window.localStorage.setItem(LOCAL_PRINT_CONTACT_STORAGE_KEY, JSON.stringify(cleaned))
+      } else {
+        window.localStorage.removeItem(LOCAL_PRINT_CONTACT_STORAGE_KEY)
+      }
+      window.dispatchEvent(new Event("zeqi-local-storage-change"))
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return cleaned
+}
+
+export function hasLocalPrintContact(contact?: LocalPrintContact | null): boolean {
+  if (!contact) return false
+  return Boolean(
+    contact.name.trim() ||
+      contact.phone.trim() ||
+      contact.email.trim() ||
+      contact.wechat.trim() ||
+      contact.city.trim()
+  )
+}
+
+/**
+ * 仅用于本机打印 / 导出正式 PDF：
+ * 1) 按 ResumeSanitizer 精确占位符还原已填写的真实联系方式；
+ * 2) 若用户配置了抬头资料但正文中未包含对应联系方式，返回可直接渲染在 H1 标题下方的联系抬头项。
+ */
+export function hydrateMarkdownForLocalExport(
+  markdown: string,
+  contact: LocalPrintContact
+): { markdown: string; headerMetaItems: string[] } {
+  let text = markdown
+  let replacedName = false
+  let replacedPhone = false
+  let replacedEmail = false
+  let replacedWechat = false
+
+  if (contact.name) {
+    if (/\[已脱敏姓名\]/.test(text)) {
+      text = text.replace(/\[已脱敏姓名\]/g, () => contact.name)
+      replacedName = true
+    }
+  }
+  if (contact.phone) {
+    if (/\[已脱敏(?:手机号|手机|电话)\]/.test(text)) {
+      text = text.replace(/\[已脱敏(?:手机号|手机|电话)\]/g, () => contact.phone)
+      replacedPhone = true
+    }
+  }
+  if (contact.email) {
+    if (/\[已脱敏邮箱\]/.test(text)) {
+      text = text.replace(/\[已脱敏邮箱\]/g, () => contact.email)
+      replacedEmail = true
+    }
+  }
+  if (contact.wechat) {
+    text = text.replace(
+      /(qq(?:\s*(?:账号|号|id))?(?:\s*[:：=]\s*|\s+))?\[已脱敏(?:即时通讯账号|微信)\]/gi,
+      (match, qqPrefix: string | undefined) => {
+        if (qqPrefix) return match
+        replacedWechat = true
+        return contact.wechat
+      }
+    )
+  }
+
+  // 若用户填了抬头资料且正文前部未出现对应联系方式，则在打印版顶部自动生成清爽的商务抬头栏
+  const headerZone = text.replace(/\r\n/g, "\n").split("\n").slice(0, 8).join("\n")
+  const headerMetaItems: string[] = []
+  if (contact.name && !replacedName && !headerZone.includes(contact.name)) {
+    headerMetaItems.push(contact.name)
+  }
+  if (contact.phone && !replacedPhone && !text.includes(contact.phone)) {
+    headerMetaItems.push(`电话：${contact.phone}`)
+  }
+  if (contact.email && !replacedEmail && !text.includes(contact.email)) {
+    headerMetaItems.push(`邮箱：${contact.email}`)
+  }
+  if (contact.wechat && !replacedWechat && !text.includes(contact.wechat)) {
+    headerMetaItems.push(`微信：${contact.wechat}`)
+  }
+  if (contact.city && !headerZone.includes(contact.city)) {
+    headerMetaItems.push(`城市：${contact.city}`)
+  }
+
+  return { markdown: text, headerMetaItems }
+}
 
 function escapeHtml(raw: string): string {
   return raw
@@ -20,10 +164,16 @@ function renderInlineMarkdown(raw: string): string {
   return s
 }
 
-function markdownToCleanPrintHtml(markdown: string): string {
+function markdownToCleanPrintHtml(markdown: string, headerMetaItems: string[]): string {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n")
   const out: string[] = []
   let inList = false
+  let injectedHeaderMeta = false
+
+  const contactBarHtml =
+    headerMetaItems.length > 0
+      ? `<div class="contact-bar">${headerMetaItems.map((item) => `<span>${escapeHtml(item)}</span>`).join('<span class="sep">·</span>')}</div>`
+      : ""
 
   const closeList = () => {
     if (inList) {
@@ -46,6 +196,10 @@ function markdownToCleanPrintHtml(markdown: string): string {
     if (trimmed.startsWith("# ")) {
       closeList()
       out.push(`<h1>${renderInlineMarkdown(trimmed.slice(2).trim())}</h1>`)
+      if (contactBarHtml && !injectedHeaderMeta) {
+        out.push(contactBarHtml)
+        injectedHeaderMeta = true
+      }
       continue
     }
     if (trimmed.startsWith("## ")) {
@@ -75,12 +229,16 @@ function markdownToCleanPrintHtml(markdown: string): string {
     out.push(`<p>${renderInlineMarkdown(trimmed)}</p>`)
   }
   closeList()
+
+  if (contactBarHtml && !injectedHeaderMeta) {
+    out.unshift(contactBarHtml)
+  }
   return out.join("\n")
 }
 
-function buildPrintHtml(docTitle: string, markdown: string): string {
+function buildPrintHtml(docTitle: string, markdown: string, headerMetaItems: string[]): string {
   const safeTitle = escapeHtml(docTitle || "岗位定制版简历")
-  const bodyHtml = markdownToCleanPrintHtml(markdown)
+  const bodyHtml = markdownToCleanPrintHtml(markdown, headerMetaItems)
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -102,16 +260,26 @@ function buildPrintHtml(docTitle: string, markdown: string): string {
     .page { max-width: 780px; margin: 0 auto; }
     h1 {
       font-size: 20px;
-      margin: 0 0 8px 0;
+      margin: 0 0 6px 0;
       color: #0f172a;
       letter-spacing: 0.02em;
     }
+    .contact-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin: 0 0 12px 0;
+      font-size: 12px;
+      color: #475569;
+    }
+    .contact-bar .sep { color: #cbd5e1; }
     h2 {
       font-size: 14.5px;
       margin: 18px 0 8px 0;
       padding-bottom: 4px;
-      border-bottom: 1.5px solid #2b6f66;
-      color: #164e47;
+      border-bottom: 1.5px solid #1e3a5f;
+      color: #1e3a5f;
       page-break-after: avoid;
     }
     h3 {
@@ -123,7 +291,7 @@ function buildPrintHtml(docTitle: string, markdown: string): string {
     blockquote {
       margin: 0 0 12px 0;
       padding: 8px 12px;
-      border-left: 3px solid #2b6f66;
+      border-left: 3px solid #1e3a5f;
       background: #f8fafc;
       color: #475569;
       font-size: 12px;
@@ -159,9 +327,16 @@ function buildPrintHtml(docTitle: string, markdown: string): string {
 </html>`
 }
 
-export function printTailoredResumeMarkdown(docTitle: string, markdown: string): string | null {
+export function printTailoredResumeMarkdown(
+  docTitle: string,
+  markdown: string,
+  contactOverride?: LocalPrintContact | null
+): string | null {
   if (!markdown.trim()) return "没有可打印的简历正文"
   if (typeof document === "undefined") return "当前环境无法打印，请复制正文后在文档工具中导出"
+
+  const contact = contactOverride !== undefined ? (contactOverride ?? EMPTY_LOCAL_PRINT_CONTACT) : loadLocalPrintContact()
+  const hydrated = hydrateMarkdownForLocalExport(markdown, contact)
 
   const frame = document.createElement("iframe")
   frame.title = "简历打印"
@@ -177,7 +352,7 @@ export function printTailoredResumeMarkdown(docTitle: string, markdown: string):
     }
     const printDocument = printWindow.document
     printDocument.open()
-    printDocument.write(buildPrintHtml(docTitle, markdown))
+    printDocument.write(buildPrintHtml(docTitle, hydrated.markdown, hydrated.headerMetaItems))
     printDocument.close()
     printWindow.addEventListener("afterprint", () => frame.remove(), { once: true })
     printWindow.print()

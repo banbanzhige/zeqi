@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react'
 
-export type FloatingTabTone = 'teal' | 'violet' | 'emerald' | 'blue'
+export type FloatingTabTone = 'teal' | 'violet' | 'emerald' | 'blue' | 'primary'
 
 /**
  * 浮在无框天青画布上的次级胶囊按钮统一样式（如「记录」「新建空白」「通用设置」「求职意向」）
@@ -82,7 +82,9 @@ export function floatingTabButtonClass(
     : 'px-2 xl:px-3.5 py-1.5 text-[12px] xl:text-[13px]'
 
   const activeCls =
-    tone === 'violet'
+    tone === 'primary'
+      ? 'bg-primary/12 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.22)]'
+      : tone === 'violet'
       ? 'bg-violet-500/14 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300 font-semibold shadow-[inset_0_0_0_1px_rgba(139,92,246,0.22)]'
       : tone === 'emerald'
       ? 'bg-emerald-500/14 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-semibold shadow-[inset_0_0_0_1px_rgba(16,185,129,0.22)]'

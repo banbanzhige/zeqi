@@ -185,6 +185,11 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
     }
 
     @Override
+    public Set<String> getBlackJobContents() {
+        return bossService != null ? bossService.getBlackJobContents() : Set.of();
+    }
+
+    @Override
     public Set<String> getBlackRecruiters() {
         return Set.of();
     }

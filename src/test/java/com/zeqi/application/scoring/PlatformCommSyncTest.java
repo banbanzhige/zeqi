@@ -43,6 +43,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2670,6 +2671,1451 @@ class PlatformCommSyncTest {
         assertEquals(PlatformCommSyncService.FOLLOWUP_DONE, res.followupState(),
                 "旧库中未解码实体与解码后相同文本不得误判为新消息并解锁已收尾会话");
         assertTrue(res.manualLocked());
+    }
+
+    @Test
+    void chatKeywordsDoNotFalselyTriggerInterviewStatusOrCardAcrossPlatforms() {
+        // 1. Boss：HR 自由文本提“现场面试 / 线上面试”且不在官方有面试集合中，绝不可判为邀面试或面试卡片
+        String bossJson = """
+                {
+                  "code": 0,
+                  "zpData": {
+                    "result": [
+                      {
+                        "encryptJobId": "job-ops-1",
+                        "encryptBossId": "boss-ops-1",
+                        "uid": 5001,
+                        "brandName": "星河信息",
+                        "jobName": "运维工程师",
+                        "name": "夏先生",
+                        "unreadMsgCount": 1,
+                        "lastMessageInfo": {"fromId": 5001, "type": 1, "showText": "您好，我们的运维岗位是常驻客户项目现场的，需要现场面试。如果职位的要求您符合请提供简历，谢谢！", "msgTime": 1797832380000}
+                      },
+                      {
+                        "encryptJobId": "job-ops-2",
+                        "encryptBossId": "boss-ops-2",
+                        "uid": 5002,
+                        "brandName": "北辰商贸",
+                        "jobName": "Linux运维工程师",
+                        "name": "杨先生",
+                        "unreadMsgCount": 1,
+                        "lastMessageInfo": {"fromId": 5002, "type": 1, "showText": "你好！在招，可以线上面试。您可以先发一份简历过来让我们的技术看看。", "msgTime": 1797836520000}
+                      },
+                      {
+                        "encryptJobId": "job-real-card",
+                        "encryptBossId": "boss-real-card",
+                        "uid": 5003,
+                        "brandName": "云帆数据",
+                        "jobName": "平台研发",
+                        "name": "周女士",
+                        "unreadMsgCount": 1,
+                        "lastMessageInfo": {"fromId": 5003, "type": 8, "showText": "向您发起了面试邀请", "msgTime": 1797836600000}
+                      },
+                      {
+                        "encryptJobId": "job-cancel-card",
+                        "encryptBossId": "boss-cancel-card",
+                        "uid": 5004,
+                        "brandName": "远景科技",
+                        "jobName": "系统运维",
+                        "name": "陈女士",
+                        "unreadMsgCount": 1,
+                        "lastMessageInfo": {"fromId": 5004, "type": 8, "showText": "对方已取消面试", "msgTime": 1797836700000}
+                      }
+                    ]
+                  }
+                }
+                """;
+        List<FetchedCommItem> bossItems = PlaywrightPlatformCommFetcher.parseBossFriendListJson(bossJson, Set.of());
+        assertEquals(4, bossItems.size());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, bossItems.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_NONE, bossItems.get(0).cardType());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, bossItems.get(1).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_RESUME_REQUEST, bossItems.get(1).cardType());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, bossItems.get(2).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_INTERVIEW_CARD, bossItems.get(2).cardType());
+        assertEquals(PlatformCommSyncService.COMM_REJECTED, bossItems.get(3).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_NONE, bossItems.get(3).cardType());
+
+        // 2. 智联 IM：自由文本及宽泛 preTitle 不误判；官方布尔标记与严格系统标签生效
+        String zlTalk = """
+                {"code":200,"data":{"list":[
+                  {"jobNumber":"CC100000001J00000000001","companyName":"测试甲司","jobName":"运维","hrName":"张HR","unreadCount":1,"lastSenderRole":"HR","lastSentencePreTitle":"面试沟通","lastMsg":"你好，需要现场面试，请先发一份简历过来"},
+                  {"jobNumber":"CC100000001J00000000002","companyName":"测试乙司","jobName":"研发","hrName":"李HR","unreadCount":1,"lastSenderRole":"HR","showInterviewInviteStatus":true,"lastMsg":"期待与您交流"},
+                  {"jobNumber":"CC100000001J00000000003","companyName":"测试丙司","jobName":"测试","hrName":"王HR","unreadCount":1,"lastSenderRole":"HR","lastSentencePreTitle":"[面试邀请]","lastMsg":"明天下午两点"}
+                ]}}
+                """;
+        List<FetchedCommItem> zlItems = PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(zlTalk);
+        assertEquals(3, zlItems.size());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, zlItems.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_RESUME_REQUEST, zlItems.get(0).cardType());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, zlItems.get(1).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_INTERVIEW_CARD, zlItems.get(1).cardType());
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, zlItems.get(2).commStatus());
+
+        // 3. 猎聘 IM：自由聊天正文（含“[面试邀请] …”文本）不推定面试邀请，也不误标面试卡片，保持状态与卡片一致
+        String lpJson = """
+                {"flag":1,"data":{"list":[
+                  {"jobId":"880011","imId":"im_lp_1","compName":"测试猎企","jobTitle":"运维工程师","recruiterName":"赵顾问","unreadCount":1,"fromRecruiter":true,"lastMsg":"可以线上面试，您先发份简历我看下"},
+                  {"jobId":"880012","imId":"im_lp_2","compName":"测试猎企乙","jobTitle":"系统工程师","recruiterName":"钱顾问","unreadCount":1,"fromRecruiter":true,"lastMsg":"[面试邀请] 明天下午两点"}
+                ]}}
+                """;
+        List<FetchedCommItem> lpItems = PlaywrightPlatformCommFetcher.parseLiepinSuperchatJson(lpJson);
+        assertEquals(2, lpItems.size());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, lpItems.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_RESUME_REQUEST, lpItems.get(0).cardType());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, lpItems.get(1).commStatus());
+        assertEquals(PlatformCommSyncService.CARD_NONE, lpItems.get(1).cardType());
+
+        // 4. 51job：状态列为空时不拿 fullText 推定面试邀请，但保留明确“HR已回复”
+        List<FetchedCommItem> j51Items = PlaywrightPlatformCommFetcher.parseJob51ApplyRows(
+                List.of(
+                        Map.of(
+                                "href", "https://jobs.51job.com/wuxi/160099999.html",
+                                "jobName", "运维工程师",
+                                "companyName", "测试无忧公司",
+                                "statusText", "",
+                                "fullText", "运维工程师 测试无忧公司 可线上面试/现场面试 2026-12-21"
+                        ),
+                        Map.of(
+                                "href", "https://jobs.51job.com/wuxi/160099998.html",
+                                "jobName", "系统运维",
+                                "companyName", "测试无忧公司乙",
+                                "statusText", "",
+                                "fullText", "系统运维 测试无忧公司乙 HR已回复 2026-12-21"
+                        )
+                ),
+                List.of()
+        );
+        assertEquals(2, j51Items.size());
+        assertEquals(PlatformCommSyncService.COMM_APPLIED, j51Items.get(0).commStatus());
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, j51Items.get(1).commStatus());
+
+        // 5. 卡片只读识别：不凭自由文本推定面试卡片；且发件人为求职者本人时不误标索要简历/换联系方式
+        assertEquals(PlatformCommSyncService.CARD_NONE,
+                PlaywrightPlatformCommFetcher.detectReadOnlyCardType("如果简历合适我们会发面试邀请", 1, false));
+        assertEquals(PlatformCommSyncService.CARD_NONE,
+                PlaywrightPlatformCommFetcher.detectReadOnlyCardType("通过初筛后会发送面试通知", 1, false));
+        assertEquals(PlatformCommSyncService.CARD_NONE,
+                PlaywrightPlatformCommFetcher.detectReadOnlyCardType("[面试邀请] 明天下午2点", 1, false));
+        assertEquals(PlatformCommSyncService.CARD_INTERVIEW_CARD,
+                PlaywrightPlatformCommFetcher.detectReadOnlyCardType("[面试邀请] 明天下午2点", 8, false, true));
+        assertEquals(PlatformCommSyncService.CARD_NONE,
+                PlaywrightPlatformCommFetcher.detectReadOnlyCardType("[面试邀请] 明天下午2点", 8, false, false));
+        assertEquals(PlatformCommSyncService.CARD_NONE,
+                PlaywrightPlatformCommFetcher.detectReadOnlyCardType("方便的话我发份简历给你看看？", 1, false, false));
+        assertEquals(PlatformCommSyncService.CARD_RESUME_REQUEST,
+                PlaywrightPlatformCommFetcher.detectReadOnlyCardType("方便的话发份简历给我看看", 1, false, true));
+    }
+
+    @Test
+    void manualStageChangeLocksAgainstAutoSyncWhileNotesAndInitialApplyStayUnlocked(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity jobA = sampleJob(701L, "boss", "job-lock-a", "星河信息", "运维工程师", "6-9K");
+        jobA.setEncryptUserId("boss-a");
+        BossJobDataEntity jobB = sampleJob(702L, "boss", "job-lock-b", "北辰商贸", "Linux运维", "8-12K");
+        jobB.setEncryptUserId("boss-b");
+        h.registerPlatformJobs("boss", jobA, jobB);
+
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 13, 53);
+        // 1. jobA 经官方结构化面试邀约自动推进到 INTERVIEW_SCHEDULED（未锁定，来源 AUTO_SYNC）
+        FetchedCommItem officialInviteA = new FetchedCommItem(
+                "boss", "job-lock-a:boss-a", "job-lock-a", "星河信息", "运维工程师", "6-9K",
+                "夏先生", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "向您发起了面试邀请", true, t1, "13:53",
+                "https://www.zhipin.com/job_detail/job-lock-a.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        var stats1 = h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(officialInviteA), true),
+                t1.plusMinutes(2));
+        assertEquals(1, stats1.autoAdvancedCount());
+        var trA1 = h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobA));
+        assertNotNull(trA1);
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED, trA1.getStage());
+        assertFalse(trA1.isManualStageLocked());
+        assertEquals(ApplicationTrackerService.SOURCE_AUTO_SYNC, trA1.getStageUpdatedSource());
+
+        // 2. 用户手动把 jobA 改回 REPLIED（已沟通），自动上锁并记 MANUAL
+        var trAManual = h.trackerService.upsertJobTracker("boss", jobA.getId(),
+                ApplicationTrackerService.STAGE_REPLIED, null, null, null, "对方仅询问是否接受现场面");
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED, trAManual.getStage());
+        assertTrue(trAManual.isManualStageLocked());
+        assertEquals(ApplicationTrackerService.SOURCE_MANUAL, trAManual.getStageUpdatedSource());
+        LocalDateTime manualStageTs = trAManual.getStageUpdatedAt();
+
+        // 3. 下一轮自动同步仍拉到 INTERVIEW_INVITED，绝不得覆盖用户手动改过的阶段，也不再亮面试邀请红点
+        var stats2 = h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(officialInviteA), true),
+                t1.plusMinutes(20));
+        assertEquals(0, stats2.autoAdvancedCount(), "已手动锁定阶段的岗位不得再被定时同步自动推进");
+        var trAAfterSync = h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobA));
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED, trAAfterSync.getStage());
+        assertTrue(trAAfterSync.isManualStageLocked());
+        assertEquals(manualStageTs, trAAfterSync.getStageUpdatedAt(), "stage_updated_at 不得被同步回写成旧消息时间");
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                "用户已手动锁定改回沟通阶段后，侧边栏不得继续残留未处理面试邀请提醒");
+
+        // 4. jobB：用户新建“+ 标记已打招呼”（APPLIED）后仅补备注不改阶段 -> 保持未锁定，后续 HR 回复仍能自动推进到 REPLIED
+        var trBInit = h.trackerService.upsertJobTracker("boss", jobB.getId(),
+                ApplicationTrackerService.STAGE_APPLIED, null, null, null, null);
+        assertFalse(trBInit.isManualStageLocked(), "首次标记已打招呼/已投递不应锁死后续自动推进");
+        var trBNoteOnly = h.trackerService.upsertJobTracker("boss", jobB.getId(),
+                ApplicationTrackerService.STAGE_APPLIED, null, null, null, "补充个人备注");
+        assertFalse(trBNoteOnly.isManualStageLocked(), "仅更新备注且阶段未变化时不得误锁");
+
+        FetchedCommItem replyB = new FetchedCommItem(
+                "boss", "job-lock-b:boss-b", "job-lock-b", "北辰商贸", "Linux运维", "8-12K",
+                "杨先生", "招聘者", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                1, "你好！在招，可以线上面试。", true, t1.plusMinutes(30), "14:23",
+                "https://www.zhipin.com/job_detail/job-lock-b.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_NONE
+        );
+        var stats3 = h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 1, List.of(replyB), true),
+                t1.plusMinutes(35));
+        assertEquals(1, stats3.autoAdvancedCount());
+        var trBAfter = h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(jobB));
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED, trBAfter.getStage());
+        assertFalse(trBAfter.isManualStageLocked());
+        assertEquals(ApplicationTrackerService.SOURCE_AUTO_SYNC, trBAfter.getStageUpdatedSource());
+
+        // 5. 库外认领岗位通过 updateTrackerById 手动改回 REPLIED 后同样上锁，advanceExistingTrackerOneWay 绝不覆盖
+        var offDb = h.trackerService.upsertOffDbTracker("boss", "comm:off-1", "外域公司", "运维岗",
+                ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED);
+        assertFalse(offDb.isManualStageLocked());
+        var offDbManual = h.trackerService.updateTrackerById(offDb.getId(),
+                ApplicationTrackerService.STAGE_REPLIED, null, null, null, null);
+        assertTrue(offDbManual.isManualStageLocked());
+        var offDbOutcome = h.trackerService.advanceExistingTrackerOneWay("boss", "comm:off-1",
+                ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED, t1.plusMinutes(40));
+        assertEquals(ApplicationTrackerService.OneWayAdvanceOutcome.ALREADY_TRACKED_UNCHANGED, offDbOutcome);
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED,
+                h.trackerService.getTrackerByJobKey("boss", "comm:off-1").getStage());
+    }
+
+    @Test
+    void bossAuthoritativeInterviewSetHealsLegacyFalseInterviewSnapshotsAndGuardsOnFailure(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 13, 53);
+
+        // 模拟 v1.2.6 历史库中两条已被文本误标为 INTERVIEW_INVITED + INTERVIEW_CARD 的 Boss 快照
+        FetchedCommItem legacyFalse1 = new FetchedCommItem(
+                "boss", "legacy-1:b1", "legacy-1", "星河信息", "运维工程师", "6-9K",
+                "夏先生", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "需要现场面试。如果职位的要求您符合请提供简历", true, t1, "13:53",
+                "https://www.zhipin.com/job_detail/legacy-1.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        FetchedCommItem legacyFalse2 = new FetchedCommItem(
+                "boss", "legacy-2:b2", "legacy-2", "北辰商贸", "Linux运维", "8-12K",
+                "杨先生", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "可以线上面试，先发一份简历过来", true, t1, "15:02",
+                "https://www.zhipin.com/job_detail/legacy-2.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "legacy", 0, List.of(legacyFalse1, legacyFalse2), false),
+                t1);
+
+        // 场景 A：labelId=4 接口请求失败（authoritativeInterviewSet=false）且用户刚发过回复（APPLIED）-> 保守保留原态不误清
+        FetchedCommItem userReplied2 = new FetchedCommItem(
+                "boss", "legacy-2:b2", "legacy-2", "北辰商贸", "Linux运维", "8-12K",
+                "杨先生", "HR", PlatformCommSyncService.COMM_APPLIED, "已投递",
+                0, "好的，简历已发您", false, t1.plusMinutes(5), "15:07",
+                "https://www.zhipin.com/job_detail/legacy-2.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_NONE
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "no-auth", 0, List.of(userReplied2), false),
+                t1.plusMinutes(6));
+        var snap2Guarded = h.syncService.loadSnapshotFeed("boss", "ALL").items().stream()
+                .filter(s -> "legacy-2:b2".equals(s.getExternalThreadKey())).findFirst().orElseThrow();
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, snap2Guarded.getCommStatus(),
+                "当官方 labelId=4 接口未权威返回时，不应误清既有面试状态");
+
+        // 场景 B：官方 labelId=4 权威返回成功（authoritativeInterviewSet=true）且两条都不在官方面试集合中 -> 原地自愈纠偏
+        FetchedCommItem fixed1 = new FetchedCommItem(
+                "boss", "legacy-1:b1", "legacy-1", "星河信息", "运维工程师", "6-9K",
+                "夏先生", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                0, "需要现场面试。如果职位的要求您符合请提供简历", true, t1, "13:53",
+                "https://www.zhipin.com/job_detail/legacy-1.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_NONE
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "auth-ok", 0, List.of(fixed1, userReplied2), true),
+                t1.plusMinutes(10));
+
+        var feedAfterHeal = h.syncService.loadSnapshotFeed("boss", "ALL").items();
+        var healed1 = feedAfterHeal.stream().filter(s -> "legacy-1:b1".equals(s.getExternalThreadKey())).findFirst().orElseThrow();
+        var healed2 = feedAfterHeal.stream().filter(s -> "legacy-2:b2".equals(s.getExternalThreadKey())).findFirst().orElseThrow();
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, healed1.getCommStatus());
+        assertEquals(PlatformCommSyncService.CARD_NONE, healed1.getCardType());
+        assertEquals(PlatformCommSyncService.COMM_APPLIED, healed2.getCommStatus());
+        assertEquals(PlatformCommSyncService.CARD_NONE, healed2.getCardType());
+    }
+
+    @Test
+    void manualStageLockDoesNotMuteFutureRealInterviewInviteAndSupportsUnlock(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity job = sampleJob(801L, "boss", "job-future-iv", "示例科技A", "平台运维", "10-15K");
+        job.setEncryptUserId("boss-f1");
+        h.registerPlatformJobs("boss", job);
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 10, 0);
+
+        // 1. 用户先手动把阶段从已投递改为已沟通（触发手动锁定）
+        h.trackerService.upsertJobTracker("boss", job.getId(),
+                ApplicationTrackerService.STAGE_APPLIED, null, null, null, null);
+        var locked = h.trackerService.upsertJobTracker("boss", job.getId(),
+                ApplicationTrackerService.STAGE_REPLIED, null, null, null, null);
+        assertTrue(locked.isManualStageLocked());
+
+        // 2. 随后 HR 发来新的正式面试邀请，且用户在手机端已读（unread=0）
+        FetchedCommItem newInvite = new FetchedCommItem(
+                "boss", "job-future-iv:boss-f1", "job-future-iv", "示例科技A", "平台运维", "10-15K",
+                "李女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "向您发起了面试邀请", true, t1.plusHours(1), "11:00",
+                "https://www.zhipin.com/job_detail/job-future-iv.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(newInvite), true),
+                t1.plusHours(1).plusMinutes(1));
+
+        // 保留用户手动锁定阶段 REPLIED，同时新面试邀请绝不能被漏报
+        var tr = h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(job));
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED, tr.getStage());
+        assertTrue(tr.isManualStageLocked());
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                "早先手动锁定阶段绝不可吞掉后续到来的真实面试邀请提醒");
+
+        // 3. 若用户再次手动切回已沟通确认已知晓旧邀请 -> 提醒归 0；相同旧邀请复扫不重复提醒，但更新一轮面试邀请重新提醒
+        h.trackerService.upsertJobTracker("boss", job.getId(),
+                ApplicationTrackerService.STAGE_APPLIED, null, null, null, null);
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(newInvite), true),
+                t1.plusHours(1).plusMinutes(15));
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(), "已确认的同条旧邀请不应反复弹窗/亮红点");
+
+        FetchedCommItem userOutgoing = new FetchedCommItem(
+                "boss", "job-future-iv:boss-f1", "job-future-iv", "示例科技A", "平台运维", "10-15K",
+                "李女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "好的收到，谢谢", false, t1.plusHours(1).plusMinutes(20), "11:20",
+                "https://www.zhipin.com/job_detail/job-future-iv.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(userOutgoing), true),
+                t1.plusHours(1).plusMinutes(21));
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(), "用户自己发的消息不应重新点亮已确认邀请");
+
+        FetchedCommItem round2Invite = new FetchedCommItem(
+                "boss", "job-future-iv:boss-f1", "job-future-iv", "示例科技A", "平台运维", "10-15K",
+                "李女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "向您发起了二面视频面试邀请", true, t1.plusHours(3), "13:00",
+                "https://www.zhipin.com/job_detail/job-future-iv.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        ).withInterviewEvidence(PlatformCommSyncService.EVIDENCE_STRUCTURED_CARD);
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(round2Invite), true),
+                t1.plusHours(3).plusMinutes(1));
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(), "HR 发出更新一轮正式面试邀请后应重新触发提醒");
+
+        // 4. 解除手动锁定后，下一轮自动同步恢复自动推进到已约面并消除未处理提醒
+        var unlocked = h.trackerService.upsertJobTracker("boss", job.getId(),
+                null, null, null, null, null, false, null, true);
+        assertFalse(unlocked.isManualStageLocked());
+        assertEquals(ApplicationTrackerService.STAGE_APPLIED, unlocked.getStage());
+
+        var statsAfterUnlock = h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(round2Invite), true),
+                t1.plusHours(3).plusMinutes(10));
+        assertEquals(1, statsAfterUnlock.autoAdvancedCount());
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(job)).getStage());
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                "已自动推进到待面试但尚未登记排期时间前，仍应保持面试提醒");
+        // 用户登记面试排期时间后（不改阶段不误锁），未处理面试提醒归 0
+        var scheduled = h.trackerService.upsertJobTracker("boss", job.getId(),
+                null, "二面视频面", "2026-12-22 14:30", null, null, false, null, false);
+        assertFalse(scheduled.isManualStageLocked());
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+    }
+
+    @Test
+    void notesOnlyUpdateOmittingStagePreservesBackgroundSyncedInterviewStage(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity job = sampleJob(802L, "boss", "job-notes-race", "示例科技B", "Linux运维", "12-16K");
+        job.setEncryptUserId("boss-f2");
+        h.registerPlatformJobs("boss", job);
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 14, 0);
+
+        // 打开详情时原阶段为 APPLIED，未锁定
+        h.trackerService.upsertJobTracker("boss", job.getId(),
+                ApplicationTrackerService.STAGE_APPLIED, null, null, null, null);
+
+        // 后台同步期间自动推进到 INTERVIEW_SCHEDULED
+        FetchedCommItem invite = new FetchedCommItem(
+                "boss", "job-notes-race:boss-f2", "job-notes-race", "示例科技B", "Linux运维", "12-16K",
+                "王女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "向您发起了面试邀请", true, t1, "14:00",
+                "https://www.zhipin.com/job_detail/job-notes-race.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(invite), true),
+                t1.plusMinutes(1));
+
+        // 前端仅保存笔记（不传 stage），不得回退已约面阶段也不得误锁
+        var saved = h.trackerService.upsertJobTracker("boss", job.getId(),
+                null, null, null, "预算15K", "仅补充个人笔记", false, null, false);
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED, saved.getStage());
+        assertFalse(saved.isManualStageLocked());
+        assertEquals("仅补充个人笔记", saved.getUserNotes());
+        assertEquals("预算15K", saved.getSalaryNotes());
+    }
+
+    @Test
+    void bossAuthoritativeHealAlsoCorrectsAutoAdvancedFalseInterviewTrackerSafely(@TempDir Path tempDir) throws Exception {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity jobAuto = sampleJob(803L, "boss", "job-heal-auto", "示例甲司", "运维岗A", "8-10K");
+        jobAuto.setEncryptUserId("b-auto");
+        BossJobDataEntity jobLegacyAuto = sampleJob(804L, "boss", "job-heal-leg", "示例乙司", "运维岗B", "9-12K");
+        jobLegacyAuto.setEncryptUserId("b-leg");
+        BossJobDataEntity jobUnknownSource = sampleJob(805L, "boss", "job-heal-unk", "示例丙司", "运维岗C", "10-14K");
+        jobUnknownSource.setEncryptUserId("b-unk");
+        BossJobDataEntity jobWithRound = sampleJob(806L, "boss", "job-heal-rnd", "示例丁司", "运维岗D", "11-15K");
+        jobWithRound.setEncryptUserId("b-rnd");
+        h.registerPlatformJobs("boss", jobAuto, jobLegacyAuto, jobUnknownSource, jobWithRound);
+
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 13, 53);
+        List<FetchedCommItem> legacyFalseBatch = List.of(
+                new FetchedCommItem("boss", "job-heal-auto:b-auto", "job-heal-auto", "示例甲司", "运维岗A", "8-10K",
+                        "张HR", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                        0, "需要现场面试，请提供简历", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-auto.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_INTERVIEW_CARD),
+                new FetchedCommItem("boss", "job-heal-leg:b-leg", "job-heal-leg", "示例乙司", "运维岗B", "9-12K",
+                        "李HR", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                        0, "可以线上面试，先发份简历", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-leg.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_INTERVIEW_CARD),
+                new FetchedCommItem("boss", "job-heal-unk:b-unk", "job-heal-unk", "示例丙司", "运维岗C", "10-14K",
+                        "王HR", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                        0, "可以线上面试", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-unk.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_INTERVIEW_CARD),
+                new FetchedCommItem("boss", "job-heal-rnd:b-rnd", "job-heal-rnd", "示例丁司", "运维岗D", "11-15K",
+                        "周HR", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                        0, "需要现场面试", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-rnd.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_INTERVIEW_CARD)
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "legacy", 0, legacyFalseBatch, false),
+                t1.plusMinutes(1));
+
+        // 模拟 jobLegacyAuto（旧版自动推进：source 为空且 stage_updated_at 与旧快照一致）
+        // 与 jobUnknownSource（来源无法确认：source 为空且 stage_updated_at 不等于快照时间，如旧版手动改过）
+        try (Connection conn = java.sql.DriverManager.getConnection(
+                "jdbc:sqlite:" + tempDir.resolve("comm-sync-test.db").toAbsolutePath().toString().replace('\\', '/'));
+             Statement st = conn.createStatement()) {
+            st.executeUpdate("UPDATE job_application_tracker SET stage_updated_source = NULL WHERE job_key = 'job-heal-leg:b-leg'");
+            st.executeUpdate("UPDATE job_application_tracker SET stage_updated_source = NULL, stage_updated_at = '2026-12-21T16:30:00' WHERE job_key = 'job-heal-unk:b-unk'");
+        }
+        // jobWithRound 已由用户补录面试轮次 -> 绝不可误回退
+        h.trackerService.upsertJobTracker("boss", jobWithRound.getId(),
+                null, "一面技术面", null, null, null, false, null, false);
+
+        // 下一轮官方 labelId=4 完整权威返回，4 条均不在面试集合中
+        List<FetchedCommItem> healedBatch = List.of(
+                new FetchedCommItem("boss", "job-heal-auto:b-auto", "job-heal-auto", "示例甲司", "运维岗A", "8-10K",
+                        "张HR", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                        0, "需要现场面试，请提供简历", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-auto.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_NONE),
+                new FetchedCommItem("boss", "job-heal-leg:b-leg", "job-heal-leg", "示例乙司", "运维岗B", "9-12K",
+                        "李HR", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                        0, "可以线上面试，先发份简历", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-leg.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_RESUME_REQUEST),
+                new FetchedCommItem("boss", "job-heal-unk:b-unk", "job-heal-unk", "示例丙司", "运维岗C", "10-14K",
+                        "王HR", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                        0, "可以线上面试", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-unk.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_NONE),
+                new FetchedCommItem("boss", "job-heal-rnd:b-rnd", "job-heal-rnd", "示例丁司", "运维岗D", "11-15K",
+                        "周HR", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                        0, "需要现场面试", true, t1, "13:53",
+                        "https://www.zhipin.com/job_detail/job-heal-rnd.html", "BOSS_FRIEND_LIST",
+                        PlatformCommSyncService.CARD_NONE)
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "auth-ok", 0, healedBatch, true),
+                t1.plusMinutes(10));
+
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED,
+                h.trackerService.getTrackerByJobKey("boss", "job-heal-auto:b-auto").getStage(),
+                "确认由自动同步误推的已约面应随权威纠偏回正为已沟通");
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED,
+                h.trackerService.getTrackerByJobKey("boss", "job-heal-leg:b-leg").getStage(),
+                "旧版存量自动同步记录（source 为空且时间戳与误标快照一致）应安全纠偏为已沟通");
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("boss", "job-heal-unk:b-unk").getStage(),
+                "来源无法确认的历史记录应保留不动，避免误伤人工标记的真实面试");
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("boss", "job-heal-rnd:b-rnd").getStage(),
+                "已填写面试轮次的记录绝不可被自动纠偏回退");
+    }
+
+    @Test
+    void bossNonAuthoritativeSyncProtectsInterviewInviteFromNormalHrReplyAndOutOfOrderCard(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 14, 0);
+
+        FetchedCommItem realInvite = new FetchedCommItem(
+                "boss", "job-p2:b-p2", "job-p2", "示例保护公司", "后端开发", "15-20K",
+                "陈女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "向您发起了面试邀请", true, t1, "14:00",
+                "https://www.zhipin.com/job_detail/job-p2.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(realInvite), true),
+                t1.plusMinutes(1));
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // P2-1：labelId=4 获取失败（authoritativeInterviewSet=false），HR 发了普通后续回复 -> 不得降级既有面试邀约
+        FetchedCommItem followUpReply = new FetchedCommItem(
+                "boss", "job-p2:b-p2", "job-p2", "示例保护公司", "后端开发", "15-20K",
+                "陈女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                0, "请问明天下午两点方便吗", true, t1.plusMinutes(10), "14:10",
+                "https://www.zhipin.com/job_detail/job-p2.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_NONE
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "no-auth", 0, List.of(followUpReply), false),
+                t1.plusMinutes(11));
+        var afterNonAuth = h.syncService.loadSnapshotFeed("boss", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, afterNonAuth.getCommStatus());
+        assertEquals(PlatformCommSyncService.CARD_INTERVIEW_CARD, afterNonAuth.getCardType());
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // P2-3：乱序更早的消息（携带索要简历卡片）即使在 authoritativeInterviewSet=true 时也不得覆盖更新的面试卡片
+        FetchedCommItem olderResumeReq = new FetchedCommItem(
+                "boss", "job-p2:b-p2", "job-p2", "示例保护公司", "后端开发", "15-20K",
+                "陈女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR已回复",
+                0, "想要一份您的简历", true, t1.minusMinutes(30), "13:30",
+                "https://www.zhipin.com/job_detail/job-p2.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_RESUME_REQUEST
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "auth-old", 0, List.of(olderResumeReq), true),
+                t1.plusMinutes(12));
+        var afterOlder = h.syncService.loadSnapshotFeed("boss", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, afterOlder.getCommStatus());
+        assertEquals(PlatformCommSyncService.CARD_INTERVIEW_CARD, afterOlder.getCardType(),
+                "乱序旧消息绝不可把较新的面试卡片覆盖为旧的索要简历卡片");
+        assertEquals("请问明天下午两点方便吗", afterOlder.getLastMessagePreview());
+    }
+
+    @Test
+    void bossCollectInterviewIdsValidatesCompletenessAndCleansLegacyOutgoingResumeTag(@TempDir Path tempDir) throws Exception {
+        // P2-2：不完整或缺少有效 ID 的 labelId=4 响应不可判定为权威完整集合
+        Set<String> sink1 = new HashSet<>();
+        assertFalse(PlaywrightPlatformCommFetcher.collectBossInterviewIds(
+                """
+                {"code":0,"zpData":{"hasMore":true,"friendList":[{"encryptJobId":"j1","encryptBossId":"b1"}]}}
+                """, sink1));
+        assertTrue(sink1.contains("j1:b1"), "未截断部分的有效面试 ID 仍应提取");
+
+        Set<String> sink2 = new HashSet<>();
+        assertFalse(PlaywrightPlatformCommFetcher.collectBossInterviewIds(
+                """
+                {"code":0,"zpData":{"hasMore":false,"totalCount":3,"friendList":[{"encryptJobId":"j1","encryptBossId":"b1"}]}}
+                """, sink2));
+
+        Set<String> sink3 = new HashSet<>();
+        assertFalse(PlaywrightPlatformCommFetcher.collectBossInterviewIds(
+                """
+                {"code":0,"zpData":{"hasMore":false,"friendList":[{"encryptJobId":"j1"}]}}
+                """, sink3));
+        assertTrue(sink3.isEmpty());
+
+        Set<String> sink4 = new HashSet<>();
+        assertTrue(PlaywrightPlatformCommFetcher.collectBossInterviewIds(
+                """
+                {"code":0,"zpData":{"hasMore":false,"totalCount":1,"friendList":[{"encryptJobId":"j1","encryptBossId":"b1"}]}}
+                """, sink4));
+        assertEquals(Set.of("j1:b1"), sink4);
+
+        Set<String> sinkEmpty = new HashSet<>();
+        assertTrue(PlaywrightPlatformCommFetcher.collectBossInterviewIds(
+                """
+                {"code":0,"zpData":{"hasMore":false,"totalCount":0,"friendList":[]}}
+                """, sinkEmpty));
+
+        // 截图 6 回归：求职者自己发出的“方便的话我发份简历给你看看？”绝不标索要简历，历史存量误标在读取时也自动清洗
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 15, 0);
+        FetchedCommItem userGreeting = new FetchedCommItem(
+                "boss", "job-out:b-out", "job-out", "示例测试公司", "测试岗", "9-11K",
+                "沈女士", "人事", PlatformCommSyncService.COMM_APPLIED, "已投递",
+                0, "你好，方便的话我发份简历给你看看？", false, t1, "15:00",
+                "https://www.zhipin.com/job_detail/job-out.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_RESUME_REQUEST
+        );
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(userGreeting), true),
+                t1.plusMinutes(1));
+        var dto1 = h.syncService.loadSnapshotFeed("boss", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.CARD_NONE, dto1.getCardType());
+
+        // 即使历史库里已经存了 card_type = RESUME_REQUEST 且 last_message_from_hr = 0，读取 DTO 时也清洗为 NONE
+        try (Connection conn = java.sql.DriverManager.getConnection(
+                "jdbc:sqlite:" + tempDir.resolve("comm-sync-test.db").toAbsolutePath().toString().replace('\\', '/'));
+             Statement st = conn.createStatement()) {
+            st.executeUpdate("UPDATE platform_comm_snapshot SET card_type = 'RESUME_REQUEST' WHERE external_thread_key = 'job-out:b-out'");
+        }
+        var dto2 = h.syncService.loadSnapshotFeed("boss", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.CARD_NONE, dto2.getCardType(),
+                "存量求职者发出的打招呼语在读取视图时也不得继续误标索要简历");
+    }
+
+    @Test
+    void multiRoundInterviewAlertsAndOrdinaryBossRepliesBehaveAccurately(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity job = sampleJob(901L, "boss", "job-multi-iv", "示例多轮科技", "运维开发", "14-20K");
+        job.setEncryptUserId("boss-m1");
+        h.registerPlatformJobs("boss", job);
+
+        // 1. HR 发出一面正式 type=8 面试邀请卡片（此时 Boss labelId=4 含该会话）
+        String round1Json = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-multi-iv","encryptBossId":"boss-m1","uid":9101,
+                  "brandName":"示例多轮科技","jobName":"运维开发","name":"林女士","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":9101,"type":8,"showText":"向您发起了面试邀请","msgTime":1797645600000}
+                }]}}
+                """;
+        var round1Items = PlaywrightPlatformCommFetcher.parseBossFriendListJson(round1Json, Set.of("job-multi-iv:boss-m1"));
+        assertEquals(PlatformCommSyncService.EVIDENCE_STRUCTURED_CARD, round1Items.get(0).interviewEvidence());
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "r1", 0, round1Items, true),
+                LocalDateTime.of(2026, 12, 19, 10, 5));
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // 2. 用户登记一面时间（2026-12-20 14:00）-> 一面邀请提醒归 0
+        var scheduled1 = h.trackerService.upsertJobTracker("boss", job.getId(),
+                null, "一面技术面", "2026-12-20 14:00", null, null, false, null, false);
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED, scheduled1.getStage());
+        assertFalse(scheduled1.isManualStageLocked());
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // 3. P2-1：Boss 常驻 labelId=4 下，HR 回复普通文字「好的，谢谢」（type=1 -> OFFICIAL_LABEL）-> 绝不误重亮红点
+        String ordinaryReplyJson = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-multi-iv","encryptBossId":"boss-m1","uid":9101,
+                  "brandName":"示例多轮科技","jobName":"运维开发","name":"林女士","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":9101,"type":1,"showText":"好的，谢谢","msgTime":1797660000000}
+                }]}}
+                """;
+        var ordinaryItems = PlaywrightPlatformCommFetcher.parseBossFriendListJson(ordinaryReplyJson, Set.of("job-multi-iv:boss-m1"));
+        assertEquals(PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL, ordinaryItems.get(0).interviewEvidence());
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "reply", 0, ordinaryItems, true),
+                LocalDateTime.of(2026, 12, 19, 14, 5));
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                "Boss 常驻面试标签下 HR 的普通客套回复不得反复重亮已确认的面试提醒");
+
+        // 4. P1-1：一面时间已过，HR 发出正式二面 type=8 面试卡片 -> 必须重新触发提醒（提醒 = 1）
+        String round2Json = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-multi-iv","encryptBossId":"boss-m1","uid":9101,
+                  "brandName":"示例多轮科技","jobName":"运维开发","name":"林女士","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":9101,"type":8,"showText":"向您发起了二面复试面试邀请","msgTime":1797818400000}
+                }]}}
+                """;
+        var round2Items = PlaywrightPlatformCommFetcher.parseBossFriendListJson(round2Json, Set.of("job-multi-iv:boss-m1"));
+        assertEquals(PlatformCommSyncService.EVIDENCE_STRUCTURED_CARD, round2Items.get(0).interviewEvidence());
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "r2", 0, round2Items, true),
+                LocalDateTime.of(2026, 12, 21, 10, 5));
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                "一面已登记排期并结束后，HR 新发二面正式卡片必须重新触发提醒");
+
+        // 5. 用户登记二面排期时间 -> 提醒再次归 0；切到终态 OFFER 后即使再来新卡片也不再提醒
+        h.trackerService.upsertJobTracker("boss", job.getId(),
+                null, "二面复试", "2026-12-22 15:00", null, null, false, null, false);
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        h.trackerService.upsertJobTracker("boss", job.getId(),
+                ApplicationTrackerService.STAGE_OFFER, null, null, null, null);
+        String round3Json = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-multi-iv","encryptBossId":"boss-m1","uid":9101,
+                  "brandName":"示例多轮科技","jobName":"运维开发","name":"林女士","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":9101,"type":8,"showText":"向您发起了终面邀请","msgTime":1797904800000}
+                }]}}
+                """;
+        var round3Items = PlaywrightPlatformCommFetcher.parseBossFriendListJson(round3Json, Set.of("job-multi-iv:boss-m1"));
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "r3", 0, round3Items, true),
+                LocalDateTime.of(2026, 12, 22, 10, 5));
+        assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                "已进入终态（Offer/拒绝/放弃）的岗位不再触发面试提醒");
+    }
+
+    @Test
+    void structuredBossCardIsNeverDowngradedWhenLabelSetIsEmptyAndLiepinLegacyFalseHeals(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity bossJob = sampleJob(902L, "boss", "job-card-guard", "示例保护甲司", "系统运维", "12-18K");
+        bossJob.setEncryptUserId("boss-cg");
+        BossJobDataEntity lpJob = sampleJob(903L, "liepin", "lp-legacy-1", "示例猎企乙司", "平台运维", "15-22K");
+        h.registerPlatformJobs("boss", bossJob);
+        h.registerPlatformJobs("liepin", lpJob);
+
+        // P1-2：HR 发出 type=8 正式面试卡片，此时 Boss 官方 labelId=4 标签集合返回为空
+        String cardJson = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-card-guard","encryptBossId":"boss-cg","uid":9201,
+                  "brandName":"示例保护甲司","jobName":"系统运维","name":"陈女士","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":9201,"type":8,"showText":"向您发起了面试邀请","msgTime":1797832800000}
+                }]}}
+                """;
+        var cardItems = PlaywrightPlatformCommFetcher.parseBossFriendListJson(cardJson, Set.of());
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "card", 0, cardItems, true),
+                LocalDateTime.of(2026, 12, 21, 14, 1));
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(bossJob)).getStage());
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // 求职者回复「好的，我会准时参加」，且 labelId=4 标签集合仍返回为空 -> 绝不得把真实面试降级为已打招呼
+        String userReplyJson = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-card-guard","encryptBossId":"boss-cg","uid":9201,
+                  "brandName":"示例保护甲司","jobName":"系统运维","name":"陈女士","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":88888,"type":1,"showText":"好的，我会准时参加","msgTime":1797833400000}
+                }]}}
+                """;
+        var userReplyItems = PlaywrightPlatformCommFetcher.parseBossFriendListJson(userReplyJson, Set.of());
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "reply", 0, userReplyItems, true),
+                LocalDateTime.of(2026, 12, 21, 14, 11));
+        var bossSnap = h.syncService.loadSnapshotFeed("boss", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.COMM_INTERVIEW_INVITED, bossSnap.getCommStatus(),
+                "已获 type=8 正式面试卡片证实的记录，不得仅因用户回了一句普通话且 labelId=4 为空就被自愈降级");
+        assertEquals(PlatformCommSyncService.CARD_INTERVIEW_CARD, bossSnap.getCardType());
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("boss", BossService.buildBossJobKey(bossJob)).getStage());
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // P2-2：猎聘历史旧版纯文本误判（interview_evidence 为空）升级后经新解析返回 REPLIED/NONE 时原地自愈
+        LocalDateTime lpTime = LocalDateTime.of(2026, 12, 21, 15, 0);
+        FetchedCommItem legacyLiepinFalse = new FetchedCommItem(
+                "liepin", "im_lp:lp-legacy-1", "lp-legacy-1", "示例猎企乙司", "平台运维", "15-22K",
+                "赵顾问", "猎头", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "[面试邀请] 明天下午两点", true, lpTime, "15:00",
+                "https://www.liepin.com/job/lp-legacy-1.shtml", "LIEPIN_IM",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        );
+        h.syncService.ingestPlatformBatch("liepin",
+                new FetchedCommBatch("liepin", PlatformCommFetcher.STATUS_SUCCESS, "legacy-lp", 0, List.of(legacyLiepinFalse), false),
+                lpTime.plusMinutes(1));
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
+                h.trackerService.getTrackerByJobKey("liepin", BossService.buildBossJobKey(lpJob)).getStage());
+
+        long lpEpochMs = lpTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        String lpNextJson = """
+                {"flag":1,"data":{"list":[
+                  {"jobId":"lp-legacy-1","imId":"im_lp","compName":"示例猎企乙司","jobTitle":"平台运维","recruiterName":"赵顾问","unreadCount":0,"fromRecruiter":true,"lastMsg":"[面试邀请] 明天下午两点","lastMsgTime":%d}
+                ]}}
+                """.formatted(lpEpochMs);
+        var lpNextItems = PlaywrightPlatformCommFetcher.parseLiepinSuperchatJson(lpNextJson);
+        h.syncService.ingestPlatformBatch("liepin",
+                new FetchedCommBatch("liepin", PlatformCommFetcher.STATUS_SUCCESS, "fixed-lp", 0, lpNextItems, false),
+                lpTime.plusMinutes(10));
+        var lpSnap = h.syncService.loadSnapshotFeed("liepin", "ALL").items().get(0);
+        assertEquals(PlatformCommSyncService.COMM_REPLIED, lpSnap.getCommStatus(),
+                "无结构化证据的猎聘历史纯文本误判记录应原地自愈为 HR已回复");
+        assertEquals(PlatformCommSyncService.CARD_NONE, lpSnap.getCardType());
+        assertEquals(ApplicationTrackerService.STAGE_REPLIED,
+                h.trackerService.getTrackerByJobKey("liepin", BossService.buildBossJobKey(lpJob)).getStage());
+    }
+
+    @Test
+    void fieldLevelNoteSaveOnUntrackedOrSyncedJobNeverRevertsStageOrClearsSchedule(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        BossJobDataEntity jobNew = sampleJob(904L, "boss", "job-note-new", "示例笔记甲司", "运维岗", "10-14K");
+        jobNew.setEncryptUserId("b-nn");
+        BossJobDataEntity jobRace = sampleJob(905L, "boss", "job-note-race2", "示例笔记乙司", "SRE", "16-22K");
+        jobRace.setEncryptUserId("b-nr2");
+        h.registerPlatformJobs("boss", jobNew, jobRace);
+
+        // 1. 确实未建轨时，前端仅发 userNotes（不传 stage）-> 后端在事务内默认建轨 APPLIED 且不锁
+        var createdFromNotes = h.trackerService.upsertJobTracker("boss", jobNew.getId(),
+                null, null, null, null, "首次补充个人笔记", true, null, false);
+        assertEquals(ApplicationTrackerService.STAGE_APPLIED, createdFromNotes.getStage());
+        assertFalse(createdFromNotes.isManualStageLocked());
+        assertEquals("首次补充个人笔记", createdFromNotes.getUserNotes());
+
+        // 2. P1-3：打开尚未建轨的详情 -> 期间后台同步推进为 INTERVIEW_SCHEDULED 且另一入口已填排期 -> 旧页仅发变动字段 userNotes（不传 stage 和排期）
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 21, 16, 0);
+        FetchedCommItem invite = new FetchedCommItem(
+                "boss", "job-note-race2:b-nr2", "job-note-race2", "示例笔记乙司", "SRE", "16-22K",
+                "周女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试",
+                0, "向您发起了面试邀请", true, t1, "16:00",
+                "https://www.zhipin.com/job_detail/job-note-race2.html", "BOSS_FRIEND_LIST",
+                PlatformCommSyncService.CARD_INTERVIEW_CARD
+        ).withInterviewEvidence(PlatformCommSyncService.EVIDENCE_STRUCTURED_CARD);
+        h.syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of(invite), true),
+                t1.plusMinutes(1));
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // 旧页未感知后台建轨，点击保存笔记仅提交 userNotes（不传 stage，其他未编辑字段为 null）
+        var savedNoRevert = h.trackerService.upsertJobTracker("boss", jobRace.getId(),
+                null, null, null, null, "记录沟通要点", true, null, false);
+        assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED, savedNoRevert.getStage(),
+                "首次保存笔记不传 stage，绝不得将后台刚建的已约面回退成已打招呼");
+        assertFalse(savedNoRevert.isManualStageLocked());
+        assertEquals("记录沟通要点", savedNoRevert.getUserNotes());
+        assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                "仅保存个人笔记不得误消面试邀请提醒");
+
+        // 另一入口补充了排期后，旧页再仅修改 salaryNotes（其他字段传 null）-> 不得清空既有排期与笔记
+        h.trackerService.upsertJobTracker("boss", jobRace.getId(),
+                null, "一面技术面", "2026-12-23 10:00", null, null, false, null, false);
+        var savedSalaryOnly = h.trackerService.upsertJobTracker("boss", jobRace.getId(),
+                null, null, null, "预算 20K*14", null, false, null, false);
+        assertEquals("一面技术面", savedSalaryOnly.getInterviewRound());
+        assertEquals("2026-12-23 10:00", savedSalaryOnly.getNextActionAt());
+        assertEquals("记录沟通要点", savedSalaryOnly.getUserNotes());
+        assertEquals("预算 20K*14", savedSalaryOnly.getSalaryNotes());
+    }
+
+    @Test
+    void zhilianMergedInterviewAndChatMatrixDetectsRound2WithoutFalseRetrigger(@TempDir Path tempDir) throws Exception {
+        String jobNum = "CC100000099J00000000999";
+        String ivRound1Json = """
+                {"code":200,"data":{"list":[{
+                  "interviewId":"iv-r1","jobNumber":"CC100000099J00000000999",
+                  "companyName":"示例智联科技","jobName":"运维工程师","hrName":"张HR",
+                  "interviewTime":"2026-12-20 14:00","interviewAddress":"高新区A座",
+                  "updateTime":"2026-12-19 10:00:00"
+                }]}}
+                """;
+        String ivRound2Json = """
+                {"code":200,"data":{"list":[{
+                  "interviewId":"iv-r2","jobNumber":"CC100000099J00000000999",
+                  "companyName":"示例智联科技","jobName":"运维工程师","hrName":"张HR",
+                  "interviewTime":"2026-12-23 10:00","interviewAddress":"高新区A座",
+                  "updateTime":"2026-12-21 10:00:00"
+                }]}}
+                """;
+        String talkHrOrdinaryJson = """
+                {"code":200,"data":{"list":[{
+                  "jobNumber":"CC100000099J00000000999","companyName":"示例智联科技","jobName":"运维工程师",
+                  "hrName":"张HR","unreadCount":0,"lastSenderRole":"HR","showInterviewInviteStatus":true,
+                  "lastMsg":"好的，谢谢","lastMsgTime":"2026-12-21 10:05:00"
+                }]}}
+                """;
+        String talkUserOrdinaryJson = """
+                {"code":200,"data":{"list":[{
+                  "jobNumber":"CC100000099J00000000999","companyName":"示例智联科技","jobName":"运维工程师",
+                  "hrName":"张HR","unreadCount":0,"lastSenderRole":"USER","showInterviewInviteStatus":true,
+                  "lastMsg":"好的，谢谢","lastMsgTime":"2026-12-21 10:05:00"
+                }]}}
+                """;
+
+        // 4 组完整矩阵（独立隔离库）：一面已登记排期后，测试 面试列表 x 聊天列表 的 4 种组合
+        // Case 1：旧一面邀请 + HR 普通回复「好的，谢谢」 -> 预期 0
+        {
+            Path c1 = java.nio.file.Files.createDirectories(tempDir.resolve("case1"));
+            TestHarness h = createHarness(c1);
+            BossJobDataEntity job = sampleJob(951L, "zhilian", jobNum, "示例智联科技", "运维工程师", "12-16K");
+            h.registerPlatformJobs("zhilian", job);
+            var r1 = PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound1Json);
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "r1", 0, r1, false),
+                    LocalDateTime.of(2026, 12, 19, 10, 5));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-12-20 14:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            var merged = PlaywrightPlatformCommFetcher.mergeZhilianSourcesForTest(
+                    List.of(),
+                    PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(talkHrOrdinaryJson),
+                    PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound1Json));
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "m1", 0, merged, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 10));
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "旧一面 + HR 普通回复绝不得误亮提醒");
+
+            // P2-1：仅靠智联常驻 showInterviewInviteStatus=true 且 HR 普通回复，也不得误重亮
+            var talkOnly = PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(talkHrOrdinaryJson);
+            assertEquals(PlatformCommSyncService.EVIDENCE_OFFICIAL_LABEL, talkOnly.get(0).interviewEvidence());
+            assertNull(talkOnly.get(0).interviewEventKey());
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "t1", 0, talkOnly, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 15));
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "智联常驻 showInterviewInviteStatus 下 HR 普通回复不得重亮旧提醒");
+        }
+
+        // Case 2：旧一面邀请 + 求职者普通回复「好的，谢谢」 -> 预期 0
+        {
+            Path c2 = java.nio.file.Files.createDirectories(tempDir.resolve("case2"));
+            TestHarness h = createHarness(c2);
+            BossJobDataEntity job = sampleJob(952L, "zhilian", jobNum, "示例智联科技", "运维工程师", "12-16K");
+            h.registerPlatformJobs("zhilian", job);
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "r1", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound1Json), false),
+                    LocalDateTime.of(2026, 12, 19, 10, 5));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-12-20 14:00", null, null, false, null, false);
+
+            var merged = PlaywrightPlatformCommFetcher.mergeZhilianSourcesForTest(
+                    List.of(),
+                    PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(talkUserOrdinaryJson),
+                    PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound1Json));
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "m2", 0, merged, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 10));
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+        }
+
+        // Case 3：新二面邀请 + HR 普通回复「好的，谢谢」 -> 预期 1
+        {
+            Path c3 = java.nio.file.Files.createDirectories(tempDir.resolve("case3"));
+            TestHarness h = createHarness(c3);
+            BossJobDataEntity job = sampleJob(953L, "zhilian", jobNum, "示例智联科技", "运维工程师", "12-16K");
+            h.registerPlatformJobs("zhilian", job);
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "r1", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound1Json), false),
+                    LocalDateTime.of(2026, 12, 19, 10, 5));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-12-20 14:00", null, null, false, null, false);
+
+            var merged = PlaywrightPlatformCommFetcher.mergeZhilianSourcesForTest(
+                    List.of(),
+                    PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(talkHrOrdinaryJson),
+                    PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound2Json));
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "m3", 0, merged, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 10));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+        }
+
+        // Case 4（关键）：新二面邀请 + 求职者普通回复「好的，谢谢」（更晚于面试更新时间） -> 预期 1；重复同步与单独同步二面均保持 1
+        {
+            Path c4 = java.nio.file.Files.createDirectories(tempDir.resolve("case4"));
+            TestHarness h = createHarness(c4);
+            BossJobDataEntity job = sampleJob(954L, "zhilian", jobNum, "示例智联科技", "运维工程师", "12-16K");
+            h.registerPlatformJobs("zhilian", job);
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "r1", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound1Json), false),
+                    LocalDateTime.of(2026, 12, 19, 10, 5));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-12-20 14:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            var merged = PlaywrightPlatformCommFetcher.mergeZhilianSourcesForTest(
+                    List.of(),
+                    PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(talkUserOrdinaryJson),
+                    PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound2Json));
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "m4", 0, merged, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 10));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "新二面 + 求职者紧接着回复普通消息，绝不得漏报二面提醒");
+
+            // 重复同步相同合并数据，提醒仍为 1
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "m4-dup", 0, merged, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 20));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            // 单独重新同步二面邀请（面试更新时间早于已有聊天时间），提醒仍为 1；登记二面排期后归 0
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "iv-only", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(ivRound2Json), false),
+                    LocalDateTime.of(2026, 12, 21, 10, 25));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "二面", "2026-12-23 10:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+        }
+    }
+
+    @Test
+    void legacyDatabaseUpgradeBackfillsAckedScheduledInterviewsIdempotently(@TempDir Path tempDir) throws Exception {
+        // P2-2：真实模拟缺少 invite_acked / interview_evidence / interview_event_key / interview_event_at 的旧版 SQLite 数据库
+        Path dbFile = tempDir.resolve("legacy-v126.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile.toAbsolutePath().toString().replace('\\', '/'));
+        try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
+            st.executeUpdate("""
+                    CREATE TABLE job_application_tracker (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        platform TEXT NOT NULL,
+                        job_key TEXT NOT NULL,
+                        source_row_id INTEGER,
+                        company_name TEXT,
+                        job_name TEXT,
+                        stage TEXT NOT NULL,
+                        interview_round TEXT,
+                        next_action_at TEXT,
+                        salary_notes TEXT,
+                        user_notes TEXT,
+                        applied_at TEXT NOT NULL,
+                        stage_updated_at TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        removed_at TEXT
+                    )
+                    """);
+            st.executeUpdate("""
+                    CREATE TABLE platform_comm_snapshot (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        platform TEXT NOT NULL,
+                        external_thread_key TEXT NOT NULL,
+                        external_job_key TEXT,
+                        matched_job_key TEXT,
+                        matched_source_row_id INTEGER,
+                        company_name TEXT,
+                        job_name TEXT,
+                        salary_text TEXT,
+                        hr_name TEXT,
+                        hr_title TEXT,
+                        comm_status TEXT NOT NULL,
+                        comm_status_label TEXT,
+                        unread_count INTEGER NOT NULL DEFAULT 0,
+                        last_message_preview TEXT,
+                        last_message_from_hr INTEGER NOT NULL DEFAULT 0,
+                        last_activity_at TEXT,
+                        last_activity_label TEXT,
+                        external_url TEXT,
+                        claim_status TEXT NOT NULL DEFAULT 'PENDING',
+                        raw_source TEXT,
+                        card_type TEXT NOT NULL DEFAULT 'NONE',
+                        followup_state TEXT NOT NULL DEFAULT 'NONE',
+                        manual_followup_locked INTEGER NOT NULL DEFAULT 0,
+                        last_synced_at TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """);
+            // 插入一条旧版已完成一面排期（2026-12-20 14:00）的 Boss 面试记录 + 一条未填排期的待确认记录
+            st.executeUpdate("""
+                    INSERT INTO job_application_tracker
+                    (platform, job_key, source_row_id, company_name, job_name, stage, interview_round, next_action_at, applied_at, stage_updated_at, created_at, updated_at)
+                    VALUES
+                    ('boss', 'job-leg-ack:b-la', 961, '示例旧库甲司', '运维岗', 'INTERVIEW_SCHEDULED', '一面', '2026-12-20 14:00', '2026-12-19 09:00:00', '2026-12-19 10:00:00', '2026-12-19 09:00:00', '2026-12-19 10:00:00'),
+                    ('boss', 'job-leg-unack:b-lu', 962, '示例旧库乙司', '开发岗', 'INTERVIEW_SCHEDULED', NULL, NULL, '2026-12-19 09:00:00', '2026-12-19 10:00:00', '2026-12-19 09:00:00', '2026-12-19 10:00:00')
+                    """);
+            st.executeUpdate("""
+                    INSERT INTO platform_comm_snapshot
+                    (platform, external_thread_key, external_job_key, matched_job_key, matched_source_row_id, company_name, job_name,
+                     comm_status, comm_status_label, unread_count, last_message_preview, last_message_from_hr, last_activity_at,
+                     claim_status, raw_source, card_type, last_synced_at, created_at, updated_at)
+                    VALUES
+                    ('boss', 'job-leg-ack:b-la', 'job-leg-ack', 'job-leg-ack:b-la', 961, '示例旧库甲司', '运维岗',
+                     'INTERVIEW_INVITED', '邀面试', 0, '向您发起了面试邀请', 1, '2026-12-19 10:00:00',
+                     'AUTO_LINKED', 'BOSS_FRIEND_LIST', 'INTERVIEW_CARD', '2026-12-19 10:05:00', '2026-12-19 10:05:00', '2026-12-19 10:05:00'),
+                    ('boss', 'job-leg-unack:b-lu', 'job-leg-unack', 'job-leg-unack:b-lu', 962, '示例旧库乙司', '开发岗',
+                     'INTERVIEW_INVITED', '邀面试', 0, '向您发起了面试邀请', 1, '2026-12-19 10:00:00',
+                     'AUTO_LINKED', 'BOSS_FRIEND_LIST', 'INTERVIEW_CARD', '2026-12-19 10:05:00', '2026-12-19 10:05:00', '2026-12-19 10:05:00')
+                    """);
+        }
+
+        // 连续执行两次真实迁移（验证幂等）
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+        initializer.ensureSchema();
+
+        MybatisConfiguration config = new MybatisConfiguration();
+        config.setMapUnderscoreToCamelCase(true);
+        config.setEnvironment(new Environment("legacy-mig", new SpringManagedTransactionFactory(), ds));
+        config.addMapper(JobApplicationTrackerMapper.class);
+        config.addMapper(JobEvaluationMapper.class);
+        config.addMapper(PlatformCommSnapshotMapper.class);
+        config.addMapper(PlatformCommSyncStateMapper.class);
+        SqlSessionTemplate sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(config));
+
+        JobApplicationTrackerMapper trackerMapper = sql.getMapper(JobApplicationTrackerMapper.class);
+        JobEvaluationMapper evalMapper = sql.getMapper(JobEvaluationMapper.class);
+        PlatformCommSnapshotMapper snapMapper = sql.getMapper(PlatformCommSnapshotMapper.class);
+        PlatformCommSyncStateMapper stateMapper = sql.getMapper(PlatformCommSyncStateMapper.class);
+
+        BossService bossService = mock(BossService.class);
+        BossJobDataEntity jobAck = sampleJob(961L, "boss", "job-leg-ack", "示例旧库甲司", "运维岗", "10-14K");
+        jobAck.setEncryptUserId("b-la");
+        BossJobDataEntity jobUnack = sampleJob(962L, "boss", "job-leg-unack", "示例旧库乙司", "开发岗", "12-16K");
+        jobUnack.setEncryptUserId("b-lu");
+
+        ApplicationTrackerService trackerService = new ApplicationTrackerService(trackerMapper, bossService, evalMapper);
+        PlatformCommSyncService syncService = new PlatformCommSyncService(snapMapper, stateMapper, trackerService, bossService);
+        PlatformJobAdapter bossAdapter = mock(PlatformJobAdapter.class);
+        when(bossAdapter.platform()).thenReturn("boss");
+        CanonicalJob cjAck = CanonicalJob.fromBossEntity(jobAck);
+        CanonicalJob cjUnack = CanonicalJob.fromBossEntity(jobUnack);
+        when(bossAdapter.listAllJobs()).thenReturn(List.of(cjAck, cjUnack));
+        when(bossAdapter.getJobById(961L)).thenReturn(cjAck);
+        when(bossAdapter.getJobById(962L)).thenReturn(cjUnack);
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(bossAdapter));
+        trackerService.setAdapterRegistry(registry);
+        syncService.setAdapterRegistry(registry);
+        var tx = new DataSourceTransactionManager(ds);
+        ReflectionTestUtils.setField(trackerService, "transactionManager", tx);
+        ReflectionTestUtils.setField(syncService, "transactionManager", tx);
+
+        // 迁移后：已填排期的甲司自动回填 invite_acked=1（不提醒），未填排期的乙司保持提醒 1
+        assertEquals(1, syncService.getBadgeSummary().getInterviewInviteCount());
+
+        // 一面时间（12-20 14:00）过去后，甲司在官方标签仍在时收到 HR 普通回复 -> 绝不重新亮起（总提醒仍只有乙司的 1）
+        String hrOrdinaryAfterPast = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-leg-ack","encryptBossId":"b-la","uid":9601,
+                  "brandName":"示例旧库甲司","jobName":"运维岗","name":"林HR","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":9601,"type":1,"showText":"好的，谢谢","msgTime":1797818400000}
+                }]}}
+                """;
+        syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "hr-reply", 0,
+                        PlaywrightPlatformCommFetcher.parseBossFriendListJson(hrOrdinaryAfterPast, Set.of("job-leg-ack:b-la")), true),
+                LocalDateTime.of(2026, 12, 21, 10, 5));
+        assertEquals(1, syncService.getBadgeSummary().getInterviewInviteCount(),
+                "旧库升级后一面过期，HR 普通回复不得点亮已排期的旧一面提醒");
+
+        // 求职者再回普通文字 -> 仍不得点亮甲司（总提醒仍只有乙司的 1）
+        String userOrdinaryAfterPast = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-leg-ack","encryptBossId":"b-la","uid":9601,
+                  "brandName":"示例旧库甲司","jobName":"运维岗","name":"林HR","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":88888,"type":1,"showText":"收到，感谢安排","msgTime":1797822000000}
+                }]}}
+                """;
+        syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "u-reply", 0,
+                        PlaywrightPlatformCommFetcher.parseBossFriendListJson(userOrdinaryAfterPast, Set.of("job-leg-ack:b-la")), true),
+                LocalDateTime.of(2026, 12, 21, 11, 5));
+        assertEquals(1, syncService.getBadgeSummary().getInterviewInviteCount(),
+                "旧库升级后求职者再回复普通文字，也不得点亮已排期的旧一面提醒");
+
+        // 但若 HR 发来真正的新二面 type=8 卡片 -> 甲司立刻重新触发提醒（总提醒变为 2）
+        String round2Card = """
+                {"code":0,"zpData":{"friendList":[{
+                  "encryptJobId":"job-leg-ack","encryptBossId":"b-la","uid":9601,
+                  "brandName":"示例旧库甲司","jobName":"运维岗","name":"林HR","unreadMsgCount":0,
+                  "lastMessageInfo":{"fromId":9601,"type":8,"showText":"向您发起了二面复试邀请","msgTime":1797825600000}
+                }]}}
+                """;
+        syncService.ingestPlatformBatch("boss",
+                new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "r2-card", 0,
+                        PlaywrightPlatformCommFetcher.parseBossFriendListJson(round2Card, Set.of("job-leg-ack:b-la")), true),
+                LocalDateTime.of(2026, 12, 21, 12, 5));
+        assertEquals(2, syncService.getBadgeSummary().getInterviewInviteCount(),
+                "旧库升级后真正收到新二面正式卡片必须重新触发提醒");
+    }
+
+    @Test
+    void extendedInterviewEventEdgeCasesCoverRescheduleMergeCrossSourceAndLegacyChatOrder(@TempDir Path tempDir) throws Exception {
+        String jobNum = "CC100000100J00000001000";
+
+        // 1. P1-1：智联聊天收到更新的二面结构化卡片（12-21 10:00），同时面试列表仍延迟返回旧一面（12-19 10:00）-> 合并后新卡片胜出
+        {
+            Path dir = java.nio.file.Files.createDirectories(tempDir.resolve("p1-1"));
+            TestHarness h = createHarness(dir);
+            BossJobDataEntity job = sampleJob(971L, "zhilian", jobNum, "示例边界甲司", "平台运维", "14-20K");
+            h.registerPlatformJobs("zhilian", job);
+            String oldIvJson = """
+                    {"code":200,"data":{"list":[{
+                      "interviewId":"iv-old-1","jobNumber":"CC100000100J00000001000",
+                      "companyName":"示例边界甲司","jobName":"平台运维","hrName":"王HR",
+                      "interviewTime":"2026-12-20 14:00","updateTime":"2026-12-19 10:00:00"
+                    }]}}
+                    """;
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "r1", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(oldIvJson), false),
+                    LocalDateTime.of(2026, 12, 19, 10, 5));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-12-20 14:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            String newCardTalkJson = """
+                    {"code":200,"data":{"list":[{
+                      "jobNumber":"CC100000100J00000001000","companyName":"示例边界甲司","jobName":"平台运维",
+                      "hrName":"王HR","unreadCount":0,"lastSenderRole":"HR",
+                      "lastSentencePreTitle":"[面试邀请]","lastMsg":"诚邀您参加二面复试",
+                      "lastMsgTime":"2026-12-21 10:00:00"
+                    }]}}
+                    """;
+            var merged = PlaywrightPlatformCommFetcher.mergeZhilianSourcesForTest(
+                    List.of(),
+                    PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(newCardTalkJson),
+                    PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(oldIvJson));
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "m-new-card", 0, merged, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 5));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "更新的二面聊天卡片不得被延迟未刷新的旧一面列表压过");
+
+            // 重复同步相同混合数据，提醒仍为 1
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "m-dup", 0, merged, false),
+                    LocalDateTime.of(2026, 12, 21, 10, 10));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount());
+        }
+
+        // 2. P1-2：同一面试 ID 改期提前（11-10 -> 11-09 无 updateTime）及原缺 updateTime -> 新带 updateTime 改至 11-11
+        {
+            Path dir = java.nio.file.Files.createDirectories(tempDir.resolve("p1-2a"));
+            TestHarness h = createHarness(dir);
+            BossJobDataEntity job = sampleJob(972L, "zhilian", jobNum, "示例边界乙司", "系统运维", "12-16K");
+            h.registerPlatformJobs("zhilian", job);
+            String nov10NoUpdate = """
+                    {"code":200,"data":{"list":[{
+                      "interviewId":"iv-resched-1","jobNumber":"CC100000100J00000001000",
+                      "companyName":"示例边界乙司","jobName":"系统运维","hrName":"李HR",
+                      "interviewTime":"2026-11-10 14:00"
+                    }]}}
+                    """;
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "n10", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(nov10NoUpdate), false),
+                    LocalDateTime.of(2026, 11, 8, 10, 0));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-11-10 14:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            // 提前改期到 11 月 9 日（同样无 updateTime）
+            String nov09Earlier = """
+                    {"code":200,"data":{"list":[{
+                      "interviewId":"iv-resched-1","jobNumber":"CC100000100J00000001000",
+                      "companyName":"示例边界乙司","jobName":"系统运维","hrName":"李HR",
+                      "interviewTime":"2026-11-09 14:00"
+                    }]}}
+                    """;
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "n09", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(nov09Earlier), false),
+                    LocalDateTime.of(2026, 11, 8, 12, 0));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "面试时间提前改期绝不可被误判为乱序旧通知而漏提醒");
+        }
+        {
+            Path dir = java.nio.file.Files.createDirectories(tempDir.resolve("p1-2b"));
+            TestHarness h = createHarness(dir);
+            BossJobDataEntity job = sampleJob(973L, "zhilian", jobNum, "示例边界乙司", "系统运维", "12-16K");
+            h.registerPlatformJobs("zhilian", job);
+            String nov10NoUpdate = """
+                    {"code":200,"data":{"list":[{
+                      "interviewId":"iv-resched-2","jobNumber":"CC100000100J00000001000",
+                      "companyName":"示例边界乙司","jobName":"系统运维","hrName":"李HR",
+                      "interviewTime":"2026-11-10 14:00"
+                    }]}}
+                    """;
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "n10", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(nov10NoUpdate), false),
+                    LocalDateTime.of(2026, 11, 8, 10, 0));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-11-10 14:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            // 原无 updateTime，新记录带 updateTime（11-08 15:00，早于原举行时间 11-10）并改期至 11-11
+            String nov11WithUpdate = """
+                    {"code":200,"data":{"list":[{
+                      "interviewId":"iv-resched-2","jobNumber":"CC100000100J00000001000",
+                      "companyName":"示例边界乙司","jobName":"系统运维","hrName":"李HR",
+                      "interviewTime":"2026-11-11 10:00","updateTime":"2026-11-08 15:00:00"
+                    }]}}
+                    """;
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "n11", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(nov11WithUpdate), false),
+                    LocalDateTime.of(2026, 11, 8, 15, 5));
+            assertEquals(1, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "原缺更新时间、新带更新时间改期时不得因与原举行时间比较而漏提醒");
+        }
+
+        // 3. P1-3：旧库迁移完成后，先同步一条更晚的普通聊天消息（12-21 10:05），再同步新二面列表（12-21 10:00）-> 冻结基准未被改写，二面照常提醒
+        {
+            Path dbFile = tempDir.resolve("p1-3-legacy.db");
+            SQLiteDataSource ds = new SQLiteDataSource();
+            ds.setUrl("jdbc:sqlite:" + dbFile.toAbsolutePath().toString().replace('\\', '/'));
+            try (Connection conn = ds.getConnection(); Statement st = conn.createStatement()) {
+                st.executeUpdate("""
+                        CREATE TABLE job_application_tracker (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            platform TEXT NOT NULL, job_key TEXT NOT NULL, source_row_id INTEGER,
+                            company_name TEXT, job_name TEXT, stage TEXT NOT NULL,
+                            interview_round TEXT, next_action_at TEXT, salary_notes TEXT, user_notes TEXT,
+                            applied_at TEXT NOT NULL, stage_updated_at TEXT NOT NULL,
+                            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, removed_at TEXT
+                        )
+                        """);
+                st.executeUpdate("""
+                        CREATE TABLE platform_comm_snapshot (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            platform TEXT NOT NULL, external_thread_key TEXT NOT NULL, external_job_key TEXT,
+                            matched_job_key TEXT, matched_source_row_id INTEGER,
+                            company_name TEXT, job_name TEXT, salary_text TEXT, hr_name TEXT, hr_title TEXT,
+                            comm_status TEXT NOT NULL, comm_status_label TEXT, unread_count INTEGER NOT NULL DEFAULT 0,
+                            last_message_preview TEXT, last_message_from_hr INTEGER NOT NULL DEFAULT 0,
+                            last_activity_at TEXT, last_activity_label TEXT, external_url TEXT,
+                            claim_status TEXT NOT NULL DEFAULT 'PENDING', raw_source TEXT,
+                            card_type TEXT NOT NULL DEFAULT 'NONE', followup_state TEXT NOT NULL DEFAULT 'NONE',
+                            manual_followup_locked INTEGER NOT NULL DEFAULT 0,
+                            last_synced_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                        )
+                        """);
+                st.executeUpdate("""
+                        INSERT INTO job_application_tracker
+                        (platform, job_key, source_row_id, company_name, job_name, stage, interview_round, next_action_at, applied_at, stage_updated_at, created_at, updated_at)
+                        VALUES ('zhilian', 'CC100000100J00000001000', 974, '示例旧库丙司', '运维', 'INTERVIEW_SCHEDULED', '一面', '2026-12-20 14:00',
+                                '2026-12-19 09:00:00', '2026-12-19 10:00:00', '2026-12-19 09:00:00', '2026-12-19 10:00:00')
+                        """);
+                st.executeUpdate("""
+                        INSERT INTO platform_comm_snapshot
+                        (platform, external_thread_key, external_job_key, matched_job_key, matched_source_row_id, company_name, job_name,
+                         comm_status, comm_status_label, unread_count, last_message_preview, last_message_from_hr, last_activity_at,
+                         claim_status, raw_source, card_type, last_synced_at, created_at, updated_at)
+                        VALUES ('zhilian', 'CC100000100J00000001000', 'CC100000100J00000001000', 'CC100000100J00000001000', 974, '示例旧库丙司', '运维',
+                         'INTERVIEW_INVITED', '邀面试', 0, '面试邀请 · 时间：2026-12-20 14:00', 1, '2026-12-19 10:00:00',
+                         'AUTO_LINKED', 'ZHILIAN_INTERVIEW', 'INTERVIEW_CARD', '2026-12-19 10:05:00', '2026-12-19 10:05:00', '2026-12-19 10:05:00')
+                        """);
+            }
+            ScoringSchemaInitializer init = new ScoringSchemaInitializer(ds);
+            init.ensureSchema();
+            init.ensureSchema();
+
+            MybatisConfiguration cfg = new MybatisConfiguration();
+            cfg.setMapUnderscoreToCamelCase(true);
+            cfg.setEnvironment(new Environment("p1-3", new SpringManagedTransactionFactory(), ds));
+            cfg.addMapper(JobApplicationTrackerMapper.class);
+            cfg.addMapper(JobEvaluationMapper.class);
+            cfg.addMapper(PlatformCommSnapshotMapper.class);
+            cfg.addMapper(PlatformCommSyncStateMapper.class);
+            SqlSessionTemplate sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(cfg));
+            BossService bossService = mock(BossService.class);
+            ApplicationTrackerService trackerService = new ApplicationTrackerService(
+                    sql.getMapper(JobApplicationTrackerMapper.class), bossService, sql.getMapper(JobEvaluationMapper.class));
+            PlatformCommSyncService syncService = new PlatformCommSyncService(
+                    sql.getMapper(PlatformCommSnapshotMapper.class), sql.getMapper(PlatformCommSyncStateMapper.class), trackerService, bossService);
+            BossJobDataEntity zlJob = sampleJob(974L, "zhilian", jobNum, "示例旧库丙司", "运维", "12-16K");
+            PlatformJobAdapter zlAdapter = mock(PlatformJobAdapter.class);
+            when(zlAdapter.platform()).thenReturn("zhilian");
+            CanonicalJob cj = CanonicalJob.fromBossEntity(zlJob);
+            cj.setPlatform("zhilian");
+            when(zlAdapter.listAllJobs()).thenReturn(List.of(cj));
+            when(zlAdapter.getJobById(974L)).thenReturn(cj);
+            PlatformJobAdapterRegistry reg = new PlatformJobAdapterRegistry(List.of(zlAdapter));
+            trackerService.setAdapterRegistry(reg);
+            syncService.setAdapterRegistry(reg);
+            var tx = new DataSourceTransactionManager(ds);
+            ReflectionTestUtils.setField(trackerService, "transactionManager", tx);
+            ReflectionTestUtils.setField(syncService, "transactionManager", tx);
+
+            assertEquals(0, syncService.getBadgeSummary().getInterviewInviteCount());
+
+            // 先同步普通聊天消息（12-21 10:05，晚于随后到达的二面邀请 12-21 10:00）
+            String ordinaryChat = """
+                    {"code":200,"data":{"list":[{
+                      "jobNumber":"CC100000100J00000001000","companyName":"示例旧库丙司","jobName":"运维",
+                      "hrName":"周HR","unreadCount":0,"lastSenderRole":"USER","showInterviewInviteStatus":true,
+                      "lastMsg":"好的，我会按时到","lastMsgTime":"2026-12-21 10:05:00"
+                    }]}}
+                    """;
+            syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "chat", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(ordinaryChat), false),
+                    LocalDateTime.of(2026, 12, 21, 10, 6));
+            assertEquals(0, syncService.getBadgeSummary().getInterviewInviteCount());
+
+            // 再同步正式二面列表（12-21 10:00）-> 冻结的历史基准是 12-19 10:00，绝不被 10:05 的聊天吞掉
+            String round2List = """
+                    {"code":200,"data":{"list":[{
+                      "interviewId":"iv-leg-r2","jobNumber":"CC100000100J00000001000",
+                      "companyName":"示例旧库丙司","jobName":"运维","hrName":"周HR",
+                      "interviewTime":"2026-12-23 15:00","updateTime":"2026-12-21 10:00:00"
+                    }]}}
+                    """;
+            syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "r2", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(round2List), false),
+                    LocalDateTime.of(2026, 12, 21, 10, 10));
+            assertEquals(1, syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "旧库迁移后先同步普通聊天再同步二面列表，二面邀请绝不得被普通聊天时间吞掉");
+        }
+
+        // 4. P2-1：同一场面试跨来源双向回显（聊天卡片 <-> 官方面试列表，同时间窗内）不重复提醒
+        String sameChatCard = """
+                {"code":200,"data":{"list":[{
+                  "jobNumber":"CC100000100J00000001000","companyName":"示例跨源丁司","jobName":"后端",
+                  "hrName":"陈HR","unreadCount":0,"lastSenderRole":"HR",
+                  "lastSentencePreTitle":"[面试邀请]","lastMsg":"明天下午两点面试",
+                  "lastMsgTime":"2026-12-21 10:00:00"
+                }]}}
+                """;
+        String sameOfficialList = """
+                {"code":200,"data":{"list":[{
+                  "interviewId":"iv-same-1","jobNumber":"CC100000100J00000001000",
+                  "companyName":"示例跨源丁司","jobName":"后端","hrName":"陈HR",
+                  "interviewTime":"2026-12-22 14:00","updateTime":"2026-12-21 10:01:00"
+                }]}}
+                """;
+        // 方向 A：先聊天卡片确认 -> 后官方面试列表回显 -> 0
+        {
+            Path dir = java.nio.file.Files.createDirectories(tempDir.resolve("p2-1a"));
+            TestHarness h = createHarness(dir);
+            BossJobDataEntity job = sampleJob(975L, "zhilian", jobNum, "示例跨源丁司", "后端", "15-20K");
+            h.registerPlatformJobs("zhilian", job);
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "c", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(sameChatCard), false),
+                    LocalDateTime.of(2026, 12, 21, 10, 2));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-12-22 14:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "iv", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(sameOfficialList), false),
+                    LocalDateTime.of(2026, 12, 21, 10, 5));
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "已确认聊天卡片后，同一场官方面试列表回显不应重复提醒");
+        }
+        // 方向 B：先官方面试列表确认 -> 后聊天卡片回显 -> 0
+        {
+            Path dir = java.nio.file.Files.createDirectories(tempDir.resolve("p2-1b"));
+            TestHarness h = createHarness(dir);
+            BossJobDataEntity job = sampleJob(976L, "zhilian", jobNum, "示例跨源丁司", "后端", "15-20K");
+            h.registerPlatformJobs("zhilian", job);
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "iv", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianInterviewJson(sameOfficialList), false),
+                    LocalDateTime.of(2026, 12, 21, 10, 2));
+            h.trackerService.upsertJobTracker("zhilian", job.getId(),
+                    null, "一面", "2026-12-22 14:00", null, null, false, null, false);
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount());
+
+            h.syncService.ingestPlatformBatch("zhilian",
+                    new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "c", 0,
+                            PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(sameChatCard), false),
+                    LocalDateTime.of(2026, 12, 21, 10, 5));
+            assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
+                    "已确认官方面试列表后，同一场聊天结构化卡片回显不应重复提醒");
+        }
     }
 
     private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {

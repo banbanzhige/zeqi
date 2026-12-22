@@ -141,28 +141,12 @@ public class PreScreenScoringService {
         }
     }
 
-    private Set<String> loadBlackCompanies(String platform) {
+    private BossService.BlacklistSnapshot loadBlacklistSnapshot(String platform) {
         String p = ScoringModels.normalizePlatform(platform);
         if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            return safeSet(adapterRegistry.getRequired(p).getBlackCompanies());
+            return PlatformJobAdapter.blacklistSnapshotOf(adapterRegistry.getRequired(p));
         }
-        return bossService != null ? safeSet(bossService.getBlackCompanies()) : Set.of();
-    }
-
-    private Set<String> loadBlackJobs(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            return safeSet(adapterRegistry.getRequired(p).getBlackJobs());
-        }
-        return bossService != null ? safeSet(bossService.getBlackJobs()) : Set.of();
-    }
-
-    private Set<String> loadBlackRecruiters(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            return safeSet(adapterRegistry.getRequired(p).getBlackRecruiters());
-        }
-        return bossService != null ? safeSet(bossService.getBlackRecruiters()) : Set.of();
+        return BossService.fetchLiveBlacklistSnapshot(bossService);
     }
 
     private final Map<Long, PendingRescore> pendingRescores = new ConcurrentHashMap<>();
@@ -692,15 +676,15 @@ public class PreScreenScoringService {
         return false;
     }
 
-    private record ScoringInputs(List<BossJobDataEntity> jobs, Set<String> companies, Set<String> titles,
-                                 Set<String> recruiters, Map<String, List<JobChangeItemDto>> changes) {}
+    private record ScoringInputs(List<BossJobDataEntity> jobs, BossService.BlacklistSnapshot blacklist,
+                                 Map<String, List<JobChangeItemDto>> changes) {}
 
     private record PreparedScores(long version, LocalDateTime time, ScoringInputs inputs,
                                   List<JobEvaluationEntity> scores) {}
 
     private ScoringInputs scoringInputs(String platform, List<BossJobDataEntity> jobs) {
-        return new ScoringInputs(jobs, loadBlackCompanies(platform), loadBlackJobs(platform),
-                loadBlackRecruiters(platform), jobChangeLogService == null ? Map.of()
+        return new ScoringInputs(jobs, loadBlacklistSnapshot(platform),
+                jobChangeLogService == null ? Map.of()
                         : jobChangeLogService.loadRecentChangesByJobKey(platform, 14));
     }
 
@@ -743,9 +727,12 @@ public class PreScreenScoringService {
         for (BossJobDataEntity job : batchJobs) {
             String jobKey = BossService.buildBossJobKey(job);
             if (jobKey.isBlank()) continue;
-            var peer = job.getCompanyName() == null ? null : peerStats.get(normalizeCompanyKey(job.getCompanyName()));
-            var computed = evaluateSingleJob(platform, job, profile, inputs.companies(), inputs.titles(),
-                    inputs.recruiters(), peer, inputs.changes().getOrDefault(jobKey, List.of()), now);
+            CompanyPeerStats peer = job.getCompanyName() == null ? null
+                    : peerStats.get(normalizeCompanyKey(job.getCompanyName()));
+            JobEvaluationEntity computed = evaluateSingleJob(
+                    platform, job, profile, inputs.blacklist(), peer,
+                    inputs.changes().getOrDefault(jobKey, Collections.emptyList()), now
+            );
             computed.setTrackId(trackId);
             accept.accept(computed);
             count++;
@@ -808,8 +795,37 @@ public class PreScreenScoringService {
             String platform,
             BossJobDataEntity job,
             PreferenceProfileDto profile,
+            BossService.BlacklistSnapshot blacklist,
+            CompanyPeerStats peerStats,
+            List<JobChangeItemDto> recentChanges,
+            LocalDateTime now
+    ) {
+        BossService.BlacklistSnapshot snap = blacklist != null ? blacklist : BossService.BlacklistSnapshot.EMPTY;
+        return evaluateSingleJob(platform, job, profile,
+                snap.companies(), snap.jobs(), snap.jobContents(), snap.recruiters(), peerStats, recentChanges, now);
+    }
+
+    public JobEvaluationEntity evaluateSingleJob(
+            String platform,
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
             Set<String> blackCompanies,
             Set<String> blackJobs,
+            Set<String> blackRecruiters,
+            CompanyPeerStats peerStats,
+            List<JobChangeItemDto> recentChanges,
+            LocalDateTime now
+    ) {
+        return evaluateSingleJob(platform, job, profile, blackCompanies, blackJobs, Set.of(), blackRecruiters, peerStats, recentChanges, now);
+    }
+
+    public JobEvaluationEntity evaluateSingleJob(
+            String platform,
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackJobContents,
             Set<String> blackRecruiters,
             CompanyPeerStats peerStats,
             List<JobChangeItemDto> recentChanges,
@@ -821,7 +837,7 @@ public class PreScreenScoringService {
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
 
         // 1. 硬红线判定
-        List<String> vetoReasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackRecruiters);
+        List<String> vetoReasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters);
         boolean vetoTriggered = !vetoReasons.isEmpty();
 
         // 2. 10 维本地打分（无依据诚实标 UNKNOWN）
@@ -953,35 +969,117 @@ public class PreScreenScoringService {
 
     // ==================== 硬红线判定 ====================
 
-    private List<String> evaluateHardVetos(
+    /**
+     * 判断当前黑名单与求职方向红线配置是否依赖岗位完整说明正文（JD）：
+     * 只要配置了任意「岗位正文严查」黑名单，或开启了外包/猎头代招/单休任一依赖正文的硬红线，
+     * 自动投递前就必须具备非空职位说明正文，避免“先投递、后补抓才发现踩雷”。
+     */
+    public static boolean requiresJobDescriptionForAutoDeliver(
+            PreferenceProfileDto profile,
+            Set<String> blackJobContents
+    ) {
+        if (blackJobContents != null && !blackJobContents.isEmpty()) {
+            return true;
+        }
+        if (profile != null && profile.getHardVetoRules() != null) {
+            HardVetoRules rules = profile.getHardVetoRules();
+            return rules.isVetoOutsource() || rules.isVetoHeadhunter() || rules.isVetoSingleRest();
+        }
+        return false;
+    }
+
+    /**
+     * 自动投递 / 自动打招呼前统一拦截检查（全平台共享同一套口径）：
+     * 1. 全局黑名单（公司名 / 岗位标题与标签 / 岗位正文严查 / 招聘者姓名与职位）无条件拦截；
+     * 2. 若提供当前求职方向偏好，则用户在该方向主动开启的硬红线（外包/派遣、猎头/代招、底薪、单休、学历）同样自动跳过；
+     * 3. 若已启用正文黑名单或依赖正文的硬红线，但当前岗位正文尚未获取，则暂缓自动投递（仅采集入库）。
+     */
+    public static List<String> evaluateAutoDeliverBlockReasons(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            BossService.BlacklistSnapshot blacklist
+    ) {
+        return evaluateAutoDeliverBlockReasons(job, profile, blacklist, true);
+    }
+
+    public static List<String> evaluateAutoDeliverBlockReasons(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            BossService.BlacklistSnapshot blacklist,
+            boolean fullDescriptionAvailable
+    ) {
+        BossService.BlacklistSnapshot snap = blacklist != null ? blacklist : BossService.BlacklistSnapshot.EMPTY;
+        return evaluateAutoDeliverBlockReasons(job, profile,
+                snap.companies(), snap.jobs(), snap.jobContents(), snap.recruiters(), fullDescriptionAvailable);
+    }
+
+    public static List<String> evaluateAutoDeliverBlockReasons(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackJobContents,
+            Set<String> blackRecruiters
+    ) {
+        return evaluateAutoDeliverBlockReasons(job, profile,
+                blackCompanies, blackJobs, blackJobContents, blackRecruiters, true);
+    }
+
+    public static List<String> evaluateAutoDeliverBlockReasons(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackJobContents,
+            Set<String> blackRecruiters,
+            boolean fullDescriptionAvailable
+    ) {
+        if (job == null) return List.of();
+        List<String> labels = parseStringList(job.getJobLabels());
+        BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+        List<String> reasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters);
+        if (reasons.isEmpty()
+                && requiresJobDescriptionForAutoDeliver(profile, blackJobContents)
+                && (!fullDescriptionAvailable || job.getJobDescription() == null || job.getJobDescription().isBlank())) {
+            reasons.add("岗位正文尚未获取，已暂缓自动投递（避免漏检正文黑名单/红线）");
+        }
+        return reasons;
+    }
+
+    private static List<String> evaluateHardVetos(
             BossJobDataEntity job,
             List<String> labels,
             BossService.SalaryInfo salaryInfo,
             PreferenceProfileDto profile,
             Set<String> blackCompanies,
             Set<String> blackJobs,
+            Set<String> blackJobContents,
             Set<String> blackRecruiters
     ) {
         List<String> reasons = new ArrayList<>();
+        // 全局黑名单无条件强制生效
+        reasons.addAll(BossRecommendationService.liveBlacklistHits(
+                job, blackCompanies, blackJobs, blackJobContents, blackRecruiters));
+        if (profile == null) {
+            return reasons;
+        }
         HardVetoRules rules = profile.getHardVetoRules() != null ? profile.getHardVetoRules() : new HardVetoRules();
 
         String company = safe(job.getCompanyName());
         String jobName = safe(job.getJobName());
         String hrPos = safe(job.getHrPosition());
+        String hrName = safe(job.getHrName());
         String jd = safe(job.getJobDescription());
-        String labelsText = labels != null && !labels.isEmpty() ? String.join(" ", labels) : "";
+        String labelsText = labels != null && !labels.isEmpty() ? String.join("\n", labels) : "";
 
-        if (rules.isVetoBlacklist()) {
-            reasons.addAll(BossRecommendationService.liveBlacklistHits(job, blackCompanies, blackJobs, blackRecruiters));
-        }
         if (rules.isVetoOutsource()) {
-            if (hasPositiveOutsourceSignal(company, jobName, jd + (labelsText.isBlank() ? "" : " " + labelsText))) {
-                reasons.add("命中外包/驻场红线");
+            if (hasPositiveOutsourceSignal(company, jobName, jd + (labelsText.isBlank() ? "" : "\n" + labelsText))) {
+                reasons.add("命中外包/驻场/派遣红线");
             }
         }
         if (rules.isVetoHeadhunter()) {
-            if (hrPos.contains("猎头") || hrPos.contains("獵頭")) {
-                reasons.add("命中猎头代招红线");
+            if (hasPositiveHeadhunterSignal(company, jobName, hrPos, hrName, jd, labelsText)) {
+                reasons.add("命中猎头/代招红线");
             }
         }
         if (rules.isVetoBelowFloorSalary() && profile.getHardFloorSalaryK() != null && profile.getHardFloorSalaryK() > 0) {
@@ -1006,37 +1104,172 @@ public class PreScreenScoringService {
         return reasons;
     }
 
+    private static final List<String> DISPATCH_NON_EMPLOYMENT_PREFIXES = List.of(
+            "出差", "差旅", "公", "海外", "出国", "境外", "任务", "工单", "故障", "车辆", "订单", "调度", "上门", "委", "分"
+    );
+    private static final List<String> DISPATCH_NON_EMPLOYMENT_SUFFIXES = List.of(
+            "学习", "培训", "考察", "交流", "进修", "深造", "出国", "任务", "工单", "工作", "订单", "车辆", "人员去", "师傅", "团队"
+    );
+    private static final List<String> AGENCY_CHANNEL_SUFFIXES = List.of(
+            "渠道", "供应商", "厂商", "服务商", "机构", "合作", "资源", "管理"
+    );
+
     /**
-     * 外包/驻场硬红线判定：
-     * 1. 排除否定句式（非外包、无需驻场、不要求驻场、非劳务派遣等）；
+     * 外包/驻场/派遣硬红线判定：
+     * 1. 排除否定句式（非外包、无需驻场、不要求驻场、非劳务派遣、非劳务派遣制等）；
      * 2. 排除甲方管理/对接外包供应商等非本岗位用工方式描述（如「甲方直招，负责管理外包供应商」「对接外包团队」）；
-     * 3. 仅当确切描述本岗位用工性质为外包/驻场/劳务派遣/人力外派时触发硬红线。
+     * 3. 统一在完整短语起点判定派遣语义（劳务派遣/人才派遣/派遣制/派遣工等）并规避“出差派遣/派遣学习/工单派遣工作”误杀。
      */
     public static boolean hasPositiveOutsourceSignal(String company, String jobName, String jd) {
-        String[] terms = { "外包", "驻场", "劳务派遣", "人力外派" };
+        String[] explicitTerms = { "外包", "驻场", "人力外派" };
         String safeCompany = safe(company);
         if (!safeCompany.isBlank()) {
-            for (String term : terms) {
+            for (String term : explicitTerms) {
                 if (containsPositiveTerm(safeCompany, term)) {
                     return true;
                 }
             }
+            if (containsEmploymentDispatch(safeCompany, true)) {
+                return true;
+            }
         }
         String safeTitle = safe(jobName);
         if (!safeTitle.isBlank()) {
-            for (String term : terms) {
+            for (String term : explicitTerms) {
                 if (containsDirectEmploymentOutsource(safeTitle, term)) {
                     return true;
                 }
             }
+            if (containsEmploymentDispatch(safeTitle, false)) {
+                return true;
+            }
         }
         String safeJd = safe(jd);
         if (!safeJd.isBlank()) {
-            for (String term : terms) {
+            for (String term : explicitTerms) {
                 if (containsDirectEmploymentOutsource(safeJd, term)) {
                     return true;
                 }
             }
+            if (containsEmploymentDispatch(safeJd, false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final List<String> COMPOUND_DISPATCH_PREFIXES = List.of(
+            "劳务", "人才", "人员", "用工", "员工", "岗位", "项目"
+    );
+
+    private static boolean containsEmploymentDispatch(String text, boolean isCompanyName) {
+        if (text == null || text.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        String target = "派遣";
+        int idx = lower.indexOf(target);
+        while (idx >= 0) {
+            int end = idx + target.length();
+            boolean isCompoundEmployment = idx >= 2
+                    && COMPOUND_DISPATCH_PREFIXES.contains(lower.substring(idx - 2, idx));
+            int phraseStart = isCompoundEmployment ? idx - 2 : idx;
+            boolean negated = isPrecededByNegation(lower, phraseStart);
+            boolean vendorCtx = !isCompanyName && isVendorManagementContext(lower, phraseStart, end);
+            boolean nonEmploymentCtx = !isCompoundEmployment && isNonEmploymentDispatchContext(lower, idx, end);
+            if (!negated && !vendorCtx && !nonEmploymentCtx) {
+                return true;
+            }
+            idx = lower.indexOf(target, end);
+        }
+        return false;
+    }
+
+    private static boolean isNonEmploymentDispatchContext(String lower, int matchStart, int matchEnd) {
+        String prefix = lower.substring(Math.max(0, matchStart - 4), matchStart);
+        for (String p : DISPATCH_NON_EMPLOYMENT_PREFIXES) {
+            if (prefix.endsWith(p)) return true;
+        }
+        String suffix = lower.substring(matchEnd, Math.min(lower.length(), matchEnd + 5));
+        for (String s : DISPATCH_NON_EMPLOYMENT_SUFFIXES) {
+            if (suffix.startsWith(s)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 猎头 / 代招硬红线判定（不把“人力资源”泛化写死，避免误杀 HR 求职者）：
+     * 1. HR 职位或称呼含 猎头 / 獵頭 / 猎聘顾问 / RPO；
+     * 2. 公司名、岗位标题、标签或 JD 含正向 代招 / 猎头 / RPO（自动跳过否定句与企业内部 HR 管理猎头渠道语境）。
+     */
+    public static boolean hasPositiveHeadhunterSignal(
+            String company, String jobName, String hrPos, String hrName, String jd, String labelsText
+    ) {
+        String recruiterText = (safe(hrPos) + "\n" + safe(hrName)).toLowerCase(Locale.ROOT);
+        if (!recruiterText.isBlank()) {
+            if (containsPositiveTerm(recruiterText, "猎头")
+                    || containsPositiveTerm(recruiterText, "獵頭")
+                    || containsPositiveTerm(recruiterText, "猎聘顾问")
+                    || containsDirectAgencyToken(recruiterText, "rpo")) {
+                return true;
+            }
+        }
+        String[] fields = { safe(company), safe(jobName), safe(labelsText), safe(jd) };
+        for (String field : fields) {
+            if (field.isBlank()) continue;
+            if (containsDirectEmploymentOutsource(field, "代招")) {
+                return true;
+            }
+            if (containsDirectAgencyTerm(field, "猎头")
+                    || containsDirectAgencyTerm(field, "獵頭")
+                    || containsDirectAgencyToken(field, "rpo")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsDirectAgencyTerm(String text, String term) {
+        if (text == null || text.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        String target = term.toLowerCase(Locale.ROOT);
+        int idx = lower.indexOf(target);
+        while (idx >= 0) {
+            int end = idx + target.length();
+            if (!isPrecededByNegation(lower, idx)
+                    && !isVendorManagementContext(lower, idx, end)
+                    && !isAgencyChannelContext(lower, end)) {
+                return true;
+            }
+            idx = lower.indexOf(target, end);
+        }
+        return false;
+    }
+
+    private static boolean containsDirectAgencyToken(String text, String asciiToken) {
+        if (text == null || text.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        String target = asciiToken.toLowerCase(Locale.ROOT);
+        int hayLen = lower.length();
+        int termLen = target.length();
+        int idx = lower.indexOf(target);
+        while (idx >= 0) {
+            int end = idx + termLen;
+            boolean leftOk = idx == 0 || !isAsciiAlphaNum(lower.charAt(idx - 1));
+            boolean rightOk = end >= hayLen || !isRightBoundaryBlocked(lower.charAt(end));
+            if (leftOk && rightOk
+                    && !isPrecededByNegation(lower, idx)
+                    && !isVendorManagementContext(lower, idx, end)
+                    && !isAgencyChannelContext(lower, end)) {
+                return true;
+            }
+            idx = lower.indexOf(target, idx + 1);
+        }
+        return false;
+    }
+
+    private static boolean isAgencyChannelContext(String lower, int matchEnd) {
+        String suffix = lower.substring(matchEnd, Math.min(lower.length(), matchEnd + 5));
+        for (String s : AGENCY_CHANNEL_SUFFIXES) {
+            if (suffix.startsWith(s)) return true;
         }
         return false;
     }
@@ -1057,12 +1290,15 @@ public class PreScreenScoringService {
     }
 
     private static boolean isVendorManagementContext(String lower, int matchStart, int matchEnd) {
-        // 检查词后紧跟的供应商/管理名词（如：外包供应商、外包厂商、外包服务商、外包管理）
+        // 检查词后紧跟的供应商/管理名词（如：外包供应商、外包厂商、外包服务商、外包管理、外包团队管理）
         String suffix = lower.substring(matchEnd, Math.min(lower.length(), matchEnd + 6));
         for (String noun : VENDOR_NOUNS) {
             if (suffix.startsWith(noun)) {
                 return true;
             }
+        }
+        if (suffix.startsWith("团队管理") || suffix.startsWith("人员管理") || suffix.startsWith("合作管理")) {
+            return true;
         }
         // 检查同一分句内词前紧邻的甲方管理/协同动词（如：管理外包团队、对接外包、配合驻场客户、与外包团队协同）
         int windowStart = Math.max(0, matchStart - 10);
@@ -2018,16 +2254,30 @@ public class PreScreenScoringService {
     }
 
     /**
-     * 复用与评分阶段完全一致的排雷词匹配逻辑（ASCII 词边界 + 中文否定前缀保护）。
+     * 复用与评分阶段完全一致的排雷词匹配逻辑（同时校验 ASCII 词边界与中文否定前缀保护，覆盖中英及数字词如 996 / RPO / Java）。
      */
     public static boolean matchesExcludeKeyword(String haystackLower, String rawKeyword) {
         if (haystackLower == null || haystackLower.isBlank() || rawKeyword == null || rawKeyword.isBlank()) {
             return false;
         }
-        String trimmed = rawKeyword.trim();
-        return isAsciiAlphaNum(trimmed.toLowerCase(Locale.ROOT).charAt(0))
-                ? matchesTerm(haystackLower, trimmed)
-                : containsPositiveTerm(haystackLower, trimmed);
+        String term = rawKeyword.trim().toLowerCase(Locale.ROOT);
+        int termLen = term.length();
+        boolean startsAscii = isAsciiAlphaNum(term.charAt(0));
+        char last = term.charAt(termLen - 1);
+        boolean endsAscii = isAsciiAlphaNum(last);
+        boolean endsPlusOrHash = last == '+' || last == '#';
+        int hayLen = haystackLower.length();
+        int idx = haystackLower.indexOf(term);
+        while (idx >= 0) {
+            boolean leftOk = !startsAscii || idx == 0 || !isAsciiAlphaNum(haystackLower.charAt(idx - 1));
+            int end = idx + termLen;
+            boolean rightOk = (!endsAscii && !endsPlusOrHash) || end >= hayLen || !isRightBoundaryBlocked(haystackLower.charAt(end));
+            if (leftOk && rightOk && !isPrecededByNegation(haystackLower, idx)) {
+                return true;
+            }
+            idx = haystackLower.indexOf(term, idx + 1);
+        }
+        return false;
     }
 
     public static boolean matchesExcludeKeyword(

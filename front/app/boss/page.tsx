@@ -305,7 +305,7 @@ export default function BossPage() {
     }
     const subtab = params.get('subtab')
     if (subtab === 'blacklist') {
-      window.location.replace('/env-config?tab=blacklist')
+      window.location.replace('/preferences?tab=redlines')
       return
     }
     const grades = (params.get('grades') ?? '').split(',')
@@ -2539,8 +2539,8 @@ export default function BossPage() {
                       <Send className={`h-4 w-4 shrink-0 ${config.autoGreet === 1 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'}`} />
                       <span>自动批量打招呼</span>
                       <InfoTip
-                        maxWidth={340}
-                        content="仅控制「增量快扫 / 定时监控 / 全量采集」期间是否自动向 HR 发消息；关闭时为纯采集安全模式（0 LLM 消耗、绝不主动发信），手动点「打招呼」仍会先弹确认框。"
+                        maxWidth={360}
+                        content="仅控制「增量快扫 / 定时监控 / 全量采集」期间是否自动向 HR 发消息；关闭时为纯采集安全模式（0 LLM 消耗、绝不主动发信），手动点「打招呼」仍会先弹确认框。开启时会自动跳过全局黑名单以及当前方向已开启的硬红线（D 级）岗位。"
                       />
                       {config.autoGreet === 1 ? (
                         <span className="inline-flex items-center rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-2.5 py-0.5 text-[11px] font-semibold">

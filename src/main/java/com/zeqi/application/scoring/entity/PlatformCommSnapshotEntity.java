@@ -109,6 +109,22 @@ public class PlatformCommSnapshotEntity {
     @TableField("job_availability_checked_at")
     private LocalDateTime jobAvailabilityCheckedAt;
 
+    /** 0=初始态，1=当前这场面试邀请已由用户确认/排期处理，-1=确认后又收到新一轮正式面试邀约需重新提醒 */
+    @TableField("invite_acked")
+    private Integer inviteAcked;
+
+    /** 面试判定证据来源：STRUCTURED_CARD / OFFICIAL_LABEL / null（历史旧版未知来源） */
+    @TableField("interview_evidence")
+    private String interviewEvidence;
+
+    /** 独立面试事件指纹（与普通聊天消息解耦，避免智联/Boss 普通回复干扰新一轮面试判定） */
+    @TableField("interview_event_key")
+    private String interviewEventKey;
+
+    /** 独立面试事件时间戳（仅反映面试卡片/面试列表本身的时间，不随普通聊天推进） */
+    @TableField("interview_event_at")
+    private LocalDateTime interviewEventAt;
+
     @TableField("last_synced_at")
     private LocalDateTime lastSyncedAt;
 

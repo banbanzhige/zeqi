@@ -526,7 +526,8 @@ public class ResumeTailorService {
                 .build();
 
         if (tailoredMarkdown.length() < 80) {
-            tailoredMarkdown = buildAdviceChecklistMarkdown(dto);
+            String synthesized = buildSynthesizedTailoredResumeMarkdown(dto, draft, sourceResumeMd);
+            tailoredMarkdown = !synthesized.isBlank() ? synthesized : buildAdviceChecklistMarkdown(dto);
         }
         dto.setTailoredMarkdown(tailoredMarkdown);
 
@@ -779,60 +780,57 @@ public class ResumeTailorService {
         return ResumeSanitizer.sanitizeField(sb.toString());
     }
 
-    private static String assembleFallbackTailoredMarkdown(
-            String jobTitle,
-            String companyName,
-            String positioning,
-            String summary,
-            ParsedResumeDraftDto draft,
-            List<ParsedResumeProjectDto> projects,
-            List<ResumeRewriteItemDto> rewrites,
-            List<ResumeKeywordAlignmentDto> alignments
+    /**
+     * 判断存储的正文是否仅为旧版「优化建议清单」而非完整定制版简历。
+     */
+    public static boolean isChecklistOnlyMarkdown(String markdown) {
+        if (markdown == null || markdown.isBlank()) return true;
+        String trimmed = markdown.trim();
+        int firstNewline = trimmed.indexOf('\n');
+        String firstLine = firstNewline >= 0 ? trimmed.substring(0, firstNewline) : trimmed;
+        return firstLine.startsWith("# ") && firstLine.contains("简历优化建议清单");
+    }
+
+    /**
+     * 零编造、0-Token 将结构化岗位优化建议与来源原版简历合并为「岗位定制版完整简历 Markdown」，
+     * 与「AI 参谋 → 简历优化与导出」共用同一合成内核，支持一键预览、打印存 PDF、导出 .md 与渲染图片简历。
+     */
+    public static String buildSynthesizedTailoredResumeMarkdown(
+            ResumeTailorWorkbenchDto report,
+            ParsedResumeDraftDto sourceDraft,
+            String sourceSanitizedText
     ) {
-        StringBuilder sb = new StringBuilder();
-        String title = !positioning.isBlank()
-                ? positioning
-                : (!companyName.isBlank() ? companyName + " · " + jobTitle + " 定制简历" : jobTitle + " 定制简历");
-        sb.append("# ").append(title).append("\n\n");
-        if (!summary.isBlank()) {
-            sb.append("## 个人优势\n").append(summary).append("\n\n");
-        }
-        List<String> matchedSkills = new ArrayList<>();
-        for (ResumeKeywordAlignmentDto ka : alignments) {
-            if ("MATCHED".equals(ka.getStatus()) || "EMPHASIZE".equals(ka.getStatus())) {
-                matchedSkills.add(ka.getKeyword());
+        if (report == null) return "";
+        BossJobDataEntity job = new BossJobDataEntity();
+        job.setCompanyName(safe(report.getTargetCompanyName()));
+        job.setJobName(safe(report.getTargetJobTitle()));
+
+        ScoringModels.PreferenceProfileDto profile = null;
+        List<ParsedResumeProjectDto> projects = Collections.emptyList();
+        if (sourceDraft != null) {
+            profile = ScoringModels.PreferenceProfileDto.builder()
+                    .userDegree(safe(sourceDraft.getUserDegree()))
+                    .homeCity(safe(sourceDraft.getHomeCity()))
+                    .coreSkills(sourceDraft.getCoreSkills() != null ? sourceDraft.getCoreSkills() : Collections.emptyList())
+                    .bonusSkills(sourceDraft.getBonusSkills() != null ? sourceDraft.getBonusSkills() : Collections.emptyList())
+                    .build();
+            if (sourceDraft.getProjects() != null) {
+                projects = sourceDraft.getProjects();
             }
         }
-        if (draft != null && draft.getCoreSkills() != null) {
-            for (String s : draft.getCoreSkills()) {
-                if (!matchedSkills.contains(s)) matchedSkills.add(s);
-            }
-        }
-        if (!matchedSkills.isEmpty()) {
-            sb.append("## 核心技能\n- ").append(String.join("、", matchedSkills)).append("\n\n");
-        }
-        if (projects != null && !projects.isEmpty()) {
-            sb.append("## 核心项目与工作经历\n");
-            for (ParsedResumeProjectDto p : projects) {
-                if (p == null || p.getName() == null || p.getName().isBlank()) continue;
-                sb.append("### ").append(p.getName());
-                if (p.getRole() != null && !p.getRole().isBlank()) sb.append(" · ").append(p.getRole());
-                if (p.getPeriod() != null && !p.getPeriod().isBlank()) sb.append("（").append(p.getPeriod()).append("）");
-                sb.append("\n");
-                for (ResumeRewriteItemDto rw : rewrites) {
-                    if (rw.getProjectName() != null && rw.getProjectName().equalsIgnoreCase(p.getName())) {
-                        sb.append("- ").append(rw.getSuggestedRewrite()).append("\n");
-                    }
-                }
-                if (p.getHighlights() != null) {
-                    for (String hl : p.getHighlights()) {
-                        if (hl != null && !hl.isBlank()) sb.append("- ").append(hl).append("\n");
-                    }
-                }
-                sb.append("\n");
-            }
-        }
-        return truncate(sb.toString().trim(), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+
+        ResumeTailorPackDto pack = ResumeTailorPackDto.builder()
+                .targetPositioning(report.getTargetPositioning())
+                .tailoredSummary(report.getTailoredSummary())
+                .priorityOrder(report.getPriorityOrder() != null ? report.getPriorityOrder() : Collections.emptyList())
+                .rewriteSuggestions(report.getRewriteSuggestions() != null ? report.getRewriteSuggestions() : Collections.emptyList())
+                .keywordAlignments(report.getKeywordAlignments() != null ? report.getKeywordAlignments() : Collections.emptyList())
+                .trimSuggestions(report.getTrimSuggestions() != null ? report.getTrimSuggestions() : Collections.emptyList())
+                .build();
+
+        String cleanSource = sourceSanitizedText != null ? sourceSanitizedText.trim() : "";
+        String synthesized = AiDeepAnalysisService.buildTailoredResumeMarkdown(job, profile, cleanSource, pack, projects);
+        return truncate(ResumeSanitizer.sanitizeForExternalAi(synthesized), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
     }
 
     private List<BossJobDataEntity> loadPlatformJobs(String platform) {

@@ -383,11 +383,16 @@ public class BossConfigController {
      */
     @PostMapping("/blacklist")
     public BlacklistEntity addBlacklist(@RequestBody BlacklistEntity blacklist) {
-        // 添加黑名单，将keyword映射到value
-        String value = blacklist.getValue() != null ? blacklist.getValue() : "";
-        String type = blacklist.getType() != null ? blacklist.getType() : "boss";
+        String value = blacklist.getValue() != null ? blacklist.getValue().trim() : "";
+        String rawType = blacklist.getType() != null ? blacklist.getType().trim().toLowerCase(java.util.Locale.ROOT) : "company";
+        String type = switch (rawType) {
+            case "company", "job", "job_content", "recruiter" -> rawType;
+            default -> "company";
+        };
+        blacklist.setType(type);
+        blacklist.setValue(value);
 
-        boolean success = bossService.addBlacklist(type, value);
+        boolean success = !value.isBlank() && bossService.addBlacklist(type, value);
         if (success) {
             triggerBlacklistScoringRefresh();
             if (jobFeedbackService != null && "company".equalsIgnoreCase(type) && !value.isBlank()

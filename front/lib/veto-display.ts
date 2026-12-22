@@ -1,13 +1,14 @@
 /**
  * 红线与黑名单命中提示的展示辅助：
- * - 在隐私模式（Alt + P）下自动遮蔽公司黑名单命中词（避免暴露现东家名称）与个人底薪红线数值；
- * - 辅助岗位详情抽屉识别应直达「全局黑名单」还是「求职意向 → 避坑与红线」。
+ * - 在隐私模式（Alt + P）下自动遮蔽公司/招聘者黑名单命中词（避免暴露现东家或具体人名）与个人底薪红线数值；
+ * - 辅助岗位详情抽屉识别跳转到「求职意向 → 避坑与红线」时展示最贴切的按钮文案。
  */
 export function isBlacklistVetoReason(reason: string): boolean {
   const s = (reason || '').trim()
   return (
     s.includes('命中公司黑名单') ||
     s.includes('命中职位黑名单') ||
+    s.includes('命中岗位正文黑名单') ||
     s.includes('命中招聘者黑名单') ||
     s.includes('黑名单')
   )
@@ -22,6 +23,9 @@ export function maskVetoReasonForPrivacy(reason: string, privacyMode: boolean): 
 
   if (body.startsWith('命中公司黑名单（') || body.startsWith('命中公司黑名单(')) {
     return `${prefix}命中公司黑名单（已隐私遮蔽）`
+  }
+  if (body.startsWith('命中招聘者黑名单（') || body.startsWith('命中招聘者黑名单(')) {
+    return `${prefix}命中招聘者黑名单（已隐私遮蔽）`
   }
 
   return reason.replace(/低于底薪红线[（(].*[）)]$/u, '低于底薪红线（已隐私遮蔽）')

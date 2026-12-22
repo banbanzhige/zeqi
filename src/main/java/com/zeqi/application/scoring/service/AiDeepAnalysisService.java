@@ -116,31 +116,13 @@ public class AiDeepAnalysisService {
                 ? bossService.getBossJobById(id) : null;
     }
 
-    private Set<String> loadBlackCompanies(String platform) {
+    private BossService.BlacklistSnapshot loadBlacklistSnapshot(String platform) {
         String p = ScoringModels.normalizePlatform(platform);
         if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            Set<String> s = adapterRegistry.getRequired(p).getBlackCompanies();
-            return s != null ? s : Set.of();
+            return com.zeqi.application.scoring.platform.PlatformJobAdapter.blacklistSnapshotOf(
+                    adapterRegistry.getRequired(p));
         }
-        return bossService != null && bossService.getBlackCompanies() != null ? bossService.getBlackCompanies() : Set.of();
-    }
-
-    private Set<String> loadBlackJobs(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            Set<String> s = adapterRegistry.getRequired(p).getBlackJobs();
-            return s != null ? s : Set.of();
-        }
-        return bossService != null && bossService.getBlackJobs() != null ? bossService.getBlackJobs() : Set.of();
-    }
-
-    private Set<String> loadBlackRecruiters(String platform) {
-        String p = ScoringModels.normalizePlatform(platform);
-        if (adapterRegistry != null && adapterRegistry.find(p).isPresent()) {
-            Set<String> s = adapterRegistry.getRequired(p).getBlackRecruiters();
-            return s != null ? s : Set.of();
-        }
-        return bossService != null && bossService.getBlackRecruiters() != null ? bossService.getBlackRecruiters() : Set.of();
+        return BossService.fetchLiveBlacklistSnapshot(bossService);
     }
 
     private volatile LlmCaller llmCaller;
@@ -1467,13 +1449,10 @@ public class AiDeepAnalysisService {
 
     private VetoState resolveInheritedHardVeto(String normPlatform, BossJobDataEntity job, String jobKey, PreferenceProfileDto profile, long trackId) {
         JobEvaluationEntity pre = findExistingPreScreenEvaluation(normPlatform, jobKey, trackId);
-        boolean vetoBlacklist = profile.getHardVetoRules() == null || profile.getHardVetoRules().isVetoBlacklist();
         EvaluationSummaryDto checked = BossRecommendationService.applyLiveBlacklistGuard(
                 pre != null ? BossRecommendationService.toSummaryDto(pre) : null, job,
                 pre != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(pre.getPromptVersion()),
-                vetoBlacklist, vetoBlacklist ? loadBlackCompanies(normPlatform) : Set.of(),
-                vetoBlacklist ? loadBlackJobs(normPlatform) : Set.of(),
-                vetoBlacklist ? loadBlackRecruiters(normPlatform) : Set.of());
+                true, loadBlacklistSnapshot(normPlatform));
         return checked != null && checked.isVetoTriggered()
                 ? new VetoState(true, checked.getVetoReasons()) : new VetoState(false, List.of());
     }

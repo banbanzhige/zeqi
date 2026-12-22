@@ -126,9 +126,12 @@ public class Boss {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @Setter
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
-    private Set<String> blackCompanies;
-    private Set<String> blackRecruiters;
-    private Set<String> blackJobs;
+    private BossService.BlacklistSnapshot blacklistSnapshot = BossService.BlacklistSnapshot.EMPTY;
+    private long loadedBlacklistVersion = -1L;
+    private boolean blacklistUnavailable = false;
+    private boolean blacklistDegradeNotified = false;
+    @Setter
+    private com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto activeTrackProfile;
     // 记录 encryptId -> encryptUserId 的映射，用于后续更新投递状态
     private final ConcurrentMap<String, String> encryptIdToUserId = new ConcurrentHashMap<>();
     @Setter
@@ -430,18 +433,232 @@ public class Boss {
 
     public void prepare() {
         deliveredImageOutcomes.clear();
+        this.blacklistSnapshot = BossService.BlacklistSnapshot.EMPTY;
+        this.loadedBlacklistVersion = -1L;
+        this.blacklistUnavailable = false;
+        this.blacklistDegradeNotified = false;
         // 调整 boss_data 表结构：将 encrypt_id、encrypt_user_id 前置
         try { bossService.ensureBossDataColumnOrder(); } catch (Throwable ignore) {}
-        // 从数据库加载黑名单
-        this.blackCompanies = bossService.getBlackCompanies();
-        this.blackRecruiters = bossService.getBlackRecruiters();
-        this.blackJobs = bossService.getBlackJobs();
-
-        log.info("黑名单加载完成: 公司({}) 招聘者({}) 职位({})",
-                blackCompanies != null ? blackCompanies.size() : 0,
-                blackRecruiters != null ? blackRecruiters.size() : 0,
-                blackJobs != null ? blackJobs.size() : 0);
+        // 从数据库加载黑名单（任意一类读取失败时降级为纯采集，暂停自动打招呼，绝不放行）
+        BossService.BlacklistSnapshot loaded = refreshBlacklistOrDegrade();
+        if (loaded != null) {
+            log.info("黑名单加载完成: 公司({}) 招聘者({}) 职位标题({}) 岗位正文({})",
+                    loaded.companies().size(),
+                    loaded.recruiters().size(),
+                    loaded.jobs().size(),
+                    loaded.jobContents().size());
+        }
         // 不在页面初始化阶段入库，仅用于后续点击卡片时按需入库
+    }
+
+    private BossService.BlacklistSnapshot refreshBlacklistOrDegrade() {
+        if (blacklistUnavailable) {
+            return null;
+        }
+        if (bossService == null) {
+            blacklistSnapshot = BossService.BlacklistSnapshot.EMPTY;
+            return blacklistSnapshot;
+        }
+        try {
+            BossService.BlacklistSnapshot latest = BossService.fetchLiveBlacklistSnapshot(bossService);
+            long prevVersion = loadedBlacklistVersion;
+            blacklistSnapshot = latest != null ? latest : BossService.BlacklistSnapshot.EMPTY;
+            loadedBlacklistVersion = blacklistSnapshot.version();
+            if (prevVersion > 0L && loadedBlacklistVersion > 0L && prevVersion != loadedBlacklistVersion) {
+                log.info("检测到全局黑名单已更新（版本 v{} -> v{}）：公司({}) 招聘者({}) 职位标题({}) 岗位正文({})",
+                        prevVersion, loadedBlacklistVersion,
+                        blacklistSnapshot.companies().size(),
+                        blacklistSnapshot.recruiters().size(),
+                        blacklistSnapshot.jobs().size(),
+                        blacklistSnapshot.jobContents().size());
+            }
+            return blacklistSnapshot;
+        } catch (Exception e) {
+            blacklistUnavailable = true;
+            log.warn("读取全局黑名单失败，为防止误投已屏蔽对象，本轮已自动降级为纯采集模式（暂停自动打招呼）: {}", e.getMessage());
+            if (!blacklistDegradeNotified) {
+                blacklistDegradeNotified = true;
+                if (progressCallback != null) {
+                    progressCallback.accept("读取全局黑名单失败，已自动降级为纯采集模式并暂停自动打招呼", 0, 0);
+                }
+            }
+            return null;
+        }
+    }
+
+    boolean isBlacklistUnavailable() {
+        return blacklistUnavailable;
+    }
+
+    List<String> evaluateBossBlacklistHits(com.zeqi.application.entity.BossJobDataEntity entity) {
+        if (entity == null) return List.of();
+        BossService.BlacklistSnapshot live = refreshBlacklistOrDegrade();
+        if (live == null) {
+            return List.of();
+        }
+        return com.zeqi.application.scoring.service.BossRecommendationService.liveBlacklistHits(entity, live);
+    }
+
+    List<String> evaluateBossAutoGreetBlockReasons(com.zeqi.application.entity.BossJobDataEntity entity) {
+        if (entity == null) return List.of();
+        BossService.BlacklistSnapshot live = refreshBlacklistOrDegrade();
+        if (blacklistUnavailable || live == null) {
+            return List.of("全局黑名单读取失败，已降级为纯采集并暂停自动打招呼");
+        }
+        return com.zeqi.application.scoring.service.PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                entity, activeTrackProfile, live);
+    }
+
+    private BossService.BlacklistSnapshot refreshBlacklistSnapshotIfChanged() {
+        if (blacklistUnavailable) {
+            return null;
+        }
+        if (bossService == null) {
+            return blacklistSnapshot != null ? blacklistSnapshot : BossService.BlacklistSnapshot.EMPTY;
+        }
+        try {
+            long liveVer = bossService.getBlacklistVersion();
+            if (liveVer > 0L && loadedBlacklistVersion == liveVer && blacklistSnapshot != null) {
+                return blacklistSnapshot;
+            }
+        } catch (Exception e) {
+            return refreshBlacklistOrDegrade();
+        }
+        return refreshBlacklistOrDegrade();
+    }
+
+    List<String> recheckAutoGreetBlocksBeforeClick(com.zeqi.application.entity.BossJobDataEntity entity) {
+        if (entity == null) return List.of();
+        BossService.BlacklistSnapshot live = refreshBlacklistSnapshotIfChanged();
+        if (blacklistUnavailable || live == null) {
+            return List.of("全局黑名单读取失败，已降级为纯采集并暂停自动打招呼");
+        }
+        return com.zeqi.application.scoring.service.PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                entity, activeTrackProfile, live);
+    }
+
+    private SingleDeliverResult checkBatchGlobalBlacklistBeforeDeliver(com.zeqi.application.entity.BossJobDataEntity candidate) {
+        if (candidate == null) return null;
+        BossService.BlacklistSnapshot live = refreshBlacklistOrDegrade();
+        if (blacklistUnavailable || live == null) {
+            return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
+                    "读取全局黑名单失败，已跳过本次批量打招呼（防止误投已屏蔽对象）", true, false,
+                    ImageResumeOutcome.NOT_REQUESTED);
+        }
+        List<String> hits = com.zeqi.application.scoring.service.BossRecommendationService.liveBlacklistHits(candidate, live);
+        if (!hits.isEmpty()) {
+            return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
+                    "补抓岗位详情后命中全局黑名单（" + String.join("；", hits) + "），已自动跳过打招呼", true, false,
+                    ImageResumeOutcome.NOT_REQUESTED);
+        }
+        if (live.hasJobContentRules()
+                && (candidate.getJobDescription() == null || candidate.getJobDescription().isBlank())) {
+            return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
+                    "未获取到完整岗位正文，因已配置正文严查黑名单已自动跳过（请点开岗位单岗核对）", true, false,
+                    ImageResumeOutcome.NOT_REQUESTED);
+        }
+        return null;
+    }
+
+    private static com.zeqi.application.entity.BossJobDataEntity copyBossEntityForDetailCheck(
+            com.zeqi.application.entity.BossJobDataEntity src, Job job
+    ) {
+        com.zeqi.application.entity.BossJobDataEntity copy = new com.zeqi.application.entity.BossJobDataEntity();
+        if (src != null) {
+            copy.setId(src.getId());
+            copy.setEncryptId(src.getEncryptId());
+            copy.setEncryptUserId(src.getEncryptUserId());
+            copy.setCompanyName(src.getCompanyName());
+            copy.setJobName(src.getJobName());
+            copy.setSalary(src.getSalary());
+            copy.setLocation(src.getLocation());
+            copy.setHrName(src.getHrName());
+            copy.setHrPosition(src.getHrPosition());
+            copy.setJobDescription(src.getJobDescription());
+            copy.setJobLabels(src.getJobLabels());
+        } else if (job != null) {
+            copy.setCompanyName(job.getCompanyName());
+            copy.setJobName(job.getJobName());
+            copy.setSalary(job.getSalary());
+            copy.setHrName(job.getRecruiter());
+            copy.setJobDescription(job.getJobInfo());
+        }
+        return copy;
+    }
+
+    static boolean mergeBossDetailJsonIntoEntity(
+            String body,
+            com.zeqi.application.entity.BossJobDataEntity target,
+            String expectedEncryptId
+    ) {
+        if (body == null || body.isBlank() || target == null) return false;
+        try {
+            JSONObject root = new JSONObject(body);
+            JSONObject zpData = root.optJSONObject("zpData");
+            if (zpData == null) return false;
+            JSONObject jobInfo = zpData.optJSONObject("jobInfo");
+            String expected = (expectedEncryptId != null && !expectedEncryptId.isBlank())
+                    ? expectedEncryptId.trim()
+                    : (target.getEncryptId() != null ? target.getEncryptId().trim() : "");
+            if (!expected.isBlank()) {
+                String respEncryptId = jobInfo != null ? jobInfo.optString("encryptId", "").trim() : "";
+                if (respEncryptId.isBlank() || !expected.equals(respEncryptId)) {
+                    return false;
+                }
+            }
+            if (jobInfo != null) {
+                String desc = jobInfo.optString("postDescription", "");
+                if (!desc.isBlank()) target.setJobDescription(desc.trim());
+                String title = jobInfo.optString("jobName", "");
+                if (!title.isBlank() && (target.getJobName() == null || target.getJobName().isBlank())) {
+                    target.setJobName(title.trim());
+                }
+            }
+            JSONObject brandInfo = zpData.optJSONObject("brandComInfo");
+            if (brandInfo != null) {
+                String comp = brandInfo.optString("brandName", "");
+                if (!comp.isBlank() && (target.getCompanyName() == null || target.getCompanyName().isBlank())) {
+                    target.setCompanyName(comp.trim());
+                }
+            }
+            JSONObject bossInfo = zpData.optJSONObject("bossInfo");
+            if (bossInfo != null) {
+                String hrName = bossInfo.optString("name", "");
+                if (!hrName.isBlank()) target.setHrName(hrName.trim());
+                String hrTitle = bossInfo.optString("title", "");
+                if (!hrTitle.isBlank()) target.setHrPosition(hrTitle.trim());
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean matchesBossDetailJsonExpectedEncryptId(String body, String expectedEncryptId) {
+        if (expectedEncryptId == null || expectedEncryptId.isBlank()) return true;
+        if (body == null || body.isBlank()) return false;
+        try {
+            JSONObject root = new JSONObject(body);
+            JSONObject zpData = root.optJSONObject("zpData");
+            JSONObject jobInfo = zpData != null ? zpData.optJSONObject("jobInfo") : null;
+            String respEncryptId = jobInfo != null ? jobInfo.optString("encryptId", "").trim() : "";
+            return respEncryptId.isBlank() || expectedEncryptId.trim().equals(respEncryptId);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static com.zeqi.application.entity.BossJobDataEntity buildTempBossFilterEntity(
+            String companyName, String jobName, String hrName, String hrPosition, String jobDesc, String salary
+    ) {
+        com.zeqi.application.entity.BossJobDataEntity temp = new com.zeqi.application.entity.BossJobDataEntity();
+        temp.setCompanyName(companyName);
+        temp.setJobName(jobName);
+        temp.setHrName(hrName);
+        temp.setHrPosition(hrPosition);
+        temp.setJobDescription(jobDesc);
+        temp.setSalary(salary);
+        return temp;
     }
 
     /**
@@ -666,6 +883,20 @@ public class Boss {
             Long trackIdOverride,
             PreviewSelection expectedResume
     ) {
+        return deliverSingleJobWithResult(entity, customGreeting, sendImgResumeOverride, allowRepeatChatOverride,
+                resumeIdOverride, trackIdOverride, expectedResume, false);
+    }
+
+    public SingleDeliverResult deliverSingleJobWithResult(
+            BossJobDataEntity entity,
+            String customGreeting,
+            Boolean sendImgResumeOverride,
+            Boolean allowRepeatChatOverride,
+            Long resumeIdOverride,
+            Long trackIdOverride,
+            PreviewSelection expectedResume,
+            boolean enforceGlobalBlacklistGuard
+    ) {
         if (entity == null) {
             return NOT_SENT;
         }
@@ -703,7 +934,10 @@ public class Boss {
                 resumeIdOverride,
                 entity.getId(),
                 trackIdOverride,
-                expectedResume
+                expectedResume,
+                entity,
+                false,
+                enforceGlobalBlacklistGuard
         );
     }
 
@@ -756,6 +990,11 @@ public class Boss {
      * 更新黑名单（从聊天记录中）
      */
     public Map<String, Set<String>> updateBlacklistFromChats() {
+        BossService.BlacklistSnapshot current = refreshBlacklistOrDegrade();
+        Set<String> mutableBlackCompanies = new HashSet<>(current != null ? current.companies() : Collections.emptySet());
+        Set<String> currentRecruiters = new HashSet<>(current != null ? current.recruiters() : Collections.emptySet());
+        Set<String> currentJobs = new HashSet<>(current != null ? current.jobs() : Collections.emptySet());
+
         page.navigate("https://www.zhipin.com/web/geek/chat");
         PlaywrightUtil.sleep(3);
 
@@ -811,12 +1050,12 @@ public class Boss {
                                 || message.contains("遗憾") || message.contains("需要本") || message.contains("对不");
                         boolean nomatch = message.contains("不是") || message.contains("不生");
                         if (match && !nomatch) {
-                            if (blackCompanies.stream().anyMatch(companyName::contains)) {
+                            if (mutableBlackCompanies.stream().anyMatch(companyName::contains)) {
                                 continue;
                             }
                             companyName = companyName.replaceAll("\\.{3}", "");
                             if (companyName.matches(".*(\\p{IsHan}{2,}|[a-zA-Z]{4,}).*")) {
-                                blackCompanies.add(companyName);
+                                mutableBlackCompanies.add(companyName);
                                 // 保存到数据库
                                 bossService.addBlacklist("company", companyName);
                                 newBlacklistCount++;
@@ -845,12 +1084,15 @@ public class Boss {
                 break;
             }
         }
-        log.info("黑名单公司数量：{}，本次新增：{}", (blackCompanies != null ? blackCompanies.size() : 0), newBlacklistCount);
+        if (newBlacklistCount > 0) {
+            refreshBlacklistOrDegrade();
+        }
+        log.info("黑名单公司数量：{}，本次新增：{}", mutableBlackCompanies.size(), newBlacklistCount);
 
         Map<String, Set<String>> result = new HashMap<>();
-        result.put("blackCompanies", new HashSet<>(blackCompanies != null ? blackCompanies : Collections.emptySet()));
-        result.put("blackRecruiters", new HashSet<>(blackRecruiters != null ? blackRecruiters : Collections.emptySet()));
-        result.put("blackJobs", new HashSet<>(blackJobs != null ? blackJobs : Collections.emptySet()));
+        result.put("blackCompanies", new HashSet<>(mutableBlackCompanies));
+        result.put("blackRecruiters", new HashSet<>(currentRecruiters));
+        result.put("blackJobs", new HashSet<>(currentJobs));
         return result;
     }
 
@@ -1526,10 +1768,18 @@ public class Boss {
                     continue;
                 }
 
-                // 过滤（全部基于 JSON 字段），并输出过滤原因
-                if (jobName != null && blackJobs != null && blackJobs.stream().anyMatch(jobName::contains)) {
-                    String term = findMatchedTerm(blackJobs, jobName);
-                    log.info("被过滤：职位黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName, term != null ? term : "");
+                // 过滤（统一黑名单口径：公司名 / 职位标题与标签 / 岗位正文含否定保护 / HR 姓名与职位）
+                BossJobDataEntity filterTarget = parsedDetail != null && parsedDetail.entity() != null
+                        ? parsedDetail.entity()
+                        : buildTempBossFilterEntity(bossCompany, jobName, bossName, bossJobTitle, jobDesc, jobSalary);
+                List<String> blacklistHits = evaluateBossBlacklistHits(filterTarget);
+                if (!blacklistHits.isEmpty()) {
+                    log.info("被过滤：{} | 公司：{} | 岗位：{} | HR：{}({})",
+                            String.join("；", blacklistHits),
+                            bossCompany != null ? bossCompany : "",
+                            jobName != null ? jobName : "",
+                            bossName != null ? bossName : "",
+                            bossJobTitle != null ? bossJobTitle : "");
                     pauseBetweenJobsInScan(true);
                     continue;
                 }
@@ -1537,18 +1787,6 @@ public class Boss {
                 boolean hrInactiveByYear = bossActive != null && bossActive.contains("年");
                 if (Boolean.TRUE.equals(config.getFilterDeadHR()) && hrInactiveByYear) {
                     log.info("被过滤：HR活跃状态包含‘年’ | 公司：{} | 岗位：{} | 活跃：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossActive);
-                    pauseBetweenJobsInScan(true);
-                    continue;
-                }
-                if (bossCompany != null && blackCompanies != null && blackCompanies.stream().anyMatch(bossCompany::contains)) {
-                    String term = findMatchedTerm(blackCompanies, bossCompany);
-                    log.info("被过滤：公司黑名单命中 | 公司：{} | 岗位：{} | 关键词：{}", bossCompany, jobName != null ? jobName : "", term != null ? term : "");
-                    pauseBetweenJobsInScan(true);
-                    continue;
-                }
-                if (bossJobTitle != null && blackRecruiters != null && blackRecruiters.stream().anyMatch(bossJobTitle::contains)) {
-                    String term = findMatchedTerm(blackRecruiters, bossJobTitle);
-                    log.info("被过滤：招聘者黑名单命中 | 公司：{} | 岗位：{} | 招聘者：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossJobTitle, term != null ? term : "");
                     pauseBetweenJobsInScan(true);
                     continue;
                 }
@@ -1588,15 +1826,28 @@ public class Boss {
                         progressCallback.accept("已达今日自动打招呼上限，跳过打招呼：" + jobName, i + 1, scanLimit);
                     }
                 } else {
-                    if (progressCallback != null) {
-                        progressCallback.accept("正在投递：" + jobName, i + 1, scanLimit);
-                    }
-                    boolean sent = resumeSubmission(keyword, job, detailEntity);
-                    if (sent) {
-                        postCount++;
-                    }
-                    if (isNewRecord) {
-                        recordQualifiedNewJob(detailEntity, job, bossActive, sent, sent ? "已自动打招呼" : "未自动打招呼");
+                    List<String> redlineBlocks = evaluateBossAutoGreetBlockReasons(detailEntity);
+                    if (!redlineBlocks.isEmpty()) {
+                        String reason = String.join("；", redlineBlocks);
+                        log.info("自动打招呼跳过（触发红线）：{} | 公司：{} | 岗位：{}",
+                                reason, job.getCompanyName(), job.getJobName());
+                        if (isNewRecord) {
+                            recordQualifiedNewJob(detailEntity, job, bossActive, false, "触发红线已跳过：" + redlineBlocks.get(0));
+                        }
+                        if (progressCallback != null) {
+                            progressCallback.accept("触发红线已跳过自动打招呼：" + jobName, i + 1, scanLimit);
+                        }
+                    } else {
+                        if (progressCallback != null) {
+                            progressCallback.accept("正在投递：" + jobName, i + 1, scanLimit);
+                        }
+                        boolean sent = resumeSubmission(keyword, job, detailEntity);
+                        if (sent) {
+                            postCount++;
+                        }
+                        if (isNewRecord) {
+                            recordQualifiedNewJob(detailEntity, job, bossActive, sent, sent ? "已自动打招呼" : "未自动打招呼");
+                        }
                     }
                 }
 
@@ -2100,15 +2351,12 @@ public class Boss {
                 entity.setJobUrl("https://www.zhipin.com/job_detail/" + encryptId + ".html");
             }
 
-            // 黑名单处理
+            // 黑名单处理（统一口径：公司名 / 岗位标题与标签 / 岗位正文含否定保护 / HR 姓名与职位）
             boolean filtered = false;
-            String companyName = entity.getCompanyName() != null ? entity.getCompanyName() : "";
-            String positionName = entity.getJobName() != null ? entity.getJobName() : "";
-            String hrPosition = entity.getHrPosition() != null ? entity.getHrPosition() : "";
             try {
-                if (blackCompanies != null && blackCompanies.stream().anyMatch(companyName::contains)) filtered = true;
-                if (!filtered && blackJobs != null && blackJobs.stream().anyMatch(positionName::contains)) filtered = true;
-                if (!filtered && blackRecruiters != null && blackRecruiters.stream().anyMatch(hrPosition::contains)) filtered = true;
+                if (!evaluateBossBlacklistHits(entity).isEmpty()) {
+                    filtered = true;
+                }
             } catch (SecurityVerifyPausedException e) {
                 throw e;
             } catch (Throwable ignore) {}
@@ -3066,7 +3314,8 @@ public class Boss {
                 : encryptId != null ? encryptIdToUserId.get(encryptId) : null;
         warnIfSecurityCheck(keyword);
         SingleDeliverResult delivery = submitByDetailUrl(detailUrl, keyword, job, encryptId, encryptUserId,
-                null, null, null, null, observedJob != null ? observedJob.getId() : null, activeTrackId, null);
+                null, null, null, null, observedJob != null ? observedJob.getId() : null, activeTrackId, null,
+                observedJob, true, false);
         if (delivery.block().loginExpired()) {
             hitLoginExpired = true;
             warnIfSecurityCheck(keyword);
@@ -3094,8 +3343,13 @@ public class Boss {
             Long resumeIdOverride,
             Long jobId,
             Long trackIdOverride,
-            PreviewSelection expectedResume
+            PreviewSelection expectedResume,
+            BossJobDataEntity guardSourceEntity,
+            boolean enforceAutoGreetGuard,
+            boolean enforceBatchBlacklistGuard
     ) {
+        BossJobDataEntity guardCandidate = (enforceAutoGreetGuard || enforceBatchBlacklistGuard)
+                ? copyBossEntityForDetailCheck(guardSourceEntity, job) : null;
         String trimmedCustomGreeting = (customGreeting != null && !customGreeting.isBlank()) ? customGreeting.trim() : null;
         boolean effectiveAllowRepeatChat = resolveEffectiveFlag(allowRepeatChatOverride, config != null ? config.getAllowRepeatChat() : Boolean.FALSE);
         boolean effectiveSendImgResume = resolveEffectiveFlag(sendImgResumeOverride, config != null ? config.getSendImgResume() : Boolean.FALSE);
@@ -3121,8 +3375,11 @@ public class Boss {
                     String url = resp.url();
                     if (url != null && url.contains("/wapi/zpgeek/job/detail.json")) {
                         String body = resp.text();
-                        if (isBossDetailJsonClosed(body)) {
+                        if (matchesBossDetailJsonExpectedEncryptId(body, encryptId) && isBossDetailJsonClosed(body)) {
                             detailJsonClosed.set(true);
+                        }
+                        if (guardCandidate != null) {
+                            mergeBossDetailJsonIntoEntity(body, guardCandidate, encryptId);
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -3207,6 +3464,36 @@ public class Boss {
                     log.info("重复沟通消息列表为空，跳过岗位：{}", job.getJobName());
                     try { detailPage.close(); } catch (Exception ignore) {}
                     return NOT_SENT;
+                }
+            }
+            if (guardCandidate != null) {
+                if (guardCandidate.getJobDescription() == null || guardCandidate.getJobDescription().isBlank()) {
+                    try {
+                        Locator jdSec = detailPage.locator("div.job-sec-text").first();
+                        if (jdSec.count() > 0) {
+                            String domJd = jdSec.textContent();
+                            if (domJd != null && !domJd.isBlank()) {
+                                guardCandidate.setJobDescription(domJd.trim());
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (enforceAutoGreetGuard) {
+                    List<String> lateBlocks = recheckAutoGreetBlocksBeforeClick(guardCandidate);
+                    if (!lateBlocks.isEmpty()) {
+                        log.info("Boss 自动打招呼临门跳过（{}） | 公司：{} | 岗位：{}",
+                                String.join("；", lateBlocks), job.getCompanyName(), job.getJobName());
+                        try { detailPage.close(); } catch (Exception ignore) {}
+                        return NOT_SENT;
+                    }
+                } else if (enforceBatchBlacklistGuard) {
+                    SingleDeliverResult blacklisted = checkBatchGlobalBlacklistBeforeDeliver(guardCandidate);
+                    if (blacklisted != null) {
+                        log.info("Boss 批量打招呼补抓详情后跳过（{}） | 公司：{} | 岗位：{}",
+                                blacklisted.message(), job.getCompanyName(), job.getJobName());
+                        try { detailPage.close(); } catch (Exception ignore) {}
+                        return blacklisted;
+                    }
                 }
             }
             deliverStage = "open_chat";
@@ -3323,6 +3610,23 @@ public class Boss {
                     try { detailPage.close(); } catch (Exception ignored) {}
                     return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
                             "聊天页面暂时无法核对，未发送", true, false, ImageResumeOutcome.NOT_REQUESTED);
+                }
+                if (guardCandidate != null) {
+                    if (enforceAutoGreetGuard) {
+                        List<String> finalBlocks = recheckAutoGreetBlocksBeforeClick(guardCandidate);
+                        if (!finalBlocks.isEmpty()) {
+                            log.info("Boss 自动打招呼发送前跳过（{}） | 公司：{} | 岗位：{}",
+                                    String.join("；", finalBlocks), job.getCompanyName(), job.getJobName());
+                            return NOT_SENT;
+                        }
+                    } else if (enforceBatchBlacklistGuard) {
+                        SingleDeliverResult preSendBlocked = checkBatchGlobalBlacklistBeforeDeliver(guardCandidate);
+                        if (preSendBlocked != null) {
+                            log.info("Boss 批量打招呼发送前黑名单变更跳过（{}） | 公司：{} | 岗位：{}",
+                                    preSendBlocked.message(), job.getCompanyName(), job.getJobName());
+                            return preSendBlocked;
+                        }
+                    }
                 }
                 try {
                     if (DeliveryAttempt.submissionFrozen()) return NOT_SENT;

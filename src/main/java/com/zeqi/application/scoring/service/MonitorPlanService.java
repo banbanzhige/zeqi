@@ -33,6 +33,9 @@ public class MonitorPlanService {
         if (hours != null && !HOURS.matcher(hours).matches()) {
             throw new IllegalArgumentException("请按 09:00-21:00 的格式填写有效时段，可跨午夜");
         }
+        if (hours != null && hours.substring(0, 5).equals(hours.substring(6))) {
+            throw new IllegalArgumentException("开始时间和结束时间不能相同，全天运行请填写 00:00-23:59");
+        }
         Integer minutes = patch.intervalMinutes();
         Plan saved;
         ScoringWriteLock.LOCK.lock();

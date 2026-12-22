@@ -22,7 +22,7 @@ public class BlacklistEntity {
     private Long id;
 
     /**
-     * 类型：company(公司), recruiter(招聘者), job(职位)
+     * 类型：company(公司), job(岗位标题与标签), job_content(岗位正文严查), recruiter(招聘者姓名与职位)
      */
     private String type;
 

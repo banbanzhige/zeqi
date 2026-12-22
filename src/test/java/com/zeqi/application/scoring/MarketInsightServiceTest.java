@@ -732,6 +732,48 @@ class MarketInsightServiceTest {
         assertFalse(zeroKeySvc.summarizeFromBundle(insight, List.of(sample), profile).isSuccess());
     }
 
+    @Test
+    void marketInsightLivePreScreenLookupAppliesJobContentBlacklistUnconditionally() {
+        BossService bossService = mock(BossService.class);
+        when(bossService.getBlackCompanies()).thenReturn(Set.of());
+        when(bossService.getBlackJobs()).thenReturn(Set.of());
+        when(bossService.getBlackJobContents()).thenReturn(Set.of("招转培"));
+        when(bossService.getBlackRecruiters()).thenReturn(Set.of());
+
+        BossJobDataEntity scamJob = job(901L, "e901", "u901", "某普通科技公司", "Java开发工程师",
+                "16-22K", "1-3年", "入职需先签署招转培协议。");
+        String jobKey = BossService.buildBossJobKey(scamJob);
+
+        com.zeqi.application.scoring.entity.JobEvaluationEntity cachedEval =
+                new com.zeqi.application.scoring.entity.JobEvaluationEntity();
+        cachedEval.setPlatform(ScoringModels.PLATFORM_BOSS);
+        cachedEval.setJobKey(jobKey);
+        cachedEval.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        cachedEval.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        cachedEval.setGrade("A");
+        cachedEval.setTotalScore(76.5);
+        cachedEval.setVetoTriggered(0);
+
+        com.zeqi.application.scoring.mapper.JobEvaluationMapper evalMapper =
+                mock(com.zeqi.application.scoring.mapper.JobEvaluationMapper.class);
+        when(evalMapper.selectList(any())).thenReturn(List.of(cachedEval));
+
+        MarketInsightService insightService = new MarketInsightService(bossService, null);
+        org.springframework.test.util.ReflectionTestUtils.setField(insightService, "evaluationMapper", evalMapper);
+
+        // 即使旧配置里 vetoBlacklist=false，全局正文黑名单也必须无条件强制生效并将 A 级降为 D 级
+        PreferenceProfileDto legacyProfile = PreferenceProfileDto.builder()
+                .hardVetoRules(ScoringModels.HardVetoRules.builder().vetoBlacklist(false).build())
+                .build();
+        Object lookup = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                insightService, "loadEffectivePreScreenLookup",
+                ScoringModels.PLATFORM_BOSS, List.of(scamJob), legacyProfile, null);
+        @SuppressWarnings("unchecked")
+        Map<String, String> grades = (Map<String, String>) org.springframework.test.util.ReflectionTestUtils.invokeMethod(lookup, "gradesByJobKey");
+        assertNotNull(grades);
+        assertEquals("D", grades.get(jobKey), "市场行情实时分级必须命中正文黑名单并降为 D 级");
+    }
+
     private static MarketInsightResponse aggregate(
             MarketInsightService service, Map<String, List<BossJobDataEntity>> platforms,
             LocalDateTime now, boolean history

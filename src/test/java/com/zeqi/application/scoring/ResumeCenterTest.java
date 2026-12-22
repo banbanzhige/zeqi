@@ -69,6 +69,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -1243,6 +1244,335 @@ class ResumeCenterTest {
         assertEquals(200, retried.getStatusCode().value());
         assertEquals(5L, retried.getBody().get("savedResumeId"));
         assertEquals(1, calls.get());
+    }
+
+    @Test
+    void resumeCenterTailorSynthesizesCompleteResumeForNewAndLegacyChecklistRecords() throws Exception {
+        // 1. 当模型仅返回结构化改写建议（不含 tailoredMarkdown）时，后端零编造合成为完整定制版简历而非仅输出建议清单
+        var draft = ParsedResumeDraftDto.builder()
+                .userDegree("本科")
+                .homeCity("上海")
+                .coreSkills(List.of("Java", "Spring Boot", "MySQL"))
+                .bonusSkills(List.of("Redis"))
+                .structuredMarkdown("# 后端开发简历\n## 教育背景\n上海大学 · 软件工程 本科")
+                .projects(List.of(ParsedResumeProjectDto.builder()
+                        .name("订单中台重构")
+                        .role("后端负责人")
+                        .period("2023.03 - 2025.06")
+                        .techStack(List.of("Java", "Spring Boot", "Redis"))
+                        .highlights(List.of("支撑日均 50 万订单稳定履约"))
+                        .build()))
+                .build();
+        var report = ResumeModels.ResumeTailorWorkbenchDto.builder()
+                .targetCompanyName("星图科技")
+                .targetJobTitle("资深Java后端工程师")
+                .targetPositioning("高并发交易与中台架构方向 Java 工程师")
+                .tailoredSummary("5年 Java 后端研发经验，主导订单中台重构并保障高可用履约。")
+                .keywordAlignments(List.of(
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeKeywordAlignmentDto.builder()
+                                .keyword("Redis").status("EMPHASIZE").actionHint("前置突出缓存优化").build(),
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeKeywordAlignmentDto.builder()
+                                .keyword("Rust").status("GAP").actionHint("如实说明未涉及").build()
+                ))
+                .rewriteSuggestions(List.of(
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto.builder()
+                                .section("项目经历")
+                                .projectName("订单中台重构")
+                                .originalFocus("支撑日均50万订单")
+                                .suggestedRewrite("主导订单中台核心链路重构与 Redis 热点缓存治理，日均稳定处理 50 万订单。")
+                                .build()
+                ))
+                .build();
+
+        String synthesized = ResumeTailorService.buildSynthesizedTailoredResumeMarkdown(
+                report, draft, draft.getStructuredMarkdown());
+        assertFalse(ResumeTailorService.isChecklistOnlyMarkdown(synthesized));
+        assertTrue(synthesized.contains("# 个人简历 · 高并发交易与中台架构方向 Java 工程师"));
+        assertTrue(synthesized.contains("订单中台重构"));
+        assertTrue(synthesized.contains("Redis 热点缓存治理"));
+        assertTrue(synthesized.contains("上海大学 · 软件工程 本科"), "必须保留完整原简历教育与履历底稿");
+        assertFalse(synthesized.contains("Rust"), "真实缺口 GAP 词绝不可写入定制版技能栏");
+
+        // 2. 历史仅存「建议清单」的定制记录在读取详情时自动 0-Token 合成完整定制版；用户手动微调保存后则优先展示用户修改版
+        String checklistMd = ResumeTailorService.buildAdviceChecklistMarkdown(report);
+        assertTrue(ResumeTailorService.isChecklistOnlyMarkdown(checklistMd));
+
+        Path tempDir = Files.createTempDirectory("zeqi-tailor-synth-test");
+        try {
+            UserResumeMapper resumeMapper = mock(UserResumeMapper.class);
+            java.util.Map<Long, UserResumeEntity> store = new java.util.LinkedHashMap<>();
+            when(resumeMapper.selectById(any())).thenAnswer(inv -> store.get(inv.getArgument(0)));
+            when(resumeMapper.updateById(any(UserResumeEntity.class))).thenAnswer(inv -> {
+                UserResumeEntity e = inv.getArgument(0);
+                store.put(e.getId(), e);
+                return 1;
+            });
+
+            ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+            runtimeProps.setDataDir(tempDir.toString());
+            UserResumeService service = new UserResumeService(resumeMapper, null, null, null, runtimeProps);
+
+            UserResumeEntity master = new UserResumeEntity();
+            master.setId(10L);
+            master.setTitle("Java母版");
+            master.setResumeKind(ResumeModels.KIND_MASTER);
+            master.setStructuredMarkdown(draft.getStructuredMarkdown());
+            master.setSanitizedText(draft.getStructuredMarkdown());
+            master.setParsedProfileJson(new com.fasterxml.jackson.databind.ObjectMapper()
+                    .registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule())
+                    .writeValueAsString(java.util.Map.of("draft", draft)));
+            master.setUpdatedAt(java.time.LocalDateTime.now().minusHours(2));
+            store.put(10L, master);
+
+            report.setTailoredMarkdown(checklistMd);
+            UserResumeEntity legacyTailored = new UserResumeEntity();
+            legacyTailored.setId(20L);
+            legacyTailored.setParentResumeId(10L);
+            legacyTailored.setTitle("星图科技·资深Java后端工程师（优化建议）");
+            legacyTailored.setResumeKind(ResumeModels.KIND_TAILORED);
+            legacyTailored.setStructuredMarkdown(checklistMd);
+            legacyTailored.setSanitizedText(checklistMd);
+            legacyTailored.setTailorReportJson(new com.fasterxml.jackson.databind.ObjectMapper()
+                    .registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule())
+                    .writeValueAsString(report));
+            legacyTailored.setUpdatedAt(java.time.LocalDateTime.now().minusHours(1));
+            store.put(20L, legacyTailored);
+
+            var detailBeforeEdit = service.getResumeDetail(20L);
+            assertNotNull(detailBeforeEdit.tailorReport());
+            assertTrue(detailBeforeEdit.tailorReport().getTailoredMarkdown().contains("# 个人简历"),
+                    "历史仅保存建议清单的记录读取时必须自动合成为完整定制版简历");
+            assertTrue(detailBeforeEdit.tailorReport().getTailoredMarkdown().contains("上海大学 · 软件工程 本科"));
+
+            var editedDetail = service.updateResumeContent(20L, ResumeModels.UpdateResumeContentRequest.builder()
+                    .structuredMarkdown("# 个人简历 · 手动微调终稿\n## 个人优势\n已补充真实线上指标与联系方式。")
+                    .build());
+            assertTrue(editedDetail.tailorReport().getTailoredMarkdown().contains("手动微调终稿"),
+                    "用户手动微调保存后必须优先展示用户定稿正文");
+        } finally {
+            org.springframework.util.FileSystemUtils.deleteRecursively(tempDir);
+        }
+    }
+
+    @Test
+    void replaceMasterFileUpgradesInPlacePreservingMetadataAndRejectsTailoredOrSynced() throws Exception {
+        Path dbFile = tempDir.resolve("replace_master.db");
+        SQLiteDataSource dataSource = new SQLiteDataSource();
+        dataSource.setUrl("jdbc:sqlite:" + dbFile.toAbsolutePath());
+        new ScoringSchemaInitializer(dataSource).ensureSchema();
+
+        MybatisConfiguration config = new MybatisConfiguration();
+        config.setMapUnderscoreToCamelCase(true);
+        config.addMapper(UserResumeMapper.class);
+        config.addMapper(UserPreferenceProfileMapper.class);
+        config.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), dataSource));
+        var sqlSessionFactory = new MybatisSqlSessionFactoryBuilder().build(config);
+        SqlSessionTemplate tpl = new SqlSessionTemplate(sqlSessionFactory);
+        UserResumeMapper resumeMapper = tpl.getMapper(UserResumeMapper.class);
+        UserPreferenceProfileMapper profileMapper = tpl.getMapper(UserPreferenceProfileMapper.class);
+
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("data").toString());
+        ResumeParserService parser = new ResumeParserService(null, null);
+        UserResumeService service = new UserResumeService(resumeMapper, profileMapper, extractor, parser, runtimeProps);
+        ReflectionTestUtils.setField(service, "transactionManager", new DataSourceTransactionManager(dataSource));
+
+        // 1. 先上传一份初始 Markdown 母版并自定义标题、打招呼简介与标签
+        MockMultipartFile v1 = new MockMultipartFile(
+                "file",
+                "my_resume_v1.md",
+                "text/markdown",
+                "# 电商运营简历 v1\n本科 5年经验 天猫运营 拼多多运营".getBytes(StandardCharsets.UTF_8)
+        );
+        var uploaded = service.uploadResume(v1, "电商主母版", false, false);
+        Long masterId = uploaded.resume().getId();
+        service.updateResumeContent(masterId, ResumeModels.UpdateResumeContentRequest.builder()
+                .summaryText("我的定制打招呼精炼简介")
+                .roleTags(List.of("电商运营主管", "天猫店长"))
+                .build());
+        service.activateResume(masterId);
+        Path oldDiskFile = tempDir.resolve("data").resolve("resumes").resolve(masterId + "/source.md");
+        assertTrue(Files.exists(oldDiskFile));
+
+        // 2. 用新版 PDF 原地升级替换该母版
+        ByteArrayOutputStream pdfBytes = new ByteArrayOutputStream();
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 11);
+                cs.newLineAtOffset(50, 720);
+                cs.showText("Senior E-commerce Operations Lead 6 years GMV growth 2026 edition");
+                cs.endText();
+            }
+            doc.save(pdfBytes);
+        }
+        MockMultipartFile v2 = new MockMultipartFile(
+                "file",
+                "my_resume_v2_2026.pdf",
+                "application/pdf",
+                pdfBytes.toByteArray()
+        );
+        var replaced = service.replaceMasterFile(masterId, v2, false);
+        var res = replaced.upload().resume();
+        assertEquals(masterId, res.getId(), "原地升级必须保留原母版 ID");
+        assertEquals("电商主母版", res.getTitle(), "原地升级必须保留用户自定义标题");
+        assertTrue(res.isActive(), "原地升级必须保留全局默认母版状态");
+        assertEquals("pdf", res.getFileExt());
+        assertEquals("my_resume_v2_2026.pdf", res.getFileName());
+        assertEquals("我的定制打招呼精炼简介", res.getSummaryText(), "原地升级必须保留已填写的专属打招呼简介");
+        assertEquals(List.of("电商运营主管", "天猫店长"), res.getRoleTags(), "原地升级必须保留备注标签");
+        assertTrue(replaced.upload().sanitizedText().contains("2026 edition"));
+        assertFalse(Files.exists(oldDiskFile), "切换后缀后应自动清理旧扩展名磁盘文件");
+        assertTrue(Files.exists(tempDir.resolve("data").resolve("resumes").resolve(masterId + "/source.pdf")));
+
+        // 3. 验证非 PDF 文档替换自动清除旧图片简历并持久化告警，纯图切换格式清理旧图片，PDF 刷新失败持久化告警
+        service.syncPdfToBossImage(masterId, 1);
+        Path renderedPng = tempDir.resolve("data").resolve("resumes").resolve(masterId + "/image.png");
+        assertTrue(Files.exists(renderedPng), "PDF 渲染后应存在配套图片简历");
+
+        // 3a. 替换为 Markdown：必须清空旧版图片简历（DB + 磁盘）并将告警持久化到详情
+        MockMultipartFile v3Md = new MockMultipartFile(
+                "file",
+                "my_resume_v3.md",
+                "text/markdown",
+                "# 电商运营简历 v3\n本科 6年经验 品牌孵化 供应链协同".getBytes(StandardCharsets.UTF_8)
+        );
+        var replacedWithMd = service.replaceMasterFile(masterId, v3Md, false);
+        assertTrue(replacedWithMd.staleImageCleared(), "非 PDF 替换有图母版必须标记 staleImageCleared=true");
+        assertFalse(replacedWithMd.imageRefreshed());
+        assertNull(replacedWithMd.upload().resume().getPageCount(), "PDF 替换为 Markdown 后不得残留旧 PDF 页数");
+        assertFalse(replacedWithMd.upload().resume().isHasImageResume(), "替换为非 PDF 后 DB 不得继续指向旧版图片简历");
+        assertFalse(Files.exists(renderedPng), "替换为非 PDF 后必须删除旧版图片文件防错发");
+        var detailAfterMd = service.getResumeDetail(masterId);
+        assertNull(detailAfterMd.resume().getPageCount(), "重新查询详情后 pageCount 亦应为空");
+        assertTrue(detailAfterMd.warnings().stream().anyMatch(w -> w.contains("已自动清除旧版配套图片简历")),
+                "非 PDF 替换清除旧图提示必须持久化，重新打开详情仍可见");
+
+        // 3a-2. 原地替换后衔接脱敏核对弹窗 reparse(preserveSummary=true)：不得覆盖自定义打招呼简介与旧图清理告警
+        String expectedUpdatedAt = detailAfterMd.resume().getUpdatedAt().toString();
+        var reparsedAfterReplace = service.reparseResume(
+                masterId, false, detailAfterMd.sanitizedText(), expectedUpdatedAt, true);
+        assertEquals("我的定制打招呼精炼简介", reparsedAfterReplace.resume().getSummaryText(),
+                "原地替换后走脱敏核对 reparse 必须保留用户打招呼简介");
+        assertTrue(reparsedAfterReplace.warnings().stream().anyMatch(w -> w.contains("已自动清除旧版配套图片简历")),
+                "原地替换后走脱敏核对 reparse 必须保留配套图片清除告警");
+
+        // 3a-3. 扫描版（无文字）PDF 原地替换必须拒绝，不得清空现有正文与画像
+        ByteArrayOutputStream scannedPdfBytes = new ByteArrayOutputStream();
+        try (PDDocument blankDoc = new PDDocument()) {
+            blankDoc.addPage(new PDPage());
+            blankDoc.save(scannedPdfBytes);
+        }
+        MockMultipartFile scannedPdf = new MockMultipartFile(
+                "file", "scanned_only.pdf", "application/pdf", scannedPdfBytes.toByteArray());
+        assertThrows(IllegalArgumentException.class, () -> service.replaceMasterFile(masterId, scannedPdf, false),
+                "扫描件 PDF 不得覆盖清空已有可编辑母版");
+        var afterRejectedScan = service.getResumeDetail(masterId);
+        assertEquals("md", afterRejectedScan.resume().getFileExt());
+        assertTrue(afterRejectedScan.sanitizedText().contains("品牌孵化"), "拒绝扫描件替换后原正文必须完好保留");
+
+        // 3a-4. 用户手动清空方向标签后，原地替换不得回填规则推断的新标签
+        service.updateResumeContent(masterId, ResumeModels.UpdateResumeContentRequest.builder()
+                .roleTags(List.of())
+                .build());
+        var replacedEmptyTags = service.replaceMasterFile(masterId, v3Md, false);
+        assertTrue(replacedEmptyTags.upload().resume().getRoleTags().isEmpty(),
+                "用户主动清空方向标签后，原地替换必须尊重清空结果");
+        service.updateResumeContent(masterId, ResumeModels.UpdateResumeContentRequest.builder()
+                .roleTags(List.of("电商运营主管", "天猫店长"))
+                .build());
+
+        // 3b. 纯图替换：PNG -> JPG 必须自动清理旧的 source.png 和 image.png
+        MockMultipartFile pngFile = new MockMultipartFile("file", "portfolio.png", "image/png", createTinyImageBytes("png", 0x112233));
+        var replacedPng = service.replaceMasterFile(masterId, pngFile, false);
+        assertTrue(replacedPng.imageRefreshed());
+        Path pngSource = tempDir.resolve("data").resolve("resumes").resolve(masterId + "/source.png");
+        Path pngImg = tempDir.resolve("data").resolve("resumes").resolve(masterId + "/image.png");
+        assertTrue(Files.exists(pngSource) && Files.exists(pngImg));
+
+        MockMultipartFile jpgFile = new MockMultipartFile("file", "portfolio_v2.jpg", "image/jpeg", createTinyImageBytes("jpg", 0x445566));
+        var replacedJpg = service.replaceMasterFile(masterId, jpgFile, false);
+        assertTrue(replacedJpg.imageRefreshed());
+        assertTrue(Files.exists(tempDir.resolve("data").resolve("resumes").resolve(masterId + "/source.jpg")));
+        assertTrue(Files.exists(tempDir.resolve("data").resolve("resumes").resolve(masterId + "/image.jpg")));
+        assertFalse(Files.exists(pngSource), "换图格式后必须清理旧 source.png");
+        assertFalse(Files.exists(pngImg), "换图格式后必须清理旧 image.png");
+
+        // 3c. PDF 自动重渲失败：必须清除旧图并把告警持久化到 parsed_profile_json
+        service.replaceMasterFile(masterId, v2, false);
+        service.syncPdfToBossImage(masterId, 1);
+        assertTrue(Files.exists(renderedPng));
+        UserResumeService spyService = spy(service);
+        doThrow(new IOException("simulated pdf render failure"))
+                .when(spyService).syncPdfToBossImage(eq(masterId), any());
+        var replacedPdfRenderFailed = spyService.replaceMasterFile(masterId, v2, false);
+        assertFalse(replacedPdfRenderFailed.imageRefreshed());
+        assertTrue(replacedPdfRenderFailed.staleImageCleared());
+        assertFalse(replacedPdfRenderFailed.upload().resume().isHasImageResume(), "PDF 自动刷新失败后不得残留旧图引用");
+        assertFalse(Files.exists(renderedPng), "PDF 自动刷新失败后必须删除磁盘旧图");
+        var detailAfterPdfFail = service.getResumeDetail(masterId);
+        assertTrue(detailAfterPdfFail.warnings().stream().anyMatch(w -> w.contains("自动刷新配套图片简历失败")),
+                "PDF 图片刷新失败告警必须持久化，重新加载详情仍可见");
+
+        // 4. 数据库写入失败回滚：同扩展名原件必须无损恢复，换扩展名不得残留新文件与临时备份
+        service.replaceMasterFile(masterId, v1, false);
+        Path mdPath = tempDir.resolve("data").resolve("resumes").resolve(masterId + "/source.md");
+        byte[] originalMdBytes = Files.readAllBytes(mdPath);
+
+        UserResumeMapper failingMapper = mock(UserResumeMapper.class);
+        when(failingMapper.selectById(masterId)).thenAnswer(inv -> resumeMapper.selectById(masterId));
+        when(failingMapper.update(any(), any())).thenThrow(new RuntimeException("simulated sqlite write error"));
+        UserResumeService failingService = new UserResumeService(failingMapper, profileMapper, extractor, parser, runtimeProps);
+
+        // 4a. 同扩展名替换失败：恢复原 source.md 字节
+        assertThrows(RuntimeException.class, () -> failingService.replaceMasterFile(masterId, v3Md, false));
+        assertArrayEquals(originalMdBytes, Files.readAllBytes(mdPath), "同扩展名 DB 写入失败必须从备份完整恢复旧原件");
+
+        // 4b. 换扩展名替换失败：删除新写入的 source.pdf，原 source.md 保持不变
+        Path pdfPath = tempDir.resolve("data").resolve("resumes").resolve(masterId + "/source.pdf");
+        assertFalse(Files.exists(pdfPath));
+        assertThrows(RuntimeException.class, () -> failingService.replaceMasterFile(masterId, v2, false));
+        assertFalse(Files.exists(pdfPath), "换扩展名 DB 写入失败必须清理新写入的目标文件");
+        assertArrayEquals(originalMdBytes, Files.readAllBytes(mdPath));
+        try (var files = Files.list(mdPath.getParent())) {
+            assertTrue(files.noneMatch(p -> p.getFileName().toString().endsWith(".tmp")),
+                    "回滚完成后不得残留任何临时备份文件");
+        }
+
+        // 5. 拒绝替换平台在线同步副本与定制优化稿
+        UserResumeEntity onlineMock = new UserResumeEntity();
+        onlineMock.setTitle("Boss在线简历");
+        onlineMock.setFileName("boss.md");
+        onlineMock.setFileExt("md");
+        onlineMock.setFileSize(10L);
+        onlineMock.setFileSha256("mock-sha256-online");
+        onlineMock.setRelativePath("online/source.md");
+        onlineMock.setResumeKind(ResumeModels.KIND_MASTER);
+        onlineMock.setPlatformSyncSource("boss");
+        onlineMock.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        onlineMock.setParseMode(ResumeModels.PARSE_LOCAL_RULE);
+        onlineMock.setCreatedAt(java.time.LocalDateTime.now());
+        onlineMock.setUpdatedAt(java.time.LocalDateTime.now());
+        resumeMapper.insert(onlineMock);
+        assertThrows(IllegalArgumentException.class, () -> service.replaceMasterFile(onlineMock.getId(), v2, false));
+
+        UserResumeEntity tailoredMock = new UserResumeEntity();
+        tailoredMock.setTitle("某岗位定制优化稿");
+        tailoredMock.setFileName("tailored.md");
+        tailoredMock.setFileExt("md");
+        tailoredMock.setFileSize(10L);
+        tailoredMock.setFileSha256("mock-sha256-tailored");
+        tailoredMock.setRelativePath("tailored/source.md");
+        tailoredMock.setResumeKind(ResumeModels.KIND_TAILORED);
+        tailoredMock.setParentResumeId(masterId);
+        tailoredMock.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        tailoredMock.setParseMode(ResumeModels.PARSE_AI_STRUCTURED);
+        tailoredMock.setCreatedAt(java.time.LocalDateTime.now());
+        tailoredMock.setUpdatedAt(java.time.LocalDateTime.now());
+        resumeMapper.insert(tailoredMock);
+        assertThrows(IllegalArgumentException.class, () -> service.replaceMasterFile(tailoredMock.getId(), v2, false));
     }
 
     private static boolean importSuggestion(UserResumeService service, Long parent, ResumeModels.SaveTailoredResumeRequest req) {

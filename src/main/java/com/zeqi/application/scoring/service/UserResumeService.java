@@ -230,6 +230,12 @@ public class UserResumeService {
             boolean aiFailed
     ) {}
 
+    public record ReplaceMasterFileResult(
+            UploadResumeResult upload,
+            boolean imageRefreshed,
+            boolean staleImageCleared
+    ) {}
+
     public record ResumeDetailResult(
             ResumeSummaryDto resume,
             ParsedResumeDraftDto draft,
@@ -516,6 +522,358 @@ public class UserResumeService {
         }
     }
 
+    /**
+     * 原地上传新版文件替换已有本地母版原件：
+     * - 严格保留原 ID、标题、全局默认态、适用求职方向绑定、自定义打招呼精炼简介及关联的岗位优化稿；
+     * - 采用先备份再替换 + 事务失败自动回滚恢复机制，防止数据库写入异常导致原件被覆盖或残留孤儿文件；
+     * - 更新磁盘原件、提取正文、脱敏统计、解析画像并单调推进 updated_at（关联定制稿自动标记待刷新）；
+     * - 图片简历防错发保障：
+     *   1) 纯图替换：更新为新版图片并在提交后清理旧扩展名图片；
+     *   2) 新版 PDF 且此前有图简：先清空旧图引用再尝试自动重渲，重渲失败则清除旧图并持久化告警；
+     *   3) 新版 DOCX/MD/TXT 且此前有图简：自动清除旧版图简并持久化提示，避免投递错发旧版本截图。
+     */
+    public ReplaceMasterFileResult replaceMasterFile(Long id, MultipartFile file, boolean useAi) throws IOException {
+        if (file == null || file.isEmpty()) {
+            throw new IllegalArgumentException("请选择要替换上传的新版简历文件");
+        }
+        if (file.getSize() > ResumeDocumentExtractor.MAX_FILE_SIZE_BYTES) {
+            throw new IllegalArgumentException("简历文件大小不能超过 10MB");
+        }
+        UserResumeEntity initial = requireResume(id);
+        if (ResumeModels.KIND_TAILORED.equalsIgnoreCase(initial.getResumeKind())) {
+            throw new IllegalArgumentException("岗位优化方案不支持替换原件，请在来源母版中上传新版文件");
+        }
+        if (initial.getPlatformSyncSource() != null && !initial.getPlatformSyncSource().isBlank()) {
+            throw new IllegalArgumentException("平台在线简历为单向同步副本，请前往对应平台修改后再点「同步在线」刷新");
+        }
+
+        Path storageDir = resolveStorageDir();
+        Files.createDirectories(storageDir);
+        Path tempFile = Files.createTempFile(storageDir, "resume-replace-", ".tmp");
+        try {
+            file.transferTo(tempFile);
+            long actualSize = Files.size(tempFile);
+            if (actualSize <= 0) {
+                throw new IllegalArgumentException("简历文件内容为空");
+            }
+            if (actualSize > ResumeDocumentExtractor.MAX_FILE_SIZE_BYTES) {
+                throw new IllegalArgumentException("简历文件大小不能超过 10MB");
+            }
+
+            String cleanFileName = sanitizeFileName(file.getOriginalFilename());
+            boolean isPureImageUpload = isImageExtension(extractLowerExtension(cleanFileName));
+            String imageFormatIfImage = isPureImageUpload ? detectValidatedImageExtension(tempFile) : null;
+            ResumeDocumentExtractor.ExtractionResult extraction = isPureImageUpload
+                    ? new ResumeDocumentExtractor.ExtractionResult(
+                            imageFormatIfImage,
+                            1,
+                            ResumeModels.EXTRACT_IMAGE_ONLY,
+                            "",
+                            0,
+                            List.of("已替换为纯图片简历原件，可直接用于 Boss 图片简历发送"))
+                    : documentExtractor.validateAndExtract(tempFile, cleanFileName);
+            String sha256 = computeSha256(tempFile);
+
+            if (!isPureImageUpload && !ResumeModels.EXTRACT_OK.equals(extraction.extractionStatus())) {
+                if (ResumeModels.EXTRACT_SCANNED_IMAGE_ONLY.equals(extraction.extractionStatus())) {
+                    throw new IllegalArgumentException(
+                            "检测到新版文件为扫描件或纯图片型文档，无法提取可编辑文字；为避免清空现有正文与画像，已保留原母版，请导出文字版 PDF / DOCX 后再替换，或通过「导入简历」新建纯图片档案");
+                }
+                throw new IllegalArgumentException(
+                        "未能从新版文件中提取到有效简历正文；为避免清空现有内容，已保留原母版，请检查文件完整性后重试");
+            }
+
+            ResumeSanitizer.SanitizeReport sanitizeReport =
+                    ResumeSanitizer.sanitizeResumeWithReport(extraction.rawText());
+
+            List<String> allWarnings = new ArrayList<>(extraction.warnings());
+            String parseMode;
+            String modelUsed = null;
+            boolean aiFailed = false;
+            ParsedResumeDraftDto draft;
+            if (ResumeModels.EXTRACT_OK.equals(extraction.extractionStatus())) {
+                ResumeParserService.ParseResult parseResult =
+                        parserService.parse(sanitizeReport.sanitizedText(), useAi);
+                parseMode = parseResult.parseMode();
+                modelUsed = parseResult.modelUsed();
+                aiFailed = parseResult.aiFailed();
+                draft = parseResult.draft();
+                allWarnings.addAll(parseResult.warnings());
+            } else {
+                parseMode = ResumeModels.PARSE_RAW_ONLY;
+                draft = ParsedResumeDraftDto.builder()
+                        .structuredMarkdown("")
+                        .summaryText("")
+                        .build();
+            }
+
+            final long finalSize = actualSize;
+            final String finalParseMode = parseMode;
+            final String finalModelUsed = modelUsed;
+            final boolean pureImage = isPureImageUpload;
+            final boolean isPdfUpload = !pureImage && ResumeModels.EXT_PDF.equals(extraction.fileExt());
+
+            boolean hadImageBefore;
+            boolean staleImageCleared = false;
+            Path prevSourcePath;
+            Path prevImagePath;
+            Path targetSourcePath;
+            Path targetImagePath;
+            UserResumeEntity updated;
+
+            ScoringWriteLock.LOCK.lock();
+            try {
+                UserResumeEntity existing = requireResume(id);
+                if (ResumeModels.KIND_TAILORED.equalsIgnoreCase(existing.getResumeKind())) {
+                    throw new IllegalArgumentException("岗位优化方案不支持替换原件");
+                }
+                if (existing.getPlatformSyncSource() != null && !existing.getPlatformSyncSource().isBlank()) {
+                    throw new IllegalArgumentException("平台在线简历为单向同步副本，请前往对应平台修改后再同步");
+                }
+
+                prevSourcePath = hasReadableSourceFile(existing)
+                        ? resolveSafePath(storageDir, existing.getRelativePath())
+                        : null;
+                prevImagePath = resolveResumeImagePath(existing).orElse(null);
+                hadImageBefore = existing.getImageRelativePath() != null
+                        && !existing.getImageRelativePath().isBlank();
+
+                String newRelPath = existing.getId() + "/source." + extraction.fileExt();
+                String newImageRelPath = pureImage ? existing.getId() + "/image." + extraction.fileExt() : null;
+                targetSourcePath = resolveSafePath(storageDir, newRelPath);
+                targetImagePath = pureImage ? resolveSafePath(storageDir, newImageRelPath) : null;
+                Files.createDirectories(targetSourcePath.getParent());
+
+                boolean clearingStaleForNonPdf = !pureImage && !isPdfUpload && hadImageBefore;
+                if (clearingStaleForNonPdf) {
+                    allWarnings.add("母版已升级为新版文档，为防投递错发已自动清除旧版配套图片简历；如需 Boss 图片简历，可在「图片与原件」按正文生成或重新上传");
+                }
+
+                // 落盘前先为将被覆盖的正式文件建立同目录备份，DB 事务失败时无损恢复
+                Path sourceBackup = Files.isRegularFile(targetSourcePath)
+                        ? Files.createTempFile(targetSourcePath.getParent(), "source-backup-", ".tmp")
+                        : null;
+                Path imageBackup = (targetImagePath != null && Files.isRegularFile(targetImagePath))
+                        ? Files.createTempFile(targetImagePath.getParent(), "image-backup-", ".tmp")
+                        : null;
+                boolean sourceSwapped = false;
+                boolean imageSwapped = false;
+                try {
+                    if (sourceBackup != null) {
+                        Files.copy(targetSourcePath, sourceBackup,
+                                StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                    }
+                    if (imageBackup != null) {
+                        Files.copy(targetImagePath, imageBackup,
+                                StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+                    }
+                    if (targetImagePath != null) {
+                        Files.copy(tempFile, targetImagePath, StandardCopyOption.REPLACE_EXISTING);
+                        imageSwapped = true;
+                    }
+                    moveReplacing(tempFile, targetSourcePath);
+                    sourceSwapped = true;
+
+                    final List<String> snapshotWarnings = new ArrayList<>(allWarnings);
+                    updated = ScoringWriteLock.executeInWriteTransaction(
+                            transactionManager,
+                            this::primeResumeWriteLock,
+                            () -> {
+                                UserResumeEntity current = requireResume(id);
+                                if (ResumeModels.KIND_TAILORED.equalsIgnoreCase(current.getResumeKind())) {
+                                    throw new IllegalArgumentException("岗位优化方案不支持替换原件");
+                                }
+                                if (current.getPlatformSyncSource() != null && !current.getPlatformSyncSource().isBlank()) {
+                                    throw new IllegalArgumentException("平台在线简历为单向同步副本，请前往对应平台修改后再同步");
+                                }
+
+                                StoredParsePayload prevStored = parseStoredPayload(current.getParsedProfileJson());
+
+                                // 保留用户此前打磨好的自定义打招呼简介与备注标签；仅为空时采用新版提取值
+                                String keptSummary = current.getSummaryText() != null && !current.getSummaryText().isBlank()
+                                        ? current.getSummaryText()
+                                        : (draft.getSummaryText() != null ? draft.getSummaryText() : "");
+                                draft.setSummaryText(keptSummary);
+
+                                List<String> existingRoleTags = parseStringListJson(current.getRoleTagsJson());
+                                boolean keepRoleTags = (prevStored != null && prevStored.isManuallyEditedRoleTags())
+                                        || !existingRoleTags.isEmpty();
+                                String nextRoleTagsJson = keepRoleTags
+                                        ? current.getRoleTagsJson()
+                                        : toJson(normalizeRoleTags(draft.getSuggestedTargetRoles() != null
+                                                ? draft.getSuggestedTargetRoles()
+                                                : Collections.emptyList()));
+
+                                StoredParsePayload payload = StoredParsePayload.builder()
+                                        .draft(draft)
+                                        .sanitizeSummary(sanitizeReport.summary())
+                                        .manuallyEditedTitle(prevStored != null && prevStored.isManuallyEditedTitle())
+                                        .manuallyEditedRoleTags(prevStored != null && prevStored.isManuallyEditedRoleTags())
+                                        .parserVersion(ResumeParserService.CURRENT_PARSER_VERSION)
+                                        .warnings(new ArrayList<>(snapshotWarnings))
+                                        .build();
+                                String payloadJson = toJson(payload);
+
+                                LocalDateTime now = nextUpdatedAt(current.getUpdatedAt());
+                                current.setFileName(cleanFileName);
+                                current.setFileExt(extraction.fileExt());
+                                current.setFileSize(finalSize);
+                                current.setPageCount(extraction.pageCount());
+                                current.setFileSha256(sha256);
+                                current.setRelativePath(newRelPath);
+                                current.setImageRelativePath(newImageRelPath);
+                                current.setRoleTagsJson(nextRoleTagsJson);
+                                current.setExtractionStatus(extraction.extractionStatus());
+                                current.setParseMode(finalParseMode);
+                                current.setModelUsed(finalModelUsed);
+                                current.setRawText(extraction.rawText());
+                                current.setSanitizedText(sanitizeReport.sanitizedText());
+                                current.setStructuredMarkdown(draft.getStructuredMarkdown());
+                                current.setSummaryText(keptSummary);
+                                current.setParsedProfileJson(payloadJson);
+                                current.setMaskedCount(sanitizeReport.summary().getTotalMasked());
+                                current.setUpdatedAt(now);
+
+                                userResumeMapper.update(current, new UpdateWrapper<UserResumeEntity>()
+                                        .eq("id", current.getId())
+                                        .set(current.getModelUsed() == null, "model_used", null)
+                                        .set(current.getPageCount() == null, "page_count", null)
+                                        .set(newImageRelPath == null, "image_relative_path", null));
+                                return current;
+                            }
+                    );
+                } catch (RuntimeException | Error | IOException ex) {
+                    if (sourceSwapped) {
+                        try {
+                            if (sourceBackup == null) {
+                                Files.deleteIfExists(targetSourcePath);
+                            } else {
+                                moveReplacing(sourceBackup, targetSourcePath);
+                                sourceBackup = null;
+                            }
+                        } catch (IOException restoreEx) {
+                            ex.addSuppressed(restoreEx);
+                            sourceBackup = null;
+                        }
+                    }
+                    if (imageSwapped && targetImagePath != null) {
+                        try {
+                            if (imageBackup == null) {
+                                Files.deleteIfExists(targetImagePath);
+                            } else {
+                                moveReplacing(imageBackup, targetImagePath);
+                                imageBackup = null;
+                            }
+                        } catch (IOException restoreEx) {
+                            ex.addSuppressed(restoreEx);
+                            imageBackup = null;
+                        }
+                    }
+                    throw ex;
+                } finally {
+                    deleteQuietlyIfNotEqual(sourceBackup, targetSourcePath, targetImagePath);
+                    deleteQuietlyIfNotEqual(imageBackup, targetSourcePath, targetImagePath);
+                }
+
+                // 数据库已提交：清理旧扩展名原件；非 PDF 文档替换或纯图换格式时清理旧图片文件
+                deleteQuietlyIfNotEqual(prevSourcePath, targetSourcePath, targetImagePath);
+                if (pureImage) {
+                    deletePreviousImage(prevImagePath, targetSourcePath, targetImagePath);
+                } else if (clearingStaleForNonPdf) {
+                    deletePreviousImage(prevImagePath, targetSourcePath, null);
+                    staleImageCleared = true;
+                }
+            } finally {
+                ScoringWriteLock.LOCK.unlock();
+            }
+
+            boolean imageRefreshed = pureImage;
+            if (isPdfUpload && hadImageBefore) {
+                try {
+                    syncPdfToBossImage(id, null);
+                    updated = requireResume(id);
+                    imageRefreshed = true;
+                    Path newRenderedImagePath = resolveResumeImagePath(updated).orElse(null);
+                    deletePreviousImage(prevImagePath, targetSourcePath, newRenderedImagePath);
+                } catch (Exception e) {
+                    log.warn("母版原地升级后自动刷新 Boss 图片简历失败 (id={}): {}", id, e.getMessage());
+                    deletePreviousImage(prevImagePath, targetSourcePath, null);
+                    staleImageCleared = true;
+                    String refreshWarn = "新版 PDF 已替换成功，自动刷新配套图片简历失败；为防错发已清除旧版图片简历，可在「图片与原件」手动点击从 PDF 渲染";
+                    allWarnings.add(refreshWarn);
+                    try {
+                        updated = appendWarningToParsedPayload(id, refreshWarn);
+                    } catch (Exception persistEx) {
+                        log.warn("持久化母版替换图片刷新失败警告异常 (id={}): {}", id, persistEx.getMessage());
+                    }
+                }
+            }
+
+            markRelatedAiReportsStaleOnResumeChange(updated.getId());
+            Long activeProfileResumeId = getCurrentProfileActiveResumeId();
+            ResumeSummaryDto summaryDto = toSummaryDto(updated, activeProfileResumeId);
+            log.info("已原地替换本地母版原件: id={}, ext={}, size={}, extraction={}, parseMode={}, imageRefreshed={}, staleImageCleared={}",
+                    updated.getId(), updated.getFileExt(), updated.getFileSize(),
+                    updated.getExtractionStatus(), updated.getParseMode(), imageRefreshed, staleImageCleared);
+
+            UploadResumeResult uploadResult = new UploadResumeResult(
+                    summaryDto,
+                    null,
+                    false,
+                    updated.getExtractionStatus(),
+                    updated.getParseMode(),
+                    sanitizeReport.summary(),
+                    draft,
+                    sanitizeReport.sanitizedText(),
+                    allWarnings,
+                    aiFailed
+            );
+            return new ReplaceMasterFileResult(uploadResult, imageRefreshed, staleImageCleared);
+        } finally {
+            Files.deleteIfExists(tempFile);
+        }
+    }
+
+    private UserResumeEntity appendWarningToParsedPayload(Long id, String warning) {
+        if (warning == null || warning.isBlank()) {
+            return requireResume(id);
+        }
+        return ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeResumeWriteLock,
+                () -> {
+                    UserResumeEntity current = requireResume(id);
+                    StoredParsePayload stored = parseStoredPayload(current.getParsedProfileJson());
+                    if (stored == null) {
+                        stored = StoredParsePayload.builder().build();
+                    }
+                    List<String> nextWarnings = new ArrayList<>();
+                    if (stored.getWarnings() != null) {
+                        nextWarnings.addAll(stored.getWarnings());
+                    }
+                    if (!nextWarnings.contains(warning)) {
+                        nextWarnings.add(warning);
+                    }
+                    stored.setWarnings(nextWarnings);
+                    current.setParsedProfileJson(toJson(stored));
+                    current.setUpdatedAt(nextUpdatedAt(current.getUpdatedAt()));
+                    userResumeMapper.updateById(current);
+                    return current;
+                }
+        );
+    }
+
+    private static void deleteQuietlyIfNotEqual(Path candidate, Path keepA, Path keepB) {
+        if (candidate == null || candidate.equals(keepA) || candidate.equals(keepB)) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(candidate);
+        } catch (IOException e) {
+            log.warn("清理临时或旧版原件失败 ({}): {}", candidate.getFileName(), e.getMessage());
+        }
+    }
+
     public long countResumes() {
         Long cnt = userResumeMapper.selectCount(null);
         return cnt != null ? cnt : 0L;
@@ -661,8 +1019,13 @@ public class UserResumeService {
                     ? ScoringModels.normalizePlatform(dto.getTargetPlatform())
                     : ScoringModels.PLATFORM_BOSS;
             BossJobDataEntity job = loadBoundJobQuietly(normPlat, dto.getTargetJobId());
-            if (job != null && job.getSalary() != null && !job.getSalary().isBlank()) {
-                dto.setTargetJobSalary(job.getSalary().trim());
+            if (job != null) {
+                if (job.getSalary() != null && !job.getSalary().isBlank()) {
+                    dto.setTargetJobSalary(job.getSalary().trim());
+                }
+                if (job.getJobUrl() != null && !job.getJobUrl().isBlank()) {
+                    dto.setTargetJobUrl(job.getJobUrl().trim());
+                }
             }
 
             JobApplicationTrackerEntity tracker = trackerByKey.get(normPlat + ":" + dto.getTargetJobId());
@@ -2201,16 +2564,18 @@ public class UserResumeService {
         if (req == null) {
             throw new IllegalArgumentException("保存岗位优化建议请求不能为空");
         }
+        UserResumeEntity parent = (parentResumeId != null && parentResumeId > 0)
+                ? userResumeMapper.selectById(parentResumeId)
+                : null;
+        StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
         String rawMd = req.getTailoredMarkdown() != null ? req.getTailoredMarkdown().trim() : "";
         if (rawMd.isBlank() && req.getTailorReport() != null) {
-            rawMd = ResumeTailorService.buildAdviceChecklistMarkdown(req.getTailorReport());
+            String synthesized = synthesizeTailoredMarkdownFromParent(req.getTailorReport(), parent, parentPayload, null);
+            rawMd = !synthesized.isBlank() ? synthesized : ResumeTailorService.buildAdviceChecklistMarkdown(req.getTailorReport());
         }
         if (rawMd.isBlank()) {
             throw new IllegalArgumentException("优化建议正文不能为空");
         }
-        UserResumeEntity parent = (parentResumeId != null && parentResumeId > 0)
-                ? userResumeMapper.selectById(parentResumeId)
-                : null;
         String normPlatform = normalizeTailorPlatform(req.getTargetPlatform());
         Long trackId = req.getTargetTrackId();
         String jobTitle = req.getTargetJobTitle() != null ? req.getTargetJobTitle().trim() : "";
@@ -2231,7 +2596,6 @@ public class UserResumeService {
                 ? truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getSummaryText().trim()), 500)
                 : "";
 
-        StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
         ParsedResumeDraftDto inheritedDraft = parentPayload != null && parentPayload.getDraft() != null
                 ? copyDraftWithMarkdown(parentPayload.getDraft(), sanitizedMd, sanitizedSummary)
                 : ParsedResumeDraftDto.builder().structuredMarkdown(sanitizedMd).summaryText(sanitizedSummary).build();
@@ -2574,6 +2938,22 @@ public class UserResumeService {
      * 会先二次脱敏再送入解析器，并同步覆盖持久化原文，防止已手动删改的隐私信息在后续重解析中重新出现。
      */
     public UploadResumeResult reparseResume(Long id, boolean useAi, String overrideText, String expectedUpdatedAt) {
+        return reparseResume(id, useAi, overrideText, expectedUpdatedAt, false);
+    }
+
+    /**
+     * 使用当前 AI 配置或本地规则重新解析已有简历；若传入 {@code overrideText}（用户在预览弹窗中核对/微调后的脱敏正文），
+     * 会先二次脱敏再送入解析器，并同步覆盖持久化原文，防止已手动删改的隐私信息在后续重解析中重新出现。
+     * 当 {@code preserveSummary} 为 {@code true}（例如原地替换母版原件后衔接脱敏预览确认 AI 整理）时，
+     * 保留已有的非空自定义打招呼精炼简介及原件替换产生的配套图片告警。
+     */
+    public UploadResumeResult reparseResume(
+            Long id,
+            boolean useAi,
+            String overrideText,
+            String expectedUpdatedAt,
+            boolean preserveSummary
+    ) {
         UserResumeEntity existing = requireResume(id);
         if (expectedUpdatedAt != null) {
             LocalDateTime expected;
@@ -2606,7 +2986,15 @@ public class UserResumeService {
         String confirmedSanitized = sanitizeReport.sanitizedText();
         var parseResult = parserService.parse(confirmedSanitized, useAi);
         ParsedResumeDraftDto draft = parseResult.draft();
+        StoredParsePayload prevStored = parseStoredPayload(existing.getParsedProfileJson());
         List<String> warnings = new ArrayList<>(parseResult.warnings());
+        if (preserveSummary && prevStored != null && prevStored.getWarnings() != null) {
+            for (String prevWarn : prevStored.getWarnings()) {
+                if (prevWarn != null && prevWarn.contains("配套图片简历") && !warnings.contains(prevWarn)) {
+                    warnings.add(prevWarn);
+                }
+            }
+        }
         if (pdf && effectiveChars < ResumeDocumentExtractor.MIN_EFFECTIVE_CHARS_FOR_TEXT_PDF) {
             warnings.add("PDF 提取到的文字较少，请核对识别结果是否完整");
         }
@@ -2618,10 +3006,15 @@ public class UserResumeService {
                 warnings.add("本地规则未提取到项目，已保留原有项目");
             }
         }
+        if (preserveSummary && existing.getSummaryText() != null && !existing.getSummaryText().isBlank()) {
+            draft.setSummaryText(existing.getSummaryText());
+        }
 
         StoredParsePayload payload = StoredParsePayload.builder()
                 .draft(draft)
                 .sanitizeSummary(sanitizeReport.summary())
+                .manuallyEditedTitle(prevStored != null && prevStored.isManuallyEditedTitle())
+                .manuallyEditedRoleTags(prevStored != null && prevStored.isManuallyEditedRoleTags())
                 .parserVersion(ResumeParserService.CURRENT_PARSER_VERSION)
                 .warnings(warnings)
                 .build();
@@ -3267,8 +3660,22 @@ public class UserResumeService {
         summaryDto.setManuallyEditedText(payload != null && payload.isManuallyEditedText());
         enrichTailoredJobStatus(List.of(summaryDto));
         ResumeModels.ResumeTailorWorkbenchDto tailorReport = parseTailorReport(entity.getTailorReportJson());
-        if (tailorReport != null && tailorReport.getSavedResumeId() == null) {
-            tailorReport.setSavedResumeId(entity.getId());
+        if (tailorReport != null) {
+            if (tailorReport.getSavedResumeId() == null) {
+                tailorReport.setSavedResumeId(entity.getId());
+            }
+            String storedMd = entity.getStructuredMarkdown() != null ? entity.getStructuredMarkdown().trim() : "";
+            if (!storedMd.isBlank() && !ResumeTailorService.isChecklistOnlyMarkdown(storedMd)) {
+                tailorReport.setTailoredMarkdown(storedMd);
+            } else if (ResumeTailorService.isChecklistOnlyMarkdown(tailorReport.getTailoredMarkdown())) {
+                UserResumeEntity parent = entity.getParentResumeId() != null
+                        ? userResumeMapper.selectById(entity.getParentResumeId()) : null;
+                StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
+                String synthesized = synthesizeTailoredMarkdownFromParent(tailorReport, parent, parentPayload, draft);
+                if (!synthesized.isBlank()) {
+                    tailorReport.setTailoredMarkdown(synthesized);
+                }
+            }
         }
         return new ResumeDetailResult(
                 summaryDto,
@@ -3280,6 +3687,27 @@ public class UserResumeService {
                 warnings,
                 tailorReport
         );
+    }
+
+    private static String synthesizeTailoredMarkdownFromParent(
+            ResumeModels.ResumeTailorWorkbenchDto tailorReport,
+            UserResumeEntity parent,
+            StoredParsePayload parentPayload,
+            ParsedResumeDraftDto fallbackDraft
+    ) {
+        ParsedResumeDraftDto sourceDraft = parentPayload != null && parentPayload.getDraft() != null
+                ? parentPayload.getDraft() : fallbackDraft;
+        String sourceText = "";
+        if (parent != null) {
+            String rawParentMd = sourceDraft != null && sourceDraft.getStructuredMarkdown() != null
+                    && !sourceDraft.getStructuredMarkdown().isBlank()
+                    ? sourceDraft.getStructuredMarkdown()
+                    : (parent.getSanitizedText() != null && !parent.getSanitizedText().isBlank()
+                    ? parent.getSanitizedText()
+                    : (parent.getSummaryText() != null ? parent.getSummaryText() : ""));
+            sourceText = ResumeSanitizer.sanitizeResumeForTailoring(rawParentMd, parent.getTitle());
+        }
+        return ResumeTailorService.buildSynthesizedTailoredResumeMarkdown(tailorReport, sourceDraft, sourceText);
     }
 
     private static ResumeModels.ResumeTailorWorkbenchDto parseTailorReport(String json) {

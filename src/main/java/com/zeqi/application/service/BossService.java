@@ -42,6 +42,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -735,11 +736,106 @@ public class BossService {
         return getBlacklistByType("recruiter");
     }
 
+    /** 不可变四类全局黑名单快照（公司 / 岗位标题与标签 / 岗位正文严查 / 招聘者姓名与职位），附带单调版本号供并发任务即时刷新。 */
+    public record BlacklistSnapshot(
+            Set<String> companies,
+            Set<String> jobs,
+            Set<String> jobContents,
+            Set<String> recruiters,
+            long version
+    ) {
+        public static final BlacklistSnapshot EMPTY =
+                new BlacklistSnapshot(Set.of(), Set.of(), Set.of(), Set.of(), 0L);
+
+        public BlacklistSnapshot {
+            companies = safeCopySet(companies);
+            jobs = safeCopySet(jobs);
+            jobContents = safeCopySet(jobContents);
+            recruiters = safeCopySet(recruiters);
+        }
+
+        private static Set<String> safeCopySet(Set<String> src) {
+            if (src == null || src.isEmpty()) return Set.of();
+            java.util.LinkedHashSet<String> copy = new java.util.LinkedHashSet<>();
+            for (String item : src) {
+                if (item != null && !item.isBlank()) {
+                    copy.add(item);
+                }
+            }
+            return copy.isEmpty() ? Set.of() : Collections.unmodifiableSet(copy);
+        }
+
+        public boolean hasJobContentRules() {
+            return !jobContents.isEmpty();
+        }
+
+        public boolean isEmpty() {
+            return companies.isEmpty() && jobs.isEmpty() && jobContents.isEmpty() && recruiters.isEmpty();
+        }
+    }
+
+    private final AtomicLong blacklistVersion = new AtomicLong(1L);
+
+    public long getBlacklistVersion() {
+        return blacklistVersion.get();
+    }
+
     /**
-     * 获取所有职位黑名单
+     * 实时读取全部四类全局黑名单快照；任意一类读库异常均直接抛出，交由调用方按 fail-closed 降级处理，绝不静默清空放行。
+     */
+    public BlacklistSnapshot loadLiveBlacklistSnapshot() {
+        long ver = blacklistVersion.get();
+        return new BlacklistSnapshot(
+                getBlackCompanies(),
+                getBlackJobs(),
+                getBlackJobContents(),
+                getBlackRecruiters(),
+                ver
+        );
+    }
+
+    /**
+     * 兼容真实 Spring Bean 与单测 Mockito Mock 的实时快照读取入口：
+     * - 真实实例（version > 0）走 loadLiveBlacklistSnapshot()；
+     * - Mock 实例（未 stub 版本号返回 0）直接调用四个实时 getter，确保单测中途变更或模拟异常均能即时生效。
+     */
+    public static BlacklistSnapshot fetchLiveBlacklistSnapshot(BossService bossService) {
+        if (bossService == null) return BlacklistSnapshot.EMPTY;
+        long ver = bossService.getBlacklistVersion();
+        if (ver > 0L) {
+            BlacklistSnapshot snap = bossService.loadLiveBlacklistSnapshot();
+            if (snap != null) return snap;
+        }
+        return new BlacklistSnapshot(
+                bossService.getBlackCompanies(),
+                bossService.getBlackJobs(),
+                bossService.getBlackJobContents(),
+                bossService.getBlackRecruiters(),
+                ver
+        );
+    }
+
+    /**
+     * 获取所有职位黑名单（匹配岗位标题与标签）
      */
     public Set<String> getBlackJobs() {
         return getBlacklistByType("job");
+    }
+
+    /**
+     * 获取所有岗位正文严查黑名单（匹配岗位标题、标签与职位说明正文，带否定句与英文词边界保护）
+     */
+    public Set<String> getBlackJobContents() {
+        return getBlacklistByType("job_content");
+    }
+
+    public static String normalizeBlacklistType(String rawType) {
+        if (rawType == null || rawType.isBlank()) return "company";
+        String normalized = rawType.trim().toLowerCase(Locale.ROOT);
+        return switch (normalized) {
+            case "company", "job", "job_content", "recruiter" -> normalized;
+            default -> normalized;
+        };
     }
 
     /**
@@ -750,20 +846,32 @@ public class BossService {
      * @return 是否成功
      */
     public boolean addBlacklist(String type, String value) {
-        // 检查是否已存在
+        if (value == null || value.isBlank()) {
+            return false;
+        }
+        String normType = normalizeBlacklistType(type);
+        String cleanValue = value.trim();
+        // 检查是否已存在（同类型忽略大小写去重）
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(BlacklistEntity::getType, type)
-                .eq(BlacklistEntity::getValue, value);
-        if (blacklistMapper.selectCount(wrapper) > 0) {
-            return false; // 已存在
+        wrapper.eq(BlacklistEntity::getType, normType);
+        List<BlacklistEntity> existing = blacklistMapper.selectList(wrapper);
+        for (BlacklistEntity row : existing) {
+            if (row != null && row.getValue() != null
+                    && row.getValue().trim().equalsIgnoreCase(cleanValue)) {
+                return false; // 已存在
+            }
         }
 
         BlacklistEntity entity = new BlacklistEntity();
-        entity.setType(type);
-        entity.setValue(value);
+        entity.setType(normType);
+        entity.setValue(cleanValue);
         entity.setCreatedAt(LocalDateTime.now());
         entity.setUpdatedAt(LocalDateTime.now());
-        return blacklistMapper.insert(entity) > 0;
+        boolean inserted = blacklistMapper.insert(entity) > 0;
+        if (inserted) {
+            blacklistVersion.incrementAndGet();
+        }
+        return inserted;
     }
 
     /**
@@ -787,7 +895,11 @@ public class BossService {
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(BlacklistEntity::getType, type)
                 .eq(BlacklistEntity::getValue, value);
-        return blacklistMapper.delete(wrapper) > 0;
+        boolean removed = blacklistMapper.delete(wrapper) > 0;
+        if (removed) {
+            blacklistVersion.incrementAndGet();
+        }
+        return removed;
     }
 
     /**

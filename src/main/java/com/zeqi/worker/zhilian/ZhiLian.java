@@ -243,6 +243,19 @@ public class ZhiLian {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.StarredJobService starredJobService;
 
+    @Autowired(required = false)
+    @Setter
+    private com.zeqi.application.service.BossService bossService;
+
+    @Setter
+    private com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto activeTrackProfile;
+
+    private com.zeqi.application.service.BossService.BlacklistSnapshot blacklistSnapshot =
+            com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+    private long loadedBlacklistVersion = -1L;
+    private boolean blacklistUnavailable = false;
+    private boolean blacklistDegradeNotified = false;
+
     void setDiagnosticsServiceForTest(BrowserDiagnosticsService diagnosticsService) {
         this.diagnosticsService = diagnosticsService;
     }
@@ -272,8 +285,14 @@ public class ZhiLian {
             String jobTitle,
             String companyName,
             String deliveryStatus,
-            boolean skipAutoDeliver
-    ) {}
+            boolean skipAutoDeliver,
+            ZhilianJobDataEntity snapshot
+    ) {
+        PageJob(int index, Long rowId, String jobId, String jobTitle, String companyName,
+                String deliveryStatus, boolean skipAutoDeliver) {
+            this(index, rowId, jobId, jobTitle, companyName, deliveryStatus, skipAutoDeliver, null);
+        }
+    }
 
     @FunctionalInterface
     public interface ProgressCallback {
@@ -301,6 +320,11 @@ public class ZhiLian {
         activeSourceExpectLabel = null;
         cachedStarredWatchKeys = null;
         starredWatchKeysLoaded = false;
+        blacklistSnapshot = com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+        loadedBlacklistVersion = -1L;
+        blacklistUnavailable = false;
+        blacklistDegradeNotified = false;
+        refreshBlacklistOrDegrade();
         try {
             initialBaselineRun = zhilianService.countAllJobs() == 0;
             log.info("智联今日已投={}，投递尝试={}，详情尝试={}", zhilianService.countTodayDeliveredJobs(),
@@ -309,6 +333,165 @@ public class ZhiLian {
             log.debug("初始化智联当日统计失败: {}", e.getMessage());
         }
         log.info("智联招聘准备工作完成（autoDeliver={}）", isConfigAutoDeliverEnabled());
+    }
+
+    private com.zeqi.application.service.BossService.BlacklistSnapshot refreshBlacklistOrDegrade() {
+        if (blacklistUnavailable) {
+            return null;
+        }
+        if (bossService == null) {
+            blacklistSnapshot = com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+            return blacklistSnapshot;
+        }
+        try {
+            com.zeqi.application.service.BossService.BlacklistSnapshot latest =
+                    com.zeqi.application.service.BossService.fetchLiveBlacklistSnapshot(bossService);
+            long prevVersion = loadedBlacklistVersion;
+            blacklistSnapshot = latest != null ? latest : com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+            loadedBlacklistVersion = blacklistSnapshot.version();
+            if (prevVersion > 0L && loadedBlacklistVersion > 0L && prevVersion != loadedBlacklistVersion) {
+                log.info("智联检测到全局黑名单已更新（版本 v{} -> v{}）：公司({}) 招聘者({}) 职位标题({}) 岗位正文({})",
+                        prevVersion, loadedBlacklistVersion,
+                        blacklistSnapshot.companies().size(),
+                        blacklistSnapshot.recruiters().size(),
+                        blacklistSnapshot.jobs().size(),
+                        blacklistSnapshot.jobContents().size());
+            }
+            return blacklistSnapshot;
+        } catch (Exception e) {
+            blacklistUnavailable = true;
+            log.warn("智联读取全局黑名单失败，为防止误投已屏蔽对象，本轮已自动降级为纯采集模式（暂停自动投递）: {}", e.getMessage());
+            if (!blacklistDegradeNotified) {
+                blacklistDegradeNotified = true;
+                sendProgress("读取全局黑名单失败，已自动降级为纯采集模式并暂停自动投递", 0, 0);
+            }
+            return null;
+        }
+    }
+
+    boolean isBlacklistUnavailable() {
+        return blacklistUnavailable;
+    }
+
+    private com.zeqi.application.service.BossService.BlacklistSnapshot refreshBlacklistSnapshotIfChanged() {
+        if (blacklistUnavailable) {
+            return null;
+        }
+        if (bossService == null) {
+            return blacklistSnapshot != null ? blacklistSnapshot : com.zeqi.application.service.BossService.BlacklistSnapshot.EMPTY;
+        }
+        try {
+            long liveVer = bossService.getBlacklistVersion();
+            if (liveVer > 0L && loadedBlacklistVersion == liveVer && blacklistSnapshot != null) {
+                return blacklistSnapshot;
+            }
+        } catch (Exception e) {
+            return refreshBlacklistOrDegrade();
+        }
+        return refreshBlacklistOrDegrade();
+    }
+
+    static boolean isSummaryOnlyDescription(ZhilianJobDataEntity entity) {
+        if (entity == null) return false;
+        if (Integer.valueOf(1).equals(entity.getJdComplete())) return false;
+        if (Integer.valueOf(0).equals(entity.getJdComplete())) return true;
+        // 兼容迁移前无 jd_complete 值的历史老记录
+        if (entity.getLastDetailFetchedAt() != null) return false;
+        String clean = com.zeqi.application.util.JobTextSanitizer.cleanRichText(entity.getJobDescription());
+        if (isBlank(clean)) return false;
+        String trimmed = clean.trim();
+        return trimmed.endsWith("...") || trimmed.endsWith("…");
+    }
+
+    List<String> evaluateAutoDeliverBlockReasons(ZhilianJobDataEntity entity) {
+        if (entity == null) return List.of();
+        com.zeqi.application.service.BossService.BlacklistSnapshot live = refreshBlacklistOrDegrade();
+        if (blacklistUnavailable || live == null) {
+            return List.of("全局黑名单读取失败，已降级为纯采集并暂停自动投递");
+        }
+        CanonicalJob canonical = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(entity);
+        if (canonical == null) return List.of();
+        return com.zeqi.application.scoring.service.PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                canonical.toScoringView(), activeTrackProfile, live, !isSummaryOnlyDescription(entity));
+    }
+
+    private List<String> recheckAutoDeliverBlocksBeforeClick(ZhilianJobDataEntity entity) {
+        if (entity == null) return List.of();
+        com.zeqi.application.service.BossService.BlacklistSnapshot live = refreshBlacklistSnapshotIfChanged();
+        if (blacklistUnavailable || live == null) {
+            return List.of("全局黑名单读取失败，已降级为纯采集并暂停自动投递");
+        }
+        CanonicalJob canonical = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(entity);
+        if (canonical == null) return List.of();
+        return com.zeqi.application.scoring.service.PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                canonical.toScoringView(), activeTrackProfile, live, !isSummaryOnlyDescription(entity));
+    }
+
+    private SingleDeliverResult checkBatchGlobalBlacklistBeforeDeliver(ZhilianJobDataEntity candidate, ZhilianJobDataEntity original) {
+        if (candidate == null) return null;
+        com.zeqi.application.service.BossService.BlacklistSnapshot live = refreshBlacklistOrDegrade();
+        if (blacklistUnavailable || live == null) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(original),
+                    "读取全局黑名单失败，已跳过本次批量投递（防止误投已屏蔽对象）", DeliveryBlock.NONE, false, true);
+        }
+        CanonicalJob canonical = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(candidate);
+        if (canonical == null) return null;
+        com.zeqi.application.entity.BossJobDataEntity view = canonical.toScoringView();
+        List<String> hits = com.zeqi.application.scoring.service.BossRecommendationService.liveBlacklistHits(view, live);
+        if (!hits.isEmpty()) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(original),
+                    "补抓岗位详情后命中全局黑名单（" + String.join("；", hits) + "），已自动跳过投递",
+                    DeliveryBlock.NONE, false, true);
+        }
+        if (live.hasJobContentRules() && (isBlank(view.getJobDescription()) || isSummaryOnlyDescription(candidate))) {
+            return new SingleDeliverResult(false, safeDeliveryStatus(original),
+                    "未获取到完整岗位正文，因已配置正文严查黑名单已自动跳过（请点开岗位单岗核对）",
+                    DeliveryBlock.NONE, false, true);
+        }
+        return null;
+    }
+
+    private static void fillMissingFieldsFromDb(ZhilianJobDataEntity target, ZhilianJobDataEntity dbRow) {
+        if (target == null || dbRow == null) return;
+        if (isBlank(target.getCompanyName()) && !isBlank(dbRow.getCompanyName())) target.setCompanyName(dbRow.getCompanyName());
+        if (isBlank(target.getJobTitle()) && !isBlank(dbRow.getJobTitle())) target.setJobTitle(dbRow.getJobTitle());
+        if (isBlank(target.getHrName()) && !isBlank(dbRow.getHrName())) target.setHrName(dbRow.getHrName());
+        if (isBlank(target.getHrTitle()) && !isBlank(dbRow.getHrTitle())) target.setHrTitle(dbRow.getHrTitle());
+        if (isBlank(target.getJobLabels()) && !isBlank(dbRow.getJobLabels())) target.setJobLabels(dbRow.getJobLabels());
+        if (isBlank(target.getCompanyAddress()) && !isBlank(dbRow.getCompanyAddress())) target.setCompanyAddress(dbRow.getCompanyAddress());
+        if (isBlank(target.getIntroduce()) && !isBlank(dbRow.getIntroduce())) target.setIntroduce(dbRow.getIntroduce());
+        // 本次详情页已核验抓到的完整正文（jdComplete=1）拥有最高优先级，绝不用库里更长的旧摘要反向覆盖
+        if (!Integer.valueOf(1).equals(target.getJdComplete()) && !isBlank(dbRow.getJobDescription())) {
+            boolean dbComplete = Integer.valueOf(1).equals(dbRow.getJdComplete());
+            if (isBlank(target.getJobDescription()) || dbComplete) {
+                target.setJobDescription(dbRow.getJobDescription());
+                target.setJdComplete(dbRow.getJdComplete());
+            }
+        }
+    }
+
+    private static ZhilianJobDataEntity copyEntityForDetailCheck(ZhilianJobDataEntity src) {
+        ZhilianJobDataEntity copy = new ZhilianJobDataEntity();
+        if (src == null) return copy;
+        copy.setId(src.getId());
+        copy.setJobId(src.getJobId());
+        copy.setJobTitle(src.getJobTitle());
+        copy.setJobLink(src.getJobLink());
+        copy.setSalary(src.getSalary());
+        copy.setLocation(src.getLocation());
+        copy.setCompanyName(src.getCompanyName());
+        copy.setIndustry(src.getIndustry());
+        copy.setCompanyScale(src.getCompanyScale());
+        copy.setFinancingStage(src.getFinancingStage());
+        copy.setCompanyAddress(src.getCompanyAddress());
+        copy.setIntroduce(src.getIntroduce());
+        copy.setHrName(src.getHrName());
+        copy.setHrTitle(src.getHrTitle());
+        copy.setJobDescription(src.getJobDescription());
+        copy.setJobLabels(src.getJobLabels());
+        copy.setLastDetailFetchedAt(src.getLastDetailFetchedAt());
+        copy.setJdComplete(src.getJdComplete());
+        return copy;
     }
 
     /** 兼容旧调用，返回投递数量 */
@@ -504,6 +687,14 @@ public class ZhiLian {
      * 对指定已入库智联岗位执行单条申请（带停止检查 + 温和三态回执核验，不盲判成功）。
      */
     public SingleDeliverResult deliverSingleJob(ZhilianJobDataEntity entity) {
+        return deliverSingleJob(entity, false);
+    }
+
+    /**
+     * 执行智联单岗投递；当 enforceGlobalBlacklistGuard=true（批量投递队列场景）时，
+     * 在打开详情页补抓完整正文后与最终点击前均再次执行全局黑名单复检，防止缺正文岗位漏拦。
+     */
+    public SingleDeliverResult deliverSingleJob(ZhilianJobDataEntity entity, boolean enforceGlobalBlacklistGuard) {
         if (entity == null) {
             return new SingleDeliverResult(false, "未投递", "岗位记录不存在");
         }
@@ -553,9 +744,24 @@ public class ZhiLian {
             }
 
             // 确认在招后顺手补抓一次详情 JD（写库前再次核验目标岗位，防止提取期间页面跳转串岗）
+            ZhilianJobDataEntity postEnrichCandidate = copyEntityForDetailCheck(entity);
             try {
-                enrichDetailFromCurrentPage(page, entity.getId(), entity);
+                enrichDetailFromCurrentPage(page, entity.getId(), postEnrichCandidate);
             } catch (Exception ignored) {}
+
+            if (enforceGlobalBlacklistGuard) {
+                ZhilianJobDataEntity dbRefreshed = entity.getId() != null && zhilianService != null
+                        ? zhilianService.getZhilianJobById(entity.getId()) : null;
+                if (dbRefreshed != null) {
+                    fillMissingFieldsFromDb(postEnrichCandidate, dbRefreshed);
+                }
+                SingleDeliverResult blacklisted = checkBatchGlobalBlacklistBeforeDeliver(postEnrichCandidate, entity);
+                if (blacklisted != null) {
+                    log.info("智联批量投递补抓详情后跳过（{}）：{} - {} (jobId={})",
+                            blacklisted.message(), entity.getCompanyName(), entity.getJobTitle(), entity.getJobId());
+                    return blacklisted;
+                }
+            }
 
             if (shouldStop()) {
                 return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
@@ -623,6 +829,14 @@ public class ZhiLian {
                 }
                 if (shouldStop()) {
                     return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
+                }
+                if (enforceGlobalBlacklistGuard) {
+                    SingleDeliverResult preClickBlocked = checkBatchGlobalBlacklistBeforeDeliver(postEnrichCandidate, entity);
+                    if (preClickBlocked != null) {
+                        log.info("智联批量投递点击前黑名单变更跳过（{}）：{} - {} (jobId={})",
+                                preClickBlocked.message(), entity.getCompanyName(), entity.getJobTitle(), entity.getJobId());
+                        return preClickBlocked;
+                    }
                 }
                 zhilianService.recordDeliverAttempt();
                 if (shouldStop()) {
@@ -1718,11 +1932,17 @@ public class ZhiLian {
                     detailCandidates.add(saved);
                 }
 
-                // 仅当双保险明确允许自动投递时，才在右侧详情面板执行投递
+                // 仅当双保险明确允许自动投递时，才在右侧详情面板执行投递（前置校验全局黑名单与当前方向硬红线）
                 if (effectiveAutoDeliver && !ignoredOrClosed && !"已投递".equals(saved.getDeliveryStatus()) && !isLimit) {
-                    tryDeliverOnModernSplitPane(saved);
-                    if (isBlocked() || stoppedByUser || isLimit) {
-                        return;
+                    List<String> blockReasons = evaluateAutoDeliverBlockReasons(saved);
+                    if (!blockReasons.isEmpty()) {
+                        log.info("智联新版分栏自动投递跳过（{}）：{} - {} (jobId={})",
+                                String.join("；", blockReasons), saved.getCompanyName(), saved.getJobTitle(), saved.getJobId());
+                    } else {
+                        tryDeliverOnModernSplitPane(saved);
+                        if (isBlocked() || stoppedByUser || isLimit) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1871,6 +2091,12 @@ public class ZhiLian {
                 if (shouldStop()) { stoppedByUser = true; return; }
                 if (!sameJob.getAsBoolean() || hasResumePicker(page)) return;
                 if (!isStillDetailAction(clickedHandle) || !isExplicitApplyButtonText(clickedHandle.textContent())) return;
+                List<String> lateBlocks = recheckAutoDeliverBlocksBeforeClick(saved);
+                if (!lateBlocks.isEmpty()) {
+                    log.info("智联新版分栏自动投递临门跳过（{}）：{} - {} (jobId={})",
+                            String.join("；", lateBlocks), saved.getCompanyName(), saved.getJobTitle(), saved.getJobId());
+                    return;
+                }
                 boolean receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                 if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
                     isLimit = true;
@@ -1879,6 +2105,12 @@ public class ZhiLian {
                 }
                 if (shouldStop()) { stoppedByUser = true; return; }
                 if (!sameJob.getAsBoolean()) return;
+                List<String> finalBlocks = recheckAutoDeliverBlocksBeforeClick(saved);
+                if (!finalBlocks.isEmpty()) {
+                    log.info("智联新版分栏自动投递点击前跳过（{}）：{} - {} (jobId={})",
+                            String.join("；", finalBlocks), saved.getCompanyName(), saved.getJobTitle(), saved.getJobId());
+                    return;
+                }
                 if (DeliveryAttempt.submissionFrozen()) { stoppedByUser = true; return; }
                 page.onPopup(popup);
                 clickStarted = true;
@@ -2349,7 +2581,8 @@ public class ZhiLian {
                         saved.getJobTitle(),
                         saved.getCompanyName(),
                         saved.getDeliveryStatus(),
-                        ignoredOrClosed
+                        ignoredOrClosed,
+                        saved
                 ));
             }
 
@@ -2377,6 +2610,21 @@ public class ZhiLian {
                     }
                     if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || isBlank(pj.jobId())
                             || (pj.rowId() != null && closedThisRound.contains(pj.rowId()))) {
+                        continue;
+                    }
+                    ZhilianJobDataEntity latestEntity = pj.rowId() != null && zhilianService != null
+                            ? zhilianService.getZhilianJobById(pj.rowId()) : null;
+                    if (latestEntity == null) {
+                        latestEntity = pj.snapshot();
+                    } else if (latestEntity.getJdComplete() == null
+                            && pj.snapshot() != null
+                            && pj.snapshot().getJdComplete() != null) {
+                        latestEntity.setJdComplete(pj.snapshot().getJdComplete());
+                    }
+                    List<String> blockReasons = evaluateAutoDeliverBlockReasons(latestEntity);
+                    if (!blockReasons.isEmpty()) {
+                        log.info("智联自动投递跳过（{}）：{} - {} (jobId={})",
+                                String.join("；", blockReasons), pj.companyName(), pj.jobTitle(), pj.jobId());
                         continue;
                     }
 
@@ -2432,6 +2680,12 @@ public class ZhiLian {
                                 continue;
                             }
                             receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
+                            List<String> lateBlocks = recheckAutoDeliverBlocksBeforeClick(latestEntity);
+                            if (!lateBlocks.isEmpty()) {
+                                log.info("智联自动投递临门跳过（{}）：{} - {} (jobId={})",
+                                        String.join("；", lateBlocks), pj.companyName(), pj.jobTitle(), pj.jobId());
+                                continue;
+                            }
                             if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
                                 isLimit = true;
                                 log.info("智联自动投递尝试已达今日自定义上限 {}", dailyCap);
@@ -2443,6 +2697,12 @@ public class ZhiLian {
                             }
                             if (!pj.jobId().equalsIgnoreCase(extractLegacyCardJobId(currentCard))
                                     || !isExplicitApplyButtonText(clickedHandle.textContent())) {
+                                continue;
+                            }
+                            List<String> finalBlocks = recheckAutoDeliverBlocksBeforeClick(latestEntity);
+                            if (!finalBlocks.isEmpty()) {
+                                log.info("智联自动投递点击前跳过（{}）：{} - {} (jobId={})",
+                                        String.join("；", finalBlocks), pj.companyName(), pj.jobTitle(), pj.jobId());
                                 continue;
                             }
                             if (DeliveryAttempt.submissionFrozen()) { stoppedByUser = true; return -1; }
@@ -2660,7 +2920,7 @@ public class ZhiLian {
     }
 
     private boolean enrichDetailFromCurrentPage(Page targetPage, Long rowId, ZhilianJobDataEntity expectedJob) {
-        if (targetPage == null || rowId == null) return false;
+        if (targetPage == null || (rowId == null && expectedJob == null)) return false;
         ZhilianDetailDraft stateDraft = extractDetailInitialState(targetPage);
 
         String jd = firstNonBlankText(targetPage,
@@ -2716,7 +2976,23 @@ public class ZhiLian {
             return false;
         }
         BackgroundReads.checkActive();
-        zhilianService.updateDetailFields(rowId, jd, addr, intro, hrName, hrTitle, labelsJson, financingStage, industry, companyScale);
+        if (expectedJob != null) {
+            if (!isBlank(jd)) {
+                expectedJob.setJobDescription(jd);
+                expectedJob.setJdComplete(1);
+            }
+            if (!isBlank(addr)) expectedJob.setCompanyAddress(addr);
+            if (!isBlank(intro)) expectedJob.setIntroduce(intro);
+            if (!isBlank(hrName)) expectedJob.setHrName(hrName);
+            if (!isBlank(hrTitle)) expectedJob.setHrTitle(hrTitle);
+            if (!isBlank(labelsJson)) expectedJob.setJobLabels(labelsJson);
+            if (!isBlank(financingStage)) expectedJob.setFinancingStage(financingStage);
+            if (!isBlank(industry)) expectedJob.setIndustry(industry);
+            if (!isBlank(companyScale)) expectedJob.setCompanyScale(companyScale);
+        }
+        if (rowId != null && zhilianService != null) {
+            zhilianService.updateDetailFields(rowId, jd, addr, intro, hrName, hrTitle, labelsJson, financingStage, industry, companyScale);
+        }
         return true;
     }
 
@@ -2995,15 +3271,18 @@ public class ZhiLian {
                 }
                 e.setFinancingStage(financing);
 
-                // 优先取 2026 新版内嵌完整 JD（jobDetailData.position.desc.description），回退顶层 jobSummary（读取层由 ZhilianPlatformJobAdapter 单点清洗 HTML）
+                // 优先取 2026 新版内嵌完整 JD（jobDetailData.position.desc.description），完整正文无条件优先，绝不用更长摘要覆盖；
+                // 仅在缺失完整正文时回退保留顶层摘要并标注 descriptionSummaryOnly=true（读取层由 ZhilianPlatformJobAdapter 单点清洗 HTML）
                 String fullDesc = detailDesc.isObject() ? firstText(detailDesc, "description") : null;
                 String summaryDesc = firstText(item, "jobSummary", "positionDesc", "jobDescription");
                 String fullClean = com.zeqi.application.util.JobTextSanitizer.cleanRichText(fullDesc);
                 String summaryClean = com.zeqi.application.util.JobTextSanitizer.cleanRichText(summaryDesc);
-                if (!isBlank(fullClean) && (isBlank(summaryClean) || fullClean.length() >= summaryClean.length())) {
+                if (!isBlank(fullClean)) {
                     e.setJobDescription(fullDesc);
+                    e.setJdComplete(1);
                 } else if (!isBlank(summaryClean)) {
                     e.setJobDescription(summaryDesc);
+                    e.setJdComplete(0);
                 }
 
                 // 2026 新版内嵌详细办公地址与原生经纬度
@@ -3122,9 +3401,27 @@ public class ZhiLian {
         if (!isBlank(source.getIndustry())) target.setIndustry(source.getIndustry());
         if (!isBlank(source.getCompanyScale())) target.setCompanyScale(source.getCompanyScale());
         if (!isBlank(source.getFinancingStage())) target.setFinancingStage(source.getFinancingStage());
-        if (!isBlank(source.getJobDescription()) && (isBlank(target.getJobDescription())
-                || source.getJobDescription().length() > target.getJobDescription().length())) {
-            target.setJobDescription(source.getJobDescription());
+        if (!isBlank(source.getJobDescription())) {
+            boolean sourceIncomplete = Integer.valueOf(0).equals(source.getJdComplete());
+            boolean sourceComplete = Integer.valueOf(1).equals(source.getJdComplete());
+            boolean targetIncomplete = Integer.valueOf(0).equals(target.getJdComplete());
+            boolean targetComplete = Integer.valueOf(1).equals(target.getJdComplete());
+            if (isBlank(target.getJobDescription())) {
+                target.setJobDescription(source.getJobDescription());
+                target.setJdComplete(source.getJdComplete());
+            } else if (sourceComplete && (!targetComplete
+                    || source.getJobDescription().length() > target.getJobDescription().length())) {
+                target.setJobDescription(source.getJobDescription());
+                target.setJdComplete(1);
+            } else if (!sourceIncomplete && !targetComplete
+                    && (targetIncomplete || source.getJobDescription().length() > target.getJobDescription().length())) {
+                target.setJobDescription(source.getJobDescription());
+                if (source.getJdComplete() != null) target.setJdComplete(source.getJdComplete());
+            } else if (sourceIncomplete && targetIncomplete
+                    && source.getJobDescription().length() > target.getJobDescription().length()) {
+                target.setJobDescription(source.getJobDescription());
+                target.setJdComplete(0);
+            }
         }
         if (!isBlank(source.getJobLabels())) {
             LinkedHashSet<String> merged = new LinkedHashSet<>();
@@ -3579,7 +3876,7 @@ public class ZhiLian {
         if (saved == null || ignoredOrClosed || isBlank(saved.getJobLink())) return false;
         boolean cooldownReady = saved.getLastDetailFetchedAt() == null
                 || (cooldownCutoff != null && saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
-        boolean missingJd = isBlank(saved.getJobDescription());
+        boolean missingJd = isBlank(saved.getJobDescription()) || Integer.valueOf(0).equals(saved.getJdComplete());
         if (missingJd) {
             return isNew || cooldownReady;
         }

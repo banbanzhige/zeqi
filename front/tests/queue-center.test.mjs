@@ -45,7 +45,7 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
     },
   }))
   const plans = Object.fromEntries(platforms.map((platform, index) => [platform, {
-    platform, enabled: index !== 3, intervalMinutes: 60, activeHours: '09:00-21:00', minMinutes: 10, maxMinutes: 360,
+    platform, enabled: index !== 3, intervalMinutes: 60, activeHours: index === 0 ? '9：00～21：00' : '09:00-21:00', minMinutes: 10, maxMinutes: 360,
   }]))
   const items = ['SENDING', 'PENDING', 'PENDING'].map((status, i) => ({
     platform: 'boss', jobId: i + 1, requestId: 'request-' + i, runId: 'run-101', itemId: 'item-' + i,
@@ -140,6 +140,15 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   assert.equal(await byButton('调整').count(), 7)
   for (const [index, key] of platforms.entries()) {
     await byButton('调整').nth(index).click()
+    if (index === 0) {
+      assert.equal(await page.getByLabel('开始时间').inputValue(), '09:00')
+      const end = page.getByLabel('结束时间')
+      assert.equal(await end.inputValue(), '21:00')
+      await end.fill('09:00')
+      await page.getByText(/开始时间和结束时间不能相同/).waitFor()
+      assert.equal(await byButton('保存调整').isDisabled(), true)
+      await end.fill('21:00')
+    }
     await page.getByLabel('巡检间隔（分钟）').fill(String(90 + index))
     await byButton('保存调整').click()
     await page.getByText('每 ' + (90 + index) + ' 分钟', { exact: true }).waitFor()

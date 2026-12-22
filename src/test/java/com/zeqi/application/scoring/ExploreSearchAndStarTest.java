@@ -748,6 +748,46 @@ class ExploreSearchAndStarTest {
         assertEquals(88.0, untrackedItem.getAiScore(), "AI 分必须来自同一有效方向 1");
     }
 
+    @Test
+    void explorePreviewScoringEnforcesJobContentBlacklist() {
+        ExploreSearchService service = new ExploreSearchService(null);
+        com.zeqi.application.scoring.service.PreScreenScoringService preScreen =
+                new com.zeqi.application.scoring.service.PreScreenScoringService(null, null);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "preScreenScoringService", preScreen);
+
+        PlatformJobAdapter bossAdapter = mock(PlatformJobAdapter.class);
+        when(bossAdapter.getBlackCompanies()).thenReturn(Set.of());
+        when(bossAdapter.getBlackJobs()).thenReturn(Set.of());
+        when(bossAdapter.getBlackJobContents()).thenReturn(Set.of("招转培"));
+        when(bossAdapter.getBlackRecruiters()).thenReturn(Set.of());
+        PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
+        when(registry.find(ScoringModels.PLATFORM_BOSS)).thenReturn(java.util.Optional.of(bossAdapter));
+        service.setAdapterRegistryForTesting(registry);
+
+        ExploreJobItemDto item = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_BOSS)
+                .jobKey("preview-job-content-1")
+                .companyName("某普通科技公司")
+                .jobName("Java开发工程师")
+                .salary("18-24K")
+                .location("上海")
+                .jobDescription("负责后端研发，入职需先参加招转培实训课程。")
+                .build();
+        ScoringModels.PreferenceProfileDto profile = ScoringModels.PreferenceProfileDto.builder()
+                .homeCity("上海")
+                .hardVetoRules(new ScoringModels.HardVetoRules())
+                .build();
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                service, "enrichLiveCandidateWithPreview", item, profile, null);
+
+        assertTrue(item.isPreviewVetoed(), "探索寻岗预览评分必须同步命中正文黑名单");
+        assertEquals("D", item.getPreviewGrade(), "命中正文黑名单的预览岗位必须降为 D 级");
+        assertTrue(item.getPreviewVetoReasons() != null
+                        && item.getPreviewVetoReasons().stream().anyMatch(r -> r.contains("招转培")),
+                "预览否决原因应明确包含正文黑名单词: " + item.getPreviewVetoReasons());
+    }
+
     private static JobEvaluationEntity eval(String platform, String jobKey, Long trackId, String stage, double score, String grade) {
         JobEvaluationEntity e = new JobEvaluationEntity();
         e.setPlatform(platform);

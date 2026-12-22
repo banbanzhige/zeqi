@@ -174,6 +174,7 @@ class MonitorPlanContractTest {
             assertThrows(IllegalArgumentException.class, () -> plans.update(key, new Patch(true, current.minMinutes() - 1, null)));
             assertThrows(IllegalArgumentException.class, () -> plans.update(key, new Patch(true, current.maxMinutes() + 1, null)));
             assertThrows(IllegalArgumentException.class, () -> plans.update(key, new Patch(true, null, "25:00-09:00")));
+            assertThrows(IllegalArgumentException.class, () -> plans.update(key, new Patch(true, null, "00:00-00:00")));
         }
         var cfg = new BossConfig();
         cfg.setAutoGreet(true);

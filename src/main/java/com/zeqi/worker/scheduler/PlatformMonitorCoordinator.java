@@ -3,7 +3,6 @@ package com.zeqi.worker.scheduler;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.PlatformCapabilities;
 import com.zeqi.application.scoring.platform.PlatformMonitorPluginRegistry;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
@@ -15,11 +14,11 @@ import java.util.function.BooleanSupplier;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** 账号从开始到业务收尾串行。页面收尾后可以提前归还浏览器，保留账号和升级保护。 */
-@Slf4j
 @Component
 public class PlatformMonitorCoordinator {
 
-    private static final DateTimeFormatter HHMM_FMT = DateTimeFormatter.ofPattern("H:mm");
+    private static final DateTimeFormatter HHMM_FMT = DateTimeFormatter.ofPattern("H:mm")
+            .withResolverStyle(java.time.format.ResolverStyle.STRICT);
     private final Map<String, Run> accounts = new LinkedHashMap<>();
     private volatile Capacity policy;
     private com.zeqi.application.service.ConfigService settings;
@@ -434,6 +433,20 @@ public class PlatformMonitorCoordinator {
      */
     public static boolean isWithinActiveHours(String range, LocalTime now) {
         if (range == null || range.isBlank() || now == null) return true;
+        var hours = parseHours(range);
+        return hours != null && hours.contains(now);
+    }
+
+    private record ActiveHours(LocalTime start, LocalTime end) {
+        boolean contains(LocalTime time) {
+            var minute = time.withSecond(0).withNano(0);
+            return start.isBefore(end)
+                    ? !minute.isBefore(start) && !minute.isAfter(end)
+                    : !minute.isBefore(start) || !minute.isAfter(end);
+        }
+    }
+
+    private static ActiveHours parseHours(String range) {
         String normalized = range.trim()
                 .replace('：', ':')
                 .replace('–', '-')
@@ -442,21 +455,14 @@ public class PlatformMonitorCoordinator {
                 .replace('～', '-')
                 .replace('~', '-')
                 .replace("至", "-");
-        String[] parts = normalized.split("-");
-        if (parts.length != 2) {
-            log.warn("无法解析活跃时段配置 '{}'，保守视为静默时段", range);
-            return false;
-        }
+        String[] parts = normalized.split("-", -1);
+        if (parts.length != 2) return null;
         try {
             LocalTime start = LocalTime.parse(parts[0].trim(), HHMM_FMT);
             LocalTime end = LocalTime.parse(parts[1].trim(), HHMM_FMT);
-            if (!start.isAfter(end)) {
-                return !now.isBefore(start) && !now.isAfter(end);
-            }
-            return !now.isBefore(start) || !now.isAfter(end);
-        } catch (Exception e) {
-            log.warn("活跃时段配置 '{}' 格式非法（{}），保守视为静默时段", range, e.getMessage());
-            return false;
+            return start.equals(end) ? null : new ActiveHours(start, end);
+        } catch (java.time.format.DateTimeParseException invalid) {
+            return null;
         }
     }
 
@@ -465,14 +471,12 @@ public class PlatformMonitorCoordinator {
      */
     public static LocalDateTime nextActiveTime(String hours, LocalDateTime now, LocalDateTime due) {
         LocalDateTime candidate = due == null || due.isBefore(now) ? now : due;
-        if (isWithinActiveHours(hours, candidate.toLocalTime())) return candidate;
-        try {
-            LocalTime start = LocalTime.parse(hours.split("-")[0].trim(), HHMM_FMT);
-            var next = candidate.toLocalDate().atTime(start);
-            return next.isBefore(candidate) ? next.plusDays(1) : next;
-        } catch (RuntimeException invalidHours) {
-            return null;
-        }
+        if (hours == null || hours.isBlank()) return candidate;
+        var window = parseHours(hours);
+        if (window == null) return null;
+        if (window.contains(candidate.toLocalTime())) return candidate;
+        var next = candidate.toLocalDate().atTime(window.start());
+        return next.isBefore(candidate) ? next.plusDays(1) : next;
     }
 
     public static LocalDateTime computeNextJitteredRun(LocalDateTime now, Integer intervalMinutes) {

@@ -63,6 +63,12 @@ public class JobApplicationTrackerEntity {
     @TableField("resume_sent_status")
     private String resumeSentStatus; // NOT_SENT / IMAGE_SENT / RESUME_SENT（可选）
 
+    @TableField("manual_stage_locked")
+    private Integer manualStageLocked; // 1 = 用户手动修改过阶段，自动同步不再覆盖
+
+    @TableField("stage_updated_source")
+    private String stageUpdatedSource; // DELIVERY / AUTO_SYNC / MANUAL / CLAIM
+
     @TableField("created_at")
     private LocalDateTime createdAt;
 

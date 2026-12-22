@@ -624,32 +624,8 @@ public class BossMonitorScheduler {
                 + "> 定时监控无法继续扫描，请打开本机 Chrome 窗口重新扫码登录。");
     }
 
-    /**
-     * 判断当前时间是否处于允许运行的时间段内（格式如 "09:00-21:00"，支持跨午夜如 "22:00-02:00"）。
-     * 为空或格式无法解析时兜底返回 true，避免配置手误导致监控静默失效。
-     */
     public static boolean isWithinActiveHours(String activeHours, LocalTime now) {
-        if (activeHours == null || activeHours.isBlank() || now == null) {
-            return true;
-        }
-        String[] parts = activeHours.trim().split("-");
-        if (parts.length != 2) {
-            return true;
-        }
-        try {
-            LocalTime start = LocalTime.parse(parts[0].trim());
-            LocalTime end = LocalTime.parse(parts[1].trim());
-            if (start.equals(end)) {
-                return true;
-            }
-            if (start.isBefore(end)) {
-                return !now.isBefore(start) && !now.isAfter(end);
-            }
-            // 跨午夜时段（如 22:00-02:00）
-            return !now.isBefore(start) || !now.isAfter(end);
-        } catch (Exception e) {
-            return true;
-        }
+        return PlatformMonitorCoordinator.isWithinActiveHours(activeHours, now);
     }
 
     /**
