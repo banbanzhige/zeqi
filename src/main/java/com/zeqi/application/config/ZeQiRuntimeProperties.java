@@ -276,6 +276,12 @@ public class ZeQiRuntimeProperties {
         return (parent != null ? parent : resolveDataRoot()).resolve("setup-token.txt").toAbsolutePath().normalize();
     }
 
+    /** 本地 MCP Server 独立配置与哈希令牌路径（与 SQLite 业务库解耦，不入模板库，删除即可本地无损重置） */
+    public Path resolveMcpConfigFile() {
+        Path parent = resolveAuthLockFile().getParent();
+        return (parent != null ? parent : resolveDataRoot()).resolve("mcp-server.json").toAbsolutePath().normalize();
+    }
+
     /**
      * 按优先级返回便携运行时根目录候选列表：
      * 1. 显式配置的 zeqi.runtime-dir / ZEQI_RUNTIME_DIR

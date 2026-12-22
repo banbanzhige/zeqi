@@ -2567,14 +2567,19 @@ public class UserResumeService {
         UserResumeEntity parent = (parentResumeId != null && parentResumeId > 0)
                 ? userResumeMapper.selectById(parentResumeId)
                 : null;
+        if (parent != null && ResumeModels.KIND_TAILORED.equalsIgnoreCase(parent.getResumeKind())) {
+            throw new IllegalArgumentException("来源档案必须是母版简历，不能以岗位定制版作为母版");
+        }
         StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
         String rawMd = req.getTailoredMarkdown() != null ? req.getTailoredMarkdown().trim() : "";
-        if (rawMd.isBlank() && req.getTailorReport() != null) {
-            String synthesized = synthesizeTailoredMarkdownFromParent(req.getTailorReport(), parent, parentPayload, null);
-            rawMd = !synthesized.isBlank() ? synthesized : ResumeTailorService.buildAdviceChecklistMarkdown(req.getTailorReport());
-        }
-        if (rawMd.isBlank()) {
-            throw new IllegalArgumentException("优化建议正文不能为空");
+        if (!req.isAllowBlankMarkdown()) {
+            if (rawMd.isBlank() && req.getTailorReport() != null) {
+                String synthesized = synthesizeTailoredMarkdownFromParent(req.getTailorReport(), parent, parentPayload, null);
+                rawMd = !synthesized.isBlank() ? synthesized : ResumeTailorService.buildAdviceChecklistMarkdown(req.getTailorReport());
+            }
+            if (rawMd.isBlank()) {
+                throw new IllegalArgumentException("优化建议正文不能为空");
+            }
         }
         String normPlatform = normalizeTailorPlatform(req.getTargetPlatform());
         Long trackId = req.getTargetTrackId();
@@ -2639,6 +2644,20 @@ public class UserResumeService {
                     UserResumeEntity existingTailored = overwriteId != null && overwriteId > 0
                             ? userResumeMapper.selectById(overwriteId)
                             : matchJob ? findTailoredResumeForJob(normPlatform, req.getTargetJobId(), trackId) : null;
+                    if (req.isRejectIfExisting() && existingTailored != null) {
+                        throw new IllegalStateException("该岗位在保存期间已生成新的优化建议，请刷新后重试");
+                    }
+                    if (req.getExpectedUpdatedAt() != null) {
+                        if (existingTailored == null) {
+                            throw new IllegalStateException("原岗位优化建议在保存期间已被删除，请刷新后重试");
+                        }
+                        if (!Objects.equals(req.getExpectedUpdatedAt(), existingTailored.getUpdatedAt())) {
+                            throw new IllegalStateException("该岗位的优化建议在保存期间已被其他操作更新，请刷新后重试");
+                        }
+                    }
+                    if (parent != null && existingTailored != null && Objects.equals(parent.getId(), existingTailored.getId())) {
+                        throw new IllegalArgumentException("来源母版不能指向当前岗位优化建议自身");
+                    }
                     if (existingTailored != null && (matchJob || existingTailored.getTargetTrackId() != null)
                             && (!Objects.equals(trackId, existingTailored.getTargetTrackId())
                                 || !Objects.equals(req.getTargetJobId(), existingTailored.getTargetJobId())
@@ -2648,11 +2667,39 @@ public class UserResumeService {
                     if (existingTailored != null) {
                         if (historicalImport) return null;
                         if (ResumeModels.KIND_TAILORED.equalsIgnoreCase(existingTailored.getResumeKind())) {
+                            String effectiveRoleTagsJson = toJson(roleTags);
+                            String effectivePayloadJson = payloadJson;
+                            if (req.isPreserveExistingMetadata()) {
+                                if (req.getRoleTags() == null) {
+                                    effectiveRoleTagsJson = existingTailored.getRoleTagsJson() != null
+                                            ? existingTailored.getRoleTagsJson()
+                                            : toJson(new ArrayList<>());
+                                }
+                                StoredParsePayload prevStored = parseStoredPayload(existingTailored.getParsedProfileJson());
+                                if (prevStored != null) {
+                                    ParsedResumeDraftDto mergedDraft = prevStored.getDraft() != null
+                                            ? copyDraftWithMarkdown(prevStored.getDraft(), sanitizedMd, sanitizedSummary)
+                                            : inheritedDraft;
+                                    StoredParsePayload mergedPayload = StoredParsePayload.builder()
+                                            .draft(mergedDraft)
+                                            .sanitizeSummary(sanitizeReport.summary())
+                                            .parserVersion(prevStored.getParserVersion())
+                                            .warnings(prevStored.getWarnings() != null
+                                                    ? new ArrayList<>(prevStored.getWarnings())
+                                                    : new ArrayList<>())
+                                            .manuallyEditedText(prevStored.isManuallyEditedText())
+                                            .manuallyEditedProfile(prevStored.isManuallyEditedProfile())
+                                            .manuallyEditedTitle(prevStored.isManuallyEditedTitle())
+                                            .manuallyEditedRoleTags(prevStored.isManuallyEditedRoleTags())
+                                            .build();
+                                    effectivePayloadJson = toJson(mergedPayload);
+                                }
+                            }
                             existingTailored.setTitle(cleanTitle);
                             existingTailored.setFileName(fileName);
                             existingTailored.setFileSize((long) mdBytes.length);
                             existingTailored.setFileSha256(sha256);
-                            existingTailored.setRoleTagsJson(toJson(roleTags));
+                            existingTailored.setRoleTagsJson(effectiveRoleTagsJson);
                             existingTailored.setTargetPlatform(normPlatform);
                             existingTailored.setTargetJobId(req.getTargetJobId());
                             existingTailored.setTargetJobTitle(jobTitle);
@@ -2667,7 +2714,7 @@ public class UserResumeService {
                             existingTailored.setSanitizedText(sanitizedMd);
                             existingTailored.setStructuredMarkdown(sanitizedMd);
                             existingTailored.setSummaryText(sanitizedSummary);
-                            existingTailored.setParsedProfileJson(payloadJson);
+                            existingTailored.setParsedProfileJson(effectivePayloadJson);
                             existingTailored.setMaskedCount(sanitizeReport.summary().getTotalMasked());
                             existingTailored.setUpdatedAt(nextUpdatedAt(existingTailored.getUpdatedAt()));
                             userResumeMapper.updateById(existingTailored);
@@ -3658,6 +3705,7 @@ public class UserResumeService {
                 : new ArrayList<>();
         ResumeSummaryDto summaryDto = toSummaryDto(entity, activeProfileResumeId);
         summaryDto.setManuallyEditedText(payload != null && payload.isManuallyEditedText());
+        summaryDto.setManuallyEditedProfile(payload != null && payload.isManuallyEditedProfile());
         enrichTailoredJobStatus(List.of(summaryDto));
         ResumeModels.ResumeTailorWorkbenchDto tailorReport = parseTailorReport(entity.getTailorReportJson());
         if (tailorReport != null) {
@@ -3665,7 +3713,9 @@ public class UserResumeService {
                 tailorReport.setSavedResumeId(entity.getId());
             }
             String storedMd = entity.getStructuredMarkdown() != null ? entity.getStructuredMarkdown().trim() : "";
-            if (!storedMd.isBlank() && !ResumeTailorService.isChecklistOnlyMarkdown(storedMd)) {
+            if (payload != null && payload.isManuallyEditedText()) {
+                tailorReport.setTailoredMarkdown(storedMd);
+            } else if (!storedMd.isBlank() && !ResumeTailorService.isChecklistOnlyMarkdown(storedMd)) {
                 tailorReport.setTailoredMarkdown(storedMd);
             } else if (ResumeTailorService.isChecklistOnlyMarkdown(tailorReport.getTailoredMarkdown())) {
                 UserResumeEntity parent = entity.getParentResumeId() != null

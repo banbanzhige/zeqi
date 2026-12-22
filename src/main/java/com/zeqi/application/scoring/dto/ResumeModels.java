@@ -149,6 +149,8 @@ public final class ResumeModels {
         private LocalDateTime updatedAt;
         @com.fasterxml.jackson.annotation.JsonIgnore
         private boolean manuallyEditedText;
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private boolean manuallyEditedProfile;
     }
 
     /**
@@ -257,6 +259,18 @@ public final class ResumeModels {
         private boolean autoRenderImage;
         private Long overwriteResumeId;
         private ResumeTailorWorkbenchDto tailorReport;
+        /** 可选乐观锁版本：非空时在写事务内校验已有定制档案 updatedAt，版本变化时拒绝覆盖 */
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private LocalDateTime expectedUpdatedAt;
+        /** 为 true 时若写事务内已存在同岗同方向定制档案则拒绝写入，防新建并发覆盖 */
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private boolean rejectIfExisting;
+        /** 为 true 时更新已有定制档案保留未显式传入的自定义 roleTags、draft 画像及手动编辑标记 */
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private boolean preserveExistingMetadata;
+        /** 为 true 时允许保存空白正文（仅用于增量合并时尊重用户手动清空的正文） */
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private boolean allowBlankMarkdown;
     }
 
     /**

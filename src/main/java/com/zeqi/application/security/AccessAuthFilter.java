@@ -155,6 +155,11 @@ public class AccessAuthFilter extends OncePerRequestFilter {
                 || path.matches("/api/system/shutdown/(prepare|cancel|stop|status)"))) {
             return true;
         }
+        // 本地 MCP Server 协议端点使用独立高熵 Bearer Token + Origin/回环防线，绝不复用 Web Session Cookie；
+        // 注意：/api/mcp/config/** 管理接口仍受本过滤器与 LocalAccessGuard 严格保护，绝不在此放行。
+        if ("/api/mcp".equals(path) && ("POST".equals(method) || "GET".equals(method) || "DELETE".equals(method))) {
+            return true;
+        }
         // 抓岗浏览器指纹体检探针：仅限本机回环放行，仅回显非敏感 UA/Sec-CH-UA 头
         if ("GET".equals(method) && "/api/diagnostics/echo-headers".equals(path)
                 && LocalAccessGuard.isLoopbackRequest(request)) {
