@@ -44,6 +44,8 @@ public final class UpdateModels {
         private String version;
         private String publishedAt;
         private String minShellVersion;
+        /** 可选：macOS 包外覆层独立最低桌面壳版本（缺省时回退 minShellVersion） */
+        private String minMacShellVersion;
         private String releasePageUrl;
         private String fullPackageUrl;
         /** 可选：经 Ed25519 验签的在线状态远端采集端点热覆写（仅接受 https://） */
@@ -178,8 +180,10 @@ public final class UpdateModels {
     @AllArgsConstructor
     public static class UpdateStatusDto {
         private String state;
-        /** 当前运行模式是否支持一键自动热更（仅 PORTABLE DESKTOP 支持） */
+        /** 当前运行模式是否支持一键自动热更（Windows 便携或 macOS 包外覆层） */
         private boolean autoApplySupported;
+        /** 当前更新模式（portable / overlay / manual） */
+        private String updateMode;
         private String runMode;
         /** 当前运行系统大类（win / mac / linux / other） */
         private String platformOs;
@@ -192,6 +196,8 @@ public final class UpdateModels {
         private boolean shellUpgradeRequired;
         private boolean shellUpgradeOptional;
         private String minShellVersion;
+        /** 可选：macOS 包外覆层独立最低桌面壳版本（缺省时回退 minShellVersion） */
+        private String minMacShellVersion;
         private String publishedAt;
         private String releasePageUrl;
         private String fullPackageUrl;

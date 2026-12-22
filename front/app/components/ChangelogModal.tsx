@@ -253,6 +253,7 @@ export default function ChangelogModal({
       `前端版本：${frontendTag}`,
       `后端版本：${backendTag ?? '未连接'}`,
       ...(effectiveUpdate?.shellVersion ? [`桌面外壳：${formatVersionTag(effectiveUpdate.shellVersion)}`] : []),
+      ...(effectiveUpdate?.updateMode ? [`更新模式：${effectiveUpdate.updateMode}`] : []),
       ...(effectiveUpdate?.runMode ? [`运行模式：${effectiveUpdate.runMode}`] : []),
       `服务状态：${backendMeta.statusLabel}`,
       ...(formattedBuildTime ? [`构建时间：${formattedBuildTime}`] : []),
@@ -515,7 +516,15 @@ export default function ChangelogModal({
 
                 {isMacPlatform && !effectiveUpdate.autoApplySupported && (
                   <div className="rounded-lg border border-teal-500/20 bg-teal-500/[0.06] dark:bg-teal-500/[0.1] px-3 py-2 text-[11.5px] leading-relaxed text-slate-700 dark:text-slate-200">
-                    macOS 升级方式：下载新版安装包后双击打开，将「择栖」拖入「应用程序」并选择替换即可。你的个人简历、岗位与面试记录均保存在用户目录，升级后 100% 保留。
+                    macOS 升级方式：下载新版安装包后双击打开，将「择栖」拖入「应用程序」并选择替换即可（升级至新版后后续日常更新即可直接在应用内一键完成）。你的个人简历、岗位与面试记录均保存在用户目录，升级后 100% 保留。
+                  </div>
+                )}
+
+                {effectiveUpdate.shellUpgradeRequired && isMacPlatform && effectiveUpdate.autoApplySupported && (
+                  <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-relaxed text-amber-800 dark:text-amber-200">
+                    本次更新包含 macOS 桌面外壳或内置运行环境升级
+                    {effectiveUpdate.minShellVersion ? `（最低 ${formatVersionTag(effectiveUpdate.minShellVersion)}）` : ''}
+                    ，请下载新版安装包拖入「应用程序」替换即可。你的个人简历、岗位与面试记录均保存在用户目录，升级后 100% 保留。
                   </div>
                 )}
 
@@ -661,7 +670,11 @@ export default function ChangelogModal({
                   {errorText}
                 </p>
                 <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-                  若当前网络访问 GitHub 较慢，可开启网络代理后重试，或点击右侧手动下载最新便携包（保留原 <code className="font-mono">data/</code> 文件夹即可无缝保留全部数据）。
+                  {isMacPlatform ? (
+                    <>若当前网络访问 GitHub 较慢，可开启网络代理后重试，或点击下方前往发布页下载最新 macOS 安装包拖入「应用程序」替换（个人数据 100% 保留）。</>
+                  ) : (
+                    <>若当前网络访问 GitHub 较慢，可开启网络代理后重试，或点击右侧手动下载最新便携包（保留原 <code className="font-mono">data/</code> 文件夹即可无缝保留全部数据）。</>
+                  )}
                 </p>
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <button

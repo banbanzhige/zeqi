@@ -16,6 +16,73 @@ pub(super) fn verified_roots(work: &Path, data: &Path) -> Result<(PathBuf, PathB
     Ok((work, data))
 }
 
+/// 校验 macOS 包外覆层根（`.../ZeQi/overlay`）与数据根（`.../ZeQi/data`）：
+/// - 二者必须为同一支撑父目录下的直接兄弟目录（保证同卷原子重命名且物理隔离）；
+/// - 允许首次热更前 `overlay` 尚不存在（按需校验父目录后创建）；
+/// - 严禁 `overlay`、`data` 或支撑目录包含符号链接，或落入已签名 `.app` 包内。
+pub(super) fn verified_overlay_roots(
+    overlay: &Path,
+    data: &Path,
+    bundle_root: Option<&Path>,
+    create_overlay_if_missing: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    assert_plain_path(data)?;
+    assert_plain_path(overlay)?;
+    let Some(data_parent) = data.parent() else {
+        return Err("更新数据目录缺少有效父目录".into());
+    };
+    let Some(overlay_parent) = overlay.parent() else {
+        return Err("覆层目录缺少有效父目录".into());
+    };
+    if data.file_name().and_then(|s| s.to_str()) != Some("data")
+        || overlay.file_name().and_then(|s| s.to_str()) != Some("overlay")
+    {
+        return Err("macOS 热更新要求 data 与 overlay 目录命名固定且相互隔离".into());
+    }
+    assert_plain_path(data_parent)?;
+    assert_plain_path(overlay_parent)?;
+    let data_canon = fs::canonicalize(data).map_err(|e| format!("无法解析数据目录: {e}"))?;
+    let support_canon =
+        fs::canonicalize(data_parent).map_err(|e| format!("无法解析应用支撑目录: {e}"))?;
+    let overlay_parent_canon =
+        fs::canonicalize(overlay_parent).map_err(|e| format!("无法解析覆层父目录: {e}"))?;
+    if support_canon != overlay_parent_canon || data_canon != support_canon.join("data") {
+        return Err("覆层目录必须与数据目录位于同一应用支撑目录的同级位置".into());
+    }
+    let overlay_expected = support_canon.join("overlay");
+    if let Some(bundle) = bundle_root {
+        let bundle_canon = fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+        if data_canon.starts_with(&bundle_canon)
+            || overlay_expected.starts_with(&bundle_canon)
+            || support_canon.starts_with(&bundle_canon)
+        {
+            return Err("拒绝将更新数据或覆层目录落入已签名的 .app 应用包内".into());
+        }
+    }
+    if present(&overlay_expected)? {
+        assert_plain_path(&overlay_expected)?;
+        if !overlay_expected.is_dir() {
+            return Err("覆层目标路径已存在但不是普通目录".into());
+        }
+        let overlay_canon =
+            fs::canonicalize(&overlay_expected).map_err(|e| format!("无法解析覆层目录: {e}"))?;
+        if overlay_canon != overlay_expected {
+            return Err("覆层目录路径包含未预期的重定向".into());
+        }
+        return Ok((overlay_canon, data_canon));
+    }
+    if create_overlay_if_missing {
+        fs::create_dir(&overlay_expected).map_err(|e| format!("创建包外覆层目录失败: {e}"))?;
+        let overlay_canon =
+            fs::canonicalize(&overlay_expected).map_err(|e| format!("无法解析新建覆层目录: {e}"))?;
+        if overlay_canon != overlay_expected {
+            return Err("新建覆层目录路径包含未预期的重定向".into());
+        }
+        return Ok((overlay_canon, data_canon));
+    }
+    Ok((overlay_expected, data_canon))
+}
+
 pub(super) fn present(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -167,6 +234,10 @@ pub(crate) fn assert_plain_path(path: &Path) -> Result<(), String> {
 
 pub(super) fn is_link_or_reparse(path: &Path, meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
+        #[cfg(target_os = "macos")]
+        if is_benign_macos_system_link(path) {
+            return false;
+        }
         return true;
     }
     #[cfg(windows)]
@@ -180,6 +251,21 @@ pub(super) fn is_link_or_reparse(path: &Path, meta: &fs::Metadata) -> bool {
     #[cfg(not(windows))]
     let _ = path;
     false
+}
+
+/// macOS 根目录下 `/var -> private/var` 与 `/tmp -> private/tmp` 为系统 SIP 只读软链。
+/// 仅精确放行这两处根级系统软链，用户目录、`ZeQi/`、`data/`、`overlay/` 及其内部任意软链仍一律拒绝。
+#[cfg(target_os = "macos")]
+fn is_benign_macos_system_link(path: &Path) -> bool {
+    let expected = match path.to_str() {
+        Some("/var") => ("private/var", "/private/var"),
+        Some("/tmp") => ("private/tmp", "/private/tmp"),
+        _ => return false,
+    };
+    fs::read_link(path)
+        .ok()
+        .and_then(|target| target.to_str().map(str::to_string))
+        .is_some_and(|t| t == expected.0 || t == expected.1)
 }
 
 /// 仅放行不会重定向路径的 Windows 系统透明标签（OneDrive / Cloud Files API 与 WOF 压缩），

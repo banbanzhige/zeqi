@@ -22,6 +22,7 @@ param(
     [switch]$SkipSign,
     [string]$SigningKeyPath = '',
     [string]$MinShellVersion = '',
+    [string]$MinMacShellVersion = '',
     [string]$FullPackageUrl = '',
     [string[]]$Highlights = @(),
     [string[]]$MirrorBaseUrls = @(),
@@ -36,6 +37,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $RepoRoot
 . (Join-Path $PSScriptRoot 'ReleasePathSafety.ps1')
 $DefaultMinShellVersion = '1.1.0'
+$DefaultMinMacShellVersion = '1.2.8'
 $UpdatePublicKey = '94b5b312f441ff6cb719f09f798e38d416987d7d10690f15aae14a391156d56a'
 
 function Resolve-AppVersion {
@@ -252,9 +254,11 @@ function Assert-ChromiumSource([string]$Directory, [int]$RequiredMajor) {
 $AppVersion = Resolve-AppVersion -OverrideVersion $Version
 if ($AppVersion -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.+-]*$') { throw '无效的包版本号' }
 $ResolvedMinShell = if ($MinShellVersion.Trim()) { $MinShellVersion.Trim() -replace '^[vV]', '' } else { $DefaultMinShellVersion }
+$ResolvedMinMacShell = if ($MinMacShellVersion.Trim()) { $MinMacShellVersion.Trim() -replace '^[vV]', '' } else { $DefaultMinMacShellVersion }
 if ($EmitUpdateArtifacts) {
     Assert-SemVer $AppVersion
     Assert-SemVer $ResolvedMinShell
+    Assert-SemVer $ResolvedMinMacShell
     if ($FullPackageUrl.Trim()) {
         $FullPackageUrl = $FullPackageUrl.Trim()
         $uri = [Uri]::new($FullPackageUrl, [UriKind]::Absolute)
@@ -655,6 +659,9 @@ if ($EmitUpdateArtifacts) {
         $driverRootFull = [IO.Path]::GetFullPath($DriverDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
         foreach ($driverFile in (Get-ChildItem -LiteralPath $DriverDir -Recurse -File -Force)) {
             $rel = $driverFile.FullName.Substring($driverRootFull.Length).Replace('\', '/')
+            if ($rel -match '(?i)\.(exe|dll|pdb|dylib|so|node|jnilib|framework|app|pkg|dmg|o|a)$') {
+                throw "跨平台热更新驱动目录混入原生二进制或安装包文件，已中止打包: runtime/patchright-driver/$rel"
+            }
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $bundleZip,
                 $driverFile.FullName,
@@ -707,11 +714,12 @@ if ($EmitUpdateArtifacts) {
     $ManifestObj = [ordered]@{
         gitCommit       = $GitCommit
         fullPackageSha256 = $Hashes[$ZipName]
-        schemaVersion   = 1
-        version         = $AppVersion
-        publishedAt     = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
-        minShellVersion = $ResolvedMinShell
-        releasePageUrl  = "https://github.com/banbanzhige/zeqi/releases/tag/v$AppVersion"
+        schemaVersion      = 1
+        version            = $AppVersion
+        publishedAt        = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        minShellVersion    = $ResolvedMinShell
+        minMacShellVersion = $ResolvedMinMacShell
+        releasePageUrl     = "https://github.com/banbanzhige/zeqi/releases/tag/v$AppVersion"
         highlights      = @($HighlightList)
         mirrors         = @($MirrorList)
         components      = [ordered]@{

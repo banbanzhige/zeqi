@@ -139,13 +139,31 @@ pub(crate) fn is_path_inside_bundle(path: &Path, exe_dir: &Path) -> bool {
     false
 }
 
-/// bundle 布局唯一允许写入的用户数据根目录。
-pub(crate) fn app_bundle_data_dir(home: &Path) -> PathBuf {
+/// bundle 布局在用户目录下的应用支撑根目录（`~/Library/Application Support/ZeQi`）。
+pub(crate) fn app_bundle_support_dir(home: &Path) -> PathBuf {
     normalize_lexical(home)
         .join("Library")
         .join("Application Support")
         .join("ZeQi")
-        .join("data")
+}
+
+/// bundle 布局唯一允许写入的用户数据根目录。
+pub(crate) fn app_bundle_data_dir(home: &Path) -> PathBuf {
+    app_bundle_support_dir(home).join("data")
+}
+
+/// bundle 布局包外只读覆层根目录（与 `data/` 同卷同级隔离，严禁落入 `.app`）。
+pub(crate) fn app_bundle_overlay_dir(home: &Path) -> PathBuf {
+    app_bundle_support_dir(home).join("overlay")
+}
+
+/// 探测 `.app` 是否运行在只读挂载卷（`/Volumes/`）或 Gatekeeper 随机转译目录（`/AppTranslocation/`）。
+/// 覆层热更位于用户目录，在只读挂载下仍可安全工作，但可用于启动日志排查与换壳引导提示。
+pub(crate) fn is_read_only_bundle_location(exe_dir: &Path) -> bool {
+    let raw = normalize_lexical(exe_dir).to_string_lossy().replace('\\', "/");
+    raw.starts_with("/Volumes/")
+        || raw.contains("/AppTranslocation/")
+        || raw.starts_with("/private/var/folders/") && raw.contains("/AppTranslocation/")
 }
 
 /// 只有非空且绝对的 `HOME` 才可用：空串或相对值会算出随当前目录漂移的落点。
@@ -400,5 +418,28 @@ mod tests {
         assert!(!is_path_inside_bundle(&escaped_traversal, &exe_dir));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bundle_overlay_dir_is_sibling_of_data_dir_and_outside_bundle() {
+        let home = abs(USER_HOME);
+        let bundle_exe = abs(BUNDLE_EXE);
+        let data = app_bundle_data_dir(&home);
+        let overlay = app_bundle_overlay_dir(&home);
+
+        assert_eq!(data.parent(), overlay.parent());
+        assert_ne!(data, overlay);
+        assert!(!overlay.starts_with(&data));
+        assert!(!data.starts_with(&overlay));
+        assert!(!is_path_inside_bundle(&overlay, &bundle_exe));
+        assert!(is_read_only_bundle_location(Path::new(
+            "/Volumes/ZeQi/ZeQi.app/Contents/MacOS"
+        )));
+        assert!(is_read_only_bundle_location(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/ABC/d/ZeQi.app/Contents/MacOS"
+        )));
+        assert!(!is_read_only_bundle_location(Path::new(
+            "/Applications/ZeQi.app/Contents/MacOS"
+        )));
     }
 }

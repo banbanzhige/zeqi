@@ -504,6 +504,12 @@ public final class BrowserLauncherResolver {
         ZeQiRuntimeProperties effective = props != null ? props : new ZeQiRuntimeProperties();
         Set<Path> candidates = new LinkedHashSet<>();
 
+        // 1. 最高优先级：macOS 包外覆层注入的驱动目录（JRE 与 Node 仍严格走包内 ZEQI_RUNTIME_DIR）
+        Path driverOverride = effective.resolvePatchrightDriverOverride();
+        if (driverOverride != null) {
+            candidates.add(driverOverride);
+        }
+
         for (Path runtimeDir : effective.resolveRuntimeDirCandidates()) {
             candidates.add(runtimeDir.resolve("patchright-driver"));
         }

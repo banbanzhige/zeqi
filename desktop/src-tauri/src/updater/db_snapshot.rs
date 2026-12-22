@@ -14,8 +14,13 @@ pub(super) fn snapshot_database_at_cutover(
     work: &Path,
     data: &Path,
     pending: &PendingUpdateDescriptor,
+    ignore_env_override: bool,
 ) -> Result<bool, String> {
-    let source = configured_database_path(work)?.unwrap_or_else(|| data.join("db").join("zeqi.db"));
+    let source = if ignore_env_override {
+        data.join("db").join("zeqi.db")
+    } else {
+        configured_database_path(work)?.unwrap_or_else(|| data.join("db").join("zeqi.db"))
+    };
     assert_plain_path(&source)?;
     if let Some(raw) = pending.database_path.as_deref() {
         let path = Path::new(raw);

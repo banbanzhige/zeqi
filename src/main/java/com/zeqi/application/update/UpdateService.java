@@ -101,6 +101,9 @@ public class UpdateService {
             "runtime/jre",
             "runtime/node"
     );
+    static final Set<String> OVERLAY_ALLOWED_DIR_TARGETS = Set.of(
+            "runtime/patchright-driver"
+    );
     static final Set<String> ALLOWED_LEGAL_ENTRIES = Set.of(
             "LICENSE",
             "NOTICE",
@@ -344,22 +347,35 @@ public class UpdateService {
             Map<String, ManifestComponent> toDownload = new LinkedHashMap<>();
             long totalBytes = 0L;
 
-            boolean needShell = isPortableLayout() && (!isAutoApplySupported()
-                    || (manifest.getMinShellVersion() != null && !manifest.getMinShellVersion().isBlank()
-                    && UpdateModels.compareVersions(shellVer, manifest.getMinShellVersion()) < 0));
+            boolean overlayMode = isOverlayLayout();
+            boolean portableMode = isPortableLayout();
+            String effectiveMinShell = resolveEffectiveMinShellVersion(manifest);
+            boolean shellTooOld = effectiveMinShell != null && !effectiveMinShell.isBlank()
+                    && UpdateModels.compareVersions(shellVer, effectiveMinShell) < 0;
+            boolean needShell = (portableMode && (!isAutoApplySupported() || shellTooOld))
+                    || (overlayMode && isAutoApplySupported() && shellTooOld);
             boolean optionalShell = false;
 
             for (Map.Entry<String, ManifestComponent> entry : manifest.getComponents().entrySet()) {
                 String id = entry.getKey();
                 ManifestComponent comp = entry.getValue();
                 if ("shell-exe".equals(comp.getKind())) {
-                    if (isComponentChanged(id, comp, installed, currentVer)) {
+                    // Windows 桌面壳提示仅适用于非 macOS 平台
+                    if (!"mac".equals(resolvePlatformOs()) && isComponentChanged(id, comp, installed, currentVer)) {
                         optionalShell = !needShell;
                     }
                     continue;
                 }
+                if (overlayMode && !isAllowedForOverlay(comp)) {
+                    // macOS 覆层严禁下发 JRE / Node 等包外原生运行时；若清单要求变更则引导换完整 DMG
+                    needShell = true;
+                    continue;
+                }
                 if (isComponentChanged(id, comp, installed, currentVer)) {
-                    String fromVer = installed != null && installed.getComponents() != null && installed.getComponents().containsKey(id)
+                    boolean installedTrusted = installedMatchesCurrentVersion(installed, currentVer);
+                    String fromVer = installedTrusted
+                            && installed.getComponents() != null
+                            && installed.getComponents().containsKey(id)
                             ? installed.getComponents().get(id).getVersion()
                             : currentVer;
                     diffs.add(ComponentDiffItem.builder()
@@ -792,6 +808,10 @@ public class UpdateService {
                 && !UpdateModels.isValidVersion(manifest.getMinShellVersion())) {
             throw new IOException("更新清单最低壳版本号格式非法");
         }
+        if (manifest.getMinMacShellVersion() != null && !manifest.getMinMacShellVersion().isBlank()
+                && !UpdateModels.isValidVersion(manifest.getMinMacShellVersion())) {
+            throw new IOException("更新清单 macOS 最低壳版本号格式非法");
+        }
         if (manifest.getComponents() == null || manifest.getComponents().isEmpty()) {
             throw new IOException("更新清单缺少组件列表");
         }
@@ -876,14 +896,24 @@ public class UpdateService {
         }
     }
 
+    private static boolean installedMatchesCurrentVersion(InstalledManifest installed, String currentAppVersion) {
+        return installed != null
+                && installed.getVersion() != null
+                && UpdateModels.isValidVersion(installed.getVersion())
+                && UpdateModels.compareVersions(installed.getVersion(), currentAppVersion) == 0;
+    }
+
     private boolean isComponentChanged(
             String id, ManifestComponent comp, InstalledManifest installed, String currentAppVersion
     ) {
-        InstalledComponent record = installed != null && installed.getComponents() != null
+        // 仅当 installed-manifest 记录的版本与当前实际运行版本一致时才信任缓存摘要，
+        // 防止覆层自动降级或手动切回旧版后残留的新版安装清单阻断重新下载同一最新版。
+        boolean installedMatchesCurrent = installedMatchesCurrentVersion(installed, currentAppVersion);
+        InstalledComponent record = installedMatchesCurrent && installed.getComponents() != null
                 ? installed.getComponents().get(id) : null;
         boolean hasDigest = record != null && UpdateTrustAnchor.isValidSha256Hex(record.getSha256());
         boolean matches = hasDigest && UpdateTrustAnchor.sha256Matches(record.getSha256(), comp.getSha256());
-        Path workDir = resolveEffectiveWorkDir();
+        Path workDir = resolveActiveAppRoot();
         try {
             return switch (comp.getKind()) {
                 case "file", "shell-exe" -> {
@@ -1263,10 +1293,22 @@ public class UpdateService {
     }
 
     public boolean isAutoApplySupported() {
-        return runtimeProperties.getUpdate().isEnabled()
-                && isPortableLayout()
-                && runtimeProperties.getUpdate().getUpdaterProtocol() == 1
-                && UpdateModels.isValidVersion(runtimeProperties.getUpdate().getShellVersion());
+        if (!runtimeProperties.getUpdate().isEnabled()
+                || !UpdateModels.isValidVersion(runtimeProperties.getUpdate().getShellVersion())) {
+            return false;
+        }
+        int protocol = runtimeProperties.getUpdate().getUpdaterProtocol();
+        if (isPortableLayout() && protocol >= 1) {
+            return true;
+        }
+        return isOverlayLayout() && protocol >= 2;
+    }
+
+    String resolveUpdateMode() {
+        if (!isAutoApplySupported()) {
+            return "manual";
+        }
+        return isOverlayLayout() ? "overlay" : "portable";
     }
 
     private boolean isPortableLayout() {
@@ -1275,8 +1317,67 @@ public class UpdateService {
                 && Files.isRegularFile(resolveEffectiveWorkDir().resolve("app").resolve("zeqi.jar"));
     }
 
+    private boolean isOverlayLayout() {
+        if (!"mac".equals(resolvePlatformOs())
+                || runtimeProperties.getResolvedRunMode() != ZeQiRuntimeProperties.RunMode.DESKTOP) {
+            return false;
+        }
+        ZeQiRuntimeProperties.UpdateProperties updateProps = runtimeProperties.getUpdate();
+        if (!"overlay".equalsIgnoreCase(updateProps.getMode() != null ? updateProps.getMode().trim() : "")) {
+            return false;
+        }
+        if (updateProps.getOverlayDir() == null || updateProps.getOverlayDir().isBlank()) {
+            return false;
+        }
+        return Files.isRegularFile(resolveActiveAppRoot().resolve("app").resolve("zeqi.jar"))
+                || Files.isRegularFile(resolveEffectiveWorkDir().resolve("app").resolve("zeqi.jar"));
+    }
+
     private Path resolveEffectiveWorkDir() {
         return workDirOverride != null ? workDirOverride : runtimeProperties.resolveWorkDir();
+    }
+
+    private Path resolveActiveAppRoot() {
+        String activeAppDir = runtimeProperties.getUpdate().getActiveAppDir();
+        if (activeAppDir != null && !activeAppDir.isBlank()) {
+            Path candidate = Path.of(activeAppDir.trim()).toAbsolutePath().normalize();
+            if (Files.isRegularFile(candidate.resolve("app").resolve("zeqi.jar"))) {
+                return candidate;
+            }
+        }
+        return resolveEffectiveWorkDir();
+    }
+
+    String resolveEffectiveMinShellVersion(UpdateManifest manifest) {
+        if (manifest == null) {
+            return null;
+        }
+        if ("mac".equals(resolvePlatformOs())
+                && manifest.getMinMacShellVersion() != null
+                && !manifest.getMinMacShellVersion().isBlank()) {
+            return manifest.getMinMacShellVersion().trim();
+        }
+        return manifest.getMinShellVersion();
+    }
+
+    private static boolean isAllowedForOverlay(ManifestComponent comp) {
+        if (comp == null || comp.getKind() == null) {
+            return false;
+        }
+        return switch (comp.getKind()) {
+            case "file" -> ALLOWED_FILE_TARGETS.contains(comp.getTarget());
+            case "zip-dir" -> OVERLAY_ALLOWED_DIR_TARGETS.contains(comp.getTarget());
+            case "zip-files" -> comp.getAllowedEntries() != null
+                    && !comp.getAllowedEntries().isEmpty()
+                    && comp.getAllowedEntries().stream().allMatch(ALLOWED_LEGAL_ENTRIES::contains);
+            case "zip-bundle" -> comp.getAllowedEntries() != null
+                    && !comp.getAllowedEntries().isEmpty()
+                    && comp.getAllowedEntries().stream().allMatch(entry ->
+                    ALLOWED_FILE_TARGETS.contains(entry)
+                            || ALLOWED_LEGAL_ENTRIES.contains(entry)
+                            || OVERLAY_ALLOWED_DIR_TARGETS.contains(entry));
+            default -> false;
+        };
     }
 
     public String resolveCurrentVersion() {
@@ -1345,6 +1446,7 @@ public class UpdateService {
         return UpdateStatusDto.builder()
                 .state(state.name())
                 .autoApplySupported(isAutoApplySupported())
+                .updateMode(resolveUpdateMode())
                 .runMode(runtimeProperties.getResolvedRunMode().name())
                 .platformOs(platformOs)
                 .platformArch(platformArch)
@@ -1354,7 +1456,7 @@ public class UpdateService {
                 .updateAvailable(available)
                 .shellUpgradeRequired(shellUpgradeRequired)
                 .shellUpgradeOptional(shellUpgradeOptional)
-                .minShellVersion(latestManifest != null ? latestManifest.getMinShellVersion() : null)
+                .minShellVersion(resolveEffectiveMinShellVersion(latestManifest))
                 .publishedAt(latestManifest != null ? latestManifest.getPublishedAt() : null)
                 .releasePageUrl(latestManifest != null ? latestManifest.getReleasePageUrl() : null)
                 .fullPackageUrl(latestManifest != null ? latestManifest.getFullPackageUrl() : null)

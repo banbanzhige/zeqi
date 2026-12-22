@@ -32,6 +32,7 @@ export interface LastUpdateOutcome {
 export interface UpdateStatusDto {
   state: UpdateStateKey
   autoApplySupported: boolean
+  updateMode?: 'portable' | 'overlay' | 'manual' | string
   runMode: string
   platformOs?: 'win' | 'mac' | 'linux' | 'other' | string
   platformArch?: 'x64' | 'arm64' | 'other' | string

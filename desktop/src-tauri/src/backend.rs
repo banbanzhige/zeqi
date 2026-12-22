@@ -14,7 +14,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager, Url};
 
-use crate::platform::{fallback_logs_dir, is_running_in_app_bundle, open_path_in_os};
+use crate::platform::{
+    app_bundle_data_dir, app_bundle_overlay_dir, app_bundle_root, exe_dir, fallback_logs_dir,
+    is_path_inside_bundle, is_read_only_bundle_location, is_running_in_app_bundle,
+    open_path_in_os, usable_home_dir,
+};
 #[cfg(windows)]
 use crate::platform::{WinJobGuard, CREATE_NO_WINDOW};
 use crate::state::{
@@ -193,33 +197,147 @@ pub(crate) fn finish_backend(app: &AppHandle, detach_webview: bool, acknowledged
             let _ = child.wait();
         }
     }
+    // 确认后端进程已彻底退出后，顺带清理此前因拒绝停机而延迟回收的未激活覆层候选目录
+    let deferred_tx = app
+        .state::<AppState>()
+        .deferred_overlay_cleanup
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(tx) = deferred_tx {
+        if let Err(err) = tx.cleanup_after_commit_failure() {
+            if let Some(ref lp) = log_path {
+                append_launcher_log(lp, &format!("停机后回收延迟清理的覆层候选目录告警: {err}"));
+            }
+        }
+    }
     true
 }
 
+enum ActiveUpdateTx {
+    Portable(updater::AppliedUpdateTx),
+    Overlay(updater::AppliedOverlayTx),
+}
+
+enum CommitOutcome {
+    Committed,
+    CommittedWithWarning(String),
+    FailedBeforeActivation {
+        message: String,
+        portable_journal: bool,
+        overlay_tx: Option<updater::AppliedOverlayTx>,
+    },
+}
+
+impl ActiveUpdateTx {
+    fn from_version(&self) -> &str {
+        match self {
+            Self::Portable(tx) => &tx.from_version,
+            Self::Overlay(tx) => &tx.from_version,
+        }
+    }
+
+    fn target_version(&self) -> &str {
+        match self {
+            Self::Portable(tx) => &tx.target_version,
+            Self::Overlay(tx) => &tx.target_version,
+        }
+    }
+
+    fn commit(self) -> CommitOutcome {
+        match self {
+            Self::Portable(tx) => match tx.commit() {
+                Ok(()) => CommitOutcome::Committed,
+                Err(message) => CommitOutcome::FailedBeforeActivation {
+                    message,
+                    portable_journal: true,
+                    overlay_tx: None,
+                },
+            },
+            Self::Overlay(tx) => match tx.commit() {
+                Ok(()) => CommitOutcome::Committed,
+                Err(updater::OverlayCommitError::AfterActivation { message, .. }) => {
+                    CommitOutcome::CommittedWithWarning(message)
+                }
+                Err(updater::OverlayCommitError::BeforeActivation { message, tx }) => {
+                    CommitOutcome::FailedBeforeActivation {
+                        message,
+                        portable_journal: false,
+                        overlay_tx: Some(tx),
+                    }
+                }
+            },
+        }
+    }
+
+    fn rollback(self) -> Result<(), String> {
+        match self {
+            Self::Portable(tx) => tx.rollback(),
+            Self::Overlay(tx) => tx.rollback(),
+        }
+    }
+}
+
+fn build_overlay_trial_layout(base: &LaunchLayout, tx: &updater::AppliedOverlayTx) -> LaunchLayout {
+    let candidate_dir = tx.candidate_dir().to_path_buf();
+    let tpl = candidate_dir.join("app").join("template").join("zeqi.db");
+    let mut trial = base.clone();
+    trial.jar_path = candidate_dir.join("app").join("zeqi.jar");
+    trial.template_db = if tpl.is_file() {
+        Some(tpl)
+    } else {
+        base.template_db.clone()
+    };
+    trial.active_app_dir = Some(candidate_dir.clone());
+    trial.patchright_driver_override = Some(candidate_dir.join("runtime").join("patchright-driver"));
+    trial.overlay_active = true;
+    // 试运行期间严禁触发新 DMG 延迟清理
+    trial.stale_overlay_to_cleanup = None;
+    trial
+}
+
 pub(crate) fn spawn_backend_worker(app: AppHandle) {
+    spawn_backend_worker_inner(app, true);
+}
+
+fn spawn_backend_worker_inner(app: AppHandle, allow_apply_pending: bool) {
     std::thread::spawn(move || {
-        // .app 布局禁止触碰可执行文件同级 Contents/MacOS/data，中断更新恢复仅用于便携布局
-        if !is_running_in_app_bundle() {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(work) = exe.parent() {
-                    let data = work.join("data");
-                    if updater::has_update_journal(&data) {
-                        let logs = data.join("logs");
-                        update_startup_state(&app, StartupState {
-                            phase: "updating".into(),
-                            message: "正在恢复上一次中断的更新…".into(),
-                            log_tail: String::new(),
-                            port: DEFAULT_PORT,
-                            logs_dir: logs.display().to_string(),
-                        });
-                        if let Err(err) = updater::recover_interrupted_update(work, &data) {
-                            show_update_recovery_error(&app, &logs, &err);
-                            return;
-                        }
+        // 状态 1：启动期中断恢复 / 残片清理
+        if is_running_in_app_bundle() {
+            // macOS .app：仅清理中断残留的 .stage-* 目录，已激活版本与 active.json 纹丝不动
+            if let (Some(ed), Some(home)) = (exe_dir(), usable_home_dir()) {
+                let data = app_bundle_data_dir(&home);
+                let overlay = app_bundle_overlay_dir(&home);
+                if !is_path_inside_bundle(&data, &ed) && !is_path_inside_bundle(&overlay, &ed) {
+                    let bundle = app_bundle_root(&ed);
+                    let _ = updater::cleanup_incomplete_overlay_staging(
+                        &overlay,
+                        &data,
+                        bundle.as_deref(),
+                    );
+                }
+            }
+        } else if let Ok(exe) = std::env::current_exe() {
+            if let Some(work) = exe.parent() {
+                let data = work.join("data");
+                if updater::has_update_journal(&data) {
+                    let logs = data.join("logs");
+                    update_startup_state(&app, StartupState {
+                        phase: "updating".into(),
+                        message: "正在恢复上一次中断的更新…".into(),
+                        log_tail: String::new(),
+                        port: DEFAULT_PORT,
+                        logs_dir: logs.display().to_string(),
+                    });
+                    if let Err(err) = updater::recover_interrupted_update(work, &data) {
+                        show_update_recovery_error(&app, &logs, &err);
+                        return;
                     }
                 }
             }
         }
+
+        // 状态 2：正常冷启动布局发现
         let mut layout = match discover_launch_layout() {
             Ok(l) => l,
             Err(err) => {
@@ -252,13 +370,31 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
         append_launcher_log(
             &layout.launcher_log,
             &format!(
-                "启动择栖桌面壳 mode={} work_dir={} jar={} java={}",
+                "启动择栖桌面壳 mode={} update_mode={} overlay_active={} work_dir={} jar={} java={}",
                 layout.mode,
+                layout.update_mode,
+                layout.overlay_active,
                 layout.work_dir.display(),
                 layout.jar_path.display(),
                 layout.java_exe.display()
             ),
         );
+        if layout.mode == "APP_BUNDLE" {
+            if let Some(ref ed) = exe_dir() {
+                if is_read_only_bundle_location(ed) {
+                    append_launcher_log(
+                        &layout.launcher_log,
+                        "检测到应用包运行在只读卷或 AppTranslocation 路径；覆层热更可正常工作，如需更换完整版建议先拖入「应用程序」。",
+                    );
+                }
+            }
+            if let Some(ref drv) = layout.patchright_driver_override {
+                append_launcher_log(
+                    &layout.launcher_log,
+                    &format!("已启用包外覆层采集驱动: {}", drv.display()),
+                );
+            }
+        }
         if let Ok(guard) = app.state::<AppState>().tray_init_error.lock() {
             if let Some(ref tray_err) = *guard {
                 append_launcher_log(
@@ -272,14 +408,14 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             *guard = Some(layout.clone());
         }
 
-        // 便携模式下启动后端前检查并应用已验签的待定更新（支持立即重启与下次启动两种模式）
-        let mut active_update_tx: Option<updater::AppliedUpdateTx> = None;
-        if layout.mode == "PORTABLE" {
+        // 状态 3：更新试运行（每条启动链路最多自动试运行一次，防止票据异常导致无限重启循环）
+        let mut active_update_tx: Option<ActiveUpdateTx> = None;
+        if allow_apply_pending && layout.supports_hot_update() {
             if let Some(ref data_dir) = layout.data_dir {
                 if updater::has_pending_update(data_dir) {
                     append_launcher_log(
                         &layout.launcher_log,
-                        "检测到待应用更新票据，开始二次验签与原子替换…",
+                        "检测到待应用更新票据，开始二次验签与应用…",
                     );
                     update_startup_state(
                         &app,
@@ -291,40 +427,84 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
                             logs_dir: layout.logs_dir.display().to_string(),
                         },
                     );
-                    match updater::apply_pending_update(
-                        &layout.work_dir,
-                        data_dir,
-                        env!("CARGO_PKG_VERSION"),
-                        &updater::PRODUCTION_PUBLIC_KEY,
-                    ) {
-                        Ok(Some(tx)) => {
-                            append_launcher_log(
-                                &layout.launcher_log,
-                                &format!(
-                                    "已完成组件原子替换（v{} -> v{}），准备拉起新版后端进行健康自检",
-                                    tx.from_version, tx.target_version
-                                ),
-                            );
-                            // 运行时入口或模板库可能随组件一起变更。
-                            match discover_launch_layout() {
-                                Ok(next) => layout = next,
-                                Err(err) => {
-                                    rollback_and_restart(app, &layout, tx, &err);
+                    if layout.mode == "PORTABLE" {
+                        match updater::apply_pending_update(
+                            &layout.work_dir,
+                            data_dir,
+                            env!("CARGO_PKG_VERSION"),
+                            &updater::PRODUCTION_PUBLIC_KEY,
+                        ) {
+                            Ok(Some(tx)) => {
+                                append_launcher_log(
+                                    &layout.launcher_log,
+                                    &format!(
+                                        "已完成组件原子替换（v{} -> v{}），准备拉起新版后端进行健康自检",
+                                        tx.from_version, tx.target_version
+                                    ),
+                                );
+                                match discover_launch_layout() {
+                                    Ok(next) => layout = next,
+                                    Err(err) => {
+                                        rollback_and_restart(
+                                            app,
+                                            &layout,
+                                            ActiveUpdateTx::Portable(tx),
+                                            &err,
+                                        );
+                                        return;
+                                    }
+                                }
+                                active_update_tx = Some(ActiveUpdateTx::Portable(tx));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                if updater::has_update_journal(data_dir) {
+                                    show_update_recovery_error(&app, &layout.logs_dir, &err);
                                     return;
                                 }
+                                append_launcher_log(
+                                    &layout.launcher_log,
+                                    &format!("应用待定更新未通过校验，已保留现有版本继续启动: {err}"),
+                                );
                             }
-                            active_update_tx = Some(tx);
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            if updater::has_update_journal(data_dir) {
-                                show_update_recovery_error(&app, &layout.logs_dir, &err);
-                                return;
+                    } else if layout.mode == "APP_BUNDLE" {
+                        if let (Some(ref overlay_root), Some(ref bundle_res)) =
+                            (layout.overlay_root_dir.as_ref(), layout.bundle_resources_dir.as_ref())
+                        {
+                            let bundle_root = exe_dir().and_then(|ed| app_bundle_root(&ed));
+                            match updater::apply_pending_overlay_update(
+                                overlay_root,
+                                data_dir,
+                                bundle_res,
+                                bundle_root.as_deref(),
+                                &layout.jar_path,
+                                env!("CARGO_PKG_VERSION"),
+                                &updater::PRODUCTION_PUBLIC_KEY,
+                            ) {
+                                Ok(Some(tx)) => {
+                                    append_launcher_log(
+                                        &layout.launcher_log,
+                                        &format!(
+                                            "已准备版本化覆层候选目录（v{} -> v{}），直接进入试运行并核验服务健康",
+                                            tx.from_version, tx.target_version
+                                        ),
+                                    );
+                                    // 试运行直接基于当前已验签事务构造候选布局，绝不重走普通冷启动探测与清理
+                                    layout = build_overlay_trial_layout(&layout, &tx);
+                                    if let Ok(mut guard) = app.state::<AppState>().layout.lock() {
+                                        *guard = Some(layout.clone());
+                                    }
+                                    active_update_tx = Some(ActiveUpdateTx::Overlay(tx));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    append_launcher_log(
+                                        &layout.launcher_log,
+                                        &format!("应用 macOS 覆层更新未通过校验，已保留现有版本继续启动: {err}"),
+                                    );
+                                }
                             }
-                            append_launcher_log(
-                                &layout.launcher_log,
-                                &format!("应用待定更新未通过校验，已保留现有版本继续启动: {err}"),
-                            );
                         }
                     }
                 }
@@ -344,7 +524,7 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
         let shutdown_token = generate_shutdown_token();
 
         let starting_msg = match active_update_tx.as_ref() {
-            Some(tx) => format!("正在启动择栖 v{} 并验证服务健康…", tx.target_version),
+            Some(tx) => format!("正在启动择栖 v{} 并验证服务健康…", tx.target_version()),
             None => format!("正在启动择栖后端引擎（127.0.0.1:{}）…", port),
         };
         update_startup_state(
@@ -402,17 +582,32 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(err_file));
 
-        // 「壳停机交接 + 原子替换」协议只在便携根布局成立。`.app` 包内允许静默检查新版本
-        // 并提示用户下载新版 .dmg（状态仅落盘至用户数据目录），但必须将协议归零以禁止原地替换，
-        // 同时清除父进程可能继承的数据库/日志路径覆盖，防止写入 Contents/Resources。
+        // Windows 便携布局沿用协议 1 原地替换；macOS `.app` 布局启用协议 2 包外版本化覆层，
+        // 同时清除父进程可能继承的数据库/日志/Node 路径覆盖，防止写入 Contents/Resources 或劫持包内运行时。
         if layout.mode == "PORTABLE" {
             cmd.env("ZEQI_UPDATER_PROTOCOL", "1");
+            cmd.env("ZEQI_UPDATE_MODE", "portable");
         } else if layout.mode == "APP_BUNDLE" || is_running_in_app_bundle() {
-            cmd.env("ZEQI_UPDATER_PROTOCOL", "0");
             cmd.env_remove("ZEQI_DB_URL");
             cmd.env_remove("ZEQI_LOG_FILE");
             cmd.env_remove("SPRING_DATASOURCE_URL");
             cmd.env_remove("LOGGING_FILE_NAME");
+            cmd.env_remove("PLAYWRIGHT_NODEJS_PATH");
+            cmd.env_remove("ZEQI_ACTIVE_APP_DIR");
+            cmd.env_remove("ZEQI_PATCHRIGHT_DRIVER_DIR");
+            if let Some(ref overlay_root) = layout.overlay_root_dir {
+                cmd.env("ZEQI_UPDATER_PROTOCOL", "2");
+                cmd.env("ZEQI_UPDATE_MODE", "overlay");
+                cmd.env("ZEQI_OVERLAY_DIR", overlay_root);
+            } else {
+                cmd.env("ZEQI_UPDATER_PROTOCOL", "0");
+            }
+            if let Some(ref active_app) = layout.active_app_dir {
+                cmd.env("ZEQI_ACTIVE_APP_DIR", active_app);
+            }
+            if let Some(ref driver_override) = layout.patchright_driver_override {
+                cmd.env("ZEQI_PATCHRIGHT_DRIVER_DIR", driver_override);
+            }
         }
 
         if let Some(ref rt) = layout.runtime_dir {
@@ -495,25 +690,99 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
 
             if let Some(live_ver) = http_check_health_version(port) {
                 if let Some(tx) = active_update_tx.take() {
-                    let norm_live = updater::normalize_version(&live_ver);
-                    if norm_live != tx.target_version {
-                        let reason = format!(
-                            "健康检查返回版本 v{}，与预期 v{} 不符",
-                            norm_live, tx.target_version
-                        );
+                    if let updater::OverlayTrialDecision::Rollback(reason) =
+                        updater::decide_overlay_trial_outcome(tx.target_version(), Some(&live_ver), None)
+                    {
                         rollback_and_restart(app, &layout, tx, &reason);
                         return;
                     }
                     append_launcher_log(
                         &layout.launcher_log,
-                        &format!("择栖 v{} 更新自检通过，提交更新事务", tx.target_version),
+                        &format!(
+                            "择栖 v{} 更新自检通过（from v{}），提交更新事务",
+                            tx.target_version(),
+                            tx.from_version()
+                        ),
                     );
-                    if let Err(err) = tx.commit() {
-                        append_launcher_log(&layout.launcher_log, &format!("提交更新事务失败: {err}"));
-                        stop_backend_gracefully(&app, false);
-                        // 再读持久事务，按实际记录的提交状态完成清理或回滚。
-                        spawn_backend_worker(app);
-                        return;
+                    match tx.commit() {
+                        CommitOutcome::Committed => {}
+                        CommitOutcome::CommittedWithWarning(warn) => {
+                            append_launcher_log(
+                                &layout.launcher_log,
+                                &format!("新版覆层已激活并健康运行，收尾清理存在非致命告警: {warn}"),
+                            );
+                        }
+                        CommitOutcome::FailedBeforeActivation {
+                            message: err,
+                            portable_journal,
+                            overlay_tx,
+                        } => {
+                            append_launcher_log(
+                                &layout.launcher_log,
+                                &format!("提交更新事务失败: {err}"),
+                            );
+                            if !stop_backend_gracefully(&app, false) {
+                                // 后端拒绝停机时绝不删除仍在运行的候选目录，暂存事务待后续停机成功后再清理
+                                if let Some(unactivated) = overlay_tx {
+                                    if let Ok(mut guard) = app.state::<AppState>().deferred_overlay_cleanup.lock() {
+                                        *guard = Some(unactivated);
+                                    }
+                                }
+                                show_update_recovery_error(
+                                    &app,
+                                    &layout.logs_dir,
+                                    &format!("提交更新事务失败且当前后端拒绝停机（已保留现有进程与候选目录防双开）: {err}"),
+                                );
+                                return;
+                            }
+                            if let Some(unactivated) = overlay_tx {
+                                if let Err(cleanup_err) = unactivated.cleanup_after_commit_failure() {
+                                    append_launcher_log(
+                                        &layout.launcher_log,
+                                        &format!("停机后清理未激活覆层候选目录告警: {cleanup_err}"),
+                                    );
+                                }
+                            }
+                            if portable_journal {
+                                // 便携模式交由持久事务日志在禁止重复套用票据前提下完成恢复。
+                                spawn_backend_worker_inner(app, false);
+                            } else {
+                                // 覆层激活指针写入前失败：直接进入恢复错误页，绝不循环试运行同一票据。
+                                show_update_recovery_error(&app, &layout.logs_dir, &err);
+                            }
+                            return;
+                        }
+                    }
+                } else if let Some(ref bundle_ver) = layout.stale_overlay_to_cleanup {
+                    // 仅当健康检查返回的实际运行版本严格等于新版安装包版本时，才安全淘汰过时旧覆层
+                    let norm_live = updater::normalize_version(&live_ver);
+                    if let (Some(ref overlay_root), Some(ref data_dir)) =
+                        (layout.overlay_root_dir.as_ref(), layout.data_dir.as_ref())
+                    {
+                        let bundle_root = exe_dir().and_then(|ed| app_bundle_root(&ed));
+                        match updater::finalize_stale_overlay_cleanup_on_health(
+                            overlay_root,
+                            data_dir,
+                            bundle_root.as_deref(),
+                            bundle_ver,
+                            Some(&live_ver),
+                        ) {
+                            Ok(true) => append_launcher_log(
+                                &layout.launcher_log,
+                                &format!("新版安装包 v{bundle_ver} 已稳定启动，已自动清理过时的旧覆层目录"),
+                            ),
+                            Ok(false) if norm_live != *bundle_ver => append_launcher_log(
+                                &layout.launcher_log,
+                                &format!(
+                                    "健康检查版本 v{norm_live} 与预期包内基线 v{bundle_ver} 不一致，已跳过自动清理旧覆层"
+                                ),
+                            ),
+                            Ok(false) => {}
+                            Err(err) => append_launcher_log(
+                                &layout.launcher_log,
+                                &format!("清理过时旧覆层失败（不影响运行）: {err}"),
+                            ),
+                        }
                     }
                 }
 
@@ -537,8 +806,8 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
                     }
                 }
 
-                // 便携模式下持续监听当前后端子进程：若收到退出码 42 且存在待应用更新，自动原地切换并重启
-                if layout.mode == "PORTABLE" {
+                // 支持热更新的布局（Windows 便携 + macOS 包外覆层）持续监听退出码 42
+                if layout.supports_hot_update() {
                     watch_backend_for_update_restart(app, layout, spawned_pid);
                 }
                 return;
@@ -558,7 +827,16 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
 
             if let Some(status) = exited_status {
                 if let Some(tx) = active_update_tx.take() {
-                    rollback_and_restart(app, &layout, tx, &format!("新版本进程提前退出（{status}）"));
+                    let exit_str = status.to_string();
+                    let reason = match updater::decide_overlay_trial_outcome(
+                        tx.target_version(),
+                        None,
+                        Some(&exit_str),
+                    ) {
+                        updater::OverlayTrialDecision::Rollback(r) => r,
+                        updater::OverlayTrialDecision::Commit => format!("新版本进程提前退出（{exit_str}）"),
+                    };
+                    rollback_and_restart(app, &layout, tx, &reason);
                     return;
                 }
                 let msg = format!("择栖后端进程提前退出（退出码: {}），请查看下方日志排查。", status);
@@ -566,7 +844,14 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
                 if status.code() == Some(updater::EXIT_CODE_APPLY_UPDATE)
                     && update_restart_is_pending(&app, &layout)
                 {
-                    stop_backend_gracefully(&app, false);
+                    if !stop_backend_gracefully(&app, false) {
+                        show_update_recovery_error(
+                            &app,
+                            &layout.logs_dir,
+                            "当前后端进程尚未释放，暂缓重启更新以避免启动重复实例。",
+                        );
+                        return;
+                    }
                     restart_for_update(app, &layout);
                     return;
                 }
@@ -592,7 +877,11 @@ pub(crate) fn spawn_backend_worker(app: AppHandle) {
         );
         append_launcher_log(&layout.launcher_log, &timeout_msg);
         if let Some(tx) = active_update_tx.take() {
-            rollback_and_restart(app, &layout, tx, "新版本启动健康检查超时");
+            let reason = match updater::decide_overlay_trial_outcome(tx.target_version(), None, None) {
+                updater::OverlayTrialDecision::Rollback(r) => r,
+                updater::OverlayTrialDecision::Commit => "新版本启动健康检查超时".into(),
+            };
+            rollback_and_restart(app, &layout, tx, &reason);
             return;
         }
         update_startup_state(
@@ -625,18 +914,26 @@ fn show_update_recovery_error(app: &AppHandle, logs: &Path, detail: &str) {
     });
 }
 
-fn rollback_and_restart(app: AppHandle, layout: &LaunchLayout, tx: updater::AppliedUpdateTx, reason: &str) {
+fn rollback_and_restart(app: AppHandle, layout: &LaunchLayout, tx: ActiveUpdateTx, reason: &str) {
     append_launcher_log(&layout.launcher_log, &format!("开始恢复更新: {reason}"));
-    stop_backend_gracefully(&app, false);
+    // 必须确认旧进程已经真正退出，否则严禁删除候选目录或拉起第二个 JVM 争抢 SQLite 数据库
+    if !stop_backend_gracefully(&app, false) {
+        show_update_recovery_error(
+            &app,
+            &layout.logs_dir,
+            &format!("更新回滚前未能停止现有后端进程（已中止回滚并保留进程以防双开）: {reason}"),
+        );
+        return;
+    }
     match tx.rollback() {
-        Ok(()) => spawn_backend_worker(app),
+        Ok(()) => spawn_backend_worker_inner(app, false),
         Err(err) => show_update_recovery_error(&app, &layout.logs_dir, &err),
     }
 }
 
 fn update_restart_is_pending(app: &AppHandle, layout: &LaunchLayout) -> bool {
     !app.state::<AppState>().quitting.load(Ordering::SeqCst)
-        && layout.mode == "PORTABLE"
+        && layout.supports_hot_update()
         && layout.data_dir.as_deref().is_some_and(updater::has_pending_update)
 }
 

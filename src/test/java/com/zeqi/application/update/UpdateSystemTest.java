@@ -4,7 +4,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import com.zeqi.application.config.CorsConfig;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
 import com.zeqi.application.service.ConfigService;
+import com.zeqi.application.update.UpdateModels.InstalledComponent;
+import com.zeqi.application.update.UpdateModels.InstalledManifest;
 import com.zeqi.application.update.UpdateModels.ManifestComponent;
 import com.zeqi.application.update.UpdateModels.PendingUpdateDescriptor;
 import com.zeqi.application.update.UpdateModels.UpdateManifest;
@@ -825,8 +828,520 @@ class UpdateSystemTest {
             intelMac.overridePlatformForTest("mac", "x64");
             UpdateStatusDto intelStatus = intelMac.checkForUpdates(true);
             assertEquals("https://github.com/banbanzhige/zeqi/releases/tag/v1.3.0", intelStatus.getRecommendedDownloadUrl());
+            assertEquals("manual", intelStatus.getUpdateMode());
         } finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    void macOsOverlayShellSupportsFullCheckDownloadBackupAndExit42WithoutTouchingBundle(
+            @TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
+        Path bundleRes = tempDir.resolve("ZeQi.app").resolve("Contents").resolve("Resources");
+        Path supportDir = tempDir.resolve("ApplicationSupport").resolve("ZeQi");
+        Path dataDir = supportDir.resolve("data");
+        Path overlayDir = supportDir.resolve("overlay");
+        Files.createDirectories(bundleRes.resolve("app").resolve("template"));
+        Files.createDirectories(bundleRes.resolve("runtime").resolve("patchright-driver").resolve("package"));
+        Files.writeString(bundleRes.resolve("app").resolve("zeqi.jar"), "MAC-BASE-128", StandardCharsets.UTF_8);
+        Files.writeString(bundleRes.resolve("app").resolve("template").resolve("zeqi.db"), "TPL", StandardCharsets.UTF_8);
+        Files.writeString(bundleRes.resolve("LICENSE"), "LIC", StandardCharsets.UTF_8);
+        Files.writeString(bundleRes.resolve("NOTICE"), "NOT", StandardCharsets.UTF_8);
+        Files.writeString(bundleRes.resolve("THIRD_PARTY_NOTICES.md"), "TPN", StandardCharsets.UTF_8);
+        Files.writeString(bundleRes.resolve("runtime/patchright-driver/package/cli.js"), "cli", StandardCharsets.UTF_8);
+        Files.createDirectories(dataDir.resolve("db"));
+
+        Path dbFile = dataDir.resolve("db").resolve("zeqi.db");
+        try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + dbFile.toString().replace('\\', '/'));
+             Statement s = c.createStatement()) {
+            s.execute("PRAGMA journal_mode=WAL");
+            s.execute("CREATE TABLE user_resume (id INT PRIMARY KEY, title TEXT)");
+            s.execute("INSERT INTO user_resume VALUES (1, 'mac-resume-keep')");
+        }
+
+        byte[] bundleBytes = ("MAC-OVERLAY-BUNDLE-129-" + "Z".repeat(4096)).getBytes(StandardCharsets.UTF_8);
+        String bundleSha = UpdateTrustAnchor.sha256Hex(bundleBytes);
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        List<String> standardEntries = List.of(
+                "app/zeqi.jar", "app/template/zeqi.db", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md",
+                "runtime/patchright-driver"
+        );
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        UpdateManifest manifest = UpdateManifest.builder()
+                .schemaVersion(1)
+                .version("1.2.9")
+                .publishedAt("2026-12-23T00:00:00Z")
+                .minShellVersion("1.1.0")
+                .minMacShellVersion("1.2.8")
+                .releasePageUrl("https://github.com/banbanzhige/zeqi/releases/tag/v1.2.9")
+                .fullPackageUrl("https://github.com/banbanzhige/zeqi/releases/download/v1.2.9/ZeQi-Portable-Full-v1.2.9-win-x64.zip")
+                .highlights(List.of("支持 macOS 包外覆层一键热更"))
+                .mirrors(List.of(base + "/{tag}/{asset}"))
+                .components(Map.of(
+                        "bundle", ManifestComponent.builder()
+                                .version("1.2.9").kind("zip-bundle").target(".")
+                                .asset("zeqi-update-v1.2.9.zip")
+                                .allowedEntries(standardEntries)
+                                .size(bundleBytes.length).sha256(bundleSha).build()
+                ))
+                .build();
+        byte[] manifestBytes = MAPPER.writeValueAsBytes(manifest);
+        String sig = signBase64(kp.getPrivate(), manifestBytes);
+        server.createContext("/manifest.json", ex -> {
+            ex.sendResponseHeaders(200, manifestBytes.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(manifestBytes); }
+        });
+        server.createContext("/manifest.json.sig", ex -> {
+            byte[] b = sig.getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+        });
+        server.createContext("/v1.2.9/zeqi-update-v1.2.9.zip", ex -> {
+            ex.sendResponseHeaders(200, bundleBytes.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(bundleBytes); }
+        });
+        server.start();
+
+        try {
+            ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
+            props.setRunMode("desktop");
+            props.setDataDir(dataDir.toString());
+            props.getUpdate().setEnabled(true);
+            props.getUpdate().setUpdaterProtocol(2);
+            props.getUpdate().setMode("overlay");
+            props.getUpdate().setOverlayDir(overlayDir.toString());
+            props.getUpdate().setShellVersion("1.2.8");
+            props.getUpdate().setManifestUrl(base + "/manifest.json");
+            props.getUpdate().setManifestSigUrl(base + "/manifest.json.sig");
+
+            AtomicInteger exitCode = new AtomicInteger(-1);
+            UpdateService service = new UpdateService(
+                    props, bundleRes, "1.2.8", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), exitCode::set, () -> null
+            );
+            service.overridePlatformForTest("mac", "arm64");
+
+            UpdateStatusDto checked = service.checkForUpdates(true);
+            assertEquals("AVAILABLE", checked.getState());
+            assertTrue(checked.isAutoApplySupported());
+            assertEquals("overlay", checked.getUpdateMode());
+            assertFalse(checked.isShellUpgradeRequired());
+            assertEquals("1.2.8", checked.getMinShellVersion());
+
+            service.startDownload();
+            long deadline = System.currentTimeMillis() + 10_000;
+            UpdateStatusDto status = service.getStatus();
+            while (System.currentTimeMillis() < deadline && !"READY_TO_APPLY".equals(status.getState())) {
+                assertNotEquals("ERROR", status.getState(), status.getErrorMessage());
+                Thread.sleep(40);
+                status = service.getStatus();
+            }
+            assertEquals("READY_TO_APPLY", status.getState());
+
+            Map<String, Object> applied = service.applyUpdate("NOW");
+            assertEquals(Boolean.TRUE, applied.get("success"));
+            assertEquals(UpdateTrustAnchor.EXIT_CODE_APPLY_UPDATE, exitCode.get());
+            assertTrue(Files.exists(dataDir.resolve(".updater/pending-update.json")));
+            assertFalse(Files.exists(bundleRes.resolve(".updater")));
+            assertFalse(Files.exists(bundleRes.resolve("backups")));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void macOsOverlayEnforcesMinMacShellVersionIndependentlyAndBlocksNativeRuntimeDownloads(
+            @TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
+        Path bundleRes = tempDir.resolve("ZeQi.app/Contents/Resources");
+        Path dataDir = tempDir.resolve("ZeQi/data");
+        Path overlayDir = tempDir.resolve("ZeQi/overlay");
+        Files.createDirectories(bundleRes.resolve("app"));
+        Files.writeString(bundleRes.resolve("app/zeqi.jar"), "OLD", StandardCharsets.UTF_8);
+
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        AtomicReference<UpdateManifest> manifestRef = new AtomicReference<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        server.createContext("/manifest.json", ex -> {
+            byte[] bytes = MAPPER.writeValueAsBytes(manifestRef.get());
+            ex.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(bytes); }
+        });
+        server.createContext("/manifest.json.sig", ex -> {
+            try {
+                byte[] bytes = MAPPER.writeValueAsBytes(manifestRef.get());
+                byte[] sig = signBase64(kp.getPrivate(), bytes).getBytes(StandardCharsets.UTF_8);
+                ex.sendResponseHeaders(200, sig.length);
+                try (OutputStream os = ex.getResponseBody()) { os.write(sig); }
+            } catch (Exception e) {
+                throw new IOException(e);
+            }
+        });
+        server.start();
+
+        try {
+            // 场景 1：minMacShellVersion=1.3.0 高于当前 mac 壳 1.2.8，但 minShellVersion=1.1.0 不影响 Windows
+            Map<String, ManifestComponent> comps = new LinkedHashMap<>();
+            comps.put("bundle", ManifestComponent.builder()
+                    .version("1.3.0").kind("zip-bundle").target(".")
+                    .asset("zeqi-update-v1.3.0.zip")
+                    .allowedEntries(List.of("app/zeqi.jar"))
+                    .size(256).sha256("a".repeat(64)).build());
+            comps.put("shell", ManifestComponent.builder()
+                    .version("1.3.0").kind("shell-exe").target("ZeQi.exe")
+                    .asset("ZeQi.exe").size(256).sha256("b".repeat(64)).build());
+            manifestRef.set(UpdateManifest.builder()
+                    .schemaVersion(1).version("1.3.0")
+                    .minShellVersion("1.1.0").minMacShellVersion("1.3.0")
+                    .components(comps).build());
+
+            ZeQiRuntimeProperties macProps = new ZeQiRuntimeProperties();
+            macProps.setRunMode("desktop");
+            macProps.setDataDir(dataDir.toString());
+            macProps.getUpdate().setUpdaterProtocol(2);
+            macProps.getUpdate().setMode("overlay");
+            macProps.getUpdate().setOverlayDir(overlayDir.toString());
+            macProps.getUpdate().setShellVersion("1.2.8");
+            macProps.getUpdate().setManifestUrl(base + "/manifest.json");
+            macProps.getUpdate().setManifestSigUrl(base + "/manifest.json.sig");
+
+            UpdateService macSvc = new UpdateService(
+                    macProps, bundleRes, "1.2.8", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), c -> {}, () -> null
+            );
+            macSvc.overridePlatformForTest("mac", "arm64");
+            UpdateStatusDto macChecked = macSvc.checkForUpdates(true);
+            assertTrue(macChecked.isShellUpgradeRequired());
+            assertFalse(macChecked.isShellUpgradeOptional());
+            assertEquals("1.3.0", macChecked.getMinShellVersion());
+            assertThrows(IllegalStateException.class, macSvc::startDownload);
+
+            // 同份清单在 Windows 便携壳 1.2.8 上仍允许热更
+            ZeQiRuntimeProperties winProps = new ZeQiRuntimeProperties();
+            winProps.setRunMode("desktop");
+            winProps.setDataDir(bundleRes.resolve("data").toString());
+            winProps.getUpdate().setUpdaterProtocol(1);
+            winProps.getUpdate().setShellVersion("1.2.8");
+            winProps.getUpdate().setManifestUrl(base + "/manifest.json");
+            winProps.getUpdate().setManifestSigUrl(base + "/manifest.json.sig");
+            UpdateService winSvc = new UpdateService(
+                    winProps, bundleRes, "1.2.8", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), c -> {}, () -> null
+            );
+            winSvc.overridePlatformForTest("win", "x64");
+            UpdateStatusDto winChecked = winSvc.checkForUpdates(true);
+            assertFalse(winChecked.isShellUpgradeRequired());
+            assertEquals("portable", winChecked.getUpdateMode());
+
+            // 场景 2：清单若包含 runtime/jre，macOS 覆层必须拒绝自动下载并引导换完整 DMG
+            manifestRef.set(UpdateManifest.builder()
+                    .schemaVersion(1).version("1.3.1")
+                    .minShellVersion("1.1.0").minMacShellVersion("1.2.8")
+                    .components(Map.of(
+                            "jre", ManifestComponent.builder()
+                                    .version("21.0.5").kind("zip-dir").target("runtime/jre")
+                                    .asset("jre.zip").size(1024).sha256("c".repeat(64)).build()
+                    ))
+                    .build());
+            UpdateStatusDto jreBlocked = macSvc.checkForUpdates(true);
+            assertTrue(jreBlocked.isShellUpgradeRequired());
+            assertTrue(jreBlocked.getChangedComponents().isEmpty());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void demotedOverlayIgnoresStaleInstalledManifestAndAllowsRedownloadingSameLatestVersion(
+            @TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
+        // P0-1 回归：用户从 1.2.10 自动降级回 1.2.9 后，即使 data/.updater/installed-manifest.json
+        // 仍残留 1.2.10 的 bundle 摘要，Java 也必须依据实际运行版本重新识别变更并允许再次下载安装 1.2.10
+        Path active129 = tempDir.resolve("ZeQi/overlay/versions/1.2.9");
+        Path dataDir = tempDir.resolve("ZeQi/data");
+        Path overlayDir = tempDir.resolve("ZeQi/overlay");
+        Files.createDirectories(active129.resolve("app"));
+        Files.createDirectories(active129.resolve("runtime/patchright-driver/package"));
+        Files.writeString(active129.resolve("app/zeqi.jar"), "OVERLAY-129", StandardCharsets.UTF_8);
+        Files.writeString(active129.resolve("runtime/patchright-driver/package/cli.js"), "driver-129", StandardCharsets.UTF_8);
+        Files.createDirectories(dataDir.resolve("db"));
+        try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + dataDir.resolve("db/zeqi.db").toString().replace('\\', '/'));
+             Statement s = c.createStatement()) {
+            s.execute("CREATE TABLE t (id INT)");
+        }
+
+        byte[] bundle1210 = "SIGNED-UPDATE-BUNDLE-1.2.10".getBytes(StandardCharsets.UTF_8);
+        String bundleSha = UpdateTrustAnchor.sha256Hex(bundle1210);
+
+        // 故意写入陈旧 installed-manifest.json（声称 1.2.10 的 bundle 已安装且摘要完全匹配）
+        Path updaterDir = dataDir.resolve(".updater");
+        Files.createDirectories(updaterDir);
+        InstalledManifest staleInstalled = InstalledManifest.builder()
+                .schemaVersion(1)
+                .version("1.2.10")
+                .shellVersion("1.2.8")
+                .components(Map.of("bundle", InstalledComponent.builder()
+                        .version("1.2.10")
+                        .sha256(bundleSha)
+                        .size(bundle1210.length)
+                        .build()))
+                .build();
+        MAPPER.writeValue(updaterDir.resolve("installed-manifest.json").toFile(), staleInstalled);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        UpdateManifest manifest = UpdateManifest.builder()
+                .schemaVersion(1)
+                .version("1.2.10")
+                .minShellVersion("1.1.0")
+                .minMacShellVersion("1.2.8")
+                .mirrors(List.of(base + "/{tag}/{asset}"))
+                .components(Map.of("bundle", ManifestComponent.builder()
+                        .version("1.2.10")
+                        .kind("zip-bundle")
+                        .target(".")
+                        .asset("zeqi-update-v1.2.10.zip")
+                        .allowedEntries(List.of("app/zeqi.jar", "runtime/patchright-driver"))
+                        .size(bundle1210.length)
+                        .sha256(bundleSha)
+                        .build()))
+                .build();
+        byte[] manifestBytes = MAPPER.writeValueAsBytes(manifest);
+        byte[] sigBytes = signBase64(kp.getPrivate(), manifestBytes).getBytes(StandardCharsets.UTF_8);
+
+        server.createContext("/manifest.json", ex -> {
+            ex.sendResponseHeaders(200, manifestBytes.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(manifestBytes); }
+        });
+        server.createContext("/manifest.json.sig", ex -> {
+            ex.sendResponseHeaders(200, sigBytes.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(sigBytes); }
+        });
+        server.createContext("/v1.2.10/zeqi-update-v1.2.10.zip", ex -> {
+            ex.sendResponseHeaders(200, bundle1210.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(bundle1210); }
+        });
+        server.start();
+
+        try {
+            ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
+            props.setRunMode("desktop");
+            props.setDataDir(dataDir.toString());
+            props.getUpdate().setUpdaterProtocol(2);
+            props.getUpdate().setMode("overlay");
+            props.getUpdate().setOverlayDir(overlayDir.toString());
+            props.getUpdate().setShellVersion("1.2.8");
+            props.getUpdate().setManifestUrl(base + "/manifest.json");
+            props.getUpdate().setManifestSigUrl(base + "/manifest.json.sig");
+
+            AtomicInteger exitCode = new AtomicInteger();
+            UpdateService demotedSvc = new UpdateService(
+                    props, active129, "1.2.9", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), exitCode::set, () -> null
+            );
+            demotedSvc.overridePlatformForTest("mac", "arm64");
+
+            UpdateStatusDto checked = demotedSvc.checkForUpdates(true);
+            assertEquals("AVAILABLE", checked.getState());
+            assertFalse(checked.isShellUpgradeRequired());
+            var bundleDiff = checked.getChangedComponents().stream()
+                    .filter(c -> "bundle".equals(c.getId()))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("降级回 1.2.9 后绝不可被残留的 1.2.10 installed-manifest 误判为无需下载"));
+            assertEquals("1.2.9", bundleDiff.getFromVersion(), "fromVersion 应反映当前实际运行版本 1.2.9 而非陈旧清单 1.2.10");
+            assertEquals("1.2.10", bundleDiff.getToVersion());
+
+            demotedSvc.startDownload();
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (System.currentTimeMillis() < deadline
+                    && !"READY_TO_APPLY".equals(demotedSvc.getStatus().getState())) {
+                assertNotEquals("ERROR", demotedSvc.getStatus().getState(),
+                        "unexpected error: " + demotedSvc.getStatus().getErrorMessage());
+                Thread.sleep(50);
+            }
+            assertEquals("READY_TO_APPLY", demotedSvc.getStatus().getState());
+
+            demotedSvc.applyUpdate("NOW");
+            assertEquals(UpdateTrustAnchor.EXIT_CODE_APPLY_UPDATE, exitCode.get());
+            PendingUpdateDescriptor pending = MAPPER.readValue(
+                    updaterDir.resolve("pending-update.json").toFile(),
+                    PendingUpdateDescriptor.class
+            );
+            assertEquals("1.2.10", pending.getTargetVersion());
+            assertEquals(1, pending.getComponents().size());
+            assertEquals("bundle", pending.getComponents().get(0).getId());
+            demotedSvc.shutdownExecutors();
+
+            // 正向对照：若当前实际运行版本已是 1.2.10 且摘要一致，则判定 UP_TO_DATE
+            UpdateService current1210Svc = new UpdateService(
+                    props, active129, "1.2.10", kp.getPublic(),
+                    new UpdateMirrorDownloader(true), c -> {}, () -> null
+            );
+            current1210Svc.overridePlatformForTest("mac", "arm64");
+            UpdateStatusDto upToDate = current1210Svc.checkForUpdates(true);
+            assertEquals("UP_TO_DATE", upToDate.getState());
+            assertTrue(upToDate.getChangedComponents().isEmpty());
+            current1210Svc.shutdownExecutors();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void additiveDatabaseMigrationRemainsReadableByPreviousVersionAfterRollback(
+            @TempDir(factory = UpdateSystemTest.RealPathTempDir.class) Path tempDir) throws Exception {
+        // P0-3 真实迁移回归：构造上一正式版的核心用户表（未含本版新增列）并写入真实业务数据
+        // -> 执行生产真实的 ScoringSchemaInitializer.ensureSchema()（幂等执行两轮）
+        // -> 模拟新版健康检查失败回滚至上一版，验证上一版核心 SELECT/INSERT/UPDATE 仍能无损读写且不污染关键不变量
+        Path dbFile = tempDir.resolve("zeqi.db");
+        String url = "jdbc:sqlite:" + dbFile.toString().replace('\\', '/');
+        try (Connection c = DriverManager.getConnection(url);
+             Statement s = c.createStatement()) {
+            s.execute("PRAGMA journal_mode=WAL");
+            s.execute("""
+                    CREATE TABLE boss_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_name TEXT,
+                        company_name TEXT,
+                        salary TEXT,
+                        job_description TEXT,
+                        hr_active_status TEXT,
+                        recruitment_status TEXT,
+                        delivery_status TEXT DEFAULT '未投递',
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            s.execute("""
+                    INSERT INTO boss_data (id, job_name, company_name, salary, job_description, hr_active_status, recruitment_status, delivery_status, created_at, updated_at)
+                    VALUES (1, '资深产品经理', '示例科技', '25-35K', '负责核心产品规划', '今日活跃', '招聘中', '已投递', '2026-01-10 08:00:00', '2026-01-11 09:30:00')
+                    """);
+            s.execute("""
+                    CREATE TABLE boss_config (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        keywords TEXT
+                    )
+                    """);
+            s.execute("INSERT INTO boss_config (id, keywords) VALUES (1, '产品经理')");
+            s.execute("""
+                    CREATE TABLE user_preference_profile (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        preset_mode TEXT NOT NULL DEFAULT 'BALANCED',
+                        target_roles_json TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            s.execute("""
+                    INSERT INTO user_preference_profile (id, is_active, preset_mode, target_roles_json, created_at, updated_at)
+                    VALUES (1, 1, 'BALANCED', '["产品经理"]', '2026-01-10 08:00:00', '2026-01-10 08:00:00')
+                    """);
+            s.execute("""
+                    CREATE TABLE user_resume (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        file_name TEXT NOT NULL,
+                        file_ext TEXT NOT NULL,
+                        file_size INTEGER NOT NULL DEFAULT 0,
+                        file_sha256 TEXT NOT NULL,
+                        relative_path TEXT NOT NULL,
+                        raw_text TEXT,
+                        is_active INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            s.execute("""
+                    INSERT INTO user_resume (id, title, file_name, file_ext, file_size, file_sha256, relative_path, raw_text, is_active, created_at, updated_at)
+                    VALUES (1, '主简历', 'resume.pdf', 'pdf', 1024, 'sha-old-1', 'resumes/1.pdf', '原始经历', 1, '2026-01-10 08:00:00', '2026-01-10 08:00:00')
+                    """);
+            s.execute("""
+                    CREATE TABLE job_application_tracker (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        platform TEXT NOT NULL,
+                        job_key TEXT NOT NULL,
+                        source_row_id INTEGER,
+                        company_name TEXT,
+                        job_name TEXT,
+                        stage TEXT NOT NULL DEFAULT 'APPLIED',
+                        interview_round TEXT,
+                        next_action_at TEXT,
+                        salary_notes TEXT,
+                        user_notes TEXT,
+                        applied_at TEXT,
+                        stage_updated_at TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            s.execute("""
+                    INSERT INTO job_application_tracker (id, platform, job_key, source_row_id, company_name, job_name, stage, user_notes, created_at, updated_at)
+                    VALUES (1, 'boss', 'boss-job-1', 1, '示例科技', '资深产品经理', 'INTERVIEW', '一面已约', '2026-01-11 10:00:00', '2026-01-11 10:00:00')
+                    """);
+            s.execute("""
+                    CREATE TABLE resume_tailor_dismissal (
+                        platform TEXT NOT NULL,
+                        job_id INTEGER NOT NULL
+                    )
+                    """);
+            s.execute("INSERT INTO resume_tailor_dismissal (platform, job_id) VALUES ('boss', 1)");
+        }
+
+        // 执行生产真实的 ScoringSchemaInitializer（模拟新版试运行启动建表/补列，随后健康失败回滚程序）
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl(url);
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+        initializer.ensureSchema(); // 校验幂等性
+
+        // 模拟回滚至上一版程序，仅使用旧版字段集合读写全部个人业务表
+        try (Connection c = DriverManager.getConnection(url);
+             Statement s = c.createStatement()) {
+            try (ResultSet rs = s.executeQuery(
+                    "SELECT id, job_name, company_name, salary, delivery_status, updated_at, last_seen_at FROM boss_data WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals("资深产品经理", rs.getString("job_name"));
+                assertEquals("2026-01-11 09:30:00", rs.getString("updated_at"));
+                assertNull(rs.getString("last_seen_at"), "旧 boss_data 历史记录的 last_seen_at 必须保持 NULL");
+            }
+            s.execute("""
+                    INSERT INTO boss_data (job_name, company_name, salary, delivery_status, created_at, updated_at)
+                    VALUES ('回滚后新增岗位', '星河网络', '20-30K', '未投递', '2026-01-12 09:00:00', '2026-01-12 09:00:00')
+                    """);
+
+            try (ResultSet rs = s.executeQuery("SELECT id, title, raw_text FROM user_resume WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals("主简历", rs.getString("title"));
+                assertEquals("原始经历", rs.getString("raw_text"));
+            }
+            s.execute("""
+                    INSERT INTO user_resume (title, file_name, file_ext, file_size, file_sha256, relative_path, raw_text, is_active, created_at, updated_at)
+                    VALUES ('回滚后新增简历', 'resume2.pdf', 'pdf', 2048, 'sha-old-2', 'resumes/2.pdf', '无损写入', 0, '2026-01-12 09:00:00', '2026-01-12 09:00:00')
+                    """);
+
+            try (ResultSet rs = s.executeQuery(
+                    "SELECT platform, job_key, stage, user_notes FROM job_application_tracker WHERE id = 1")) {
+                assertTrue(rs.next());
+                assertEquals("INTERVIEW", rs.getString("stage"));
+                assertEquals("一面已约", rs.getString("user_notes"));
+            }
+            s.execute("""
+                    INSERT INTO job_application_tracker (platform, job_key, source_row_id, company_name, job_name, stage, user_notes)
+                    VALUES ('boss', 'boss-job-2', 2, '星河网络', '回滚后新增岗位', 'APPLIED', '回滚后正常记录')
+                    """);
+            s.execute("UPDATE user_preference_profile SET preset_mode = 'SALARY_FIRST' WHERE id = 1");
+
+            // 兼容旧版 2 列写入 resume_tailor_dismissal（表重建后 target_track_id 可空）
+            s.execute("INSERT INTO resume_tailor_dismissal (platform, job_id) VALUES ('boss', 2)");
+            try (ResultSet rs = s.executeQuery("SELECT COUNT(*) FROM resume_tailor_dismissal")) {
+                assertTrue(rs.next());
+                assertEquals(2, rs.getInt(1));
+            }
         }
     }
 

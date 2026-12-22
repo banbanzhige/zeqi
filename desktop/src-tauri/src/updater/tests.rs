@@ -193,6 +193,7 @@ fn apply_commit_and_rollback_preserve_user_data_and_verify_ed25519() {
         schema_version: 1,
         version: "1.4.1".into(),
         min_shell_version: Some("1.1.0".into()),
+        min_mac_shell_version: None,
         components: BTreeMap::from([
             (
                 "app".into(),
@@ -323,6 +324,7 @@ fn apply_commit_and_rollback_preserve_user_data_and_verify_ed25519() {
         schema_version: 1,
         version: "1.4.1".into(),
         min_shell_version: Some("1.1.0".into()),
+        min_mac_shell_version: None,
         components: BTreeMap::from([(
             "app".into(),
             ManifestComponent {
@@ -453,6 +455,7 @@ fn next_boot_snapshots_database_and_sidecars() {
         schema_version: 1,
         version: "1.4.1".into(),
         min_shell_version: None,
+        min_mac_shell_version: None,
         components: BTreeMap::from([(
             staged.id.clone(),
             ManifestComponent {
@@ -536,6 +539,7 @@ fn rejects_tampered_signature_and_data_dir_or_zip_slip() {
         schema_version: 1,
         version: "1.4.1".into(),
         min_shell_version: None,
+        min_mac_shell_version: None,
         components: BTreeMap::from([(
             "app".into(),
             ManifestComponent {
@@ -748,6 +752,7 @@ fn zip_bundle_applies_rolls_back_commits_and_rejects_unlisted_or_incomplete_entr
             schema_version: 1,
             version: "1.4.1".into(),
             min_shell_version: Some("1.1.0".into()),
+            min_mac_shell_version: None,
             components: BTreeMap::from([(
                 "bundle".into(),
                 ManifestComponent {
@@ -916,4 +921,796 @@ fn rejects_ntfs_junctions_in_plain_path_and_tree() {
 
     let _ = fs::remove_dir(&junction);
     let _ = fs::remove_dir_all(&base);
+}
+
+fn build_jar_bytes(version: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let tmp = temp_fixture_base().join(format!(
+        "zeqi-jar-bytes-{}-{}.jar",
+        std::process::id(),
+        new_nonce()
+    ));
+    let mut entries: Vec<(&str, Vec<u8>)> = vec![(
+        "BOOT-INF/classes/META-INF/build-info.properties",
+        format!("build.version={version}\n").into_bytes(),
+    )];
+    for (k, v) in extra {
+        entries.push((*k, v.to_vec()));
+    }
+    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+    write_zip(&tmp, &refs);
+    let bytes = fs::read(&tmp).unwrap();
+    let _ = fs::remove_file(&tmp);
+    bytes
+}
+
+struct OverlayFixture {
+    root: PathBuf,
+    bundle_root: PathBuf,
+    bundle_res: PathBuf,
+    data: PathBuf,
+    overlay: PathBuf,
+}
+
+fn setup_overlay_env(tag: &str, bundle_version: &str) -> OverlayFixture {
+    let root = temp_fixture_base().join(format!(
+        "zeqi-overlay-test-{}-{}-{}",
+        tag,
+        std::process::id(),
+        new_nonce()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let bundle_root = root.join("ZeQi.app");
+    let bundle_res = bundle_root.join("Contents").join("Resources");
+    let support = root.join("home").join("Library").join("Application Support").join("ZeQi");
+    let data = support.join("data");
+    let overlay = support.join("overlay");
+    fs::create_dir_all(bundle_res.join("app").join("template")).unwrap();
+    fs::create_dir_all(bundle_res.join("runtime").join("patchright-driver").join("package")).unwrap();
+    fs::create_dir_all(data.join(".updater").join("staging")).unwrap();
+    fs::create_dir_all(data.join("db")).unwrap();
+
+    fs::write(
+        bundle_res.join("app").join("zeqi.jar"),
+        build_jar_bytes(bundle_version, &[]),
+    )
+    .unwrap();
+    fs::write(bundle_res.join("app").join("template").join("zeqi.db"), b"TPL-BASE").unwrap();
+    fs::write(
+        bundle_res
+            .join("runtime")
+            .join("patchright-driver")
+            .join("package")
+            .join("cli.js"),
+        b"base-cli",
+    )
+    .unwrap();
+    fs::write(data.join("personal.txt"), b"KEEP-MAC-USER-DATA").unwrap();
+
+    OverlayFixture {
+        root,
+        bundle_root,
+        bundle_res,
+        data,
+        overlay,
+    }
+}
+
+fn stage_overlay_bundle(
+    fix: &OverlayFixture,
+    sk: &SigningKey,
+    from_ver: &str,
+    target_ver: &str,
+    min_shell: Option<&str>,
+    min_mac_shell: Option<&str>,
+    mode: &str,
+    extra_entries: &[(&str, &[u8])],
+) {
+    let allowed = vec![
+        "app/zeqi.jar".to_string(),
+        "app/template/zeqi.db".to_string(),
+        "LICENSE".to_string(),
+        "NOTICE".to_string(),
+        "THIRD_PARTY_NOTICES.md".to_string(),
+        "runtime/patchright-driver".to_string(),
+    ];
+    let jar_bytes = build_jar_bytes(target_ver, &[]);
+    let stage_dir = fix.data.join(".updater").join("staging").join(target_ver);
+    fs::create_dir_all(&stage_dir).unwrap();
+    let zip_name = format!("zeqi-update-v{target_ver}.zip");
+    let zip_path = stage_dir.join(&zip_name);
+
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("app/zeqi.jar", &jar_bytes),
+        ("app/template/zeqi.db", b"TPL-NEW"),
+        ("LICENSE", b"LIC-NEW"),
+        ("NOTICE", b"NOT-NEW"),
+        ("THIRD_PARTY_NOTICES.md", b"TPN-NEW"),
+        ("runtime/patchright-driver/.version", b"1.62.1"),
+        ("runtime/patchright-driver/package/cli.js", b"new-cli"),
+        // 合法的 Patchright 脚本与 WASM 必须被放行
+        ("runtime/patchright-driver/package/bin/reinstall_chrome_stable_mac.sh", b"#!/bin/sh\necho ok\n"),
+        ("runtime/patchright-driver/package/bin/install_media_pack.ps1", b"Write-Host ok\n"),
+        ("runtime/patchright-driver/package/lib/webp_codec.wasm", b"\x00asm\x01\x00\x00\x00"),
+        ("runtime/patchright-driver/package/lib/xdg-open", b"#!/bin/sh\n# xdg-open\n"),
+    ];
+    entries.extend_from_slice(extra_entries);
+    write_zip(&zip_path, &entries);
+
+    let sha = sha256_file_hex(&zip_path).unwrap();
+    let size = fs::metadata(&zip_path).unwrap().len();
+    let manifest = ManifestPayload {
+        schema_version: 1,
+        version: target_ver.into(),
+        min_shell_version: min_shell.map(str::to_string),
+        min_mac_shell_version: min_mac_shell.map(str::to_string),
+        components: BTreeMap::from([(
+            "bundle".into(),
+            ManifestComponent {
+                version: Some(target_ver.into()),
+                kind: "zip-bundle".into(),
+                target: ".".into(),
+                asset: Some(zip_name.clone()),
+                allowed_entries: allowed.clone(),
+                size,
+                sha256: sha.clone(),
+            },
+        )]),
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let sig_b64 = BASE64.encode(sk.sign(&manifest_bytes).to_bytes());
+    let pending = PendingUpdateDescriptor {
+        schema_version: 1,
+        from_version: from_ver.into(),
+        target_version: target_ver.into(),
+        created_at: Some("2026-12-22T00:00:00Z".into()),
+        mode: Some(mode.into()),
+        manifest_base64: BASE64.encode(&manifest_bytes),
+        signature_base64: sig_b64,
+        db_backup_path: None,
+        database_path: None,
+        components: vec![StagedComponent {
+            id: "bundle".into(),
+            kind: "zip-bundle".into(),
+            target: ".".into(),
+            staged_relative_path: format!(".updater/staging/{target_ver}/{zip_name}"),
+            allowed_entries: allowed,
+            sha256: sha,
+            size,
+            version: Some(target_ver.into()),
+        }],
+    };
+    fs::write(
+        pending_update_path(&fix.data),
+        serde_json::to_vec(&pending).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn overlay_first_update_rollback_commit_pruning_demotion_and_delayed_dmg_cleanup() {
+    use super::{
+        apply_pending_overlay_update, cleanup_incomplete_overlay_staging,
+        cleanup_stale_overlay_after_bundle_ready, resolve_verified_active_overlay,
+        OverlayColdBootResolution, OVERLAY_ACTIVE_FILE, OVERLAY_VERSIONS_DIR,
+    };
+
+    let (sk, pk) = make_keypair();
+    let fix = setup_overlay_env("lifecycle", "1.2.8");
+    let bundle_jar = fix.bundle_res.join("app").join("zeqi.jar");
+    let bundle_jar_sha_before = sha256_file_hex(&bundle_jar).unwrap();
+
+    // 1. 首次热更（空 overlay）试运行失败 -> rollback：active.json 未被写入，候选目录清理，.app 零写入
+    stage_overlay_bundle(&fix, &sk, "1.2.8", "1.2.9", Some("1.1.0"), Some("1.2.8"), "NOW", &[]);
+    let tx_fail = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &bundle_jar,
+        "1.2.8",
+        &pk,
+    )
+    .expect("first overlay apply")
+    .expect("has tx");
+    assert_eq!(tx_fail.from_version, "1.2.8");
+    assert_eq!(tx_fail.target_version, "1.2.9");
+    assert!(!fix.overlay.join(OVERLAY_ACTIVE_FILE).exists());
+    assert!(tx_fail.candidate_dir().join("app").join("zeqi.jar").is_file());
+    tx_fail.rollback().expect("rollback first trial");
+    assert!(!fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.9").exists());
+    assert!(!fix.overlay.join(OVERLAY_ACTIVE_FILE).exists());
+    let outcome: LastUpdateOutcome = serde_json::from_slice(
+        &fs::read(fix.data.join(UPDATER_DIR).join(LAST_OUTCOME_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, "ROLLED_BACK");
+
+    // 2. 首次热更成功提交 1.2.8 -> 1.2.9
+    stage_overlay_bundle(&fix, &sk, "1.2.8", "1.2.9", Some("1.1.0"), Some("1.2.8"), "NOW", &[]);
+    let tx_129 = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &bundle_jar,
+        "1.2.8",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    tx_129.commit().expect("commit 1.2.9");
+    let resolved_129 = match resolve_verified_active_overlay(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.8",
+        "1.2.8",
+    ) {
+        OverlayColdBootResolution::UseOverlay(v) => v,
+        other => panic!("expected UseOverlay 1.2.9, got {other:?}"),
+    };
+    assert_eq!(resolved_129.version, "1.2.9");
+
+    // 3. 二次热更 1.2.9 -> 1.2.10 提交，并验证三次热更 1.2.10 -> 1.2.11 自动裁剪只留最近 2 版
+    stage_overlay_bundle(&fix, &sk, "1.2.9", "1.2.10", Some("1.1.0"), Some("1.2.8"), "NOW", &[]);
+    let tx_1210 = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &resolved_129.jar_path,
+        "1.2.8",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    tx_1210.commit().expect("commit 1.2.10");
+
+    let jar_1210 = fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.10").join("app").join("zeqi.jar");
+    stage_overlay_bundle(&fix, &sk, "1.2.10", "1.2.11", Some("1.1.0"), Some("1.2.8"), "NOW", &[]);
+    let tx_1211 = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &jar_1210,
+        "1.2.8",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    tx_1211.commit().expect("commit 1.2.11");
+    assert!(!fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.9").exists());
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.10").is_dir());
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.11").is_dir());
+
+    // 4. 模拟中断残留 .stage-* 目录被安全清理，不伤已激活版本
+    let leftover_stage = fix.overlay.join(OVERLAY_VERSIONS_DIR).join(".stage-1.2.12-999");
+    fs::create_dir_all(&leftover_stage).unwrap();
+    fs::write(leftover_stage.join("partial.bin"), b"partial").unwrap();
+    assert_eq!(
+        cleanup_incomplete_overlay_staging(&fix.overlay, &fix.data, Some(&fix.bundle_root)).unwrap(),
+        1
+    );
+    assert!(!leftover_stage.exists());
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.11").is_dir());
+
+    // 5. 冷启动完整性校验：篡改 1.2.11 JAR -> 自动隔离并瞬时降级至上一已验证版 1.2.10
+    fs::write(
+        fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.11").join("app").join("zeqi.jar"),
+        build_jar_bytes("1.2.11", &[("tampered.txt", b"oops")]),
+    )
+    .unwrap();
+    let demoted = match resolve_verified_active_overlay(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.8",
+        "1.2.8",
+    ) {
+        OverlayColdBootResolution::UseOverlay(v) => v,
+        other => panic!("expected demotion to 1.2.10, got {other:?}"),
+    };
+    assert_eq!(demoted.version, "1.2.10");
+    assert!(!fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.11").exists());
+
+    // 6. 新版 DMG 延迟清理：bundle 1.2.12 >= active 1.2.10 -> 探测期不删，健康通过后才清理
+    match resolve_verified_active_overlay(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.12",
+        "1.2.12",
+    ) {
+        OverlayColdBootResolution::UseBundleBaseline {
+            stale_overlay_to_cleanup,
+            ..
+        } => assert_eq!(stale_overlay_to_cleanup.as_deref(), Some("1.2.12")),
+        other => panic!("expected UseBundleBaseline with stale cleanup, got {other:?}"),
+    }
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.10").is_dir());
+
+    // 如果包内版本低于激活版（1.2.8 < 1.2.10），防呆拒删
+    assert!(!cleanup_stale_overlay_after_bundle_ready(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.8"
+    )
+    .unwrap());
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.10").is_dir());
+
+    // 包内版本 1.2.12 健康通过后 -> 清理过时覆层与陈旧 installed-manifest
+    assert!(cleanup_stale_overlay_after_bundle_ready(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.12"
+    )
+    .unwrap());
+    assert!(!fix.overlay.exists());
+    assert!(!fix.data.join(UPDATER_DIR).join(INSTALLED_FILE).exists());
+
+    // 全程 .app 内 JAR 零变更、用户数据完好
+    assert_eq!(sha256_file_hex(&bundle_jar).unwrap(), bundle_jar_sha_before);
+    assert_eq!(fs::read(fix.data.join("personal.txt")).unwrap(), b"KEEP-MAC-USER-DATA");
+    let _ = fs::remove_dir_all(&fix.root);
+}
+
+#[test]
+fn overlay_rejects_native_binaries_runtime_overrides_and_enforces_min_mac_shell() {
+    use super::apply_pending_overlay_update;
+    use super::verify::validate_overlay_component_whitelist;
+
+    // 1. 白名单严禁 runtime/jre、runtime/node 与 shell-exe
+    for forbidden in ["runtime/jre", "runtime/node"] {
+        let comp = ManifestComponent {
+            version: Some("1.2.9".into()),
+            kind: "zip-dir".into(),
+            target: forbidden.into(),
+            asset: Some("bad.zip".into()),
+            allowed_entries: vec![],
+            size: 10,
+            sha256: "a".repeat(64),
+        };
+        assert!(validate_overlay_component_whitelist("rt", &comp).is_err());
+    }
+    let bundle_with_jre = ManifestComponent {
+        version: Some("1.2.9".into()),
+        kind: "zip-bundle".into(),
+        target: ".".into(),
+        asset: Some("bad.zip".into()),
+        allowed_entries: vec!["app/zeqi.jar".into(), "runtime/jre".into()],
+        size: 10,
+        sha256: "a".repeat(64),
+    };
+    assert!(validate_overlay_component_whitelist("bundle", &bundle_with_jre).is_err());
+
+    let (sk, pk) = make_keypair();
+    let fix = setup_overlay_env("security", "1.2.8");
+    let bundle_jar = fix.bundle_res.join("app").join("zeqi.jar");
+
+    // 2. 拒绝扩展名黑名单 (.dylib) 与 Mach-O / Fat / ELF / PE 魔数伪装的无后缀文件
+    let bad_payloads: &[(&str, &[u8])] = &[
+        ("runtime/patchright-driver/package/evil.dylib", b"not-even-macho"),
+        ("runtime/patchright-driver/package/macho64", &[0xCF, 0xFA, 0xED, 0xFE, 0, 0, 0, 0]),
+        ("runtime/patchright-driver/package/macho_fat", &[0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2]),
+        ("runtime/patchright-driver/package/elfbin", &[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]),
+        ("runtime/patchright-driver/package/pebin", &[0x4D, 0x5A, 0x90, 0x00]),
+    ];
+    for &(entry_name, bytes) in bad_payloads {
+        stage_overlay_bundle(
+            &fix,
+            &sk,
+            "1.2.8",
+            "1.2.9",
+            Some("1.1.0"),
+            Some("1.2.8"),
+            "NOW",
+            &[(entry_name, bytes)],
+        );
+        let res = apply_pending_overlay_update(
+            &fix.overlay,
+            &fix.data,
+            &fix.bundle_res,
+            Some(&fix.bundle_root),
+            &bundle_jar,
+            "1.2.8",
+            &pk,
+        );
+        assert!(res.is_err(), "expected native binary entry {entry_name} to be rejected");
+    }
+
+    // 3. minMacShellVersion 独立门槛：仅抬高 minMacShellVersion 时旧壳跳过本次应用但完整保留票据，
+    //    让用户随后打开正确的新版 DMG 时仍可消费该预约更新；
+    //    仅抬高 Windows minShellVersion 但显式满足 minMacShellVersion 时放行 Mac 壳
+    let _ = fs::remove_file(fix.data.join(UPDATER_DIR).join(LAST_OUTCOME_FILE));
+    stage_overlay_bundle(&fix, &sk, "1.2.8", "1.2.9", Some("1.1.0"), Some("1.2.9"), "NOW", &[]);
+    let mac_blocked = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &bundle_jar,
+        "1.2.8",
+        &pk,
+    );
+    assert!(mac_blocked.is_err());
+    assert!(
+        pending_update_path(&fix.data).is_file(),
+        "old shell encountering higher minMacShellVersion must preserve pending-update.json"
+    );
+    assert!(
+        !fix.data.join(UPDATER_DIR).join(LAST_OUTCOME_FILE).exists(),
+        "deferred incompatible shell must not overwrite last-outcome.json with ERROR"
+    );
+    // 随后使用满足门槛的新壳 1.2.9 启动，直接消费前面保留下来的同一张票据
+    let preserved_tx = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &bundle_jar,
+        "1.2.9",
+        &pk,
+    )
+    .expect("new shell 1.2.9 must consume the preserved ticket")
+    .expect("has preserved tx");
+    preserved_tx.rollback().unwrap();
+
+    stage_overlay_bundle(&fix, &sk, "1.2.8", "1.2.9", Some("1.3.0"), Some("1.2.8"), "NOW", &[]);
+    let mac_allowed = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &bundle_jar,
+        "1.2.8",
+        &pk,
+    )
+    .expect("mac shell meets minMacShellVersion even if minShellVersion is higher")
+    .expect("has tx");
+    mac_allowed.rollback().unwrap();
+
+    let _ = fs::remove_dir_all(&fix.root);
+}
+
+#[test]
+fn overlay_next_boot_snapshots_database_ignoring_zeqi_db_url() {
+    use super::apply_pending_overlay_update;
+
+    const POISON_DB_URL: &str = "jdbc:sqlite:non-existent-poison.db";
+    // 子进程隔离环境变量注入，避免并行运行其他数据库快照测试时发生进程级环境污染
+    if std::env::var("ZEQI_DB_URL").ok().as_deref() != Some(POISON_DB_URL) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "updater::tests::overlay_next_boot_snapshots_database_ignoring_zeqi_db_url",
+            ])
+            .env("ZEQI_DB_URL", POISON_DB_URL)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (sk, pk) = make_keypair();
+    let fix = setup_overlay_env("next-boot-iso", "1.2.8");
+    let bundle_jar = fix.bundle_res.join("app").join("zeqi.jar");
+    fs::write(fix.data.join("db").join("zeqi.db"), b"SQLITE-REAL-USER-DB").unwrap();
+    stage_overlay_bundle(&fix, &sk, "1.2.8", "1.2.9", Some("1.1.0"), Some("1.2.8"), "NEXT_BOOT", &[]);
+    let tx = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &bundle_jar,
+        "1.2.8",
+        &pk,
+    )
+    .expect("overlay NEXT_BOOT must ignore inherited ZEQI_DB_URL")
+    .expect("has tx");
+    tx.rollback().unwrap();
+    let backups = fs::read_dir(fix.data.join("backups"))
+        .unwrap()
+        .flatten()
+        .count();
+    assert!(backups >= 1, "expected cutover DB backup under data/backups");
+
+    let _ = fs::remove_dir_all(&fix.root);
+}
+
+#[test]
+fn overlay_recovery_demotion_invalidates_manifest_old_shell_preserves_overlay_and_commit_failure_is_bounded() {
+    use super::{
+        apply_pending_overlay_update, decide_overlay_trial_outcome,
+        finalize_stale_overlay_cleanup_on_health, resolve_verified_active_overlay,
+        OverlayColdBootResolution, OverlayCommitError, OverlayTrialDecision, OVERLAY_ACTIVE_FILE,
+        OVERLAY_VERSIONS_DIR,
+    };
+
+    let (sk, pk) = make_keypair();
+    let fix = setup_overlay_env("recovery-edge", "1.2.10");
+    let bundle_jar = fix.bundle_res.join("app").join("zeqi.jar");
+
+    // 1. P0-1：从 1.2.10 升级至 1.2.11（均兼容 1.2.8 壳）并提交 -> installed-manifest 指向 1.2.11；
+    //    随后 1.2.11 的 JAR 损坏，冷启动自动降级至 1.2.10 时必须同步作废陈旧 installed-manifest.json
+    stage_overlay_bundle(&fix, &sk, "1.2.10", "1.2.11", Some("1.1.0"), Some("1.2.8"), "NOW", &[]);
+    let tx11 = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &bundle_jar,
+        "1.2.10",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    tx11.commit().unwrap();
+    assert!(fix.data.join(UPDATER_DIR).join(INSTALLED_FILE).is_file());
+
+    stage_overlay_bundle(&fix, &sk, "1.2.11", "1.2.12", Some("1.1.0"), Some("1.2.8"), "NOW", &[]);
+    let tx12 = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.11").join("app").join("zeqi.jar"),
+        "1.2.10",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    tx12.commit().unwrap();
+    assert!(fix.data.join(UPDATER_DIR).join(INSTALLED_FILE).is_file());
+
+    fs::write(
+        fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.12").join("app").join("zeqi.jar"),
+        build_jar_bytes("1.2.12", &[("corrupt.txt", b"bad")]),
+    )
+    .unwrap();
+    let demoted = match resolve_verified_active_overlay(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.10",
+        "1.2.10",
+    ) {
+        OverlayColdBootResolution::UseOverlay(v) => v,
+        other => panic!("expected demotion to 1.2.11, got {other:?}"),
+    };
+    assert_eq!(demoted.version, "1.2.11");
+    assert!(
+        !fix.data.join(UPDATER_DIR).join(INSTALLED_FILE).exists(),
+        "demotion must invalidate stale installed-manifest.json so user can re-download 1.2.12"
+    );
+
+    // 2. P1-1：安装要求最低 1.2.10 壳的 1.2.13 覆层；若用户误打开旧 1.2.8 DMG，
+    //    仅本次启动回退兼容版本，绝不可修改 active.json 或删除 1.2.13 目录
+    stage_overlay_bundle(&fix, &sk, "1.2.11", "1.2.13", Some("1.1.0"), Some("1.2.10"), "NOW", &[]);
+    let tx13 = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &demoted.jar_path,
+        "1.2.10",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    tx13.commit().unwrap();
+
+    let active_json_before = fs::read(fix.overlay.join(OVERLAY_ACTIVE_FILE)).unwrap();
+    // 旧 1.2.8 壳启动：previous 1.2.11 兼容 1.2.8，回退到 1.2.11 运行，但共享指针与 1.2.13 目录毫发无损
+    let fallback_prev = match resolve_verified_active_overlay(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.8",
+        "1.2.8",
+    ) {
+        OverlayColdBootResolution::UseOverlay(v) => v,
+        other => panic!("expected read-only fallback to compatible previous 1.2.11, got {other:?}"),
+    };
+    assert_eq!(fallback_prev.version, "1.2.11");
+    assert_eq!(fs::read(fix.overlay.join(OVERLAY_ACTIVE_FILE)).unwrap(), active_json_before);
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.13").join("app").join("zeqi.jar").is_file());
+
+    // 更旧 1.2.7 壳启动（连 1.2.11 的 min=1.2.8 都不满足）：回退包内基线，仍不删除 1.2.13 与 active.json
+    match resolve_verified_active_overlay(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.7",
+        "1.2.7",
+    ) {
+        OverlayColdBootResolution::UseBundleBaseline {
+            stale_overlay_to_cleanup,
+            ..
+        } => assert!(stale_overlay_to_cleanup.is_none()),
+        other => panic!("expected read-only UseBundleBaseline for 1.2.7 shell, got {other:?}"),
+    }
+    assert_eq!(fs::read(fix.overlay.join(OVERLAY_ACTIVE_FILE)).unwrap(), active_json_before);
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.13").is_dir());
+
+    // 重新用 1.2.10 壳启动：1.2.13 完好可用
+    match resolve_verified_active_overlay(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.10",
+        "1.2.10",
+    ) {
+        OverlayColdBootResolution::UseOverlay(v) => assert_eq!(v.version, "1.2.13"),
+        other => panic!("expected 1.2.13 intact for 1.2.10 shell, got {other:?}"),
+    }
+
+    // 3. P1-3：新版 DMG 健康检查失败或返回版本不符时，finalize_stale_overlay_cleanup_on_health 绝不删旧覆层
+    assert!(!finalize_stale_overlay_cleanup_on_health(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.15",
+        None,
+    )
+    .unwrap());
+    assert!(!finalize_stale_overlay_cleanup_on_health(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+        "1.2.15",
+        Some("1.2.13"),
+    )
+    .unwrap());
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.13").is_dir());
+
+    // 试运行决策共用规则：版本匹配才 Commit，不符/早退/超时一律 Rollback
+    assert_eq!(
+        decide_overlay_trial_outcome("1.2.14", Some("v1.2.14"), None),
+        OverlayTrialDecision::Commit
+    );
+    assert!(matches!(
+        decide_overlay_trial_outcome("1.2.14", Some("1.2.13"), None),
+        OverlayTrialDecision::Rollback(_)
+    ));
+    assert!(matches!(
+        decide_overlay_trial_outcome("1.2.14", None, Some("exit status: 1")),
+        OverlayTrialDecision::Rollback(_)
+    ));
+    assert!(matches!(
+        decide_overlay_trial_outcome("1.2.14", None, None),
+        OverlayTrialDecision::Rollback(_)
+    ));
+
+    // 4. P0-2：提交阶段写入 active.json 失败返回 BeforeActivation { tx }，
+    //    停机前绝不删除仍在运行的候选目录，先清票据防循环，待调用方确认 JVM 停机后再清理候选目录
+    stage_overlay_bundle(&fix, &sk, "1.2.13", "1.2.14", Some("1.1.0"), Some("1.2.10"), "NOW", &[]);
+    let tx14 = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.13").join("app").join("zeqi.jar"),
+        "1.2.10",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    let active_path = fix.overlay.join(OVERLAY_ACTIVE_FILE);
+    fs::remove_file(&active_path).unwrap();
+    fs::create_dir_all(active_path.join("blocker")).unwrap();
+    fs::write(active_path.join("blocker").join("lock.txt"), b"x").unwrap();
+
+    let commit_err = tx14.commit().expect_err("commit must fail when active.json is a non-empty dir");
+    let unactivated_tx = match commit_err {
+        OverlayCommitError::BeforeActivation { tx, .. } => tx,
+        other => panic!("expected BeforeActivation with deferred tx, got {other:?}"),
+    };
+    assert!(
+        fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.14").join("app").join("zeqi.jar").is_file(),
+        "candidate dir must remain intact until caller confirms JVM stopped"
+    );
+    assert!(!pending_update_path(&fix.data).exists());
+    let outcome: LastUpdateOutcome = serde_json::from_slice(
+        &fs::read(fix.data.join(UPDATER_DIR).join(LAST_OUTCOME_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, "ERROR");
+
+    // 模拟调用方确认 JVM 已安全停机后，再执行候选目录清理
+    unactivated_tx.cleanup_after_commit_failure().unwrap();
+    assert!(!fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.14").exists());
+
+    // 恢复 active.json 后验证：
+    // (a) P2：若停机被拒后应用被强杀，残留的未激活孤儿版本目录在下次冷启动清理阶段会被自动回收，
+    //     且已激活版本（1.2.13）与上一验证版（1.2.11）均毫发无损
+    fs::remove_dir_all(&active_path).unwrap();
+    fs::write(&active_path, &active_json_before).unwrap();
+    let orphan_unactivated = fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.14");
+    fs::create_dir_all(orphan_unactivated.join("app")).unwrap();
+    fs::write(orphan_unactivated.join("app").join("zeqi.jar"), b"orphan").unwrap();
+    let cleaned = super::cleanup_incomplete_overlay_staging(
+        &fix.overlay,
+        &fix.data,
+        Some(&fix.bundle_root),
+    )
+    .unwrap();
+    assert_eq!(cleaned, 1);
+    assert!(!orphan_unactivated.exists());
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.13").is_dir());
+    assert!(fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.11").is_dir());
+
+    // (b) P1-1：尚无 active.json（首次热更新前）时，1.2.10 预约了 1.2.11（minMacShell=1.2.8）；
+    //     用户误打开旧 1.2.8 DMG 时绝不可删票据，随后打开正确的 1.2.10 仍可正常接管更新
+    let first_fix = setup_overlay_env("old-dmg-no-overlay", "1.2.10");
+    let first_bundle_jar = first_fix.bundle_res.join("app").join("zeqi.jar");
+    let old_dmg_jar = first_fix.root.join("old-1.2.8-zeqi.jar");
+    fs::write(&old_dmg_jar, build_jar_bytes("1.2.8", &[])).unwrap();
+    stage_overlay_bundle(
+        &first_fix,
+        &sk,
+        "1.2.10",
+        "1.2.11",
+        Some("1.1.0"),
+        Some("1.2.8"),
+        "NEXT_BOOT",
+        &[],
+    );
+    let old_dmg_res = apply_pending_overlay_update(
+        &first_fix.overlay,
+        &first_fix.data,
+        &first_fix.bundle_res,
+        Some(&first_fix.bundle_root),
+        &old_dmg_jar,
+        "1.2.8",
+        &pk,
+    );
+    assert!(old_dmg_res.is_err());
+    assert!(
+        pending_update_path(&first_fix.data).is_file(),
+        "old 1.2.8 DMG must preserve 1.2.10->1.2.11 ticket even before active.json exists"
+    );
+    assert!(!first_fix.data.join(UPDATER_DIR).join(LAST_OUTCOME_FILE).exists());
+    let resumed_tx = apply_pending_overlay_update(
+        &first_fix.overlay,
+        &first_fix.data,
+        &first_fix.bundle_res,
+        Some(&first_fix.bundle_root),
+        &first_bundle_jar,
+        "1.2.10",
+        &pk,
+    )
+    .expect("real 1.2.10 DMG must consume preserved ticket")
+    .expect("has tx");
+    resumed_tx.commit().unwrap();
+    let _ = fs::remove_dir_all(&first_fix.root);
+
+    // (c) 验证 rollback 若票据无法删除必须返回 Err 而非静默忽略
+    stage_overlay_bundle(&fix, &sk, "1.2.13", "1.2.14", Some("1.1.0"), Some("1.2.10"), "NOW", &[]);
+    let tx14_rb = apply_pending_overlay_update(
+        &fix.overlay,
+        &fix.data,
+        &fix.bundle_res,
+        Some(&fix.bundle_root),
+        &fix.overlay.join(OVERLAY_VERSIONS_DIR).join("1.2.13").join("app").join("zeqi.jar"),
+        "1.2.10",
+        &pk,
+    )
+    .unwrap()
+    .unwrap();
+    let pending = pending_update_path(&fix.data);
+    fs::remove_file(&pending).unwrap();
+    fs::create_dir_all(pending.join("stuck")).unwrap();
+    fs::write(pending.join("stuck").join("x"), b"1").unwrap();
+    let rb_err = tx14_rb.rollback().expect_err("rollback must surface pending-update delete failure");
+    assert!(rb_err.contains("清理待应用更新票据失败"), "unexpected rollback error: {rb_err}");
+
+    let _ = fs::remove_dir_all(&fix.root);
 }

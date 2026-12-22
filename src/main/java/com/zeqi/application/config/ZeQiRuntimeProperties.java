@@ -59,6 +59,12 @@ public class ZeQiRuntimeProperties {
      */
     private String runtimeDir = "";
 
+    /**
+     * 可选覆层 Patchright 驱动目录（对应环境变量 ZEQI_PATCHRIGHT_DRIVER_DIR）。
+     * macOS 覆层热更激活时由桌面壳注入，优先级高于 .app 内默认驱动；JRE 与 Node 仍严格从 runtimeDir 启动。
+     */
+    private String patchrightDriverDir = "";
+
     private BrowserProperties browser = new BrowserProperties();
 
     private StaticServerProperties staticServer = new StaticServerProperties();
@@ -115,6 +121,15 @@ public class ZeQiRuntimeProperties {
 
         /** 由支持停机交接的桌面壳注入。缺失时只提供检查和手动下载。 */
         private int updaterProtocol;
+
+        /** 热更新模式（对应 ZEQI_UPDATE_MODE：portable | overlay | 空）。 */
+        private String mode = "";
+
+        /** macOS 包外版本化覆层根目录（对应 ZEQI_OVERLAY_DIR）。 */
+        private String overlayDir = "";
+
+        /** macOS 覆层激活时的当前运行版本目录（对应 ZEQI_ACTIVE_APP_DIR，用于组件哈希基线比对）。 */
+        private String activeAppDir = "";
     }
 
     @Data
@@ -280,6 +295,16 @@ public class ZeQiRuntimeProperties {
     public Path resolveMcpConfigFile() {
         Path parent = resolveAuthLockFile().getParent();
         return (parent != null ? parent : resolveDataRoot()).resolve("mcp-server.json").toAbsolutePath().normalize();
+    }
+
+    /**
+     * 解析显式覆层 Patchright 驱动目录（对应 ZEQI_PATCHRIGHT_DRIVER_DIR）。
+     */
+    public Path resolvePatchrightDriverOverride() {
+        if (patchrightDriverDir == null || patchrightDriverDir.isBlank()) {
+            return null;
+        }
+        return Paths.get(patchrightDriverDir.trim()).toAbsolutePath().normalize();
     }
 
     /**

@@ -40,6 +40,7 @@ zeqi:
   run-mode: ${ZEQI_RUN_MODE:dev}
   data-dir: ${ZEQI_DATA_DIR:}
   runtime-dir: ${ZEQI_RUNTIME_DIR:}
+  patchright-driver-dir: ${ZEQI_PATCHRIGHT_DRIVER_DIR:}
   browser:
     executable: ${ZEQI_BROWSER_EXECUTABLE:}
     ui-app-window: ${ZEQI_UI_APP_WINDOW:true}
@@ -55,6 +56,9 @@ zeqi:
     manifest-sig-url: ${ZEQI_UPDATE_MANIFEST_SIG_URL:https://github.com/banbanzhige/zeqi/releases/latest/download/update-manifest.json.sig}
     shell-version: ${ZEQI_SHELL_VERSION:}
     updater-protocol: ${ZEQI_UPDATER_PROTOCOL:0}
+    mode: ${ZEQI_UPDATE_MODE:}
+    overlay-dir: ${ZEQI_OVERLAY_DIR:}
+    active-app-dir: ${ZEQI_ACTIVE_APP_DIR:}
   auth:
     mode: ${ZEQI_AUTH_MODE:}
     access-password: ${ZEQI_ACCESS_PASSWORD:}

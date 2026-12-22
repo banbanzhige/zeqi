@@ -278,6 +278,12 @@ $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | Convert
 if ($manifest.schemaVersion -ne 1 -or $manifest.version -cne $AppVersion) {
     throw "update-manifest.json 版本不匹配：actual=$($manifest.version), expected=$AppVersion"
 }
+if ($manifest.PSObject.Properties['minMacShellVersion'] -and [string]$manifest.minMacShellVersion) {
+    $macMin = ([string]$manifest.minMacShellVersion).Trim()
+    if ($macMin -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+        throw "update-manifest.json 中 minMacShellVersion 格式非法：$macMin"
+    }
+}
 if ($manifest.gitCommit -cne $headFullSha) {
     throw "签名清单对应提交 $($manifest.gitCommit)，当前 HEAD 为 $headFullSha，请重新打包"
 }

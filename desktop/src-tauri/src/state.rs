@@ -34,6 +34,34 @@ pub(crate) struct LaunchLayout {
     pub(crate) template_db: Option<PathBuf>,
     pub(crate) logs_dir: PathBuf,
     pub(crate) launcher_log: PathBuf,
+    /// `APP_BUNDLE` 下的 `<ZeQi.app>/Contents/Resources` 只读目录。
+    pub(crate) bundle_resources_dir: Option<PathBuf>,
+    /// `APP_BUNDLE` 下的包外版本化覆层根目录（`~/Library/Application Support/ZeQi/overlay`）。
+    pub(crate) overlay_root_dir: Option<PathBuf>,
+    /// 覆层激活时指向当前运行版本目录（`overlay/versions/<ver>`），用于后端比对组件基线。
+    pub(crate) active_app_dir: Option<PathBuf>,
+    /// 覆层激活时指向覆层驱动目录（`overlay/versions/<ver>/runtime/patchright-driver`）。
+    pub(crate) patchright_driver_override: Option<PathBuf>,
+    pub(crate) overlay_active: bool,
+    /// 新版 `.dmg` 的包内版本 `>=` 旧覆层版本时，延迟到新 `.app` 健康检查通过后再清理旧覆层。
+    pub(crate) stale_overlay_to_cleanup: Option<String>,
+    /// 热更新模式：`"portable"` | `"overlay"` | `"none"`。
+    pub(crate) update_mode: &'static str,
+}
+
+impl LaunchLayout {
+    pub(crate) fn supports_hot_update(&self) -> bool {
+        self.data_dir.is_some()
+            && match self.update_mode {
+                "portable" => self.mode == "PORTABLE",
+                "overlay" => {
+                    self.mode == "APP_BUNDLE"
+                        && self.overlay_root_dir.is_some()
+                        && self.bundle_resources_dir.is_some()
+                }
+                _ => false,
+            }
+    }
 }
 
 pub(crate) struct BackendHandle {
@@ -57,6 +85,8 @@ pub(crate) struct AppState {
     pub(crate) pending_close_prompt: AtomicBool,
     pub(crate) checking_exit: AtomicBool,
     pub(crate) exit_prompt: Mutex<Option<String>>,
+    /// 提交失败且后端拒绝停机时暂存的未激活覆层事务，待确认进程停止后立即清理。
+    pub(crate) deferred_overlay_cleanup: Mutex<Option<crate::updater::AppliedOverlayTx>>,
 }
 
 impl AppState {
@@ -80,6 +110,7 @@ impl AppState {
             pending_close_prompt: AtomicBool::new(false),
             checking_exit: AtomicBool::new(false),
             exit_prompt: Mutex::new(None),
+            deferred_overlay_cleanup: Mutex::new(None),
         }
     }
 

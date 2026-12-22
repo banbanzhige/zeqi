@@ -24,7 +24,7 @@
 #   - 远程下载的官方更新资产强制校验 Ed25519 签名（scripts/SignUpdateManifest.java）、文件大小与 SHA-256（fail-closed）；
 #   - 先在临时 stage 目录完成组装、ad-hoc 签名、codesign --verify 与 .dmg 生成，全部通过后再替换 build/macos-dist/ 产物；
 #   - 不内置浏览器：默认使用宿主机 Google Chrome / Microsoft Edge；
-#   - 自更新在 macOS .app 布局中由桌面壳与 Info.plist 双重关闭。
+#   - 自更新采用包外版本化覆层（~/Library/Application Support/ZeQi/overlay/），严禁向 .app 包内写入任何文件。
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -419,7 +419,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
-  <!-- macOS 允许静默检查新版本与弹窗提醒（仅写用户数据目录 .updater/）；桌面壳会保持 ZEQI_UPDATER_PROTOCOL=0，严禁修改 .app 包内任何文件 -->
+  <!-- macOS 通过 ~/Library/Application Support/ZeQi/overlay/ 包外版本化覆层支持应用内热更新；桌面壳与后端全程严禁修改 .app 包内任何文件 -->
 </dict>
 </plist>
 PLIST

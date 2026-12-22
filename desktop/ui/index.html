@@ -314,8 +314,14 @@
     const openLogsBtn = document.getElementById('openLogsBtn');
     const retryBtn = document.getElementById('retryBtn');
 
+    let lastLogTail = '';
+    let retrying = false;
+
     function applyState(state) {
       if (!state) return;
+      if (typeof state.logTail === 'string' && state.logTail) {
+        lastLogTail = state.logTail;
+      }
       if (state.phase === 'error') {
         logoWrap.classList.add('is-error');
         progressTrack.classList.add('hidden');
@@ -323,7 +329,7 @@
         statusText.textContent = '后端服务启动失败';
         hintText.style.display = 'none';
         errorDetail.textContent = state.message || '未能连接到本地择栖服务，请查看下方日志排查。';
-        logTail.textContent = state.logTail || '（暂无启动日志输出）';
+        logTail.textContent = state.logTail || lastLogTail || '（暂无启动日志输出）';
         errorBox.classList.add('visible');
         return;
       }
@@ -349,9 +355,26 @@
       openLogsBtn.addEventListener('click', () => {
         tauri.core.invoke('open_logs_dir').catch(() => {});
       });
-      retryBtn.addEventListener('click', () => {
+      retryBtn.addEventListener('click', async () => {
+        if (retrying) return;
+        retrying = true;
+        retryBtn.disabled = true;
         applyState({ phase: 'starting', message: '正在重新启动择栖服务…' });
-        tauri.core.invoke('retry_backend').catch(() => {});
+        try {
+          await tauri.core.invoke('retry_backend');
+        } catch (err) {
+          const reason = typeof err === 'string'
+            ? err
+            : (err && typeof err.message === 'string' ? err.message : '重新启动服务失败，请稍后重试');
+          applyState({
+            phase: 'error',
+            message: reason,
+            logTail: lastLogTail,
+          });
+        } finally {
+          retrying = false;
+          retryBtn.disabled = false;
+        }
       });
 
       if (tauri.event && tauri.event.listen) {

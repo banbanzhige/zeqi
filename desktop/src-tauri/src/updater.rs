@@ -1,6 +1,7 @@
 mod db_snapshot;
 mod fs_guard;
 mod model;
+mod overlay;
 mod verify;
 mod version;
 
@@ -21,6 +22,7 @@ use fs_guard::{
     write_json_durable,
 };
 pub use model::*;
+pub use overlay::*;
 use verify::{
     extract_bundle_safely, extract_zip_safely, prepare_verified_file, sha256_eq,
     validate_component_whitelist, verify_bundle_dir_complete, ALLOWED_DIR_TARGETS,
@@ -39,9 +41,9 @@ pub const PRODUCTION_PUBLIC_KEY: [u8; 32] = [
     0x16, 0x98, 0x7d, 0x7d, 0x10, 0x69, 0x0f, 0x15, 0xaa, 0xe1, 0x4a, 0x39, 0x11, 0x56, 0xd5, 0x6a,
 ];
 
-const UPDATER_DIR: &str = ".updater";
-const PENDING_FILE: &str = "pending-update.json";
-const INSTALLED_FILE: &str = "installed-manifest.json";
+pub(super) const UPDATER_DIR: &str = ".updater";
+pub(super) const PENDING_FILE: &str = "pending-update.json";
+pub(super) const INSTALLED_FILE: &str = "installed-manifest.json";
 const LAST_OUTCOME_FILE: &str = "last-outcome.json";
 const JOURNAL_FILE: &str = "tx-journal.json";
 
@@ -102,7 +104,13 @@ pub fn has_update_journal(data_dir: &Path) -> bool {
     )
 }
 
-fn write_last_outcome(data_dir: &Path, status: &str, from: &str, target: &str, message: &str) {
+pub(super) fn write_last_outcome(
+    data_dir: &Path,
+    status: &str,
+    from: &str,
+    target: &str,
+    message: &str,
+) {
     let outcome = LastUpdateOutcome {
         status: status.into(),
         from_version: normalize_version(from),
@@ -326,7 +334,7 @@ fn apply_pending_inner(
             journal.staged_files.push(sc.staged_relative_path.clone());
         }
         if pending.mode.as_deref() == Some("NEXT_BOOT") {
-            journal.database_snapshot |= snapshot_database_at_cutover(work, data, pending)?;
+            journal.database_snapshot |= snapshot_database_at_cutover(work, data, pending, false)?;
         }
         write_json_durable(&journal_path(data), &journal)?;
         for (i, entry) in journal.entries.iter().enumerate() {
@@ -410,6 +418,10 @@ impl AppliedUpdateTx {
             schema_version: 1,
             version: self.target_version.clone(),
             shell_version: self.shell_version.clone(),
+            min_shell_version: self
+                .manifest
+                .effective_min_shell_version(false)
+                .map(normalize_version),
             updated_at: now_epoch_string(),
             components,
         })

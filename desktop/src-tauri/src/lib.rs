@@ -7,7 +7,7 @@ mod signals;
 mod state;
 mod theme;
 mod tray;
-mod updater;
+pub mod updater;
 
 use std::sync::atomic::Ordering;
 

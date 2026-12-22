@@ -12,6 +12,8 @@ final class UpdatePaths {
 
     private static final boolean IS_WINDOWS =
             System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+    private static final boolean IS_MAC =
+            System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("mac");
 
     private UpdatePaths() {}
 
@@ -32,13 +34,45 @@ final class UpdatePaths {
         }
         try {
             BasicFileAttributes attrs = Files.readAttributes(absolute, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (attrs.isSymbolicLink() || (attrs.isOther() && !isNonRedirectingWindowsReparsePoint(absolute))) {
+            if (attrs.isSymbolicLink()) {
+                if (!isBenignMacSystemRootSymlink(absolute)) {
+                    throw new IOException("拒绝更新路径中的重解析点: " + absolute);
+                }
+            } else if (attrs.isOther() && !isNonRedirectingWindowsReparsePoint(absolute)) {
                 throw new IOException("拒绝更新路径中的重解析点: " + absolute);
             }
         } catch (NoSuchFileException ignored) {
             // 新建路径允许尚不存在。
         }
         return absolute;
+    }
+
+    /**
+     * macOS 根目录下 /var -> private/var 与 /tmp -> private/tmp 为 SIP 只读系统软链，
+     * 仅精确放行这两处根级软链，用户目录、ZeQi/、data/、overlay/ 及任意后代软链仍一律拒绝。
+     */
+    private static boolean isBenignMacSystemRootSymlink(Path absolute) {
+        if (!IS_MAC) {
+            return false;
+        }
+        String raw = absolute.toString();
+        String expectedRel;
+        String expectedAbs;
+        if ("/var".equals(raw)) {
+            expectedRel = "private/var";
+            expectedAbs = "/private/var";
+        } else if ("/tmp".equals(raw)) {
+            expectedRel = "private/tmp";
+            expectedAbs = "/private/tmp";
+        } else {
+            return false;
+        }
+        try {
+            String target = Files.readSymbolicLink(absolute).toString();
+            return expectedRel.equals(target) || expectedAbs.equals(target);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /**

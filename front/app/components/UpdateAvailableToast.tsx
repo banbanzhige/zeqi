@@ -172,7 +172,7 @@ export default function UpdateAvailableToast() {
           </p>
         )}
 
-        {isMac && (
+        {isMac && !canOneClickApply && (
           <p className="rounded-lg bg-muted/50 dark:bg-white/[0.04] px-2.5 py-1.5 text-[11px] leading-4 text-muted-foreground">
             下载新版安装包后拖入「应用程序」替换即可，你的简历与岗位数据 100% 保留。
           </p>

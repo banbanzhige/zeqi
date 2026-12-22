@@ -382,6 +382,35 @@ class BrowserLauncherResolverTest {
         assertTrue(portableChrome.profileDirName().matches("browser-data-custom-[0-9a-f]{16}"));
     }
 
+    @Test
+    void resolvePatchrightDriverPrefersOverlayOverrideWhileNodeStaysInBundleRuntime() throws Exception {
+        Path bundleRuntime = tempDir.resolve("ZeQi.app/Contents/Resources/runtime");
+        Path bundleDriver = bundleRuntime.resolve("patchright-driver");
+        Path bundleNode = createFakeFile(bundleRuntime.resolve("node/bin/node"));
+        createFakeFile(bundleDriver.resolve("package/cli.js"));
+
+        Path overlayVersion = tempDir.resolve("ZeQi/overlay/versions/1.2.9");
+        Path overlayDriver = overlayVersion.resolve("runtime/patchright-driver");
+        createFakeFile(overlayDriver.resolve("package/cli.js"));
+        // 即使覆层目录意外出现 node，也绝不能被 resolveNodeExecutable 使用
+        createFakeFile(overlayVersion.resolve("runtime/node/bin/node"));
+
+        ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
+        props.setRuntimeDir(bundleRuntime.toString());
+        props.setPatchrightDriverDir(overlayDriver.toString());
+        props.getUpdate().setOverlayDir(tempDir.resolve("ZeQi/overlay").toString());
+
+        assertEquals(overlayDriver.toAbsolutePath().normalize(),
+                BrowserLauncherResolver.resolvePatchrightDriver(props).orElseThrow());
+        assertEquals(bundleNode.toAbsolutePath().normalize(),
+                BrowserLauncherResolver.resolveNodeExecutable(props, "Mac OS X", Map.of()).orElseThrow());
+
+        // 覆层驱动目录缺失 cli.js 时，平滑回退至 .app 包内基线驱动
+        Files.delete(overlayDriver.resolve("package/cli.js"));
+        assertEquals(bundleDriver.toAbsolutePath().normalize(),
+                BrowserLauncherResolver.resolvePatchrightDriver(props).orElseThrow());
+    }
+
     private static Path createFakeFile(Path path) throws Exception {
         Files.createDirectories(path.getParent());
         return Files.writeString(path, "stub");

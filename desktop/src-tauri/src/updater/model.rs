@@ -39,7 +39,29 @@ pub struct ManifestPayload {
     pub version: String,
     pub min_shell_version: Option<String>,
     #[serde(default)]
+    pub min_mac_shell_version: Option<String>,
+    #[serde(default)]
     pub components: BTreeMap<String, ManifestComponent>,
+}
+
+impl ManifestPayload {
+    /// macOS 包外覆层优先使用 `minMacShellVersion`，未声明时平滑回退 `minShellVersion`。
+    pub fn effective_min_shell_version(&self, is_overlay: bool) -> Option<&str> {
+        if is_overlay {
+            if let Some(mac_min) = self
+                .min_mac_shell_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                return Some(mac_min);
+            }
+        }
+        self.min_shell_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -61,9 +83,31 @@ pub struct InstalledManifest {
     pub schema_version: u32,
     pub version: String,
     pub shell_version: String,
+    #[serde(default)]
+    pub min_shell_version: Option<String>,
     pub updated_at: String,
     #[serde(default)]
     pub components: BTreeMap<String, InstalledComponent>,
+}
+
+/// macOS 版本化覆层原子切换指针（`~/Library/Application Support/ZeQi/overlay/active.json`）。
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayActivePointer {
+    pub schema_version: u32,
+    pub active_version: String,
+    #[serde(default)]
+    pub jar_sha256: String,
+    #[serde(default)]
+    pub min_shell_version: Option<String>,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    #[serde(default)]
+    pub previous_jar_sha256: Option<String>,
+    #[serde(default)]
+    pub previous_min_shell_version: Option<String>,
+    pub shell_version: String,
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
