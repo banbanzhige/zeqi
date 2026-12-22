@@ -58,15 +58,17 @@ chromedriver
 /data/intel-images/
 # 本机运行诊断模式与脱敏诊断事件仅留本机，绝不能提交
 /data/diagnostics/
-# 本地访问密码锁哈希凭证、会话哈希与临时重置/初始化文件，绝不能提交
+# 本地访问密码锁哈希凭证、会话哈希、MCP 访问令牌哈希与临时重置/初始化文件，绝不能提交
 /data/auth-lock.json
 /data/.auth-sessions.json
 /data/reset-password.txt
 /data/setup-token.txt
+/data/mcp-server.json
 auth-lock.json
 .auth-sessions.json
 reset-password.txt
 setup-token.txt
+mcp-server.json
 # 兼容旧版手动放置的图片简历，防止误提交个人文件
 /src/main/resources/resume*
 
