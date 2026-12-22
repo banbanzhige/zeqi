@@ -3533,14 +3533,14 @@ const AnalysisContent = memo(function AnalysisContent({
                     <button
                       type="button"
                       onClick={() => toggleTrackerFilter("RESUME_NOT_SENT")}
-                      title="仅看在途已跟进且尚未发简历或未标注简历状态的岗位（不含已结束/未入轨）"
+                      title="仅按简历送达状态筛选（尚未发简历或未标注的在途跟进岗）；岗位阶段仍可能是已打招呼或已沟通"
                       className={`rounded-full px-2.5 py-1 text-xs font-medium border transition-colors cursor-pointer ${
                         trackerFilter === "RESUME_NOT_SENT"
                           ? "border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200"
                           : "border-amber-500/30 bg-amber-500/[0.06] text-amber-800 dark:text-amber-300 hover:bg-amber-500/12"
                       }`}
                     >
-                      {trackerFilter === "RESUME_NOT_SENT" ? "✓ " : ""}未发/待标 ({resumeNotSentCount})
+                      {trackerFilter === "RESUME_NOT_SENT" ? "✓ " : ""}未发简历/待标 ({resumeNotSentCount})
                     </button>
                   )}
 
@@ -5676,13 +5676,37 @@ const AnalysisContent = memo(function AnalysisContent({
                 <div className="px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">简历送达状态</div>
                 {(
                   [
-                    { key: "RESUME_NOT_SENT", label: `未发/待标 (${resumeNotSentCount})`, accent: "accent-amber-600" },
-                    { key: "RESUME_UNCONFIRMED", label: `图简待核对 (${resumeUnconfirmedCount})`, accent: "accent-orange-600" },
-                    { key: "RESUME_IMAGE_SENT", label: `含图简 (${resumeImageSentCount})`, accent: "accent-teal-600" },
-                    { key: "RESUME_SENT", label: `已发简历 (${resumeSentCount})`, accent: "accent-emerald-600" },
+                    {
+                      key: "RESUME_NOT_SENT",
+                      label: `未发简历/待标 (${resumeNotSentCount})`,
+                      accent: "accent-amber-600",
+                      title: "仅按简历送达状态筛选（尚未发简历或未标注的在途跟进岗）；岗位阶段仍可能是已打招呼或已沟通",
+                    },
+                    {
+                      key: "RESUME_UNCONFIRMED",
+                      label: `图简待核对 (${resumeUnconfirmedCount})`,
+                      accent: "accent-orange-600",
+                      title: "图片简历已尝试上传但未观察到回执的在途岗位",
+                    },
+                    {
+                      key: "RESUME_IMAGE_SENT",
+                      label: `含图简 (${resumeImageSentCount})`,
+                      accent: "accent-teal-600",
+                      title: "已确认附带图片简历的在途岗位",
+                    },
+                    {
+                      key: "RESUME_SENT",
+                      label: `已发简历 (${resumeSentCount})`,
+                      accent: "accent-emerald-600",
+                      title: "已发送完整简历的在途岗位",
+                    },
                   ] as const
                 ).map((opt) => (
-                  <label key={opt.key} className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">
+                  <label
+                    key={opt.key}
+                    title={opt.title}
+                    className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+                  >
                     <input
                       type="checkbox"
                       checked={trackerFilter === opt.key}

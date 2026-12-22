@@ -599,10 +599,14 @@ public class NotificationRhythmService {
         Map<Long, String> trackNames = loadTrackNameMap();
         List<DigestJobRow> newJobs = new ArrayList<>();
         Map<String, Predicate<BossJobDataEntity>> blacklists = new HashMap<>();
+        Map<String, String> jobNameByPlatformRowId = new HashMap<>();
+        Map<String, String> jobNameByPlatformKey = new HashMap<>();
+        Map<String, String> uniqueJobNameByPlatformPrefix = new HashMap<>();
 
         List<PlatformJobAdapter> adapters = adapterRegistry != null ? adapterRegistry.listAllAdapters() : List.of();
         for (PlatformJobAdapter adapter : adapters) {
             String platform = adapter.platform();
+            String normPlatform = ScoringModels.normalizePlatform(platform);
             List<CanonicalJob> jobs;
             try {
                 jobs = adapter.listAllJobs();
@@ -620,13 +624,27 @@ public class NotificationRhythmService {
             for (CanonicalJob cj : jobs) {
                 if (cj == null) continue;
                 BossJobDataEntity view = cj.toScoringView();
+                String jobKey = cj.getJobKey() != null && !cj.getJobKey().isBlank()
+                        ? cj.getJobKey().trim()
+                        : BossService.buildBossJobKey(view);
+                if (notBlank(cj.getJobName())) {
+                    String cleanTitle = cj.getJobName().trim();
+                    if (cj.getId() != null) {
+                        jobNameByPlatformRowId.putIfAbsent(normPlatform + "#" + cj.getId(), cleanTitle);
+                    }
+                    if (notBlank(jobKey)) {
+                        jobNameByPlatformKey.putIfAbsent(normPlatform + ":" + jobKey, cleanTitle);
+                        int colon = jobKey.indexOf(':');
+                        String prefixId = colon > 0 ? jobKey.substring(0, colon).trim() : jobKey;
+                        if (!prefixId.isEmpty()) {
+                            registerUniqueTitle(uniqueJobNameByPlatformPrefix, normPlatform + ":" + prefixId, cleanTitle);
+                        }
+                    }
+                }
                 if (!isEligibleActiveJob(view) || blacklisted.test(view) || gxrcAlreadyKnown(platform, view)) continue;
                 LocalDateTime discoveredAt = cj.getFirstSeenAt() != null ? cj.getFirstSeenAt() : cj.getCreatedAt();
                 if (!inDigestWindow(discoveredAt, windowStart, windowEnd)) continue;
 
-                String jobKey = cj.getJobKey() != null && !cj.getJobKey().isBlank()
-                        ? cj.getJobKey()
-                        : BossService.buildBossJobKey(view);
                 JobEvaluationEntity eval = bestEvalByJobKey.get(jobKey);
                 if (policy.isInstantExcludeVeto() && isVetoed(eval)) {
                     continue;
@@ -678,10 +696,10 @@ public class NotificationRhythmService {
         int trackerStaleDays = Math.max(1, Math.min(30, policy.getDigestTrackerStaleDays()));
 
         List<DigestCommReminderRow> replyOverdueRows = policy.isDigestIncludeCommReminders()
-                ? queryReplyOverdueReminders(now, replyOverdueDays)
+                ? queryReplyOverdueReminders(now, replyOverdueDays, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix)
                 : List.of();
         List<DigestCommReminderRow> hrSilentRows = policy.isDigestIncludeCommReminders()
-                ? queryHrSilentReminders(now, hrSilentDays)
+                ? queryHrSilentReminders(now, hrSilentDays, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix)
                 : List.of();
         List<DigestTrackerStaleRow> trackerStaleRows = policy.isDigestIncludeTrackerStale()
                 ? queryTrackerStaleReminders(now, trackerStaleDays)
@@ -903,7 +921,24 @@ public class NotificationRhythmService {
             LocalDateTime sortTime
     ) {}
 
-    private List<DigestCommReminderRow> queryReplyOverdueReminders(LocalDateTime now, int replyOverdueDays) {
+    private static final String AMBIGUOUS_JOB_TITLE_SENTINEL = "\0AMBIGUOUS";
+
+    private static void registerUniqueTitle(Map<String, String> sink, String key, String title) {
+        String existing = sink.get(key);
+        if (existing == null) {
+            sink.put(key, title);
+        } else if (!existing.equals(title)) {
+            sink.put(key, AMBIGUOUS_JOB_TITLE_SENTINEL);
+        }
+    }
+
+    private List<DigestCommReminderRow> queryReplyOverdueReminders(
+            LocalDateTime now,
+            int replyOverdueDays,
+            Map<String, String> jobNameByPlatformRowId,
+            Map<String, String> jobNameByPlatformKey,
+            Map<String, String> uniqueJobNameByPlatformPrefix
+    ) {
         if (commSnapshotMapper == null) return List.of();
         LocalDateTime oldest = now.minusDays(30);
         LocalDateTime cutoff = now.minusDays(replyOverdueDays);
@@ -925,10 +960,11 @@ public class NotificationRhythmService {
             if (PlatformCommSyncService.COMM_REJECTED.equalsIgnoreCase(safe(row.getCommStatus()))) continue;
             if (PlatformCommSyncService.FOLLOWUP_DONE.equalsIgnoreCase(safe(row.getFollowupState()))) continue;
             long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
+            String normPlatform = ScoringModels.normalizePlatform(row.getPlatform());
             out.add(new DigestCommReminderRow(
-                    ScoringModels.normalizePlatform(row.getPlatform()),
+                    normPlatform,
                     notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
-                    notBlank(row.getJobName()) ? row.getJobName().trim() : "沟通职位",
+                    resolveCommReminderTitle(row, normPlatform, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix),
                     PlatformCommSyncService.resolveChatUrl(row),
                     days,
                     row.getLastActivityAt()
@@ -938,7 +974,13 @@ public class NotificationRhythmService {
         return out;
     }
 
-    private List<DigestCommReminderRow> queryHrSilentReminders(LocalDateTime now, int hrSilentDays) {
+    private List<DigestCommReminderRow> queryHrSilentReminders(
+            LocalDateTime now,
+            int hrSilentDays,
+            Map<String, String> jobNameByPlatformRowId,
+            Map<String, String> jobNameByPlatformKey,
+            Map<String, String> uniqueJobNameByPlatformPrefix
+    ) {
         if (commSnapshotMapper == null) return List.of();
         LocalDateTime oldest = now.minusDays(Math.max(45, hrSilentDays + 30));
         LocalDateTime cutoff = now.minusDays(hrSilentDays);
@@ -962,10 +1004,11 @@ public class NotificationRhythmService {
             if (!HR_SILENT_COMM_STATUSES.contains(status)) continue;
             if (PlatformCommSyncService.FOLLOWUP_DONE.equalsIgnoreCase(safe(row.getFollowupState()))) continue;
             long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
+            String normPlatform = ScoringModels.normalizePlatform(row.getPlatform());
             out.add(new DigestCommReminderRow(
-                    ScoringModels.normalizePlatform(row.getPlatform()),
+                    normPlatform,
                     notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
-                    notBlank(row.getJobName()) ? row.getJobName().trim() : "沟通职位",
+                    resolveCommReminderTitle(row, normPlatform, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix),
                     PlatformCommSyncService.resolveChatUrl(row),
                     days,
                     row.getLastActivityAt()
@@ -973,6 +1016,59 @@ public class NotificationRhythmService {
         }
         out.sort(Comparator.comparing(DigestCommReminderRow::lastActivityAt));
         return out;
+    }
+
+    static String resolveCommReminderTitle(
+            PlatformCommSnapshotEntity row,
+            String normPlatform,
+            Map<String, String> jobNameByPlatformRowId,
+            Map<String, String> jobNameByPlatformKey,
+            Map<String, String> uniqueJobNameByPlatformPrefix
+    ) {
+        if (row == null) return "沟通职位";
+        if (notBlank(row.getJobName())) {
+            return row.getJobName().trim();
+        }
+        if (jobNameByPlatformRowId != null && row.getMatchedSourceRowId() != null) {
+            String byId = jobNameByPlatformRowId.get(normPlatform + "#" + row.getMatchedSourceRowId());
+            if (notBlank(byId)) return byId.trim();
+        }
+        if (jobNameByPlatformKey != null) {
+            if (notBlank(row.getMatchedJobKey())) {
+                String byMatched = jobNameByPlatformKey.get(normPlatform + ":" + row.getMatchedJobKey().trim());
+                if (notBlank(byMatched)) return byMatched.trim();
+            }
+            // Boss 真实岗位键为 encryptJobId:encryptBossId，与快照 externalThreadKey 精确对齐
+            if (notBlank(row.getExternalThreadKey())) {
+                String byThread = jobNameByPlatformKey.get(normPlatform + ":" + row.getExternalThreadKey().trim());
+                if (notBlank(byThread)) return byThread.trim();
+            }
+            if (notBlank(row.getExternalJobKey())) {
+                String byExternal = jobNameByPlatformKey.get(normPlatform + ":" + row.getExternalJobKey().trim());
+                if (notBlank(byExternal)) return byExternal.trim();
+            }
+        }
+        // 兜底：若按岗位 ID 前缀在本地仅命中唯一标题（无跨岗歧义），安全补全岗位名
+        if (uniqueJobNameByPlatformPrefix != null && notBlank(row.getExternalJobKey())) {
+            String byPrefix = uniqueJobNameByPlatformPrefix.get(normPlatform + ":" + row.getExternalJobKey().trim());
+            if (notBlank(byPrefix) && !AMBIGUOUS_JOB_TITLE_SENTINEL.equals(byPrefix)) {
+                return byPrefix.trim();
+            }
+        }
+        String hrName = notBlank(row.getHrName()) ? row.getHrName().trim() : "";
+        String hrTitle = notBlank(row.getHrTitle()) ? row.getHrTitle().trim() : "";
+        if (!hrName.isEmpty() && !hrTitle.isEmpty()) {
+            return hrName.contains(hrTitle)
+                    ? ("与" + hrName + "沟通")
+                    : ("与" + hrName + "·" + hrTitle + "沟通");
+        }
+        if (!hrName.isEmpty()) {
+            return "与" + hrName + "沟通";
+        }
+        if (!hrTitle.isEmpty()) {
+            return "与" + hrTitle + "沟通";
+        }
+        return "沟通职位";
     }
 
     private List<DigestTrackerStaleRow> queryTrackerStaleReminders(LocalDateTime now, int trackerStaleDays) {

@@ -34,7 +34,7 @@ import {
 import AiDeepReportPanel, { type AnalysisTask } from "./AiDeepReportPanel"
 import JobIntelPanel from "./JobIntelPanel"
 import NegotiationCard from "./NegotiationCard"
-import type { ApplicationTracker } from "./ApplicationTrackerBar"
+import { trackerStageLabel, type ApplicationTracker } from "./ApplicationTrackerBar"
 import type { SavedCompanyNotes } from "./CompanyResearchSection"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { buildExploreUrl, notifyStarsChanged } from "@/lib/explore-search"
@@ -434,6 +434,7 @@ export default function BossJobDetailDrawer({
   const [loadingTrackView, setLoadingTrackView] = useState(false)
   const [intelRefreshTick, setIntelRefreshTick] = useState(0)
   const [localStarOverride, setLocalStarOverride] = useState<{ key: string; starred: boolean } | null>(null)
+  const [localTrackerOverride, setLocalTrackerOverride] = useState<{ key: string; tracker: ApplicationTracker | null } | null>(null)
   const [togglingStar, setTogglingStar] = useState(false)
   const [showFooterMoreMenu, setShowFooterMoreMenu] = useState(false)
   const [showDeliverSplitMenu, setShowDeliverSplitMenu] = useState(false)
@@ -488,6 +489,10 @@ export default function BossJobDetailDrawer({
   useEffect(() => {
     setLocalStarOverride(null)
   }, [platform, job?.id, job?.starred])
+
+  useEffect(() => {
+    setLocalTrackerOverride(null)
+  }, [platform, job?.id, job?.tracker, job?.deliveryStatus])
 
   useEffect(() => {
     trackViewSeqRef.current += 1
@@ -590,14 +595,56 @@ export default function BossJobDetailDrawer({
 
   if (!job || typeof document === "undefined") return null
 
-  const activeJob = trackOverrideJob && trackOverrideJob.id === job.id ? trackOverrideJob : job
+  const hasTrackOverride = Boolean(trackOverrideJob && trackOverrideJob.id === job.id)
+  const effectiveTracker =
+    localTrackerOverride && localTrackerOverride.key === currentStarKey
+      ? localTrackerOverride.tracker
+      : job.tracker ?? null
+  // 切换求职方向时仅替换方向维度评分快照；投递状态、跟进记录、忽略与停招状态始终以最新 job prop 为真源
+  const activeJob: BossJob = hasTrackOverride
+    ? {
+        ...job,
+        preScreen: trackOverrideJob!.preScreen,
+        aiDeep: trackOverrideJob!.aiDeep,
+        bestTrackId: trackOverrideJob!.bestTrackId ?? job.bestTrackId,
+        bestTrackName: trackOverrideJob!.bestTrackName ?? job.bestTrackName,
+        bestTrackColor: trackOverrideJob!.bestTrackColor ?? job.bestTrackColor,
+        trackScores:
+          job.trackScores && job.trackScores.length > 0
+            ? job.trackScores
+            : trackOverrideJob!.trackScores,
+        tracker: effectiveTracker,
+      }
+    : effectiveTracker !== job.tracker
+    ? { ...job, tracker: effectiveTracker }
+    : job
+  const handleDrawerTrackerChanged = (jobId: number, next: ApplicationTracker | null) => {
+    if (jobId === job.id) {
+      setLocalTrackerOverride({ key: currentStarKey, tracker: next })
+    }
+    onTrackerChanged?.(jobId, next)
+  }
+  const trackerStageUpper = (effectiveTracker?.stage || "").trim().toUpperCase()
+  const isDelivered = job.deliveryStatus === "已投递"
+  const deliveryStatusLabel = isDelivered
+    ? platform === "soe"
+      ? "已网申"
+      : platformDesc.deliveryMode === "CHAT_GREETING"
+      ? "已打招呼"
+      : "已投递"
+    : job.deliveryStatus || "未投递"
+  // 仅当跟进已进入进阶阶段（已沟通/已约面/面试中/Offer/未通过/已放弃）时优先展示阶段；
+  // 阶段仍为 APPLIED 时须结合真实 deliveryStatus，避免未投递仅记笔记或撤销投递保留笔记时顶部误显「已打招呼」
+  const headerStatusLabel =
+    effectiveTracker && trackerStageUpper && trackerStageUpper !== "APPLIED"
+      ? effectiveTracker.stageLabel || trackerStageLabel(effectiveTracker.stage, platform)
+      : deliveryStatusLabel
   const effectiveTrackId = viewTrackId ?? activeJob.bestTrackId ?? selectedTrackId
   const aiTask = aiTaskForTrack?.(effectiveTrackId) ?? null
   const pre = activeJob.preScreen
   const grade = pre?.grade || "-"
-  const isIgnored = Boolean(activeJob.userIgnored) || activeJob.observationStatus === "IGNORED"
-  const isClosed = Boolean(activeJob.platformClosed) || activeJob.observationStatus === "CLOSED_CONFIRMED"
-  const isDelivered = activeJob.deliveryStatus === "已投递"
+  const isIgnored = Boolean(job.userIgnored) || job.observationStatus === "IGNORED"
+  const isClosed = Boolean(job.platformClosed) || job.observationStatus === "CLOSED_CONFIRMED"
   const dimensionList = pre?.dimensions ? Object.values(pre.dimensions) : []
   const trackScores = job.trackScores && job.trackScores.length > 0 ? job.trackScores : (activeJob.trackScores ?? [])
 
@@ -866,13 +913,7 @@ export default function BossJobDetailDrawer({
                 {job.salary || "面议"}
               </div>
               <div className="text-[11px] text-muted-foreground mt-0.5">
-                {job.deliveryStatus === "已投递"
-                  ? platform === "soe"
-                    ? "已网申"
-                    : platformDesc.deliveryMode === "CHAT_GREETING"
-                    ? "已打招呼"
-                    : "已投递"
-                  : job.deliveryStatus || "未投递"}
+                {headerStatusLabel}
               </div>
             </div>
           </div>
@@ -1553,7 +1594,7 @@ export default function BossJobDetailDrawer({
                   : undefined
               }
               onReportNotice={onReportNotice}
-              onTrackerChanged={onTrackerChanged}
+              onTrackerChanged={handleDrawerTrackerChanged}
               onCompanyNotesChanged={onCompanyNotesChanged}
             />
           )}
@@ -1842,7 +1883,11 @@ export default function BossJobDetailDrawer({
                         setShowFooterMoreMenu(false)
                         setShowDeliverSplitMenu((v) => !v)
                       }}
-                      title="点击可撤销当前已标记状态"
+                      title={
+                        effectiveTracker && (effectiveTracker.stage || "").trim().toUpperCase() !== "APPLIED"
+                          ? "此按钮仅代表已打招呼/投递标记，点击可撤销（已有跟进进展将自动保留）"
+                          : "点击可撤销当前已标记状态"
+                      }
                       className="h-8 px-3 text-xs shrink-0 border-slate-300/90 dark:border-white/15 bg-slate-100/90 dark:bg-white/10 text-foreground/80 hover:bg-slate-200/80 dark:hover:bg-white/15 gap-1 cursor-pointer"
                     >
                       <span>
@@ -1873,7 +1918,7 @@ export default function BossJobDetailDrawer({
                               {platformDesc.deliveryMode === "CHAT_GREETING" ? "撤销已打招呼" : "撤销已投递"}
                             </span>
                             <span className="block text-[11px] text-muted-foreground">
-                              恢复为未投递，并同步移出投后跟进
+                              恢复为未投递，已有跟进进展和笔记将自动保留
                             </span>
                           </span>
                         </button>

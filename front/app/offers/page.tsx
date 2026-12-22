@@ -2054,7 +2054,7 @@ function OffersWorkbenchInner() {
               {(
                 [
                   { key: 'ALL', label: '全部', count: workspace?.items.length ?? 0, activeCls: 'border-primary/45 bg-primary/12 text-primary font-semibold', title: '显示当前阶段下的全部跟进岗位' },
-                  { key: 'NOT_SENT', label: '未发/待标', count: resumeFilterCounts.NOT_SENT, activeCls: 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold', title: '仅看在途已跟进且尚未发简历或未标注简历状态的先沟通平台岗位（不含已结束/未入轨）' },
+                  { key: 'NOT_SENT', label: '未发简历/待标', count: resumeFilterCounts.NOT_SENT, activeCls: 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold', title: '仅按简历送达状态筛选（尚未发简历或未标注的在途跟进岗）；岗位阶段仍可能是已打招呼或已沟通' },
                   { key: 'UNCONFIRMED', label: '图简待核对', count: resumeFilterCounts.UNCONFIRMED, activeCls: 'border-orange-500 bg-orange-500/15 text-orange-900 dark:text-orange-200 font-semibold', title: '图片简历已尝试上传但未观察到回执的在途岗位' },
                   { key: 'IMAGE_SENT', label: '含图简', count: resumeFilterCounts.IMAGE_SENT, activeCls: 'border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 font-semibold', title: '已确认附带图片简历的在途岗位' },
                   { key: 'RESUME_SENT', label: '已发简历', count: resumeFilterCounts.RESUME_SENT, activeCls: 'border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 font-semibold', title: '已发送完整简历的在途岗位' },
@@ -3004,8 +3004,11 @@ function OffersWorkbenchInner() {
                         : 'border-slate-100 dark:border-white/[0.06]'
                     }`}
                   >
-                    <span className="whitespace-nowrap">
-                      共 {st.fetchedCount} 条 ·{' '}
+                    <span
+                      className="whitespace-nowrap"
+                      title={`最近一轮同步拉取 ${st.fetchedCount} 条动态；本地库当前累计待认领 ${st.pendingInboxCount} 条`}
+                    >
+                      本轮读 {st.fetchedCount} 条 ·{' '}
                       <span className={st.pendingInboxCount > 0 ? 'font-semibold text-foreground' : ''}>
                         待认领 {st.pendingInboxCount}
                       </span>
