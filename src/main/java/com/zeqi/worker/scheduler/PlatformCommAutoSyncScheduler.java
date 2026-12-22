@@ -354,7 +354,7 @@ public class PlatformCommAutoSyncScheduler {
 
     private boolean isBrowserBusyOrFrozen() {
         return monitorCoordinator != null
-                && (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.getActiveBrowserPlatform() != null);
+                && (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.isBrowserInUse());
     }
 
     private boolean shouldDeferForUserActivity(CommAutoSyncConfigDto cfg) {

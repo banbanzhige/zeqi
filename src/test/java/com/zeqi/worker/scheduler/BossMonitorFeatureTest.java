@@ -157,7 +157,7 @@ class BossMonitorFeatureTest {
     @Test
     void manualScanRejectsAChangedGreetingSwitchBeforeStartingAWorker() {
         PlaywrightManager browser = mock(PlaywrightManager.class);
-        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(com.microsoft.playwright.Page.class));
         when(browser.isLoggedIn("boss")).thenReturn(true);
         ConfigService configService = mock(ConfigService.class);
         BossConfig config = new BossConfig();
@@ -176,7 +176,7 @@ class BossMonitorFeatureTest {
     @Test
     void forcedPureCollectionDisablesGreetingOnlyOnTheWorkerConfig() {
         PlaywrightManager browser = mock(PlaywrightManager.class);
-        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(com.microsoft.playwright.Page.class));
         when(browser.isLoggedIn("boss")).thenReturn(true);
         ConfigService configService = mock(ConfigService.class);
         when(configService.getBossConfig()).thenAnswer(call -> {
@@ -203,7 +203,7 @@ class BossMonitorFeatureTest {
     @ValueSource(booleans = {true, false})
     void serviceRecordsRiskBeforeLoginExpiryAndEmitsTerminalLoginEventAfterHistory(boolean risk) {
         PlaywrightManager browser = mock(PlaywrightManager.class);
-        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(com.microsoft.playwright.Page.class));
         when(browser.isLoggedIn("boss")).thenReturn(true);
         var summary = new Boss.RunSummary(Boss.ExecutionMode.MONITOR_SCAN,
                 3, 1, 0, 0, risk, false, List.of()).withLoginExpired(true);
@@ -295,6 +295,18 @@ class BossMonitorFeatureTest {
     }
 
     @Test
+    void editingScheduleUsesLatestIntervalAndRespectsOvernightWindow() {
+        var now = java.time.LocalDateTime.of(2026, 12, 20, 21, 45);
+        var last = new BossJobService.RunHistoryItem("MONITOR_SCAN", "SCHEDULED", "COMPLETED",
+                "2026-12-20 21:39:00", "2026-12-20 21:40:00", 60, 1, 1, 1, 0, "");
+        assertEquals(now.plusMinutes(5), com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 10, "08:00-23:00", last));
+        assertEquals(now.plusMinutes(15), com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 10, "22:00-06:00", last));
+        assertEquals(now.plusMinutes(355), com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 360, "22:00-06:00", last));
+        assertEquals(now.plusDays(1).withHour(9).withMinute(0),
+                com.zeqi.worker.service.ScanHistory.afterEdit(now, 15, 90, "09:00-18:00", last));
+    }
+
+    @Test
     void activeHoursSupportsDaytimeCrossMidnightAndFallback() {
         assertTrue(BossMonitorScheduler.isWithinActiveHours("09:00-21:00", LocalTime.of(9, 0)));
         assertTrue(BossMonitorScheduler.isWithinActiveHours("09:00-21:00", LocalTime.of(15, 30)));
@@ -307,9 +319,29 @@ class BossMonitorFeatureTest {
         assertTrue(BossMonitorScheduler.isWithinActiveHours("22:00-02:00", LocalTime.of(1, 15)));
         assertFalse(BossMonitorScheduler.isWithinActiveHours("22:00-02:00", LocalTime.of(12, 0)));
 
-        // 非法或空格式兜底允许
         assertTrue(BossMonitorScheduler.isWithinActiveHours("", LocalTime.of(3, 0)));
-        assertTrue(BossMonitorScheduler.isWithinActiveHours("invalid", LocalTime.of(3, 0)));
+        assertFalse(BossMonitorScheduler.isWithinActiveHours("invalid", LocalTime.of(3, 0)));
+    }
+
+    @Test
+    void scheduleAndAdmissionInterpretTheSameWindow() {
+        var now = LocalDateTime.of(2026, 12, 20, 21, 45);
+        for (String range : List.of("9:00至21:00", "09：00～21：00", "09:00–21:00", "09:00 - 21:00")) {
+            assertFalse(BossMonitorScheduler.isWithinActiveHours(range, now.toLocalTime()));
+            var due = PlatformMonitorCoordinator.nextActiveTime(range, now, null);
+            assertEquals(LocalDateTime.of(2026, 12, 21, 9, 0), due);
+            assertTrue(PlatformMonitorCoordinator.isWithinActiveHours(range, due.toLocalTime()));
+        }
+        for (String invalid : List.of("09:00-bad", "24:00-09:00", "00:00-00:00", "12:30-12:30", "09:00-21:00-")) {
+            assertFalse(PlatformMonitorCoordinator.isWithinActiveHours(invalid, LocalTime.MIDNIGHT));
+            assertFalse(BossMonitorScheduler.isWithinActiveHours(invalid, now.toLocalTime()));
+            assertNull(PlatformMonitorCoordinator.nextActiveTime(invalid, now, null));
+        }
+        var legacy = new BossConfig();
+        legacy.setMonitorActiveHours("00:00-00:00");
+        assertEquals("00:00-23:59", legacy.getMonitorActiveHours());
+        assertTrue(PlatformMonitorCoordinator.isWithinActiveHours(legacy.getMonitorActiveHours(), LocalTime.MAX));
+        assertEquals(now, PlatformMonitorCoordinator.nextActiveTime(legacy.getMonitorActiveHours(), now, null));
     }
 
     @Test
@@ -399,6 +431,39 @@ class BossMonitorFeatureTest {
     }
 
     @Test
+    void duplicateTickAndManualStartDoNotRaceWakeOrRestartADisabledPlan() throws Exception {
+        var settings = new BossConfig();
+        settings.setMonitorEnabled(true);
+        settings.setMonitorActiveHours("00:00-00:00");
+        var config = mock(ConfigService.class);
+        when(config.getBossConfig()).thenReturn(settings);
+        var browser = mock(PlaywrightManager.class);
+        var service = mock(BossJobService.class);
+        var waking = new CountDownLatch(1);
+        var ready = new CountDownLatch(1);
+        when(browser.ensureLoggedInOrWake("boss")).thenAnswer(call -> {
+            waking.countDown();
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+        var scheduler = new BossMonitorScheduler(config, mock(BossService.class), service, browser);
+        scheduler.setNextScanAtForTest(LocalDateTime.now().minusMinutes(1));
+        Thread dispatched = scheduler.dispatchTick();
+        try {
+            assertTrue(dispatched.isVirtual());
+            assertTrue(waking.await(3, TimeUnit.SECONDS));
+            assertNull(scheduler.dispatchTick());
+            assertEquals(false, scheduler.triggerScanNow(null).get("success"));
+            settings.setMonitorEnabled(false);
+        } finally {
+            ready.countDown();
+        }
+        assertTrue(dispatched.join(Duration.ofSeconds(3)));
+        verify(browser).ensureLoggedInOrWake("boss");
+        verify(service, never()).executeMonitorScan(any(), anyString());
+    }
+
+    @Test
     void scheduledTickWakesSavedBossSessionInsteadOfSkippingAsLoggedOut() throws Exception {
         ConfigService configService = mock(ConfigService.class);
         BossConfig cfg = new BossConfig();
@@ -426,12 +491,12 @@ class BossMonitorFeatureTest {
 
         scheduler.tick();
 
-        verify(pm).ensureLoggedInOrWake("boss");
         assertTrue(scanStarted.await(3, TimeUnit.SECONDS), "重启后存在已保存会话时，定时监控应自动唤醒并执行扫描");
+        verify(pm).ensureLoggedInOrWake("boss");
     }
 
     @Test
-    void scheduledTickDefersWhenUserIsActiveInControlledBrowser() {
+    void scheduledTickDefersWhenUserIsActiveInControlledBrowser() throws Exception {
         ConfigService configService = mock(ConfigService.class);
         BossConfig cfg = new BossConfig();
         cfg.setMonitorEnabled(true);
@@ -449,7 +514,7 @@ class BossMonitorFeatureTest {
         BossMonitorScheduler scheduler = new BossMonitorScheduler(configService, bossService, jobService, pm);
         scheduler.setNextScanAtForTest(LocalDateTime.now().minusSeconds(5));
 
-        scheduler.tick();
+        assertTrue(scheduler.dispatchTick().join(Duration.ofSeconds(3)));
 
         verify(pm, never()).ensureLoggedInOrWake("boss");
         verify(jobService, never()).executeMonitorScan(any(), anyString());

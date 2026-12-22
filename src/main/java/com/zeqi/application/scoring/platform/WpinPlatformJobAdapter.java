@@ -32,7 +32,7 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
     @Autowired(required = false)
     private BossService bossService;
 
-    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+    static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
             .platform(ScoringModels.PLATFORM_WPIN)
             .displayName("外聘网")
             .shortLabel("外聘")
@@ -44,6 +44,7 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
             .supportsAutoDeliver(false)
             .supportsSingleDeliver(true)
             .supportsMonitor(true)
+            .supportsInterleavedRead(true)
             .scoringEnabled(true)
             .requiresLogin(true)
             .supportsExpectationsSync(true)

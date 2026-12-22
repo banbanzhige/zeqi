@@ -20,14 +20,17 @@ public class PlatformJobAdapterRegistry {
         if (adapterList != null) {
             for (PlatformJobAdapter adapter : adapterList) {
                 if (adapter != null && adapter.platform() != null) {
-                    adapters.put(ScoringModels.normalizePlatform(adapter.platform()), adapter);
+                    String key = registeredKey(adapter.platform());
+                    if (adapters.putIfAbsent(key, adapter) != null) {
+                        throw new IllegalArgumentException("平台适配器重复注册: " + key);
+                    }
                 }
             }
         }
     }
 
     public PlatformJobAdapter getRequired(String platform) {
-        String key = ScoringModels.normalizePlatform(platform);
+        String key = resolveKey(platform);
         PlatformJobAdapter adapter = adapters.get(key);
         if (adapter == null) {
             throw new IllegalArgumentException("平台适配器未注册: " + key);
@@ -40,7 +43,7 @@ public class PlatformJobAdapterRegistry {
             return Optional.ofNullable(adapters.get(ScoringModels.PLATFORM_BOSS));
         }
         try {
-            return Optional.ofNullable(adapters.get(ScoringModels.normalizePlatform(platform)));
+            return Optional.ofNullable(adapters.get(resolveKey(platform)));
         } catch (IllegalArgumentException e) {
             return Optional.empty();
         }
@@ -48,7 +51,7 @@ public class PlatformJobAdapterRegistry {
 
     public List<PlatformCapabilities> listCapabilities() {
         List<PlatformCapabilities> result = new ArrayList<>();
-        for (String p : ScoringModels.ALL_PLATFORMS) {
+        for (String p : adapters.keySet()) {
             PlatformJobAdapter adapter = adapters.get(p);
             if (adapter != null) {
                 result.add(adapter.capabilities());
@@ -59,13 +62,27 @@ public class PlatformJobAdapterRegistry {
 
     public List<PlatformJobAdapter> listAllAdapters() {
         List<PlatformJobAdapter> result = new ArrayList<>();
-        for (String p : ScoringModels.ALL_PLATFORMS) {
+        for (String p : adapters.keySet()) {
             PlatformJobAdapter adapter = adapters.get(p);
             if (adapter != null) {
                 result.add(adapter);
             }
         }
         return result;
+    }
+
+    private static String registeredKey(String platform) {
+        if (platform == null || platform.isBlank()) throw new IllegalArgumentException("缺少平台标识");
+        String key = platform.trim().toLowerCase(Locale.ROOT);
+        if (!key.matches("[a-z0-9][a-z0-9_-]*")) throw new IllegalArgumentException("无效平台标识");
+        try { return ScoringModels.normalizePlatform(key); }
+        catch (IllegalArgumentException unknown) { return key; }
+    }
+
+    public String resolveKey(String platform) {
+        if (platform == null || platform.isBlank()) return ScoringModels.PLATFORM_BOSS;
+        String key = platform.trim().toLowerCase(Locale.ROOT);
+        return adapters.containsKey(key) ? key : ScoringModels.normalizePlatform(platform);
     }
 
     public List<BossJobDataEntity> listScoringViews(String platform) {

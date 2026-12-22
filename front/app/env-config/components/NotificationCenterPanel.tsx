@@ -897,6 +897,15 @@ export default function NotificationCenterPanel() {
     return logs.filter((item) => item.status === logFilter)
   }, [logs, logFilter])
 
+  const [selectedLog, setSelectedLog] = useState<string | null>(null)
+  useEffect(() => {
+    if (activeTab !== 'logs') return
+    const id = new URLSearchParams(window.location.search).get('logId')
+    if (!id || !/^\d+$/.test(id)) return
+    setSelectedLog(id)
+    document.getElementById('notification-log-' + id)?.scrollIntoView({ block: 'center' })
+  }, [activeTab, filteredLogs])
+
   const handleCopyDigest = async () => {
     if (!digestPreview) return
     const content = digestPreviewMode === 'STEALTH' ? digestPreview.stealthMarkdown : digestPreview.markdown
@@ -1966,7 +1975,9 @@ export default function NotificationCenterPanel() {
             ) : (
               <div className="max-h-[520px] overflow-y-auto divide-y divide-slate-100 dark:divide-white/[0.07]">
                 {filteredLogs.map((item) => (
-                  <div key={item.id} className="px-5 py-3 text-xs flex flex-wrap items-start justify-between gap-2">
+                  <div key={item.id} id={'notification-log-' + item.id}
+                    className={'px-5 py-3 text-xs flex flex-wrap items-start justify-between gap-2 ' +
+                      (selectedLog === String(item.id) ? 'bg-primary/10 ring-1 ring-inset ring-primary/30' : '')}>
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span

@@ -67,6 +67,23 @@ public class SoeService {
         return toDto(entity);
     }
 
+    /** 任务中心只修改巡检字段，避免把旧筛选条件、用量或来源选择写回。 */
+    public void updateMonitorPlan(Integer enabled, Integer minutes, String hours) {
+        if (soeConfigMapper == null) throw new IllegalStateException("平台配置暂不可用");
+        var row = new SoeConfigEntity();
+        row.setId(CONFIG_ROW_ID);
+        row.setMonitorEnabled(enabled);
+        row.setMonitorIntervalMinutes(minutes);
+        row.setMonitorActiveHours(hours);
+        row.setUpdatedAt(LocalDateTime.now());
+        if (soeConfigMapper.selectById(CONFIG_ROW_ID) == null) {
+            soeConfigMapper.insert(row);
+        } else {
+            soeConfigMapper.updateById(row);
+        }
+        markMonitorUserConfigured();
+    }
+
     public SoeConfigDto saveConfig(SoeConfigDto incoming) {
         return ScoringWriteLock.executeInWriteTransaction(transactionManager, null, () -> {
             SoeConfigDto saved = persistConfigRow(incoming);

@@ -25,6 +25,7 @@ import com.zeqi.application.soe.dto.SoeModels.SourceItemView;
 import com.zeqi.application.soe.entity.SoeJobEntity;
 import com.zeqi.application.soe.mapper.SoeJobMapper;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -106,6 +107,10 @@ public class SoeCollectionService {
     ) {
         SoeConfigDto config = soeService.getConfig();
         SoeTrackMatcher.Scope scope = SoeTrackMatcher.resolveScope(jobTrackService, preferenceProfileService, explicitTrackId);
+        // 公告按来源拉取，多个方向同时匹配时不存在唯一的“当前方向”。
+        if (progressSink instanceof MonitorProgress progress) {
+            progress.select(scope.tracks().size() == 1 ? scope.tracks().getFirst() : null, 1, 1);
+        }
         List<String> effectiveCities = scope.cities(config, explicitTrackId);
         List<SourceItemView> targets = resolveTargetSources(explicitSourceId, effectiveCities);
 

@@ -117,10 +117,34 @@ pub(super) fn http_check_health_version(port: u16) -> Option<String> {
     parse_health_response_version(&text)
 }
 
-pub(super) fn http_post_shutdown(port: u16, token: &str) -> bool {
+/// 仅接受本机后端的明确状态行。断线、超时或错误均不能被当成已安全收尾。
+pub(super) fn exit_step(port: u16, token: &str, owner: &str, step: &str) -> Option<bool> {
+    if !matches!(step, "prepare" | "stop" | "status" | "cancel" | "commit")
+        || owner.len() != 32 || !owner.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(750)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    stream.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
+    let path = if step == "commit" { String::new() } else { format!("/{step}") };
+    let req = format!(
+        "POST /api/system/shutdown{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZeQi-Shutdown-Token: {token}\r\nX-ZeQi-Exit-Id: {owner}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut header = [0u8; 13];
+    stream.read_exact(&mut header).ok()?;
+    match &header {
+        b"HTTP/1.1 200 " => Some(true),
+        b"HTTP/1.1 202 " => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn http_post_shutdown(port: u16, token: &str) -> Option<bool> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
-        return false;
+        return None;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -128,13 +152,11 @@ pub(super) fn http_post_shutdown(port: u16, token: &str) -> bool {
         "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ZeQi-Shutdown-Token: {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+        return None;
     }
-    let mut buf = [0u8; 256];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => String::from_utf8_lossy(&buf[..n]).contains(" 200 "),
-        _ => false,
-    }
+    let mut header = [0u8; 13];
+    stream.read_exact(&mut header).ok()?;
+    Some(&header == b"HTTP/1.1 200 ")
 }
 
 #[cfg(test)]
@@ -142,6 +164,28 @@ mod tests {
     use std::net::TcpListener;
 
     use super::{choose_available_port_with_candidates, parse_health_response_version};
+
+    #[test]
+    fn exit_check_distinguishes_busy_ready_and_unreachable() {
+        use std::io::{Read, Write};
+        for (code, expected) in [(200, Some(true)), (202, Some(false)), (409, None), (403, None)] {
+            let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let responder = std::thread::spawn(move || {
+                let (mut peer, _) = socket.accept().unwrap();
+                let mut buf = [0; 512];
+                let len = peer.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..len]);
+                assert!(request.starts_with("POST /api/system/shutdown/prepare HTTP/1.1"));
+                assert!(request.contains("X-ZeQi-Exit-Id: "));
+                assert!(request.contains("X-ZeQi-Shutdown-Token: test\r\n"));
+                write!(peer, "HTTP/1.1 {code} result\r\nContent-Length: 0\r\n\r\n").unwrap();
+            });
+            assert_eq!(super::exit_step(port, "test", &super::generate_shutdown_token(), "prepare"), expected);
+            responder.join().unwrap();
+        }
+        assert_eq!(super::exit_step(0, "test", "invalid", "stop"), None);
+    }
 
     #[test]
     fn choose_port_falls_back_deterministically_then_ephemeral() {

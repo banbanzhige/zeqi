@@ -42,7 +42,7 @@ type SharedSSEChannel = {
   unloadHandler: (() => void) | null;
 };
 
-const INITIAL_REPLAY_EVENTS = new Set(['connected', 'snapshot']);
+const INITIAL_REPLAY_EVENTS = new Set(['connected', 'snapshot', 'ai-snapshot']);
 const ONBOARDING_TASK_UPDATE = 'onboarding-task-update';
 const AI_QUEUE_SUMMARY = 'ai-queue-summary';
 const STATEFUL_REPLAY_EVENTS = new Set(['login-status', 'task-update', ONBOARDING_TASK_UPDATE, AI_QUEUE_SUMMARY]);
@@ -90,6 +90,21 @@ function closeUnderlying(ch: SharedSSEChannel) {
   ch.lastStateEvents.clear();
 }
 
+// 新订阅者只接收合并后的状态。完成事件只实时派发一次，切页不重放整段历史。
+function mergeQueueUpdate(ch: SharedSSEChannel, update: MessageEvent) {
+  try {
+    const { task, summary } = JSON.parse(update.data)
+    if (!task?.id) return
+    const initial = ch.lastInitialEvents.get('ai-snapshot')
+    const state = initial ? JSON.parse(initial.data) : { tasks: [] }
+    const tasks = [task, ...state.tasks.filter((row: { id: number }) => row.id !== task.id)]
+    let finished = 0
+    state.tasks = tasks.filter(row => ['QUEUED', 'COLLECTING', 'ANALYZING'].includes(row.status) || ++finished <= 50)
+    if (summary) state.summary = summary
+    ch.lastInitialEvents.set('ai-snapshot', new MessageEvent('ai-snapshot', { data: JSON.stringify(state) }))
+  } catch { /* 损坏的增量不替换最后一次有效快照。 */ }
+}
+
 function bindEventName(ch: SharedSSEChannel, eventName: string) {
   if (!ch.es || ch.boundEventNames.has(eventName)) return;
   ch.boundEventNames.add(eventName);
@@ -102,7 +117,8 @@ function bindEventName(ch: SharedSSEChannel, eventName: string) {
       // 收到新的服务端完整快照（如重连后的 connected / snapshot）时，清空旧的增量状态缓存
       const onboardingUpdate = ch.lastStateEvents.get(ONBOARDING_TASK_UPDATE);
       const queueUpdate = ch.lastStateEvents.get(AI_QUEUE_SUMMARY);
-      ch.lastStateEvents.clear();
+      // 任务中心基础快照与 AI 明细快照独立更新，不能互相清空。
+      if (eventName !== 'snapshot' || !ch.url.endsWith('/api/queue-center/stream')) ch.lastStateEvents.clear();
       // 同一条连接的任务更新可能先于 connected 到达，回放时由任务快照版本决定新旧。
       if (onboardingUpdate) ch.lastStateEvents.set(ONBOARDING_TASK_UPDATE, onboardingUpdate);
       if (queueUpdate) ch.lastStateEvents.set(AI_QUEUE_SUMMARY, queueUpdate);
@@ -117,13 +133,15 @@ function bindEventName(ch: SharedSSEChannel, eventName: string) {
           ch.lastStateEvents.set(`${EXPECTATIONS_SYNCING}:${platform}`, { eventName: EXPECTATIONS_SYNCING, event });
         }
       } catch {}
+    } else if (eventName === 'task-update' && ch.url.endsWith('/api/queue-center/stream')) {
+      mergeQueueUpdate(ch, msgEvent)
     } else if (STATEFUL_REPLAY_EVENTS.has(eventName)) {
       try {
         const parsed = JSON.parse(String(msgEvent.data || '{}'));
         const key =
           eventName === 'login-status' && parsed?.platform
             ? `${eventName}:${String(parsed.platform)}`
-            : eventName;
+            : eventName === "task-update" && parsed?.task?.id ? "task-update:" + parsed.task.id : eventName;
         ch.lastStateEvents.set(key, { eventName, event: msgEvent });
       } catch {
         ch.lastStateEvents.set(eventName, { eventName, event: msgEvent });

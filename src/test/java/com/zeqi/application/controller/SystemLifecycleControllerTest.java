@@ -55,6 +55,25 @@ class SystemLifecycleControllerTest {
     }
 
     @Test
+    void shutdownRequiresTheCurrentOwnerAndDoesNotKillAnUnfinishedSubmission() {
+        var context = mock(ConfigurableApplicationContext.class);
+        var queue = mock(com.zeqi.worker.service.ManualBatchDeliverService.class);
+        when(context.getBean(com.zeqi.worker.service.ManualBatchDeliverService.class)).thenReturn(queue);
+        var triggered = new AtomicBoolean(false);
+        var controller = new SystemLifecycleController(context, "local-token", () -> triggered.set(true));
+        var req = loopbackRequest("127.0.0.1");
+        when(req.getHeader("X-ZeQi-Exit-Id")).thenReturn("current-id");
+        when(queue.desktopExit("current-id", "commit")).thenReturn(
+                com.zeqi.worker.service.ManualBatchDeliverService.ExitResult.BUSY,
+                com.zeqi.worker.service.ManualBatchDeliverService.ExitResult.READY);
+        assertEquals(HttpStatus.FORBIDDEN, controller.shutdown("wrong", req).getStatusCode());
+        assertEquals(HttpStatus.ACCEPTED, controller.shutdown("local-token", req).getStatusCode());
+        assertFalse(triggered.get());
+        assertEquals(HttpStatus.OK, controller.shutdown("local-token", req).getStatusCode());
+        assertTrue(triggered.get());
+    }
+
+    @Test
     void closesActiveSseStreamsBeforeSpringShutdown() {
         ConfigurableApplicationContext ctx = mock(ConfigurableApplicationContext.class);
         JobController jobController = mock(JobController.class);

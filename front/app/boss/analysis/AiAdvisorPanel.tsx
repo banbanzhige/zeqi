@@ -95,6 +95,8 @@ import {
 export type AiAdvisorPolicy = {
   autoEnabled: boolean
   autoGrades: string[]
+  autoRule?: "GRADE" | "SCORE"
+  autoMinScore?: number
   dailyLimit: number
   concurrency?: number
   onlyUndelivered: boolean
@@ -490,16 +492,11 @@ export default function AiAdvisorPanel({
   const [singleDeliverError, setSingleDeliverError] = useState<SingleDeliverFailure | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const {
-    activeTask: bgDeliverTask,
     isJobSending: isBgJobSending,
     startBossDeliver,
     startPlatformDeliver,
   } = useSingleDeliver()
-  const bgDeliveringId =
-    bgDeliverTask?.status === "sending" && bgDeliverTask.platform === platform
-      ? bgDeliverTask.jobId
-      : null
-  const activeDeliveringId = deliveringId ?? bgDeliveringId
+  const deliveringJob = (id: number) => deliveringId === id || isBgJobSending(platform, id)
 
   const reportSeqRef = useRef(0)
   const poolSeqRef = useRef(0)
@@ -680,7 +677,7 @@ export default function AiAdvisorPanel({
         refreshReport = false
       }, 400)
     }
-    const client = createSSEWithBackoff(`${API_BASE}/api/scoring/analysis/tasks/stream`, {
+    const client = createSSEWithBackoff(`${API_BASE}/api/queue-center/stream`, {
       onOpen: () => {
         if (opened) {
           refreshReport = true
@@ -690,7 +687,7 @@ export default function AiAdvisorPanel({
       },
       listeners: [
         {
-          name: "snapshot",
+          name: "ai-snapshot",
           handler: (ev: MessageEvent) => {
             try {
               const payload = JSON.parse(ev.data)
@@ -1155,6 +1152,7 @@ export default function AiAdvisorPanel({
       setSingleDeliverError(null)
       setSingleDeliverModalJob({
         id: targetId,
+        trackId: explicitTrackId ?? overrideJob?.bestTrackId ?? effectiveTrackId,
         jobName: base.jobName,
         companyName: base.companyName,
         salary: base.salary,
@@ -1223,7 +1221,7 @@ export default function AiAdvisorPanel({
   const handleConfirmSingleDeliver = async (target: SingleDeliverTargetJob) => {
     if (deliveringId != null) return
     setSingleDeliverError(null)
-    const started = startPlatformDeliver(platform, target)
+    const started = await startPlatformDeliver(platform, target)
     if (started.accepted) {
       setSingleDeliverModalJob(null)
       setSingleDeliverError(null)
@@ -1423,7 +1421,7 @@ export default function AiAdvisorPanel({
   }
 
   const handleConfirmDeliver = async (target: GreetingTargetJob, options: GreetingDeliveryOptions) => {
-    const started = startBossDeliver(target, options)
+    const started = await startBossDeliver(target, options)
     if (started.accepted) {
       setGreetingModalJob(null)
       return null
@@ -1448,7 +1446,7 @@ export default function AiAdvisorPanel({
     return () => window.removeEventListener(SINGLE_DELIVER_FINISHED_EVENT, onDeliverFinished)
   }, [platform])
 
-  const gradesSelectValue = policy.autoGrades.join(",")
+  const thresholdLabel = policy.autoRule === "SCORE" ? "规则分至少 " + (policy.autoMinScore ?? 85) : policy.autoGrades.join("/") + " 级"
   const signals = report?.signals
   const benchmark = signals?.marketBenchmark
   const vMeta = verdictMeta(signals?.actionVerdict || selectedPoolItem?.actionVerdict)
@@ -1489,7 +1487,7 @@ export default function AiAdvisorPanel({
                 href="/env-config?tab=ai-policy"
                 className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-300 transition-colors tabular-nums"
               >
-                <span>{policy.autoGrades.join("/")} 级</span>
+                <span>{thresholdLabel}</span>
                 <span className="opacity-40">·</span>
                 <span>
                   今日 <strong className="text-foreground">{policy.todayQuotaUsed ?? policy.todayAnalyzedCount}</strong>/{policy.dailyLimit === 0 ? "不限" : `${policy.dailyLimit} 岗`}
@@ -1558,7 +1556,7 @@ export default function AiAdvisorPanel({
               ) : (
                 <Sparkles className="mr-1.5 h-3.5 w-3.5" />
               )}
-              扫描未分析 {policy.autoGrades.join("/")} 岗入队 ({policy.eligibleUnanalyzedCount})
+              扫描未分析 {thresholdLabel} 岗入队 ({policy.eligibleUnanalyzedCount})
             </Button>
             {onNavigateToJobs && (
               <Button type="button" size="sm" variant="outline" onClick={onNavigateToJobs} className="h-8 text-xs">
@@ -1635,7 +1633,7 @@ export default function AiAdvisorPanel({
             <p className="text-xs text-muted-foreground leading-6">
               开启上方「自动研判入池」后，增量快扫发现的 S/A 级优质岗位会自动进入这里深度研判；你也可以现在一键把库里未分析的{" "}
               <strong className="text-foreground">{policy.eligibleUnanalyzedCount}</strong> 个{" "}
-              {policy.autoGrades.join("/")} 级岗位送入队列，或在「岗位列表」中手动挑岗分析。
+              {thresholdLabel}岗位送入队列，或在「岗位列表」中手动挑岗分析。
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -1647,7 +1645,7 @@ export default function AiAdvisorPanel({
               className="h-9 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
             >
               <Sparkles className="mr-1.5 h-3.5 w-3.5" />
-              立即研判未分析 {policy.autoGrades.join("/")} 级岗位 ({policy.eligibleUnanalyzedCount})
+              立即研判未分析 {thresholdLabel}岗位 ({policy.eligibleUnanalyzedCount})
             </Button>
             {inactiveItems.length > 0 && (
               <Button
@@ -2766,7 +2764,7 @@ export default function AiAdvisorPanel({
                               size="sm"
                               disabled={
                                 deliveringId != null ||
-                                activeDeliveringId === selectedPoolItem.jobId ||
+                                deliveringJob(selectedPoolItem.jobId) ||
                                 isDelivered ||
                                 isClosed ||
                                 (platformDesc.deliveryMode === "CHAT_GREETING" && !draftGreeting.trim())
@@ -2775,7 +2773,7 @@ export default function AiAdvisorPanel({
                               className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                             >
                               <Send className="mr-1.5 h-3.5 w-3.5" />
-                              {activeDeliveringId === selectedPoolItem.jobId
+                              {deliveringJob(selectedPoolItem.jobId)
                                 ? `${platformDesc.deliverActionLabel}中...`
                                 : isDelivered
                                 ? `✓ ${platformDesc.deliveryMode === "CHAT_GREETING" ? "已打招呼" : platformDesc.deliverDoneLabel}`
@@ -3605,7 +3603,7 @@ export default function AiAdvisorPanel({
         }}
         onClose={() => setDrawerOpen(false)}
         prefHint={prefHint}
-        deliveringId={jobDetail && activeDeliveringId === jobDetail.id ? jobDetail.id : deliveringId}
+        deliveringId={jobDetail && deliveringJob(jobDetail.id) ? jobDetail.id : deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         ignoreDisabledReason={selectedIgnoreBlocked ? IGNORE_RUNNING_HINT : undefined}

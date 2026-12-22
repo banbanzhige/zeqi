@@ -1127,6 +1127,106 @@ class ScoringPhase1ATest {
     }
 
     @Test
+    void scanScoringDoesNotHoldTheWriterDuringComputation() throws Exception {
+        var data = mock(BossService.class);
+        var mapper = mock(JobEvaluationMapper.class);
+        var scorer = spy(new PreScreenScoringService(data, mapper));
+        var row = new BossJobDataEntity();
+        row.setEncryptId("sample");
+        row.setCompanyName("示例公司");
+        row.setSalary("8-12K");
+        when(data.listAllBossJobs()).thenReturn(List.of(row));
+        var profile = PreferenceProfileDto.builder().weights(ScoringModels.defaultPresets().getFirst().getWeights())
+                .hardVetoRules(new HardVetoRules()).build();
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        doAnswer(call -> {
+            started.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return call.callRealMethod();
+        }).when(scorer).evaluateSingleJob(any(), any(), any(), any(BossService.BlacklistSnapshot.class),
+                any(), any(), any());
+        try (var executor = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var scoring = executor.submit(() -> scorer.rescoreAfterScan("boss", profile, null));
+            try {
+                assertTrue(started.await(3, TimeUnit.SECONDS));
+                boolean free = ScoringWriteLock.LOCK.tryLock(200, TimeUnit.MILLISECONDS);
+                if (free) ScoringWriteLock.LOCK.unlock();
+                assertTrue(free, "评分计算期间其他写入应能拿到写锁");
+            } finally {
+                release.countDown();
+            }
+            assertEquals(1, scoring.get(3, TimeUnit.SECONDS));
+        }
+        verify(mapper).insert(any(JobEvaluationEntity.class));
+    }
+
+    @Test
+    void scanRecomputesWhenOnlyTheJobContentBlacklistChangesBeforeCommit() {
+        var data = mock(BossService.class);
+        var mapper = mock(JobEvaluationMapper.class);
+        var scorer = new PreScreenScoringService(data, mapper);
+        var row = new BossJobDataEntity();
+        row.setEncryptId("live-content");
+        row.setJobDescription("入职前需参加招转培课程");
+        when(data.listAllBossJobs()).thenReturn(List.of(row));
+        when(data.getBlackJobContents()).thenReturn(Set.of(), Set.of("招转培"));
+        var profile = PreferenceProfileDto.builder().weights(ScoringModels.defaultPresets().getFirst().getWeights())
+                .hardVetoRules(new HardVetoRules()).build();
+        assertEquals(1, scorer.rescoreAfterScan("boss", profile, 1L));
+        var written = org.mockito.ArgumentCaptor.forClass(JobEvaluationEntity.class);
+        verify(mapper).insert(written.capture());
+        assertEquals(1, written.getValue().getVetoTriggered());
+        assertTrue(written.getValue().getVetoReasonsJson().contains("招转培"));
+    }
+
+    @Test
+    void scanRechecksAllCompanyRowsAndPreferenceRevisionBeforeWriting() {
+        var data = mock(BossService.class);
+        var mapper = mock(JobEvaluationMapper.class);
+        var profiles = mock(UserPreferenceProfileMapper.class);
+        var scorer = new PreScreenScoringService(data, mapper);
+        ReflectionTestUtils.setField(scorer, "profileMapper", profiles);
+        var profile = PreferenceProfileDto.builder().id(1L).scoringRevision(4L)
+                .weights(ScoringModels.defaultPresets().getFirst().getWeights())
+                .hardVetoRules(new HardVetoRules()).build();
+        var current = new com.zeqi.application.scoring.entity.UserPreferenceProfileEntity();
+        current.setScoringRevision(4L);
+        var edited = new com.zeqi.application.scoring.entity.UserPreferenceProfileEntity();
+        edited.setScoringRevision(5L);
+        when(profiles.selectById(1L)).thenReturn(current);
+        var first = new BossJobDataEntity();
+        first.setEncryptId("first");
+        first.setCompanyName("同一家公司");
+        first.setSalary("10-13K");
+        var peer = new BossJobDataEntity();
+        peer.setEncryptId("peer");
+        peer.setCompanyName(first.getCompanyName());
+        peer.setSalary("16-20K");
+        when(data.listAllBossJobs()).thenReturn(List.of(first), List.of(first, peer));
+        assertEquals(2, scorer.rescoreAfterScan("boss", profile, 3L));
+        var written = org.mockito.ArgumentCaptor.forClass(JobEvaluationEntity.class);
+        verify(mapper, times(2)).insert(written.capture());
+        var expected = written.getAllValues();
+        assertTrue(expected.stream().allMatch(score -> score.getTrackId() == 3L));
+        clearInvocations(mapper);
+        assertEquals(2, scorer.rescoreAllJobs("boss", profile, 3L));
+        var serial = org.mockito.ArgumentCaptor.forClass(JobEvaluationEntity.class);
+        verify(mapper, times(2)).insert(serial.capture());
+        for (int i = 0; i < expected.size(); i++) {
+            var reference = serial.getAllValues().get(i);
+            assertEquals(reference.getJobKey(), expected.get(i).getJobKey());
+            assertEquals(reference.getTotalScore(), expected.get(i).getTotalScore());
+            assertEquals(reference.getDimensionScoresJson(), expected.get(i).getDimensionScoresJson());
+        }
+
+        clearInvocations(mapper);
+        when(profiles.selectById(1L)).thenReturn(current, edited);
+        assertEquals(0, scorer.rescoreAfterScan("boss", profile, 3L));
+        verifyNoInteractions(mapper);
+    }
+
+    @Test
     void sqliteBusySnapshotRetriesWholeTransactionAndSucceeds() {
         BossService mockBossService = mock(BossService.class);
         JobEvaluationMapper flakyMapper = mock(JobEvaluationMapper.class);

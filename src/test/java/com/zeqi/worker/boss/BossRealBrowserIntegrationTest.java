@@ -385,7 +385,13 @@ class BossRealBrowserIntegrationTest {
                                               <div class="mini-chat">
                                                 <i class="icon-close" onclick="document.getElementById('overlay').innerHTML=''">X</i>
                                                 <textarea class="input-area"></textarea>
-                                                <button class="btn-send" onclick="document.getElementById('chatBtn').textContent='继续沟通'">发送</button>
+                                                <ul class="chat-record"></ul>
+                                                <button class="btn-send" onclick="document.getElementById('chatBtn').textContent='继续沟通';
+                                                  const li=document.createElement('li'); li.className='message-item item-myself';
+                                                  const msg=document.createElement('span'); msg.className='message-content';
+                                                  msg.textContent=document.querySelector('textarea.input-area').value; li.appendChild(msg);
+                                                  const state=document.createElement('span'); state.className='status-delivery'; state.textContent='送达';
+                                                  li.appendChild(state); document.querySelector('ul.chat-record').appendChild(li)">发送</button>
                                               </div>`;
                                           } else {
                                             document.getElementById('modal').innerHTML = `

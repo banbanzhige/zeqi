@@ -31,6 +31,7 @@ import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/co
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
 import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
+import McpServerCard from './components/McpServerCard'
 import UnrestrictedPlatformLimitsCard from '@/app/components/UnrestrictedPlatformLimitsCard'
 import SkillCatalogPanel from './components/SkillCatalogPanel'
 import AppearancePrivacyPanel from './components/AppearancePrivacyPanel'
@@ -1169,6 +1170,9 @@ export default function EnvConfig() {
             </CardContent>
           </Card>
           </fieldset>
+
+          {/* 3. 本地 MCP Server：连接外部 AI 助手（即改即存，独立于主表单保存） */}
+          <McpServerCard />
         </div>
       )}
 

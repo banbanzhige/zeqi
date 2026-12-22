@@ -12,6 +12,7 @@ import MarketInsightsPanel, {
   type PlatformBreakdownItem,
 } from '@/app/boss/analysis/MarketInsightsPanel'
 import { DEFAULT_BOSS_FILTER, readJobFilterParams, writeJobFilterParams, type BossFilterState } from '@/app/boss/analysis/AnalysisContent'
+import { useDrawerDelivery } from '@/app/components/workbench/useDrawerDelivery'
 import BossJobDetailDrawer, {
   type BossJob,
   type DrawerTab,
@@ -117,6 +118,9 @@ export default function CrossPlatformMarketPage() {
   const [drawerJob, setDrawerJob] = useState<BossJob | null>(null)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('jd')
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
+  const drawerDelivery = useDrawerDelivery(drawerPlatform, drawerJob, selectedTrackId, () => {
+    if (drawerJob) void handleOpenJobDetail(drawerJob.id, drawerPlatform)
+  })
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const detailReqRef = useRef(0)
@@ -1217,6 +1221,7 @@ export default function CrossPlatformMarketPage() {
       />
 
       {/* 原地复用右侧详情抽屉（点击跨平台地图点位或复扫异动直接查看 JD 与评分） */}
+      {drawerDelivery.modal}
       <BossJobDetailDrawer
         platform={drawerPlatform}
         job={drawerJob}
@@ -1229,20 +1234,10 @@ export default function CrossPlatformMarketPage() {
         onNext={() => {}}
         onClose={closeJobDetail}
         prefHint={prefHint}
-        deliveringId={deliveringId}
+        deliveringId={deliveringId ?? drawerDelivery.deliveringId ?? null}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
-        onDeliver={
-          getPlatformDescriptor(drawerPlatform).supportsSingleDeliver
-            ? (targetJob, _customGreeting, explicitTrackId) => {
-                const desc = getPlatformDescriptor(drawerPlatform)
-                const qs = new URLSearchParams({ tab: 'jobs', jobId: String(targetJob.id) })
-                const trackId = explicitTrackId ?? selectedTrackId
-                if (trackId != null) qs.set('trackId', String(trackId))
-                router.push(`${desc.routePath}?${qs.toString()}`)
-              }
-            : undefined
-        }
+        onDeliver={drawerDelivery.onDeliver}
         onMarkDelivered={handleDrawerMarkDelivered}
         onUnmarkDelivered={handleDrawerUnmarkDelivered}
         originalJobUrl={drawerJob?.jobUrl}

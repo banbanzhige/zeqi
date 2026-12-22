@@ -65,12 +65,15 @@ export default function BossGreetingConfirmModal({
   job,
   trackId = null,
   initialGreeting,
-  sending = false,
+  sending: externalSending = false,
   onClose,
   onConfirm,
 }: BossGreetingConfirmModalProps) {
   const { privacyMode } = usePrivacy()
-  const { activeTask: bgDeliverTask, isSending: bgDeliverBusy, elapsedSeconds: bgDeliverElapsed } = useSingleDeliver()
+  const { isJobSending, isSubmitting } = useSingleDeliver()
+  const bgDeliverBusy = !!job && isJobSending('boss', job.id)
+  const confirming = !!job && isSubmitting('boss', job.id)
+  const sending = externalSending || confirming
   const [loadingDraft, setLoadingDraft] = useState(false)
   const [generatingAi, setGeneratingAi] = useState(false)
   const [message, setMessage] = useState("")
@@ -385,13 +388,6 @@ export default function BossGreetingConfirmModal({
   const canSubmit = !loadingDraft && !generatingAi && !sending && !bgDeliverBusy && !!resumePreview && message.trim().length > 0
   const resumeImgExists = Boolean(resumePreview?.hasImage)
   const imageVersion = resumes.find((r) => r.id === resumePreview?.resumeId)
-  const bgDeliverLabel = bgDeliverTask
-    ? privacyMode
-      ? `${bgDeliverTask.platformLabel}岗位`
-      : bgDeliverTask.companyName
-      ? `${bgDeliverTask.companyName} · ${bgDeliverTask.jobName}`
-      : bgDeliverTask.jobName
-    : ""
 
   return createPortal(
     <div
@@ -697,8 +693,7 @@ export default function BossGreetingConfirmModal({
             <div className="flex items-center gap-2 rounded-xl border border-teal-500/35 bg-teal-500/10 px-3 py-2 text-xs text-teal-800 dark:text-teal-200">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none text-teal-600 dark:text-teal-400" />
               <span className="min-w-0 leading-relaxed">
-                上一岗「<span className="font-medium privacy-mask">{bgDeliverLabel}</span>」正在后台发送中（已耗时{" "}
-                <span className="tabular-nums font-semibold">{bgDeliverElapsed}s</span>），你可以先修改本岗开场白，完成后即可立即发出。
+                {confirming ? '正在确认是否加入队列，请稍候' : '这个岗位正在队列中，可在任务中心查看进度'}
               </span>
             </div>
           )}
@@ -740,12 +735,12 @@ export default function BossGreetingConfirmModal({
               {sending ? (
                 <>
                   <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                  正在发送…
+                  正在确认是否加入…
                 </>
               ) : bgDeliverBusy ? (
                 <>
                   <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin motion-reduce:animate-none" />
-                  等待上一岗完成 ({bgDeliverElapsed}s)
+                  {confirming ? '正在确认是否加入' : '已在队列中'}
                 </>
               ) : (
                 <>

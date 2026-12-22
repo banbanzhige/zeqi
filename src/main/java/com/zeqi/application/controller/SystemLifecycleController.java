@@ -1,6 +1,9 @@
 package com.zeqi.application.controller;
 
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
+import com.zeqi.application.scoring.controller.QueueCenterController;
+import com.zeqi.worker.service.ManualBatchDeliverService;
+import org.springframework.web.bind.annotation.PathVariable;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -50,11 +53,7 @@ public class SystemLifecycleController {
         this.shutdownAction = shutdownAction;
     }
 
-    @PostMapping("/shutdown")
-    public ResponseEntity<Map<String, Object>> shutdown(
-            @RequestHeader(value = TOKEN_HEADER, required = false) String providedToken,
-            HttpServletRequest request
-    ) {
+    private ResponseEntity<Map<String, Object>> authorize(String providedToken, HttpServletRequest request) {
         if (expectedToken.isEmpty()) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
                     "success", false,
@@ -79,6 +78,47 @@ public class SystemLifecycleController {
             ));
         }
 
+        return null;
+    }
+
+    @PostMapping("/shutdown/{action}")
+    public ResponseEntity<Map<String, Object>> exitCheck(
+            @RequestHeader(value = TOKEN_HEADER, required = false) String providedToken,
+            @RequestHeader(value = "X-ZeQi-Exit-Id", required = false) String owner,
+            @PathVariable String action, HttpServletRequest request) {
+        var denied = authorize(providedToken, request);
+        if (denied != null) return denied;
+        if (!java.util.Set.of("prepare", "stop", "status", "cancel").contains(action)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "无效的退出操作"));
+        }
+        var result = applicationContext.getBean(ManualBatchDeliverService.class).desktopExit(owner, action);
+        return switch (result) {
+            case READY -> ResponseEntity.ok(Map.of("success", true, "busy", false));
+            case BUSY -> ResponseEntity.accepted().body(Map.of("success", true, "busy", true));
+            case STALE -> ResponseEntity.status(409).body(Map.of("success", false, "message", "退出请求已失效"));
+        };
+    }
+
+    @PostMapping("/shutdown")
+    public ResponseEntity<Map<String, Object>> shutdown(
+            @RequestHeader(value = TOKEN_HEADER, required = false) String providedToken,
+            HttpServletRequest request
+    ) {
+        var denied = authorize(providedToken, request);
+        if (denied != null) return denied;
+        if (applicationContext != null) {
+            var deliveries = applicationContext.getBean(ManualBatchDeliverService.class);
+            String owner = request.getHeader("X-ZeQi-Exit-Id");
+            boolean direct = owner == null;
+            if (direct) owner = "direct-shutdown";
+            var state = deliveries.desktopExit(owner, direct ? "direct" : "commit");
+            if (state != ManualBatchDeliverService.ExitResult.READY) {
+                if (!direct && state == ManualBatchDeliverService.ExitResult.BUSY) {
+                    return ResponseEntity.accepted().body(Map.of("success", false, "busy", true));
+                }
+                return ResponseEntity.status(409).body(Map.of("success", false, "message", "请先确认投递任务已结束"));
+            }
+        }
         log.info("收到桌面壳优雅停机指令，准备释放浏览器引擎与数据库连接并退出...");
         if (shutdownAction != null) {
             shutdownAction.run();
@@ -123,6 +163,11 @@ public class SystemLifecycleController {
             return;
         }
         try {
+            ctx.getBeansOfType(QueueCenterController.class, false, false).values().forEach(QueueCenterController::close);
+        } catch (Exception e) {
+            log.debug("停机关闭任务中心推送失败");
+        }
+        try {
             ctx.getBeansOfType(JobController.class, false, false).values()
                     .forEach(JobController::closeAllEmitters);
         } catch (Exception e) {
@@ -151,6 +196,16 @@ public class SystemLifecycleController {
                     .forEach(JobAnalysisQueueService::closeAllEmitters);
         } catch (Exception e) {
             log.debug("停机关闭 AI 队列 SSE 失败（忽略）: {}", e.getMessage());
+        }
+        try {
+            ctx.getBeansOfType(com.zeqi.worker.wpin.WpinMonitorScheduler.class, false, false).values()
+                    .forEach(com.zeqi.worker.wpin.WpinMonitorScheduler::requestStop);
+            ctx.getBeansOfType(com.zeqi.worker.gxrc.GxrcMonitorScheduler.class, false, false).values()
+                    .forEach(com.zeqi.worker.gxrc.GxrcMonitorScheduler::requestStop);
+            ctx.getBeansOfType(com.zeqi.application.soe.service.SoeMonitorScheduler.class, false, false).values()
+                    .forEach(com.zeqi.application.soe.service.SoeMonitorScheduler::requestStop);
+        } catch (Exception e) {
+            log.debug("停机通知只读采集器停止失败（忽略）: {}", e.getMessage());
         }
     }
 

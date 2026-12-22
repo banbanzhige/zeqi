@@ -39,6 +39,9 @@ public class JobAnalysisTaskEntity {
     @TableField("status")
     private String status;
 
+    @TableField("task_source")
+    private String taskSource;
+
     @TableField("priority")
     private Integer priority;
 

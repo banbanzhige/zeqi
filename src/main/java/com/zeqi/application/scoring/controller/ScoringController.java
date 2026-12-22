@@ -624,13 +624,14 @@ public class ScoringController {
             @RequestParam(value = "major", required = false) String major,
             @RequestParam(value = "unexpiredOnly", required = false, defaultValue = "false") Boolean unexpiredOnly,
             @RequestParam(value = "originLng", required = false) Double originLng,
-            @RequestParam(value = "originLat", required = false) Double originLat
+            @RequestParam(value = "originLat", required = false) Double originLat,
+            @RequestParam(value = "discoveryCursor", required = false) String discoveryCursor
     ) {
         String trimmedSortBy = sortBy == null ? "" : sortBy.trim();
         String effectiveSortBy = exportAll && "distance".equalsIgnoreCase(trimmedSortBy) ? "score" : trimmedSortBy;
         GeoLocationService.GeoPoint distanceOrigin = exportAll || originLng == null || originLat == null
                 ? null : new GeoLocationService.GeoPoint(originLng, originLat);
-        return bossRecommendationService.listPlatformRecommendations(
+        return bossRecommendationService.listWithDiscoveryCursor(
                 platform,
                 splitCsv(statuses),
                 location,
@@ -650,8 +651,47 @@ public class ScoringController {
                 effectiveSortBy,
                 exportAll ? 1 : page,
                 exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
-                recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly), distanceOrigin
+                recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly), distanceOrigin, exportAll ? null : discoveryCursor
         );
+    }
+
+    public RecommendationPagedResult listPlatformRecommendations(
+            String platform,
+            String statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            String sourceKeyword,
+            String industry,
+            Boolean filterHeadhunter,
+            String grades,
+            String observationFilter,
+            Boolean hideVetoed,
+            Boolean activeHrOnly,
+            Boolean changedOnly,
+            Boolean freshOnly,
+            Boolean aiAnalyzedOnly,
+            String trackerFilter,
+            String sortBy,
+            Integer page,
+            Integer size,
+            boolean exportAll,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String major,
+            Boolean unexpiredOnly,
+            Double originLng,
+            Double originLat
+    ) {
+        return listPlatformRecommendations(platform, statuses, location, experience, degree, minK, maxK, keyword,
+                sourceKeyword, industry, filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly,
+                changedOnly, freshOnly, aiAnalyzedOnly, trackerFilter, sortBy, page, size, exportAll, trackId,
+                sourceFilter, recruitmentType, entryType, major, unexpiredOnly, originLng, originLat, null);
     }
 
     /**
@@ -1570,6 +1610,11 @@ public class ScoringController {
     /**
      * 「AI 参谋」Tab：保存自动研判入池规则（初筛 S / S+A 级、仅未投递、每日上限）
      */
+    @GetMapping("/analysis/policy")
+    public Map<String, Object> analysisPolicy() {
+        return aiAdvisorService.planSummary();
+    }
+
     @PutMapping("/" + PLATFORM_REGEX + "/advisor/policy")
     public ResponseEntity<Map<String, Object>> savePlatformAdvisorPolicy(
             @PathVariable("platform") String platform,

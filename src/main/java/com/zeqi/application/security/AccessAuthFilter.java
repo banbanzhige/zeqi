@@ -151,7 +151,13 @@ public class AccessAuthFilter extends OncePerRequestFilter {
             return true;
         }
         // Tauri 桌面壳关闭窗口优雅停机使用独立随机 ZEQI_SHUTDOWN_TOKEN + 本机回环把关，不能被 Web 密码锁阻断
-        if ("POST".equals(method) && "/api/system/shutdown".equals(path)) {
+        if ("POST".equals(method) && ("/api/system/shutdown".equals(path)
+                || path.matches("/api/system/shutdown/(prepare|cancel|stop|status)"))) {
+            return true;
+        }
+        // 本地 MCP Server 协议端点使用独立高熵 Bearer Token + Origin/回环防线，绝不复用 Web Session Cookie；
+        // 注意：/api/mcp/config/** 管理接口仍受本过滤器与 LocalAccessGuard 严格保护，绝不在此放行。
+        if ("/api/mcp".equals(path) && ("POST".equals(method) || "GET".equals(method) || "DELETE".equals(method))) {
             return true;
         }
         // 抓岗浏览器指纹体检探针：仅限本机回环放行，仅回显非敏感 UA/Sec-CH-UA 头

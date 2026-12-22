@@ -29,7 +29,7 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
     @Autowired(required = false)
     private BossService bossService;
 
-    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+    static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
             .platform(ScoringModels.PLATFORM_JOB51)
             .displayName("51job")
             .shortLabel("51job")
@@ -41,6 +41,7 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
             .supportsAutoDeliver(true)
             .supportsSingleDeliver(true)
             .supportsMonitor(true)
+            .supportsInterleavedRead(true)
             .scoringEnabled(true)
             .build();
 

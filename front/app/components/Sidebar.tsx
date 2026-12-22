@@ -17,7 +17,7 @@ import {
   FileText,
   Globe,
   LayoutDashboard,
-  Loader2,
+  ListChecks,
   Lock,
   Moon,
   PanelLeftClose,
@@ -25,7 +25,6 @@ import {
   Scale,
   Settings2,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   TrendingUp,
 } from 'lucide-react'
@@ -44,7 +43,8 @@ import {
   SEEN_CHANGELOG_VERSION_KEY,
   formatVersionTag,
 } from '@/lib/brand'
-import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
+import { createSSEWithBackoff } from '@/lib/sse'
+import { useQueueCenter } from './SingleDeliverProvider'
 import { OFFERS_BADGE_REFRESH_EVENT, type OffersBadgeSummary } from '@/lib/offers-badge'
 import { STARS_CHANGED_EVENT } from '@/lib/explore-search'
 import {
@@ -62,10 +62,6 @@ import {
 } from '@/lib/updater'
 
 type LoginInfo = { isLoggedIn: boolean; checked: boolean; savedSession?: boolean }
-type ActiveAiInfo = {
-  activeTotal: number
-  runningLabel: string
-}
 
 const THEME_OPTIONS = [
   {
@@ -140,8 +136,12 @@ export default function Sidebar({
   // 实时各平台登录状态（复用登录态 SSE，0 额外轮询）
   const [loginMap, setLoginMap] = useState<Record<string, LoginInfo>>({})
 
-  // Phase 3 AI 深度分析队列实时状态（复用任务队列 SSE，仅在有活跃任务时浮现）
-  const [aiQueue, setAiQueue] = useState<ActiveAiInfo>({ activeTotal: 0, runningLabel: '' })
+  const { snapshot: queue } = useQueueCenter()
+  const needsAction = queue?.pendingCount.needsAction ?? 0
+  const activePlatforms = new Set([
+    ...(queue?.activities.filter(a => a.snapshot.isRunning).map(a => a.platform) ?? []),
+    ...(queue?.deliveries.filter(d => d.snapshot.state === 'RUNNING').map(d => d.platform) ?? []),
+  ])
 
   // 面试与 Offer 双色分级气泡（纯本地 SQLite 毫秒聚合，随 30 秒心跳与前端事件即时刷新）
   const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
@@ -377,15 +377,7 @@ export default function Sidebar({
   // 2. 订阅全局工作台 SSE（复用单条连接同步平台登录态 + AI 深度分析队列摘要，释放 1 条常驻 HTTP/1.1 槽位）
   useEffect(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
-    let queueVersion = -1
-    const applyQueueSummary = (value: unknown) => {
-      const summary = readAiQueueSummary(value)
-      if (!summary || summary.version < queueVersion) return
-      queueVersion = summary.version
-      setAiQueue({ activeTotal: summary.activeTotal, runningLabel: summary.runningLabel })
-    }
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
-      onOpen: () => { queueVersion = -1 },
       listeners: [
         {
           name: 'connected',
@@ -424,7 +416,6 @@ export default function Sidebar({
                   savedSession: Boolean(p.gxrcSavedSession),
                 },
               })
-              applyQueueSummary(p.aiQueue)
             } catch {}
           },
         },
@@ -444,14 +435,6 @@ export default function Sidebar({
                   },
                 }))
               }
-            } catch {}
-          },
-        },
-        {
-          name: 'ai-queue-summary',
-          handler: (event) => {
-            try {
-              applyQueueSummary(JSON.parse(event.data))
             } catch {}
           },
         },
@@ -531,6 +514,14 @@ export default function Sidebar({
   const showHiddenList = hiddenGroupExpanded || isCurrentPathInHidden
 
   const settingsItems = [
+    {
+      href: '/queues',
+      label: '任务中心',
+      icon: ListChecks,
+      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
+      iconColor: 'text-slate-500 dark:text-slate-400 group-hover:text-foreground',
+      indicatorColor: 'bg-primary',
+    },
     {
       href: '/preferences',
       label: '求职意向',
@@ -993,6 +984,7 @@ export default function Sidebar({
                       className="h-[22px] w-[22px] rounded-[6px] shrink-0 transition-transform group-hover:scale-105"
                     />
 
+                    {activePlatforms.has(normCode) && <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-primary ring-2 ring-card" role="status" aria-label={item.label + '正在运行'} />}
                     {!collapsed && (
                       <>
                         <span className="truncate text-[13.5px] flex-1">{item.label}</span>
@@ -1168,6 +1160,9 @@ export default function Sidebar({
                     }`}
                   />
                   {!collapsed && <span className="truncate text-[13.5px]">{item.label}</span>}
+                  {item.href === '/queues' && needsAction > 0 && <span aria-label={needsAction + ' 项待处理'}
+                    className={'rounded-full bg-amber-500/15 px-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300 ' +
+                      (collapsed ? 'absolute right-0 top-0' : 'ml-auto')}>{needsAction}</span>}
                 </Link>
               </Tooltip>
             )
@@ -1178,54 +1173,6 @@ export default function Sidebar({
           </div>
         </nav>
       </div>
-
-      {/* 3. Phase 3 AI 分析队列实时进度微胶囊（仅后台有运行/排队任务时出现） */}
-      {aiQueue.activeTotal > 0 && (
-        <div className={collapsed ? 'shrink-0 px-2 pb-2' : 'shrink-0 px-3 pb-2.5'}>
-          <Tooltip
-            side="right"
-            asBlock
-            content={
-              mounted && theme === 'whale'
-                ? `大肥鱼正在边炫大白饭边深度研判（${aiQueue.activeTotal} 项）${aiQueue.runningLabel ? `：${aiQueue.runningLabel}` : ''}`
-                : `AI 深度分析队列进行中（${aiQueue.activeTotal} 项）${aiQueue.runningLabel ? `：${aiQueue.runningLabel}` : ''}`
-            }
-          >
-            <Link
-              href="/boss?tab=jobs"
-              prefetch={false}
-              aria-label={collapsed ? `AI 深度分析队列，${aiQueue.activeTotal} 项` : undefined}
-              className={`flex items-center rounded-xl border border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300 hover:bg-violet-500/15 transition-colors ${
-                collapsed ? 'justify-center h-9 w-full' : 'gap-2 px-2.5 py-2'
-              }`}
-            >
-              <Loader2 className="whale-hide h-3.5 w-3.5 animate-spin shrink-0 text-violet-600 dark:text-violet-400" />
-              <img
-                src="/whale-running.webp"
-                alt=""
-                draggable={false}
-                aria-hidden="true"
-                className="whale-only h-6 w-auto shrink-0 object-contain"
-              />
-              {!collapsed && (
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between text-[11px] font-semibold leading-tight">
-                    <span className="inline-flex items-center gap-1">
-                      <Sparkles className="h-3 w-3" />
-                      <span className="whale-hide">AI 分析中</span>
-                      <span className="whale-only">大肥鱼炫饭研判中</span>
-                    </span>
-                    <span className="tabular-nums">{aiQueue.activeTotal} 项</span>
-                  </div>
-                  {aiQueue.runningLabel && (
-                    <div className="truncate text-[10.5px] opacity-80 mt-0.5">{aiQueue.runningLabel}</div>
-                  )}
-                </div>
-              )}
-            </Link>
-          </Tooltip>
-        </div>
-      )}
 
       {/* 3.5 新版本醒目提示条（发现新版本时常驻底栏上方，替代难以察觉的 6px 小圆点） */}
       {updateStatus?.updateAvailable && updateStatus.latestVersion && (

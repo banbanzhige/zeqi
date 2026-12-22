@@ -478,6 +478,12 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
             verify(unreadableUrlPage, never()).close();
             verify(emptyUrlPage, never()).close();
             verify(freshGuide2, never()).close();
+
+            // 4. 后台巡检临时页回收绝不误关提醒页
+            mgr.getScanPages().put(freshGuide2, "boss");
+            ReflectionTestUtils.invokeMethod(mgr, "releaseScheduledBackgroundScanPageOnPlaywrightThread",
+                    "boss", freshGuide2);
+            verify(freshGuide2, never()).close();
         } finally {
             mgr.destroy();
         }

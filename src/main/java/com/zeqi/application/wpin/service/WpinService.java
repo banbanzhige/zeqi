@@ -104,6 +104,22 @@ public class WpinService {
                 .build();
     }
 
+    /** 任务中心只修改巡检字段，避免把旧筛选条件、用量或来源选择写回。 */
+    public void updateMonitorPlan(Integer enabled, Integer minutes, String hours) {
+        if (configMapper == null) throw new IllegalStateException("平台配置暂不可用");
+        var row = new WpinConfigEntity();
+        row.setId(CONFIG_ROW_ID);
+        row.setMonitorEnabled(enabled);
+        row.setMonitorIntervalMinutes(minutes);
+        row.setMonitorActiveHours(hours);
+        row.setUpdatedAt(LocalDateTime.now());
+        if (configMapper.selectById(CONFIG_ROW_ID) == null) {
+            configMapper.insert(row);
+        } else {
+            configMapper.updateById(row);
+        }
+    }
+
     public WpinConfigDto saveConfig(WpinConfigDto req) {
         WpinConfigDto in = req != null ? req : WpinConfigDto.builder().build();
         int interval = clampInt(in.getMonitorIntervalMinutes(), 120, 30, 1440);

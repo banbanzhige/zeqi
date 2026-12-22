@@ -32,6 +32,15 @@ export const MAX_MANUAL_BATCH_LIMIT = COLLECTION_LIMIT_BOUNDS.manualBatchDeliver
 const SOFT_WARN_MANUAL_BATCH_LIMIT = COLLECTION_LIMIT_BOUNDS.manualBatchDeliverLimit.softWarn
 
 export type BatchDeliverItemStatusDto = {
+  requestId: string
+  itemId: string
+  jobKey: string
+  trackId?: number | null
+  jobClosed?: boolean
+  loginExpired?: boolean
+  riskPaused?: boolean
+  resultCode?: string
+  updatedAt: string
   jobId: number
   jobName?: string | null
   companyName?: string | null
@@ -189,6 +198,7 @@ function BatchDeliverDialogContent({
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const titleId = useId()
   const pressedOutsideRef = useRef(false)
+  const uncertainRun = useRef<string | null>(null)
 
   const desc = getPlatformDescriptor(platform)
   const isBoss = desc.deliveryMode === "CHAT_GREETING"
@@ -447,13 +457,13 @@ function BatchDeliverDialogContent({
     if (!canStart) return
     setStarting(true)
     setStartError(null)
-    const runId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16).padStart(8, "0")).join("")
-    const startTimeout = createTimeoutSignal(new AbortController().signal, 8000)
+    const runId = uncertainRun.current ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) => value.toString(16).padStart(8, "0")).join("")
     try {
       const items = selectedQueue.map((job) => {
         if (!isBoss) {
           return {
             jobId: job.id,
+            trackId: selectedTrackId ?? job.bestTrackId ?? null,
             jobName: job.jobName || null,
             companyName: job.companyName || null,
             salary: job.salary || null,
@@ -472,29 +482,38 @@ function BatchDeliverDialogContent({
           expectedResume: meta.resumePreview?.selection,
         }
       })
-      const res = await fetch(`${API_BASE}/api/scoring/${platform}/batch-deliver/start`, {
+      const submit = (waitForBrowser: boolean) => fetch(`${API_BASE}/api/scoring/${platform}/batch-deliver/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items, runId }),
-        signal: startTimeout.signal,
+        body: JSON.stringify({ items, runId, waitForBrowser }),
+        signal: AbortSignal.timeout(8000),
       })
-      const data = await res.json().catch(() => null)
+      uncertainRun.current = runId
+      let res = await submit(false)
+      let data = await res.json().catch(() => null)
+      if (res.status === 409 && data?.canWait && window.confirm("浏览器正在忙。是否允许本批每个岗位轮到时最多等待 20 秒？超时的岗位会跳过。")) {
+        res = await submit(true)
+        data = await res.json().catch(() => null)
+      }
       if (res.status >= 400 && res.status < 500) {
+        uncertainRun.current = null
         setStartError(data?.message || "启动后台批量投递失败，请检查所选岗位")
         return
       }
       if (!res.ok || !data?.success || data.snapshot?.runId !== runId) {
         throw new Error("未收到本批次的启动结果")
       }
+      uncertainRun.current = null
       onStarted(data.snapshot)
-      setViewMode("monitor")
+      onClose()
     } catch {
       const statusTimeout = createTimeoutSignal(new AbortController().signal, 4000)
       try {
         const status = await fetchBatchDeliverStatus(platform, statusTimeout.signal)
         if (status.runId === runId) {
+          uncertainRun.current = null
           onStarted(status)
-          setViewMode("monitor")
+          onClose()
         } else {
           setStartError("未查到本批次的启动记录，请确认后再重新发起")
         }
@@ -504,7 +523,6 @@ function BatchDeliverDialogContent({
         statusTimeout.cleanup()
       }
     } finally {
-      startTimeout.cleanup()
       setStarting(false)
     }
   }

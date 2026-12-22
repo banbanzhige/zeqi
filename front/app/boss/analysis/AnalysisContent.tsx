@@ -24,11 +24,11 @@ import PlatformSingleDeliverModal, {
 import {
   SINGLE_DELIVER_FINISHED_EVENT,
   useSingleDeliver,
+  useQueueCenter,
   type SingleDeliverFinishedDetail,
 } from "@/app/components/SingleDeliverProvider"
 import BatchDeliverModal, {
   DEFAULT_MANUAL_BATCH_LIMIT,
-  fetchBatchDeliverStatus,
   getBatchDeliveryExclusionReason,
   isEligibleForQuickSelect,
   type BatchDeliverSnapshot,
@@ -104,6 +104,8 @@ import {
 } from "@/app/soe/components/soe-types"
 
 type PagedResult = {
+  discoveryCursor?: string
+  newMatchingCount?: number | null
   items: BossJob[]
   total: number
   page: number
@@ -435,17 +437,14 @@ const AnalysisContent = memo(function AnalysisContent({
   const [autoFetchSkipHint, setAutoFetchSkipHint] = useState<{ jobId: number; platform: string; text: string } | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const {
-    activeTask: bgDeliverTask,
-    isSending: isAnyBgDelivering,
+    snapshot: taskCenter,
+    offline: batchStatusDelayed,
+    refresh: refreshQueue,
     isJobSending: isBgJobSending,
     startBossDeliver,
     startPlatformDeliver,
   } = useSingleDeliver()
-  const bgDeliveringId =
-    bgDeliverTask?.status === "sending" && bgDeliverTask.platform === platform
-      ? bgDeliverTask.jobId
-      : null
-  const activeDeliveringId = deliveringId ?? bgDeliveringId
+  const deliveringJob = (id: number) => deliveringId === id || isBgJobSending(platform, id)
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [batchProcessing, setBatchProcessing] = useState(false)
@@ -789,11 +788,16 @@ const AnalysisContent = memo(function AnalysisContent({
     if (externalGradesIntent.observationFilter) setObservationFilter(externalGradesIntent.observationFilter)
   }, [externalGradesIntent])
 
+  const { snapshot: taskSnapshot, offline: queueOffline } = useQueueCenter()
+  const activity = taskSnapshot?.activities.find(a => a.platform === platform)?.snapshot
+  const [discovery, setDiscovery] = useState<{ cursor: string; query: string; seq: number }>()
+  const [newMatches, setNewMatches] = useState<number | null>(0)
+  const [checkSignal, setCheckSignal] = useState(0)
   const appliedExternalRefreshRef = useRef<number>(externalRefreshSignal)
   useEffect(() => {
     if (externalRefreshSignal === appliedExternalRefreshRef.current) return
     appliedExternalRefreshRef.current = externalRefreshSignal
-    if (showJobs) loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+    if (showJobs) setCheckSignal(v => v + 1)
     if (showCharts) {
       setAppliedChartFilters({ ...latestViewRef.current.filters })
       setChartRefreshSignal((n) => n + 1)
@@ -953,6 +957,8 @@ const AnalysisContent = memo(function AnalysisContent({
     f: BossFilterState = latestViewRef.current.filters
   ) => {
     const reqId = ++listReqSeqRef.current
+    setNewMatches(0)
+    setDiscovery(undefined)
     const view = latestViewRef.current
     const params = buildFilterParams(f)
     params.set("page", String(toPage))
@@ -976,9 +982,14 @@ const AnalysisContent = memo(function AnalysisContent({
 
     try {
       setLoadingList(true)
+      params.set("discoveryCursor", "start")
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/recommendations?${params.toString()}`)
       const data: PagedResult = await res.json()
       if (reqId !== listReqSeqRef.current || view.selectedTrackId !== latestViewRef.current.selectedTrackId) return
+      if (data.discoveryCursor) {
+        params.set("discoveryCursor", data.discoveryCursor)
+        setDiscovery({ cursor: data.discoveryCursor, query: params.toString(), seq: reqId })
+      }
       const filteredItems = (data.items || []).filter((it) => {
         if (!f.filterHeadhunter) return true
         const hp = (it.hrPosition || "").toLowerCase()
@@ -1029,6 +1040,43 @@ const AnalysisContent = memo(function AnalysisContent({
 
   const latestListLoader = useRef(loadList)
   latestListLoader.current = loadList
+
+  // 与当前页使用完全相同的查询。后台信号只更新提示，用户点击后再换列表。
+  const newScan = activity?.recentRuns?.[0]?.finishedAt
+  const loadedCursor = useRef("")
+  useEffect(() => {
+    if (!showJobs || !discovery || queueOffline) return
+    const first = loadedCursor.current !== discovery.cursor
+    loadedCursor.current = discovery.cursor
+    const abort = new AbortController()
+    let timer: number | undefined
+    let retry = 0
+    const check = async () => {
+      if (document.hidden || abort.signal.aborted || discovery.seq !== listReqSeqRef.current) return
+      try {
+        const res = await fetch(API_BASE + "/api/scoring/" + platform + "/recommendations?" + discovery.query,
+          { cache: "no-store", signal: abort.signal })
+        if (!res.ok) return
+        const result: PagedResult = await res.json()
+        if (abort.signal.aborted || discovery.seq !== listReqSeqRef.current) return
+        if (result.discoveryCursor !== discovery.cursor) { setNewMatches(null); return }
+        setNewMatches(result.newMatchingCount ?? 0)
+        if ((result.rescoringInProgress || result.pendingScoreCount) && ++retry <= 4) {
+          timer = window.setTimeout(check, 2500 * retry)
+        } else if (activity?.isRunning) {
+          timer = window.setTimeout(check, 15000)
+        }
+      } catch { /* 断开时保留上次可靠计数，重连后重新核对。 */ }
+    }
+    if (!first || activity?.isRunning) timer = window.setTimeout(check, first ? 5000 : 350)
+    const visible = () => { if (!document.hidden) setCheckSignal(v => v + 1) }
+    document.addEventListener("visibilitychange", visible)
+    return () => {
+      abort.abort()
+      window.clearTimeout(timer)
+      document.removeEventListener("visibilitychange", visible)
+    }
+  }, [showJobs, platform, discovery, queueOffline, activity?.isRunning, newScan, checkSignal, taskSnapshot?.instanceId])
 
   const handleRecalculatePreScreen = async () => {
     try {
@@ -1315,19 +1363,56 @@ const AnalysisContent = memo(function AnalysisContent({
     }
   }
 
-  // Phase 3：订阅 AI 深度分析队列 SSE 实时流（完成时自动刷新列表与抽屉报告）
+  const visibleJobsRef = useRef(items)
+  visibleJobsRef.current = items
+
+  // 后台标签页会断流。重连时只补读离开活跃集合的可见岗位，不重排列表或切换抽屉标签。
   useEffect(() => {
     if (!showJobs || typeof window === "undefined" || typeof EventSource === "undefined") return
     let disposed = false
-    const client = createSSEWithBackoff(`${API_BASE}/api/scoring/analysis/tasks/stream`, {
+    const activeById = new Map<number, AnalysisTask>()
+    const refreshEnded = (ended: AnalysisTask[]) => {
+      const { drawerJobId, externalDrawerJobId, selectedTrackId } = latestViewRef.current
+      const drawer = drawerJobId ?? externalDrawerJobId
+      const ids = new Set<number>()
+      for (const task of ended) {
+        if (!task.sourceRowId || getPlatformDescriptor(task.platform).platform !== platform) continue
+        if (selectedTrackId && task.trackId && selectedTrackId !== task.trackId) continue
+        if (task.sourceRowId === drawer || visibleJobsRef.current.some(row => row.id === task.sourceRowId)) ids.add(task.sourceRowId)
+      }
+      if (drawer && ids.has(drawer)) setAiReportRefreshKey(k => k + 1)
+      const sequence = listReqSeqRef.current
+      for (const id of ids) {
+        const query = selectedTrackId ? "?trackId=" + selectedTrackId : ""
+        void fetch(API_BASE + "/api/scoring/" + platform + "/recommendations/" + id + query, { cache: "no-store" })
+          .then(res => res.ok ? res.json() : null)
+          .then(data => {
+            if (disposed || sequence !== listReqSeqRef.current || latestViewRef.current.selectedTrackId !== selectedTrackId
+              || !data?.success || data.item?.id !== id) return
+            const patch = (row: BossJob) => row.id !== id || (row.jobKey && data.item.jobKey && row.jobKey !== data.item.jobKey)
+              ? row : { ...row, ...data.item, distanceKm: data.item.distanceKm ?? row.distanceKm }
+            setItems(prev => prev.map(patch))
+            setExternalDrawerJob(prev => prev ? patch(prev) : prev)
+          }).catch(() => {})
+      }
+      if (ids.size) onDataMutated?.()
+    }
+    const client = createSSEWithBackoff(`${API_BASE}/api/queue-center/stream`, {
       listeners: [
         {
-          name: "snapshot",
+          name: "ai-snapshot",
           handler: (event) => {
             if (disposed) return
             try {
               const payload = JSON.parse(event.data)
-              if (Array.isArray(payload.tasks)) setAiTasks(mergeAnalysisTasks([], payload.tasks, 30))
+              if (Array.isArray(payload.tasks)) {
+                const tasks = payload.tasks as AnalysisTask[]
+                const previous = [...activeById.values()]
+                activeById.clear()
+                for (const task of tasks) if (isActiveAnalysisTask(task)) activeById.set(task.id, task)
+                refreshEnded(previous.filter(task => !activeById.has(task.id)))
+                setAiTasks(mergeAnalysisTasks([], tasks, 30))
+              }
               if (payload.summary) setAiSummary(payload.summary)
             } catch {}
           },
@@ -1341,10 +1426,13 @@ const AnalysisContent = memo(function AnalysisContent({
               const updated: AnalysisTask | undefined = payload.task
               if (updated) {
                 setAiTasks((prev) => mergeAnalysisTasks(prev, [updated], 30))
-                if (updated.status === "DONE" && getPlatformDescriptor(updated.platform).platform === platform) {
-                  setAiReportRefreshKey((k) => k + 1)
-                  void latestListLoader.current()
-                  onDataMutated?.()
+                if (isActiveAnalysisTask(updated)) activeById.set(updated.id, updated)
+                else {
+                  const wasActive = activeById.delete(updated.id)
+                  if (wasActive || updated.status === "DONE") refreshEnded([updated])
+                  if (updated.status === "DONE" && getPlatformDescriptor(updated.platform).platform === platform) {
+                    setCheckSignal(v => v + 1)
+                  }
                 }
               }
               if (payload.summary) setAiSummary(payload.summary)
@@ -1548,16 +1636,7 @@ const AnalysisContent = memo(function AnalysisContent({
   }
 
   const [manualBatchDeliverLimit, setManualBatchDeliverLimit] = useState<number>(DEFAULT_MANUAL_BATCH_LIMIT)
-  const [batchRunSnapshot, setBatchRunSnapshot] = useState<BatchDeliverSnapshot | null>(null)
-  const [batchStatusDelayed, setBatchStatusDelayed] = useState(false)
-  const [dismissedBatchRunId, setDismissedBatchRunId] = useState<string | null>(() =>
-    readDismissedBannerRunId("batch-deliver", platform)
-  )
-  const prevBatchProgressRef = useRef<{ runId: string | null; successCount: number; state: string | null }>({
-    runId: null,
-    successCount: 0,
-    state: null,
-  })
+  const batchRunSnapshot = taskCenter?.deliveries.find(entry => entry.platform === platform)?.snapshot ?? null
 
   useEffect(() => {
     if (!platformDesc.supportsSingleDeliver) return
@@ -1580,65 +1659,6 @@ const AnalysisContent = memo(function AnalysisContent({
     return () => controller.abort()
   }, [platformDesc.apiPrefix, platformDesc.supportsSingleDeliver, externalRefreshSignal])
 
-  // 同步后台异步批量投递运行态（页面切换/刷新后自动恢复显示，并在有新增成功或完成时刷新列表）
-  useEffect(() => {
-    if (!platformDesc.supportsSingleDeliver) return
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let consecutiveErrors = 0
-
-    const poll = async () => {
-      const timeout = createTimeoutSignal(controller.signal, 4000)
-      try {
-        const snap = await fetchBatchDeliverStatus(platform, timeout.signal)
-        if (controller.signal.aborted) return
-        consecutiveErrors = 0
-        setBatchStatusDelayed(false)
-        if (snap.state !== "IDLE") {
-          setBatchRunSnapshot(snap)
-          const prev = prevBatchProgressRef.current
-          const sameRun = prev.runId === snap.runId
-          const increasedSuccess = sameRun && snap.successCount > prev.successCount
-          const justFinished = sameRun && prev.state === "RUNNING" && snap.state !== "RUNNING"
-          prevBatchProgressRef.current = { runId: snap.runId, successCount: snap.successCount, state: snap.state }
-
-          if (increasedSuccess || justFinished) {
-            const succeededIds = snap.items.filter((x) => x.status === "SUCCESS").map((x) => x.jobId)
-            if (succeededIds.length > 0) {
-              const deliveredSet = new Set(succeededIds)
-              setSelectedIds((cur) => cur.filter((id) => !deliveredSet.has(id)))
-            }
-            if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
-            if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
-            if (externalDrawerJob && succeededIds.includes(externalDrawerJob.id)) {
-              handleOpenJobDetailById(externalDrawerJob.id)
-            }
-            onDataMutated?.()
-          }
-          if (snap.state === "RUNNING") {
-            timer = setTimeout(poll, 1200)
-          }
-        } else {
-          setBatchRunSnapshot(null)
-        }
-      } catch {
-        if (controller.signal.aborted) return
-        consecutiveErrors = Math.min(consecutiveErrors + 1, 3)
-        setBatchStatusDelayed(true)
-        timer = setTimeout(poll, 1200 * 2 ** consecutiveErrors)
-      } finally {
-        timeout.cleanup()
-      }
-    }
-
-    void poll()
-    return () => {
-      controller.abort()
-      if (timer) clearTimeout(timer)
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platform, platformDesc.supportsSingleDeliver, batchRunSnapshot?.runId, batchRunSnapshot?.state])
-
   // 模式 A（实测原页核验下架）与模式 B（本地快速收起）弹窗及后台串行进度轮询
   const [cleanupModal, setCleanupModal] = useState<{
     tab: "verify" | "fold" | "monitor"
@@ -1652,9 +1672,7 @@ const AnalysisContent = memo(function AnalysisContent({
 
   // 切换平台时同步读取各自持久化的已关闭横幅记录并清空前平台快照，杜绝跨平台串显或切回后复活
   useEffect(() => {
-    setBatchRunSnapshot(null)
     setVerifyRunSnapshot(null)
-    setDismissedBatchRunId(readDismissedBannerRunId("batch-deliver", platform))
     setDismissedVerifyRunId(readDismissedBannerRunId("verify-status", platform))
   }, [platform])
   const prevVerifyProgressRef = useRef<{ runId: string | null; processed: number; state: string | null }>({
@@ -1715,17 +1733,6 @@ const AnalysisContent = memo(function AnalysisContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [platform, showJobs, verifyRunSnapshot?.runId, verifyRunSnapshot?.state])
 
-  const handleDismissBatchBanner = (runId: string | null) => {
-    setDismissedBatchRunId(runId)
-    writeDismissedBannerRunId("batch-deliver", platform, runId)
-    setBatchRunSnapshot((cur) => (cur && cur.state !== "RUNNING" && cur.runId === runId ? null : cur))
-    void fetch(`${API_BASE}/api/scoring/${platform}/batch-deliver/dismiss`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ runId }),
-    }).catch(() => {})
-  }
-
   const handleDismissVerifyBanner = (runId: string | null) => {
     setDismissedVerifyRunId(runId)
     writeDismissedBannerRunId("verify-status", platform, runId)
@@ -1764,7 +1771,7 @@ const AnalysisContent = memo(function AnalysisContent({
       const data = res.ok ? await res.json().catch(() => null) : null
       if (!data?.snapshot) throw new Error("未收到停止结果")
       const snapshot = data.snapshot as BatchDeliverSnapshot
-      setBatchRunSnapshot(snapshot.state === "IDLE" ? null : snapshot)
+      void refreshQueue()
       if (snapshot.runId !== runId && snapshot.state !== "IDLE") {
         setActionNotice({ success: false, text: data.message || "当前批次已变更，请查看最新进度" })
       }
@@ -1779,7 +1786,7 @@ const AnalysisContent = memo(function AnalysisContent({
   ) => {
     if (deliveringId != null) return "已有发送请求正在处理"
     if (!options?.expectedResume) return "简历预览尚未就绪，请稍候重试"
-    const started = startBossDeliver(job, {
+    const started = await startBossDeliver(job, {
       customGreeting: options.customGreeting ?? "",
       sendImgResume: Boolean(options.sendImgResume),
       allowRepeatChat: Boolean(options.allowRepeatChat),
@@ -1797,7 +1804,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const executePlatformSingleDeliver = async (target: SingleDeliverTargetJob) => {
     if (deliveringId != null) return
     setSingleDeliverError(null)
-    const started = startPlatformDeliver(platform, target)
+    const started = await startPlatformDeliver(platform, target)
     if (started.accepted) {
       setSingleDeliverModalJob(null)
       setSingleDeliverError(null)
@@ -1832,6 +1839,7 @@ const AnalysisContent = memo(function AnalysisContent({
     const onDeliverFinished = (event: Event) => {
       const detail = (event as CustomEvent<SingleDeliverFinishedDetail>).detail
       if (!detail || detail.platform !== platform) return
+      if (detail.success) setSelectedIds(ids => ids.filter(id => id !== detail.jobId))
       const cur = singleDeliverRefreshRef.current
       if (cur.showJobs) {
         void cur.loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
@@ -1862,6 +1870,7 @@ const AnalysisContent = memo(function AnalysisContent({
       setSingleDeliverError(null)
       setSingleDeliverModalJob({
         id: job.id,
+        trackId: explicitTrackId ?? selectedTrackId ?? job.bestTrackId ?? null,
         jobName: job.jobName,
         companyName: job.companyName,
         salary: job.salary,
@@ -3149,6 +3158,12 @@ const AnalysisContent = memo(function AnalysisContent({
       {showJobs && (
         <Card className="overflow-hidden">
           <CardHeader className="px-4 sm:px-5 pb-3 space-y-3">
+            {newMatches !== 0 && <button type="button" disabled={loadingList}
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-primary/20 bg-primary/5 px-4 py-2.5 text-sm font-medium text-primary hover:bg-primary/10"
+              onClick={() => void latestListLoader.current()}>
+              <BiRefresh className="h-4 w-4" />
+              <span aria-live="polite">{newMatches === null ? "后台数据已更新，点击刷新" : "已发现 " + newMatches + " 个新岗位，点击查看"}</span>
+            </button>}
             {/* 标题行 + 轻量工具按钮 */}
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2.5">
@@ -3877,87 +3892,6 @@ const AnalysisContent = memo(function AnalysisContent({
               )
             })()}
 
-            {batchStatusDelayed && (
-              <p role="status" className="text-xs text-muted-foreground">批量投递进度暂时无法刷新，正在重试连接。</p>
-            )}
-            {/* 后台批量投递运行态横幅（切页/刷新自动恢复，支持随时查看详情或一键停止） */}
-            {platformDesc.supportsSingleDeliver &&
-              batchRunSnapshot &&
-              batchRunSnapshot.state !== "IDLE" &&
-              (batchRunSnapshot.state === "RUNNING" || batchRunSnapshot.runId !== dismissedBatchRunId) && (
-                <div
-                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
-                    batchRunSnapshot.state === "RUNNING"
-                      ? "border-teal-500/45 bg-teal-500/10 text-teal-950 dark:text-teal-100"
-                      : batchRunSnapshot.state === "CIRCUIT_BROKEN"
-                      ? "border-amber-500/45 bg-amber-500/10 text-amber-950 dark:text-amber-100"
-                      : "border-emerald-500/35 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    {batchRunSnapshot.state === "RUNNING" ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-teal-600 dark:text-teal-300" />
-                    ) : batchRunSnapshot.state === "CIRCUIT_BROKEN" ? (
-                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                    ) : (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    )}
-                    <span className="font-semibold">
-                      {batchRunSnapshot.state === "RUNNING"
-                        ? `后台批量${platformDesc.deliverActionLabel}运行中（${batchRunSnapshot.processed}/${batchRunSnapshot.total}）`
-                        : batchRunSnapshot.state === "CIRCUIT_BROKEN"
-                        ? `后台批量${platformDesc.deliverActionLabel}已触发熔断暂停`
-                        : batchRunSnapshot.state === "STOPPED"
-                        ? `后台批量${platformDesc.deliverActionLabel}已停止`
-                        : `后台批量${platformDesc.deliverActionLabel}已完成`}
-                    </span>
-                    <span className="tabular-nums opacity-85">
-                      成功 {batchRunSnapshot.successCount}
-                      {batchRunSnapshot.failedCount > 0 ? ` · 失败 ${batchRunSnapshot.failedCount}` : ""}
-                      {batchRunSnapshot.skippedCount > 0 ? ` · 未发 ${batchRunSnapshot.skippedCount}` : ""}
-                    </span>
-                    {batchRunSnapshot.state === "RUNNING" && batchRunSnapshot.currentJobName && (
-                      <span className="truncate max-w-[240px] opacity-80">
-                        · 正在处理：{batchRunSnapshot.currentJobName}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setBatchDeliverModal({ mode: "monitor", jobs: [] })}
-                      className="h-7 px-2.5 text-xs bg-white/85 dark:bg-blacksection/70"
-                    >
-                      查看明细
-                    </Button>
-                    {batchRunSnapshot.state === "RUNNING" ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="destructive"
-                        disabled={batchRunSnapshot.stopRequested || !batchRunSnapshot.runId}
-                        onClick={() => {
-                          if (batchRunSnapshot.runId) void handleStopBackgroundBatch(batchRunSnapshot.runId)
-                        }}
-                        className="h-7 px-2.5 text-xs"
-                      >
-                        {batchRunSnapshot.stopRequested ? "停止中…" : "立即停止"}
-                      </Button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleDismissBatchBanner(batchRunSnapshot.runId)}
-                        className="rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100 underline cursor-pointer"
-                      >
-                        知道了
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
             {/* 「近期未见」视角顶部快捷处理横条 */}
             {observationFilter === "UNSEEN_ONLY" && unseenCount > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3.5 py-2 text-xs text-amber-950 dark:text-amber-100">
@@ -4124,7 +4058,7 @@ const AnalysisContent = memo(function AnalysisContent({
                         disabled={
                           batchProcessing ||
                           deliveringId != null ||
-                          (!isBatchRunning && (isAnyBgDelivering || !canReviewSelection))
+                          (!isBatchRunning && !canReviewSelection)
                         }
                         onClick={() => {
                           if (isBatchRunning) {
@@ -5250,7 +5184,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                   type="button"
                                   size="sm"
                                   variant={isDelivered ? "outline" : "default"}
-                                  disabled={isDelivered || isClosed || deliveringId !== null || bgDeliveringId === it.id}
+                                  disabled={isDelivered || isClosed || deliveringId !== null || isBgJobSending(platform, it.id)}
                                   onClick={() => handleDeliverSingle(it)}
                                   className={`h-7 w-[68px] px-0 justify-center text-xs ${
                                     isDelivered
@@ -5258,7 +5192,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                       : "bg-primary hover:bg-primary/90 text-primary-foreground border-0"
                                   }`}
                                 >
-                                  {activeDeliveringId === it.id ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
+                                  {deliveringJob(it.id) ? "..." : isDelivered ? "已投" : platformDesc.deliverActionLabel}
                                 </Button>
                               )}
 
@@ -5945,7 +5879,7 @@ const AnalysisContent = memo(function AnalysisContent({
           setAutoFetchSkipHint(null)
         }}
         prefHint={prefHint}
-        deliveringId={drawerJob && activeDeliveringId === drawerJob.id ? drawerJob.id : deliveringId}
+        deliveringId={drawerJob && deliveringJob(drawerJob.id) ? drawerJob.id : deliveringId}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
         onDeliver={platformDesc.supportsSingleDeliver ? handleDeliverSingle : undefined}
@@ -6065,12 +5999,7 @@ const AnalysisContent = memo(function AnalysisContent({
             setBatchDeliverModal(null)
             setCleanupModal({ tab: "verify", selectedJobs: jobsToVerify })
           }}
-          onStarted={(snap) => {
-            prevBatchProgressRef.current = { runId: snap.runId, successCount: 0, state: "RUNNING" }
-            setDismissedBatchRunId(null)
-            writeDismissedBannerRunId("batch-deliver", platform, null)
-            setBatchRunSnapshot(snap)
-          }}
+          onStarted={() => { void refreshQueue() }}
           onStopRequested={handleStopBackgroundBatch}
           onClose={() => setBatchDeliverModal(null)}
         />

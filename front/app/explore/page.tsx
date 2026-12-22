@@ -29,6 +29,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
+import { useDrawerDelivery } from '@/app/components/workbench/useDrawerDelivery'
 import BossJobDetailDrawer, {
   type BossJob,
   type DrawerTab,
@@ -193,6 +194,9 @@ function ExplorePageContent() {
   const [autoFetchSkipHint, setAutoFetchSkipHint] = useState<string | null>(null)
   const [updatingObsId, setUpdatingObsId] = useState<number | null>(null)
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
+  const drawerDelivery = useDrawerDelivery(drawerPlatform, drawerJob, drawerTrackId, () => {
+    if (drawerJob) void openJobDetailById(drawerPlatform, drawerJob.id, drawerTrackId)
+  })
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
 
@@ -2076,6 +2080,7 @@ function ExplorePageContent() {
       )}
 
       {/* 原地复用完整 BossJobDetailDrawer */}
+      {drawerDelivery.modal}
       <BossJobDetailDrawer
         platform={drawerPlatform}
         job={drawerJob}
@@ -2096,9 +2101,10 @@ function ExplorePageContent() {
           setAutoFetchSkipHint(null)
         }}
         prefHint={prefHint}
-        deliveringId={deliveringId}
+        deliveringId={deliveringId ?? drawerDelivery.deliveringId ?? null}
         updatingObsId={updatingObsId}
         blacklistingCompany={blacklistingCompany}
+        onDeliver={drawerDelivery.onDeliver}
         onMarkDelivered={(target) => void handleDrawerMarkDelivered(target)}
         onUnmarkDelivered={(target) => void handleDrawerUnmarkDelivered(target)}
         originalJobUrl={drawerJob?.jobUrl}

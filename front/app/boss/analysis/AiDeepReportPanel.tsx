@@ -201,6 +201,7 @@ export type AnalysisTask = {
   jobName?: string
   status: "QUEUED" | "COLLECTING" | "ANALYZING" | "DONE" | "FAILED" | "CANCELLED" | string
   priority?: number
+  taskSource?: 'MANUAL' | 'AUTO' | 'LEGACY'
   forceRefreshCompany?: boolean
   errorMessage?: string | null
   retryCount?: number

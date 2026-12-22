@@ -1,6 +1,7 @@
 package com.zeqi.worker.gxrc;
 
 import com.microsoft.playwright.Page;
+import com.zeqi.worker.manager.BackgroundReads;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
 import com.zeqi.application.gxrc.GxrcJobKey;
@@ -51,18 +52,18 @@ public record GxrcReadPage(boolean ok, int statusCode, String finalUrl, String t
     public static GxrcReadPage navigateSameOrigin(Page page, String url, String expectedHost, int waitMs) {
         if (page == null || !isSameOriginHost(url, expectedHost)) return unavailable();
         try {
-            Response resp = page.navigate(url, new Page.NavigateOptions()
-                    .setTimeout(25_000)
-                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-            if (waitMs > 0) page.waitForTimeout(waitMs);
-            String landed = safeUrl(page);
-            int status = resp != null ? resp.status() : 0;
-            String title = safeTitle(page);
-            String html = safeContent(page);
-            if (!isAllowedGxrcHost(landed)) {
-                return new GxrcReadPage(false, status, landed, title, "");
-            }
-            return new GxrcReadPage(resp != null && resp.ok(), status, landed, title, html);
+            int status = BackgroundReads.active() ? BackgroundReads.navigate(page, url, 25) : BackgroundReads.read(() -> {
+                Response resp = page.navigate(url, new Page.NavigateOptions()
+                        .setTimeout(25_000).setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                return resp == null ? 0 : resp.status();
+            });
+            if (waitMs > 0) BackgroundReads.pause(page, waitMs);
+            return BackgroundReads.read(() -> {
+                String landed = safeUrl(page);
+                String title = safeTitle(page);
+                if (!isAllowedGxrcHost(landed)) return new GxrcReadPage(false, status, landed, title, "");
+                return new GxrcReadPage(status >= 200 && status < 300, status, landed, title, safeContent(page));
+            });
         } catch (Exception e) {
             return unavailable();
         }
@@ -71,11 +72,11 @@ public record GxrcReadPage(boolean ok, int statusCode, String finalUrl, String t
     public static GxrcReadPage fetchHtmlSameOrigin(Page page, String url, String expectedHost) {
         if (page == null || !isSameOriginHost(url, expectedHost)) return unavailable();
         try {
-            String currentUrl = safeUrl(page);
+            String currentUrl = BackgroundReads.read(() -> safeUrl(page));
             if (!isSameOriginHost(currentUrl, expectedHost)) {
                 return navigateSameOrigin(page, url, expectedHost, 500);
             }
-            Object raw = page.evaluate("""
+            Object raw = BackgroundReads.evaluate(page, """
                     async (targetUrl) => {
                       const controller = new AbortController();
                       const timer = setTimeout(() => controller.abort(), 15000);
@@ -109,17 +110,12 @@ public record GxrcReadPage(boolean ok, int statusCode, String finalUrl, String t
     public static GxrcReadPage postJsonSameOrigin(Page page, String url, String expectedHost, String jsonBody) {
         if (page == null || !isSameOriginHost(url, expectedHost) || jsonBody == null) return unavailable();
         try {
-            String currentUrl = safeUrl(page);
+            String currentUrl = BackgroundReads.read(() -> safeUrl(page));
             if (!isSameOriginHost(currentUrl, expectedHost)) {
-                page.navigate("https://" + expectedHost + "/", new Page.NavigateOptions()
-                        .setTimeout(25_000)
-                        .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
-                page.waitForTimeout(400);
-                if (!isSameOriginHost(safeUrl(page), expectedHost)) {
-                    return new GxrcReadPage(false, 0, safeUrl(page), safeTitle(page), safeContent(page));
-                }
+                var landed = navigateSameOrigin(page, "https://" + expectedHost + "/", expectedHost, 400);
+                if (!isSameOriginHost(landed.finalUrl(), expectedHost)) return landed;
             }
-            Object raw = page.evaluate("""
+            Object raw = BackgroundReads.evaluate(page, """
                     async ([targetUrl, payload]) => {
                       const controller = new AbortController();
                       const timer = setTimeout(() => controller.abort(), 15000);
@@ -154,11 +150,11 @@ public record GxrcReadPage(boolean ok, int statusCode, String finalUrl, String t
     public static GxrcReadPage getJsonSameOrigin(Page page, String url, String expectedHost) {
         if (page == null || !isSameOriginHost(url, expectedHost)) return unavailable();
         try {
-            String currentUrl = safeUrl(page);
+            String currentUrl = BackgroundReads.read(() -> safeUrl(page));
             if (!isSameOriginHost(currentUrl, expectedHost)) {
                 return unavailable();
             }
-            Object raw = page.evaluate("""
+            Object raw = BackgroundReads.evaluate(page, """
                     async (targetUrl) => {
                       const controller = new AbortController();
                       const timer = setTimeout(() => controller.abort(), 10000);
@@ -189,11 +185,11 @@ public record GxrcReadPage(boolean ok, int statusCode, String finalUrl, String t
     public static GxrcReadPage postEmptySameOrigin(Page page, String url, String expectedHost) {
         if (page == null || !isSameOriginHost(url, expectedHost)) return unavailable();
         try {
-            String currentUrl = safeUrl(page);
+            String currentUrl = BackgroundReads.read(() -> safeUrl(page));
             if (!isSameOriginHost(currentUrl, expectedHost)) {
                 return unavailable();
             }
-            Object raw = page.evaluate("""
+            Object raw = BackgroundReads.evaluate(page, """
                     async (targetUrl) => {
                       const controller = new AbortController();
                       const timer = setTimeout(() => controller.abort(), 10000);

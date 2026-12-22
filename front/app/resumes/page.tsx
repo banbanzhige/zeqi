@@ -853,14 +853,14 @@ export default function ResumesCenterPage() {
     job: GreetingTargetJob,
     options: GreetingDeliveryOptions
   ): Promise<string | null> => {
-    const res = startBossDeliver(job, options)
+    const res = await startBossDeliver(job, options)
     if (!res.accepted) {
       return res.error || '发送打招呼请求未受理，请稍后重试'
     }
-    setGreetingModalJob(null)
+    setGreetingModalJob(current => current === job ? null : current)
     setNotice({
       type: 'info',
-      text: '已转入后台发送 Boss 打招呼，右下角进度卡片会实时反馈结果（完成后自动刷新状态）。',
+      text: '已加入 Boss 打招呼队列，可在任务中心查看进度和发送结果。',
     })
     return null
   }

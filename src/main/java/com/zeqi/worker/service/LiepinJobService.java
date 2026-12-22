@@ -39,7 +39,7 @@ public class LiepinJobService implements JobPlatformService {
 
     private static final String PLATFORM = ScoringModels.PLATFORM_LIEPIN;
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final int MAX_RECENT_RUNS = 10;
+    private static final int MAX_RECENT_RUNS = 20;
 
     private final PlaywrightManager playwrightManager;
     private final ConfigService configService;
@@ -89,6 +89,13 @@ public class LiepinJobService implements JobPlatformService {
     private volatile Integer currentProgressCurrent = null;
     private volatile Integer currentProgressTotal = null;
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ArrayDeque<>();
+    private com.zeqi.worker.service.ScanHistory scanHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreScanHistory(com.zeqi.worker.service.ScanHistory history) {
+        scanHistory = history;
+        recentRuns.addAll(history.recent("liepin"));
+    }
 
     public boolean isInRiskCooldown() {
         return platformRiskCooldown.isActive(PLATFORM, Instant.now());
@@ -165,14 +172,28 @@ public class LiepinJobService implements JobPlatformService {
         };
 
         // 原子化同时锁定本平台运行态与全局浏览器槽位，杜绝同平台/跨平台并发双占
-        if (!taskState.tryStart()) {
+        if (!taskState.tryStartScan()) {
             rawCb.accept(JobProgressMessage.warning(PLATFORM, "猎聘任务已在运行中"));
             return null;
         }
-        boolean slotAcquired = false;
+        // 从排队开始绑定账号代次。共享读取始终显式关闭发送，等待期间改配置不能升级成写操作。
+        long generation = playwrightManager.sessionGeneration(PLATFORM);
+        boolean readOnly;
+        try {
+            readOnly = !Liepin.resolveEffectiveAutoDeliver(configService.getLiepinConfig(), requestedAutoDeliver);
+        } catch (RuntimeException unavailable) {
+            taskState.finish();
+            rawCb.accept(JobProgressMessage.error(PLATFORM, "暂时无法读取采集配置，请稍后重试"));
+            return null;
+        }
+        java.util.function.BooleanSupplier cancelled = () -> shouldStop()
+                || generation != playwrightManager.sessionGeneration(PLATFORM);
+        var scan = monitorCoordinator == null ? null : monitorCoordinator.awaitScan(PLATFORM,
+                readOnly ? PlatformMonitorCoordinator.Operation.READ_ONLY_STEP : PlatformMonitorCoordinator.Operation.SCAN,
+                cancelled, Duration.ofSeconds(20));
+        boolean shared = scan != null && scan.sharedRead();
         if (monitorCoordinator != null) {
-            slotAcquired = monitorCoordinator.tryAcquireBrowserSlot(PLATFORM);
-            if (!slotAcquired) {
+            if (scan == null) {
                 if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
                 taskState.finish();
                 String active = monitorCoordinator.getActiveBrowserPlatform();
@@ -186,6 +207,7 @@ public class LiepinJobService implements JobPlatformService {
         boolean enteredTaskBody = false;
         Page ephemeralScheduledPage = null;
         boolean keepScheduledPageOpen = false;
+        boolean monitoringPaused = false;
         try {
             activeProgressCallback = cb;
             runningSince = System.currentTimeMillis();
@@ -205,12 +227,8 @@ public class LiepinJobService implements JobPlatformService {
                 cb.accept(JobProgressMessage.error(PLATFORM, "请先登录猎聘"));
                 return null;
             }
-            Page page = isScheduled
-                    ? playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM)
-                    : playwrightManager.getLiepinPage();
-            if (isScheduled) {
-                ephemeralScheduledPage = page;
-            }
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM);
+            ephemeralScheduledPage = page;
             if (page == null) {
                 cb.accept(isScheduled
                         ? JobProgressMessage.warning(PLATFORM, "未能创建不抢焦点的后台标签页，为避免打断当前浏览，本轮定时扫描已顺延")
@@ -224,7 +242,9 @@ public class LiepinJobService implements JobPlatformService {
 
             LiepinConfig baseConfig = configService.getLiepinConfig();
             boolean isMonitorMode = mode == Liepin.ExecutionMode.MONITOR_SCAN;
-            boolean effectiveAutoDeliver = Liepin.resolveEffectiveAutoDeliver(baseConfig, requestedAutoDeliver);
+            if (cancelled.getAsBoolean()) return null;
+            Boolean confirmedMode = readOnly ? Boolean.FALSE : requestedAutoDeliver;
+            boolean effectiveAutoDeliver = Liepin.resolveEffectiveAutoDeliver(baseConfig, confirmedMode);
             String modeLabel = isMonitorMode
                     ? "增量快扫"
                     : (effectiveAutoDeliver ? "深度采集并沟通" : "深度建库采集");
@@ -236,6 +256,7 @@ public class LiepinJobService implements JobPlatformService {
             currentProgressTotal = null;
 
             playwrightManager.pauseLiepinMonitoring();
+            monitoringPaused = true;
 
             var trackSvc = jobTrackServiceProvider != null ? jobTrackServiceProvider.getIfAvailable() : null;
             List<com.zeqi.application.scoring.entity.JobTrackEntity> executionTracks = trackSvc != null
@@ -310,17 +331,21 @@ public class LiepinJobService implements JobPlatformService {
                     liepin.setActiveTrackProfile(prefSvc.getOrCreateActiveProfile());
                 }
                 liepin.setProgressCallback(liepinCallback);
-                liepin.setShouldStopCallback(this::shouldStop);
+                liepin.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                 liepin.prepare();
-                summary = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                    () -> liepin.execute(mode, requestedAutoDeliver), Liepin.RunSummary::hitLoginExpired);
+                summary = shared
+                        ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
+                                () -> liepin.execute(mode, false), Liepin.RunSummary::hitLoginExpired)
+                        : playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                                () -> DeliveryAttempt.automatic(scan, () -> liepin.execute(mode, confirmedMode)), Liepin.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0;
                 boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
                 List<Long> allNewIds = new ArrayList<>();
 
                 for (int idx = 0; idx < executionTracks.size(); idx++) {
-                    if (shouldStop()) { stopped = true; break; }
+                    if (cancelled.getAsBoolean()) { stopped = true; break; }
                     var track = executionTracks.get(idx);
                     var trackProfile = trackSvc.getProfileForTrack(track.getId());
                     LiepinConfig runtimeConfig = trackSvc.buildRuntimeLiepinConfig(baseConfig, track, trackProfile);
@@ -334,7 +359,7 @@ public class LiepinJobService implements JobPlatformService {
                     currentActiveTrackId = track.getId();
                     currentActiveTrackName = track.getName();
                     currentActiveTrackIndex = idx + 1;
-                    if (monitorCoordinator != null) monitorCoordinator.setActiveTrack(PLATFORM, track.getId(), track.getName());
+                    if (scan != null) scan.setTrack(track.getId(), track.getName());
                     String prefix = multiTrackMode ? "[" + track.getName() + "] " : "";
                     if (multiTrackMode) {
                         cb.accept(JobProgressMessage.info(PLATFORM, String.format("轮转至第 %d/%d 个求职岗位「%s」...",
@@ -356,11 +381,15 @@ public class LiepinJobService implements JobPlatformService {
                         liepin.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
                     }
                     liepin.setProgressCallback(liepinCallback);
-                    liepin.setShouldStopCallback(this::shouldStop);
+                    liepin.setShouldStopCallback(() -> cancelled.getAsBoolean()
+                        || (scan != null && scan.outbound() && !scan.maySubmit()));
                     liepin.prepare();
 
-                    Liepin.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                            () -> liepin.execute(mode, requestedAutoDeliver), Liepin.RunSummary::hitLoginExpired);
+                    Liepin.RunSummary sub = shared
+                        ? playwrightManager.callReadOnlyMonitor(PLATFORM, () -> cancelled.getAsBoolean() || !scan.ownsBrowser(),
+                                () -> liepin.execute(mode, false), Liepin.RunSummary::hitLoginExpired)
+                        : playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                                () -> DeliveryAttempt.automatic(scan, () -> liepin.execute(mode, confirmedMode)), Liepin.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -382,24 +411,35 @@ public class LiepinJobService implements JobPlatformService {
                         }
                         if (sub.hitSecurityVerify() || sub.hitLoginExpired() || sub.stoppedByUser()) break;
                     }
-                    if (idx + 1 < executionTracks.size() && !shouldStop()) {
-                        try { Thread.sleep(2500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                    if (idx + 1 < executionTracks.size() && !cancelled.getAsBoolean()) {
+                        try {
+                            for (int i = 0; i < 25 && !cancelled.getAsBoolean(); i++) Thread.sleep(100);
+                        } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
                     }
                 }
                 summary = anyRes ? new Liepin.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, Map.copyOf(trackNewJobs), hitLoginExpired) : null;
             }
-            if (summary != null && summary.hitSecurityVerify()) {
+            boolean sameSession = generation == playwrightManager.sessionGeneration(PLATFORM);
+            if (sameSession && summary != null && summary.hitSecurityVerify()) {
                 keepScheduledPageOpen = true;
                 platformRiskCooldown.recordPause(PLATFORM, Instant.now());
-            } else if (summary != null && !summary.hitLoginExpired()) {
+            } else if (sameSession && summary != null && !summary.hitLoginExpired()) {
                 playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
             }
+
+            // 页面和监听收尾后即归还浏览器，账号与维护保护持续到 finally。
+            playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
+            ephemeralScheduledPage = null;
+            playwrightManager.resumeLiepinMonitoring();
+            monitoringPaused = false;
+            if (scan != null) scan.releaseBrowser();
 
             // 扫描后按执行轨道自动刷新猎聘 10 维规则预筛评分
             if (summary != null && (summary.newJobCount() > 0 || summary.listRefreshedCount() > 0)) {
                 rescoreLiepinJobsQuietly(trackSvc, executedTracks);
             }
-            if (summary != null && summary.newJobCount() > 0 && notificationRhythmServiceProvider != null) {
+            if (summary != null && summary.newJobCount() > 0 && notificationRhythmServiceProvider != null
+                    && generation == playwrightManager.sessionGeneration(PLATFORM)) {
                 var rhythmSvc = notificationRhythmServiceProvider.getIfAvailable();
                 if (rhythmSvc != null) {
                     rhythmSvc.onPlatformScanCompletedAsync(PLATFORM, summary.newJobIdsByTrack(), summary.newJobIds());
@@ -510,20 +550,16 @@ public class LiepinJobService implements JobPlatformService {
             currentPlannedTrackNames = Collections.emptyList();
             currentProgressCurrent = null;
             currentProgressTotal = null;
-            if (monitorCoordinator != null) {
-                monitorCoordinator.setActiveTrack(PLATFORM, null, null);
-            }
+            if (scan != null) scan.setTrack(null, null);
             if (ephemeralScheduledPage != null) {
                 try {
                     playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
                 } catch (Exception ignored) {}
             }
             try {
-                playwrightManager.resumeLiepinMonitoring();
+                if (monitoringPaused) playwrightManager.resumeLiepinMonitoring();
             } catch (Exception ignored) {}
-            if (slotAcquired && monitorCoordinator != null) {
-                monitorCoordinator.releaseBrowserSlot(PLATFORM);
-            }
+            if (scan != null) scan.close();
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
         }
@@ -582,15 +618,18 @@ public class LiepinJobService implements JobPlatformService {
             }
         }
 
+        Page deliveryPage = null;
         try {
             runningSince = System.currentTimeMillis();
             currentTaskMode = "SINGLE_DELIVER";
 
             playwrightManager.ensurePlatformReady(PLATFORM);
-            Page page = playwrightManager.getLiepinPage();
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM);
+            deliveryPage = page;
             if (page == null) {
                 result.put("success", false);
-                result.put("message", "猎聘页面未初始化");
+                result.put("skipped", true);
+                result.put("message", "未能打开后台工作页，已保留原页面，未发送");
                 return result;
             }
             if (!playwrightManager.isLoggedIn(PLATFORM)) {
@@ -658,6 +697,10 @@ public class LiepinJobService implements JobPlatformService {
             result.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "猎聘沟通失败"));
             return result;
         } finally {
+            if (deliveryPage != null) {
+                playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, deliveryPage,
+                        Boolean.TRUE.equals(result.get("riskPaused")) || Boolean.TRUE.equals(result.get("unconfirmed")));
+            }
             runningSince = 0L;
             currentTaskMode = "IDLE";
             try {
@@ -683,7 +726,7 @@ public class LiepinJobService implements JobPlatformService {
                 int totalUpdated = 0;
                 for (var tr : executedTracks) {
                     var trProfile = trackSvc.getProfileForTrack(tr.getId());
-                    if (trProfile != null) totalUpdated += scoringSvc.rescoreAllJobs(PLATFORM, trProfile, tr.getId());
+                    if (trProfile != null) totalUpdated += scoringSvc.rescoreAfterScan(PLATFORM, trProfile, tr.getId());
                 }
                 log.info("猎聘采集后自动完成 {} 个求职岗位 10 维规则预筛重算：更新 {} 条", executedTracks.size(), totalUpdated);
                 return;
@@ -691,7 +734,7 @@ public class LiepinJobService implements JobPlatformService {
             PreferenceProfileService profileSvc = preferenceProfileServiceProvider != null ? preferenceProfileServiceProvider.getIfAvailable() : null;
             if (profileSvc != null) {
                 var profile = profileSvc.getOrCreateActiveProfile();
-                int updated = scoringSvc.rescoreAllJobs(PLATFORM, profile);
+                int updated = scoringSvc.rescoreAfterScan(PLATFORM, profile, null);
                 log.info("猎聘采集后自动完成 10 维规则预筛重算：更新 {} 条", updated);
             }
         } catch (Exception e) {
@@ -721,11 +764,12 @@ public class LiepinJobService implements JobPlatformService {
         }
     }
 
-    private synchronized void recordRunHistory(BossJobService.RunHistoryItem item) {
+    private void recordRunHistory(BossJobService.RunHistoryItem item) {
         if (item == null) return;
-        recentRuns.addFirst(item);
-        while (recentRuns.size() > MAX_RECENT_RUNS) {
-            recentRuns.removeLast();
+        if (scanHistory != null) scanHistory.record("liepin", item);
+        synchronized (this) {
+            recentRuns.addFirst(item);
+            while (recentRuns.size() > MAX_RECENT_RUNS) recentRuns.removeLast();
         }
     }
 
@@ -779,13 +823,18 @@ public class LiepinJobService implements JobPlatformService {
     }
 
     public boolean shouldStop() {
-        return taskState.isStopping();
+        return taskState.isStopping()
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested(PLATFORM));
     }
 
     public long runningForMillis() {
         if (!taskState.isRunning() || runningSince <= 0L) return 0L;
         return Math.max(0L, System.currentTimeMillis() - runningSince);
     }
+
+    public String currentScanId() { return taskState.scanId(); }
+
+    public boolean stopScan(String runId) { return taskState.requestStop(runId); }
 
     public String getCurrentTaskMode() {
         return currentTaskMode;

@@ -6,6 +6,7 @@ import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.Route;
 import com.zeqi.application.entity.LiepinEntity;
 import com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformCapabilities;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
@@ -82,7 +83,7 @@ class LiepinBatchDeliveryTest {
             });
             var manager = mock(PlaywrightManager.class);
             var page = context.newPage();
-            when(manager.getLiepinPage()).thenReturn(page);
+            when(manager.preservePlatformPageIfUserBrowsing("liepin")).thenReturn(page);
             when(manager.isLoggedIn("liepin")).thenReturn(true);
             doAnswer(i -> ((Callable<?>) i.getArgument(1)).call()).when(manager)
                     .callTrackingLoginExpiry(eq("liepin"), any(), any());
@@ -98,9 +99,11 @@ class LiepinBatchDeliveryTest {
             when(settings.getLiepinConfig()).thenReturn(new LiepinConfig());
             var service = new LiepinJobService(manager, settings, provider, db, mock(PlatformRiskCooldown.class));
             var adapter = mock(PlatformJobAdapter.class);
+            when(adapter.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true).build());
             when(adapter.platform()).thenReturn("liepin");
             when(adapter.getJobById(anyLong())).thenAnswer(i -> LiepinPlatformJobAdapter.toCanonical(job(i.getArgument(0))));
-            var batch = new ManualBatchDeliverService(null, null, service, null, null, null, null, db, null, null,
+            var executor = new PlatformDeliveryExecutors().liepinDeliveryExecutor(service, db);
+            var batch = new ManualBatchDeliverService(List.of(executor),
                     new PlatformJobAdapterRegistry(List.of(adapter)), mock(ApplicationTrackerService.class));
             try {
                 batch.startBatch("liepin", List.of(item(100001), item(100002), item(100003)));

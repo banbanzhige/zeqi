@@ -29,7 +29,7 @@ public class LiepinPlatformJobAdapter implements PlatformJobAdapter {
     @Autowired(required = false)
     private BossService bossService;
 
-    private static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
+    static final PlatformCapabilities CAPABILITIES = PlatformCapabilities.builder()
             .platform(ScoringModels.PLATFORM_LIEPIN)
             .displayName("猎聘")
             .shortLabel("猎聘")
@@ -41,6 +41,7 @@ public class LiepinPlatformJobAdapter implements PlatformJobAdapter {
             .supportsAutoDeliver(true)
             .supportsSingleDeliver(true)
             .supportsMonitor(true)
+            .supportsInterleavedRead(true)
             .scoringEnabled(true)
             .build();
 

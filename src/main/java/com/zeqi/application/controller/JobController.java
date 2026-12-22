@@ -43,7 +43,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -58,6 +57,9 @@ import java.util.stream.Collectors;
 @CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class JobController {
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
+
     private static final ObjectMapper objectMapper = new ObjectMapper();
 
     // Services / Managers
@@ -617,6 +619,19 @@ public class JobController {
     ) {
         Map<String, Object> response = new HashMap<>();
         try {
+            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
+            var savedJob51Config = job51Service.getFirstConfig();
+            boolean readOnly = Boolean.FALSE.equals(requestedAutoDeliver)
+                    || (requestedAutoDeliver == null && !Integer.valueOf(1).equals(
+                    savedJob51Config == null ? null : savedJob51Config.getAutoDeliver()));
+            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning(ScoringModels.PLATFORM_JOB51)
+                    && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(ScoringModels.PLATFORM_JOB51))) {
+                response.put("success", false);
+                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("status", "busy");
+                return ResponseEntity.badRequest().body(response);
+            }
+
             if (!playwrightManager.ensureLoggedInOrWake("51job")) {
                 response.put("success", false);
                 response.put("message", playwrightManager.isPlatformReady("51job")
@@ -631,18 +646,10 @@ public class JobController {
                 response.put("status", "running");
                 return ResponseEntity.badRequest().body(response);
             }
-            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning(ScoringModels.PLATFORM_JOB51)) {
-                response.put("success", false);
-                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
-                response.put("status", "busy");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            Boolean requestedAutoDeliver = parseOptionalBoolean(body != null ? body.get("autoDeliver") : null);
             Long requestedTrackId = trackIdParam != null && trackIdParam > 0
                     ? trackIdParam
                     : parseOptionalLong(body != null ? body.get("trackId") : null);
-            CompletableFuture.runAsync(() -> job51JobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
+            Thread.startVirtualThread(() -> job51JobService.executeDelivery(requestedAutoDeliver, requestedTrackId, pm -> {
                 sendJob51Progress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
             }));
@@ -718,7 +725,8 @@ public class JobController {
 
     @PostMapping("/51job/jobs/{id}/deliver")
     public ResponseEntity<Map<String, Object>> deliverSingle51job(@PathVariable Long id) {
-        Map<String, Object> result = job51JobService.deliverSingleJob(id);
+        var result = manualDeliveries == null ? job51JobService.deliverSingleJob(id)
+                : manualDeliveries.legacy("job51", id, () -> job51JobService.deliverSingleJob(id));
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

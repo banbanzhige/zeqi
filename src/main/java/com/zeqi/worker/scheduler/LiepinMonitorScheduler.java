@@ -5,6 +5,7 @@ import com.zeqi.application.scoring.service.AiAdvisorService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.liepin.Liepin;
 import com.zeqi.worker.liepin.LiepinConfig;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -21,7 +22,6 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
 /**
@@ -56,6 +56,7 @@ public class LiepinMonitorScheduler {
     @Autowired(required = false)
     private com.zeqi.application.scoring.service.PendingQueueCountService pendingQueueCountService;
 
+    private final java.util.concurrent.atomic.AtomicBoolean scanClaimed = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile boolean monitorEnabledSnapshot;
 
     private final com.zeqi.worker.utils.PendingQueueWaterlineGuard waterlineGuard =
@@ -91,26 +92,30 @@ public class LiepinMonitorScheduler {
             nextScanAt = null;
             return;
         }
-        if (pausedByRisk) {
+        if (pausedByRisk || liepinJobService.isInRiskCooldown()) {
             return;
         }
 
         LocalDateTime now = LocalDateTime.now();
         if (!PlatformMonitorCoordinator.isWithinActiveHours(config.getMonitorActiveHours(), now.toLocalTime())) {
+            nextScanAt = PlatformMonitorCoordinator.nextActiveTime(config.getMonitorActiveHours(), now, nextScanAt);
             lastMessage = "当前处于静默时段（允许时段: " + config.getMonitorActiveHours() + "）";
             return;
         }
 
-        if (liepinJobService.isRunning()) {
+        if (liepinJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy(PLATFORM))) {
             return;
         }
-        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
+        boolean readOnly = !Boolean.TRUE.equals(config.getAutoDeliver());
+        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)
+                && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(PLATFORM))) {
             lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
             return;
         }
 
         if (nextScanAt == null) {
-            nextScanAt = now.plusSeconds(15);
+            nextScanAt = com.zeqi.worker.service.ScanHistory.initialDue(now, 15, config.getMonitorIntervalMinutes(),
+                    liepinJobService.getLastRun());
             lastMessage = "猎聘监控已就绪，即将开始首轮扫描";
             return;
         }
@@ -135,49 +140,73 @@ public class LiepinMonitorScheduler {
             }
         }
 
-        if (playwrightManager != null && playwrightManager.isUserActiveInControlledBrowser()) {
-            lastMessage = "检测到你正在招聘浏览器中操作，已顺延本轮猎聘定时监控（2 分钟后重试）";
-            nextScanAt = now.plusMinutes(2);
-            log.debug("猎聘定时监控避让活跃浏览器操作，顺延至 {}", nextScanAt.format(DT_FMT));
+        if (!scanClaimed.compareAndSet(false, true)) {
             return;
         }
-
-        boolean ready;
-        try {
-            ready = playwrightManager.ensureLoggedInOrWake(PLATFORM);
-        } catch (Exception e) {
-            log.warn("定时监控唤醒猎聘抓岗浏览器校验登录态失败: {}", e.getMessage());
-            lastMessage = "猎聘抓岗浏览器唤醒失败，跳过本轮定时监控";
-            scheduleNext(config.getMonitorIntervalMinutes());
-            return;
-        }
-        if (!ready) {
-            lastMessage = "猎聘未登录，跳过本轮定时监控";
-            if (notificationRhythmService != null) {
-                notificationRhythmService.onPlatformAlertAsync(
-                        PLATFORM,
-                        com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
-                        "猎聘登录态已失效，定时监控暂时跳过，请打开择栖重新扫码登录。");
+        LiepinConfig finalConfig = config;
+        dispatchClaimed(() -> {
+            if (playwrightManager != null && playwrightManager.isUserActiveInControlledBrowser()) {
+                lastMessage = "检测到你正在招聘浏览器中操作，已顺延本轮猎聘定时监控（2 分钟后重试）";
+                nextScanAt = LocalDateTime.now().plusMinutes(2);
+                log.debug("猎聘定时监控避让活跃浏览器操作，顺延至 {}", nextScanAt.format(DT_FMT));
+                return;
             }
-            scheduleNext(config.getMonitorIntervalMinutes());
-            return;
-        }
 
-        runScanAsync(null, "SCHEDULED");
+            boolean ready;
+            try {
+                ready = playwrightManager.ensureLoggedInOrWake(PLATFORM);
+            } catch (Exception e) {
+                log.warn("定时监控唤醒猎聘抓岗浏览器校验登录态失败: {}", e.getMessage());
+                lastMessage = "猎聘抓岗浏览器唤醒失败，跳过本轮定时监控";
+                scheduleNext(finalConfig.getMonitorIntervalMinutes());
+                return;
+            }
+            if (!ready) {
+                lastMessage = "猎聘未登录，跳过本轮定时监控";
+                if (notificationRhythmService != null) {
+                    notificationRhythmService.onPlatformAlertAsync(
+                            PLATFORM,
+                            com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
+                            "猎聘登录态已失效，定时监控暂时跳过，请打开择栖重新扫码登录。");
+                }
+                scheduleNext(finalConfig.getMonitorIntervalMinutes());
+                return;
+            }
+
+            runScan(null, "SCHEDULED", Boolean.TRUE.equals(finalConfig.getAutoDeliver()) ? null : Boolean.FALSE, null);
+        });
     }
 
-    public synchronized Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
+    private void dispatchClaimed(Runnable operation) {
+        try {
+            Thread.ofVirtual().name("liepin-monitor").start(() -> {
+                try {
+                    operation.run();
+                } catch (Exception e) {
+                    log.warn("猎聘监控任务执行异常", e);
+                    lastMessage = "本次猎聘扫描未完成，请稍后重试";
+                } finally {
+                    scanClaimed.set(false);
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            scanClaimed.set(false);
+            throw failure;
+        }
+    }
+
+    public Map<String, Object> triggerScanNow(Consumer<JobProgressMessage> progressListener) {
         return triggerScanNow(progressListener, null, (Long) null);
     }
 
-    public synchronized Map<String, Object> triggerScanNow(
+    public Map<String, Object> triggerScanNow(
             Consumer<JobProgressMessage> progressListener,
             Boolean requestedAutoDeliver
     ) {
         return triggerScanNow(progressListener, requestedAutoDeliver, (Long) null);
     }
 
-    public synchronized Map<String, Object> triggerScanNow(
+    public Map<String, Object> triggerScanNow(
             Consumer<JobProgressMessage> progressListener,
             Boolean requestedAutoDeliver,
             Long requestedTrackId
@@ -186,7 +215,7 @@ public class LiepinMonitorScheduler {
                 requestedTrackId != null && requestedTrackId > 0 ? List.of(requestedTrackId) : null);
     }
 
-    public synchronized Map<String, Object> triggerScanNowForTracks(
+    public Map<String, Object> triggerScanNowForTracks(
             Consumer<JobProgressMessage> progressListener,
             Boolean requestedAutoDeliver,
             List<Long> requestedTrackIds
@@ -201,26 +230,42 @@ public class LiepinMonitorScheduler {
             resp.put("message", "请先在「采集方向设置」为猎聘启用要采集的方向");
             return resp;
         }
-        if (liepinJobService.isRunning()) {
+        if (liepinJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy(PLATFORM))) {
             resp.put("success", false);
             resp.put("message", "猎聘任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)) {
+        boolean readOnly = Boolean.FALSE.equals(requestedAutoDeliver)
+                || (requestedAutoDeliver == null && (configService == null
+                || !Boolean.TRUE.equals(configService.getLiepinConfig().getAutoDeliver())));
+        if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)
+                && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(PLATFORM))) {
             resp.put("success", false);
             resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
             return resp;
         }
-        if (!playwrightManager.ensureLoggedInOrWake(PLATFORM)) {
+        if (!scanClaimed.compareAndSet(false, true)) {
             resp.put("success", false);
-            resp.put("message", playwrightManager.isPlatformReady(PLATFORM)
-                    ? "猎聘未登录或会话已失效，请点击登录并扫码后重试"
-                    : "请先在浏览器中登录猎聘");
+            resp.put("message", "猎聘任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
-        pausedByRisk = false;
-        pauseReason = null;
-        runScanAsync(progressListener, "MANUAL", requestedAutoDeliver, requestedTrackIds);
+        boolean dispatched = false;
+        try {
+            if (!playwrightManager.ensureLoggedInOrWake(PLATFORM)) {
+                resp.put("success", false);
+                resp.put("message", playwrightManager.isPlatformReady(PLATFORM)
+                        ? "猎聘未登录或会话已失效，请点击登录并扫码后重试"
+                        : "请先在浏览器中登录猎聘");
+                return resp;
+            }
+            pausedByRisk = false;
+            pauseReason = null;
+            List<Long> ids = requestedTrackIds == null ? null : List.copyOf(requestedTrackIds);
+            dispatched = true;
+            dispatchClaimed(() -> runScan(progressListener, "MANUAL", requestedAutoDeliver, ids));
+        } finally {
+            if (!dispatched) scanClaimed.set(false);
+        }
         resp.put("success", true);
         resp.put("message", hasMultiIds
                 ? "已启动猎聘指定 " + requestedTrackIds.size() + " 个方向增量快扫"
@@ -249,9 +294,10 @@ public class LiepinMonitorScheduler {
                     pausedByRisk = false;
                     pauseReason = null;
                 }
-                if (!pausedByRisk && nextScanAt == null) {
-                    nextScanAt = LocalDateTime.now().plusSeconds(15);
-                    lastMessage = "猎聘定时监控已开启，即将开始扫描";
+                if (!pausedByRisk) {
+                    nextScanAt = com.zeqi.worker.service.ScanHistory.afterEdit(LocalDateTime.now(), 15,
+                            config.getMonitorIntervalMinutes(), config.getMonitorActiveHours(), liepinJobService.getLastRun());
+                    lastMessage = "已按最新巡检计划排期";
                 }
             }
         } catch (Exception e) {
@@ -400,6 +446,25 @@ public class LiepinMonitorScheduler {
         return status;
     }
 
+    public boolean stopScan(String runId) { return liepinJobService.stopScan(runId); }
+
+    public Map<String, Object> queueStatus() {
+        var status = getCachedStatus();
+        String id = liepinJobService.currentScanId();
+        status.put("runId", id);
+        status.put("isRunning", id != null);
+        status.put("stopping", id != null && liepinJobService.isStopping());
+        status.put("currentTriggerSource", liepinJobService.getCurrentTriggerSource());
+        status.put("currentTaskMode", liepinJobService.getCurrentTaskMode());
+        MonitorProgress.putTrack(status, liepinJobService.getCurrentActiveTrackId(),
+                liepinJobService.getCurrentActiveTrackName(), liepinJobService.getCurrentActiveTrackIndex(),
+                liepinJobService.getCurrentTotalActiveTracks());
+        status.put("recentRuns", liepinJobService.getRecentRuns());
+        LocalDateTime next = nextScanAt;
+        status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));
+        return status;
+    }
+
     private Map<String, Object> getCachedStatus() {
         Map<String, Object> status = new LinkedHashMap<>();
         BossJobService.RunHistoryItem lastRun = liepinJobService.getLastRun();
@@ -424,105 +489,104 @@ public class LiepinMonitorScheduler {
         return status;
     }
 
-    private void runScanAsync(Consumer<JobProgressMessage> progressListener, String triggerSource) {
-        runScanAsync(progressListener, triggerSource, null, null);
-    }
-
-    private void runScanAsync(
+    private void runScan(
             Consumer<JobProgressMessage> progressListener,
             String triggerSource,
             Boolean requestedAutoDeliver,
             List<Long> requestedTrackIds
     ) {
+        LiepinConfig config = configService.getLiepinConfig();
+        if ("SCHEDULED".equals(triggerSource) && !Boolean.TRUE.equals(config.getMonitorEnabled())) {
+            nextScanAt = null;
+            lastMessage = "猎聘定时监控已关闭";
+            return;
+        }
         lastMessage = "正在执行猎聘增量快扫...";
-        CompletableFuture.runAsync(() -> {
-            LiepinConfig config = configService.getLiepinConfig();
-            java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
-            Consumer<JobProgressMessage> callback = pm -> {
-                if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
-                    deferredSkipMsg.set(pm.getMessage());
-                }
-                if (progressListener != null) {
-                    progressListener.accept(pm);
-                } else if (defaultProgressBroadcaster != null) {
-                    defaultProgressBroadcaster.accept(pm);
-                }
-                log.info("[liepin-monitor] {}", pm.getMessage());
-            };
-            Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
-            boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
-            Liepin.RunSummary summary = hasMultiIds
-                    ? liepinJobService.executeMonitorScanForTracks(callback, triggerSource, requestedAutoDeliver, requestedTrackIds)
-                    : singleTrackId != null
-                    ? liepinJobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver, singleTrackId)
-                    : liepinJobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver);
+        java.util.concurrent.atomic.AtomicReference<String> deferredSkipMsg = new java.util.concurrent.atomic.AtomicReference<>();
+        Consumer<JobProgressMessage> callback = pm -> {
+            if (pm != null && pm.getMessage() != null && pm.getMessage().contains("顺延")) {
+                deferredSkipMsg.set(pm.getMessage());
+            }
+            if (progressListener != null) {
+                progressListener.accept(pm);
+            } else if (defaultProgressBroadcaster != null) {
+                defaultProgressBroadcaster.accept(pm);
+            }
+            log.info("[liepin-monitor] {}", pm.getMessage());
+        };
+        Long singleTrackId = (requestedTrackIds != null && requestedTrackIds.size() == 1) ? requestedTrackIds.get(0) : null;
+        boolean hasMultiIds = requestedTrackIds != null && requestedTrackIds.size() > 1;
+        Liepin.RunSummary summary = hasMultiIds
+                ? liepinJobService.executeMonitorScanForTracks(callback, triggerSource, requestedAutoDeliver, requestedTrackIds)
+                : singleTrackId != null
+                ? liepinJobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver, singleTrackId)
+                : liepinJobService.executeMonitorScan(callback, triggerSource, requestedAutoDeliver);
 
-            lastScanAt = LocalDateTime.now();
-            if (summary != null) {
-                lastScannedCount = summary.scannedCount();
-                lastNewJobCount = summary.newJobCount();
-                lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
-                lastDeliveredCount = summary.deliveredCount();
-                if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
-                    lastMessage = "猎聘登录态已失效，请重新登录";
-                    if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
-                        notificationRhythmService.onPlatformAlertAsync(
-                                PLATFORM,
-                                com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
-                                "猎聘定时监控检测到登录态已失效，请打开本机择栖重新登录猎聘。");
-                    }
-                    if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
-                        scheduleNext(config.getMonitorIntervalMinutes());
-                    } else {
-                        nextScanAt = null;
-                    }
-                    return;
+        lastScanAt = LocalDateTime.now();
+        if (summary != null) {
+            lastScannedCount = summary.scannedCount();
+            lastNewJobCount = summary.newJobCount();
+            lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
+            lastDeliveredCount = summary.deliveredCount();
+            if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
+                lastMessage = "猎聘登录态已失效，请重新登录";
+                if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
+                    notificationRhythmService.onPlatformAlertAsync(
+                            PLATFORM,
+                            com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
+                            "猎聘定时监控检测到登录态已失效，请打开本机择栖重新登录猎聘。");
                 }
-                if (summary.hitSecurityVerify()) {
-                    pausedByRisk = true;
-                    pauseReason = "触发猎聘安全验证，已自动暂停监控，请完成后点击「立即恢复快扫」";
-                    lastMessage = pauseReason;
+                if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+                    scheduleNext(config.getMonitorIntervalMinutes());
+                } else {
                     nextScanAt = null;
-                    if (notificationRhythmService != null) {
-                        notificationRhythmService.onPlatformAlertAsync(
-                                PLATFORM,
-                                com.zeqi.application.notification.dto.NotificationModels.EVENT_SECURITY_VERIFY,
-                                pauseReason);
-                    }
-                    return;
                 }
-                lastMessage = String.format("猎聘扫描 %d 条，新发现 %d 条，沟通 %d 条",
-                        summary.scannedCount(), summary.newJobCount(), summary.deliveredCount());
-                if (aiAdvisorService != null && !summary.newJobIds().isEmpty()) {
-                    try {
-                        Map<Long, List<Long>> byTrack = summary.newJobIdsByTrack();
-                        if (byTrack != null && !byTrack.isEmpty()) {
-                            for (var entry : byTrack.entrySet()) {
-                                if (entry.getValue() != null && !entry.getValue().isEmpty()) {
-                                    aiAdvisorService.enqueueNewJobsFromScan(PLATFORM, entry.getValue(), entry.getKey());
-                                }
-                            }
-                        } else {
-                            aiAdvisorService.enqueueNewJobsFromScan(PLATFORM, summary.newJobIds());
-                        }
-                    } catch (Exception ex) {
-                        log.warn("猎聘扫描结束后触发 AI 参谋自动入池异常: {}", ex.getMessage());
-                    }
-                }
-                if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
-                    commAutoSyncScheduler.notifyScanCompleted(PLATFORM);
-                }
-            } else {
-                String deferred = deferredSkipMsg.get();
-                lastMessage = deferred != null ? deferred : "本轮猎聘扫描未返回结果（可能未登录或浏览器正忙）";
+                return;
             }
-
-            if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
-                scheduleNext(config.getMonitorIntervalMinutes());
-            } else {
+            if (summary.hitSecurityVerify()) {
+                pausedByRisk = true;
+                pauseReason = "触发猎聘安全验证，已自动暂停监控，请完成后点击「立即恢复快扫」";
+                lastMessage = pauseReason;
                 nextScanAt = null;
+                if (notificationRhythmService != null) {
+                    notificationRhythmService.onPlatformAlertAsync(
+                            PLATFORM,
+                            com.zeqi.application.notification.dto.NotificationModels.EVENT_SECURITY_VERIFY,
+                            pauseReason);
+                }
+                return;
             }
-        });
+            lastMessage = String.format("猎聘扫描 %d 条，新发现 %d 条，沟通 %d 条",
+                    summary.scannedCount(), summary.newJobCount(), summary.deliveredCount());
+            if (aiAdvisorService != null && !summary.newJobIds().isEmpty()) {
+                try {
+                    Map<Long, List<Long>> byTrack = summary.newJobIdsByTrack();
+                    if (byTrack != null && !byTrack.isEmpty()) {
+                        for (var entry : byTrack.entrySet()) {
+                            if (entry.getValue() != null && !entry.getValue().isEmpty()) {
+                                aiAdvisorService.enqueueNewJobsFromScan(PLATFORM, entry.getValue(), entry.getKey());
+                            }
+                        }
+                    } else {
+                        aiAdvisorService.enqueueNewJobsFromScan(PLATFORM, summary.newJobIds());
+                    }
+                } catch (Exception ex) {
+                    log.warn("猎聘扫描结束后触发 AI 参谋自动入池异常: {}", ex.getMessage());
+                }
+            }
+            if (commAutoSyncScheduler != null && !summary.stoppedByUser()) {
+                commAutoSyncScheduler.notifyScanCompleted(PLATFORM);
+            }
+        } else {
+            String deferred = deferredSkipMsg.get();
+            lastMessage = deferred != null ? deferred : "本轮猎聘扫描未返回结果（可能未登录或浏览器正忙）";
+        }
+
+        if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+            scheduleNext(config.getMonitorIntervalMinutes());
+        } else {
+            nextScanAt = null;
+        }
     }
 
     private void scheduleNext(Integer intervalMinutes) {

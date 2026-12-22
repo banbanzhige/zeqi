@@ -14,6 +14,8 @@ import com.zeqi.worker.boss.Boss;
 import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.manager.ReadOnlyBrowserSteps;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zeqi.worker.utils.Bot;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
 import com.microsoft.playwright.Page;
@@ -72,7 +74,7 @@ public class BossJobService implements JobPlatformService {
     private static final String PLATFORM = "boss";
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final int MAX_RECENT_RUNS = 10;
+    private static final int MAX_RECENT_RUNS = 20;
 
     public record RunHistoryItem(
             String mode,
@@ -121,7 +123,7 @@ public class BossJobService implements JobPlatformService {
     private ObjectProvider<com.zeqi.application.notification.service.NotificationRhythmService> notificationRhythmServiceProvider;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
-    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+    private PlatformMonitorCoordinator monitorCoordinator;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private ObjectProvider<com.zeqi.application.scoring.service.PlatformExpectationService> expectationServiceProvider;
@@ -144,6 +146,13 @@ public class BossJobService implements JobPlatformService {
     private volatile Integer currentProgressCurrent = null;
     private volatile Integer currentProgressTotal = null;
     private final Deque<RunHistoryItem> recentRuns = new ArrayDeque<>();
+    private com.zeqi.worker.service.ScanHistory scanHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreScanHistory(com.zeqi.worker.service.ScanHistory history) {
+        scanHistory = history;
+        recentRuns.addAll(history.recent("boss"));
+    }
 
     @Override
     public void executeDelivery(Consumer<JobProgressMessage> progressCallback) {
@@ -227,11 +236,27 @@ public class BossJobService implements JobPlatformService {
             }
             rawCb.accept(pm);
         };
-        if (!taskState.tryStart()) {
+        if (!taskState.tryStartScan()) {
             rawCb.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
             return null;
         }
-        if (monitorCoordinator != null && !monitorCoordinator.tryAcquireBrowserSlot(PLATFORM)) {
+        long scanSession = playwrightManager.sessionGeneration(PLATFORM);
+        boolean sharedRead = false;
+        boolean outbound = !forcePureCollect;
+        if (monitorCoordinator != null && configService != null) {
+            try {
+                var config = configService.getBossConfig();
+                outbound = !forcePureCollect && Boolean.TRUE.equals(config.getAutoGreet());
+                sharedRead = Boss.supportsReadOnlyKeywords(config, mode, forcePureCollect)
+                        && (jobTrackServiceProvider != null || config.getKeywords() != null && !config.getKeywords().isEmpty());
+            }
+            catch (RuntimeException ignored) { /* 读取失败时保持独占，在任务内给出原因。 */ }
+        }
+        var run = monitorCoordinator == null ? null : monitorCoordinator.awaitScan(PLATFORM,
+                sharedRead ? PlatformMonitorCoordinator.Operation.READ_ONLY_STEP
+                        : outbound ? PlatformMonitorCoordinator.Operation.SCAN : PlatformMonitorCoordinator.Operation.EXCLUSIVE_READ,
+                () -> shouldStop() || scanSession != playwrightManager.sessionGeneration(PLATFORM), Duration.ofSeconds(20));
+        if (monitorCoordinator != null && run == null) {
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
             rawCb.accept(JobProgressMessage.warning(PLATFORM, "另一平台正在使用抓取浏览器，请稍候再试"));
@@ -242,6 +267,7 @@ public class BossJobService implements JobPlatformService {
         boolean enteredRunning = false;
         Page ephemeralScheduledPage = null;
         boolean keepScheduledPageOpen = false;
+        boolean browserFinished = false;
         try {
             currentTaskMode = mode.name();
             currentTriggerSource = triggerSource;
@@ -251,17 +277,14 @@ public class BossJobService implements JobPlatformService {
             cb.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensurePlatformReady(PLATFORM);
 
+            if (scanSession != playwrightManager.sessionGeneration(PLATFORM)) return null;
             boolean isScheduled = "SCHEDULED".equalsIgnoreCase(triggerSource);
             if (isScheduled && !playwrightManager.isLoggedIn(PLATFORM)) {
                 cb.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
                 return null;
             }
-            Page page = isScheduled
-                    ? playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM)
-                    : playwrightManager.getBossPage();
-            if (isScheduled) {
-                ephemeralScheduledPage = page;
-            }
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM);
+            ephemeralScheduledPage = page;
             if (page == null) {
                 cb.accept(isScheduled
                         ? JobProgressMessage.warning(PLATFORM, "未能创建不抢焦点的后台标签页，为避免打断当前浏览，本轮定时扫描已顺延")
@@ -289,8 +312,11 @@ public class BossJobService implements JobPlatformService {
 
             BossConfig baseConfig = configService.getBossConfig();
             if (forcePureCollect) {
+                var snapshot = new BossConfig();
+                org.springframework.beans.BeanUtils.copyProperties(baseConfig, snapshot);
+                baseConfig = snapshot;
                 baseConfig.setAutoGreet(false);
-            } else if (!autoGreetingModeMatches(expectedAutoGreet, baseConfig)) {
+            } else if ((!outbound && Boolean.TRUE.equals(baseConfig.getAutoGreet())) || !autoGreetingModeMatches(expectedAutoGreet, baseConfig)) {
                 throw new IllegalStateException(AUTO_GREETING_CHANGED);
             }
             cb.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
@@ -382,10 +408,10 @@ public class BossJobService implements JobPlatformService {
                     boss.setActiveTrackProfile(prefSvc.getOrCreateActiveProfile());
                 }
                 boss.setProgressCallback(bossCallback);
-                boss.setShouldStopCallback(this::shouldStop);
+                boss.setShouldStopCallback(() -> shouldStop()
+                        || (run != null && run.outbound() && !run.maySubmit()));
                 boss.prepare();
-                summary = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                    () -> boss.executeWithSummary(securityVerifyHitsInRun), Boss.RunSummary::hitLoginExpired);
+                summary = executeScanWorker(boss, baseConfig, mode, run, securityVerifyHitsInRun, scanSession);
                 deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
             } else {
                 Map<Long, Integer> detailBudgets = allocateTrackDetailBudgets(executionTracks, effectivePerRunDetail);
@@ -415,9 +441,7 @@ public class BossJobService implements JobPlatformService {
                     currentActiveTrackId = track.getId();
                     currentActiveTrackName = track.getName();
                     currentActiveTrackIndex = idx + 1;
-                    if (monitorCoordinator != null) {
-                        monitorCoordinator.setActiveTrack(PLATFORM, track.getId(), track.getName());
-                    }
+                    if (run != null) run.setTrack(track.getId(), track.getName());
                     String prefix = multiTrackMode ? "[" + track.getName() + "] " : "";
                     if (multiTrackMode) {
                         cb.accept(JobProgressMessage.info(PLATFORM, String.format("轮转至第 %d/%d 个求职岗位「%s」（详情配额 %d，扫描配额 %d）...",
@@ -450,11 +474,12 @@ public class BossJobService implements JobPlatformService {
                         boss.setActiveExpectations(expectSvc.listActiveBindingsForExecution(PLATFORM, track.getId()));
                     }
                     boss.setProgressCallback(bossCallback);
-                    boss.setShouldStopCallback(this::shouldStop);
+                    boss.setShouldStopCallback(() -> shouldStop()
+                        || (run != null && run.outbound() && !run.maySubmit()));
                     boss.prepare();
 
-                    Boss.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                            () -> boss.executeWithSummary(securityVerifyHitsInRun), Boss.RunSummary::hitLoginExpired);
+                    Boss.RunSummary sub = executeScanWorker(boss, runtimeConfig, mode,
+                            run, securityVerifyHitsInRun, scanSession);
                     deliveredImageOutcomes.putAll(boss.getDeliveredImageOutcomes());
                     executedTracks.add(track);
                     // 无详情配额的轨道仍执行快扫，下轮优先获得完整的首卡点击预算。
@@ -514,7 +539,21 @@ public class BossJobService implements JobPlatformService {
             if (summary != null && summary.hitSecurityVerify()) {
                 keepScheduledPageOpen = true;
                 platformRiskCooldown.recordPause(PLATFORM, Instant.now());
-            } else if (summary != null && !summary.hitLoginExpired()) {
+            }
+
+            // 正常纯采集页面收尾后交出浏览器名额，风险页、登录失效和停止现场继续独占保护。
+            if (run != null && !Boolean.TRUE.equals(baseConfig.getAutoGreet())
+                    && summary != null && summary.deliveredCount() == 0
+                    && !summary.hitSecurityVerify() && !summary.hitLoginExpired() && !wasStopped) {
+                playwrightManager.runOnPlaywright(() -> {
+                    if (playwrightManager.sessionGeneration(PLATFORM) == scanSession) {
+                        playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
+                    }
+                });
+                finishScanBrowser(ephemeralScheduledPage, keepScheduledPageOpen);
+                browserFinished = true;
+                run.releaseBrowser();
+            } else if (summary != null && !summary.hitSecurityVerify() && !summary.hitLoginExpired()) {
                 playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
             }
 
@@ -535,31 +574,53 @@ public class BossJobService implements JobPlatformService {
             }
 
             // 扫描完成后按执行过的求职岗位分别刷新本地 10 维规则预筛分（纯本地，0 AI 消耗）
+            boolean scoreFailed = false;
             if (summary != null) {
                 cb.accept(JobProgressMessage.info(PLATFORM, "扫描结束，正在按求职岗位刷新本地规则预筛分..."));
                 try {
-                    PreferenceProfileService prefSvc = preferenceProfileServiceProvider.getIfAvailable();
-                    PreScreenScoringService scoreSvc = preScreenScoringServiceProvider.getIfAvailable();
+                    PreferenceProfileService prefSvc = preferenceProfileServiceProvider == null
+                            ? null : preferenceProfileServiceProvider.getIfAvailable();
+                    PreScreenScoringService scoreSvc = preScreenScoringServiceProvider == null
+                            ? null : preScreenScoringServiceProvider.getIfAvailable();
                     if (scoreSvc != null) {
                         if (trackSvc != null && !executedTracks.isEmpty()) {
                             for (var tr : executedTracks) {
                                 ScoringModels.PreferenceProfileDto trProfile = trackSvc.getProfileForTrack(tr.getId());
-                                if (trProfile != null) {
-                                    scoreSvc.rescoreAllJobs(ScoringModels.PLATFORM_BOSS, trProfile, tr.getId());
+                                if (browserFinished) {
+                                    int written = scoreSvc.rescoreAfterScan(PLATFORM, trProfile, tr.getId());
+                                    if (written == 0 && !trackNewJobs.getOrDefault(tr.getId(), List.of()).isEmpty()) {
+                                        scoreFailed = true;
+                                    }
+                                } else if (trProfile != null) {
+                                    scoreSvc.rescoreAllJobs(PLATFORM, trProfile, tr.getId());
                                 }
                             }
                         } else if (prefSvc != null) {
                             ScoringModels.PreferenceProfileDto profile = prefSvc.getOrCreateActiveProfile();
-                            scoreSvc.rescoreAllBossJobs(profile);
+                            if (browserFinished) {
+                                scoreFailed = scoreSvc.rescoreAfterScan(PLATFORM, profile, null) == 0
+                                        && !summary.newJobIds().isEmpty();
+                            } else {
+                                scoreSvc.rescoreAllBossJobs(profile);
+                            }
+                        } else {
+                            scoreFailed = true;
                         }
+                    } else {
+                        scoreFailed = true;
                     }
                 } catch (Exception scoreErr) {
+                    scoreFailed = true;
                     log.warn("扫描后刷新规则预筛与观测状态失败（不影响扫描结果）: {}", scoreErr.getMessage());
                 }
             }
 
             var rhythmSvc = notificationRhythmServiceProvider != null ? notificationRhythmServiceProvider.getIfAvailable() : null;
-            if (summary != null && rhythmSvc != null) {
+            if (scanSession != playwrightManager.sessionGeneration(PLATFORM)) {
+                log.debug("本轮账号已变化，跳过旧任务的匹配提醒");
+            } else if (scoreFailed && browserFinished) {
+                cb.accept(JobProgressMessage.warning(PLATFORM, "本轮评分未完成，岗位已保存，暂不发送匹配提醒"));
+            } else if (summary != null && rhythmSvc != null) {
                 rhythmSvc.onPlatformScanCompletedAsync(ScoringModels.PLATFORM_BOSS, summary.newJobIdsByTrack(), summary.newJobIds());
             } else if (summary != null && summary.qualifiedNewJobs() != null && !summary.qualifiedNewJobs().isEmpty()) {
                 String notifyTag = executedTracks.size() == 1 ? executedTracks.get(0).getName()
@@ -684,18 +745,53 @@ public class BossJobService implements JobPlatformService {
             currentPlannedTrackNames = java.util.Collections.emptyList();
             currentProgressCurrent = null;
             currentProgressTotal = null;
-            if (monitorCoordinator != null) {
-                monitorCoordinator.setActiveTrack(PLATFORM, null, null);
+            try {
+                if (!browserFinished) finishScanBrowser(ephemeralScheduledPage, keepScheduledPageOpen);
+                if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
+            } finally {
+                if (run != null) run.close();
+                taskState.finish();
             }
-            if (ephemeralScheduledPage != null) {
-                try {
-                    playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, ephemeralScheduledPage, keepScheduledPageOpen);
-                } catch (Exception ignored) {}
+        }
+    }
+
+    public static boolean supportsReadSteps(BossConfig config) {
+        return Boss.supportsReadOnlyKeywords(config, Boss.ExecutionMode.MONITOR_SCAN, false);
+    }
+
+    private Boss.RunSummary executeScanWorker(Boss worker, BossConfig config, Boss.ExecutionMode mode,
+                                               PlatformMonitorCoordinator.Run run, AtomicInteger verifyHits, long session) {
+        if (playwrightManager.sessionGeneration(PLATFORM) != session) {
+            throw new java.util.concurrent.CancellationException("账号已变化，已停止旧巡检");
+        }
+        if (run != null && run.sharedRead()) {
+            if (!Boss.supportsReadOnlyKeywords(config, mode, false)) {
+                throw new IllegalStateException("巡检条件已变化，本轮已顺延");
             }
+            var steps = new ReadOnlyBrowserSteps(playwrightManager, run, this::shouldStop, session);
+            var result = worker.executeReadOnlyMonitor(verifyHits, steps);
+            if (result != null && result.hitLoginExpired()) playwrightManager.markLoginExpired(PLATFORM, session);
+            return result;
+        }
+        return playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                () -> shouldStop() || (run != null && !run.ownsBrowser())
+                        ? null : DeliveryAttempt.automatic(run, () -> worker.executeWithSummary(verifyHits)), Boss.RunSummary::hitLoginExpired);
+    }
+
+    private void finishScanBrowser(Page scheduledPage, boolean keepOpen) {
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (scheduledPage != null) {
+                playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, scheduledPage, keepOpen);
+            }
+        } catch (RuntimeException e) {
+            log.warn("Boss 扫描页收尾失败", e);
+        } finally {
             try {
                 playwrightManager.resumeBossMonitoring();
-            } catch (Exception ignored) {}
-            releaseRun();
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -756,20 +852,14 @@ public class BossJobService implements JobPlatformService {
             PreviewSelection expectedResume
     ) {
         return deliverSingleJobInternal(jobId, customGreeting, sendImgResume, allowRepeatChat,
-                resumeId, trackId, expectedResume, false);
+                resumeId, trackId, expectedResume, false, () -> false);
     }
 
-    Map<String, Object> deliverSingleJobForBatch(
-            Long jobId,
-            String customGreeting,
-            Boolean sendImgResume,
-            Boolean allowRepeatChat,
-            Long resumeId,
-            Long trackId,
-            PreviewSelection expectedResume
-    ) {
+    Map<String, Object> deliverSingleJob(Long jobId, String customGreeting, Boolean sendImgResume,
+                                         Boolean allowRepeatChat, Long resumeId, Long trackId, PreviewSelection expectedResume,
+                                         java.util.function.BooleanSupplier cancelled) {
         return deliverSingleJobInternal(jobId, customGreeting, sendImgResume, allowRepeatChat,
-                resumeId, trackId, expectedResume, true);
+                resumeId, trackId, expectedResume, true, cancelled);
     }
 
     private Map<String, Object> deliverSingleJobInternal(
@@ -780,7 +870,8 @@ public class BossJobService implements JobPlatformService {
             Long resumeId,
             Long trackId,
             PreviewSelection expectedResume,
-            boolean enforceGlobalBlacklistGuard
+            boolean enforceGlobalBlacklistGuard,
+            java.util.function.BooleanSupplier cancelled
     ) {
         Map<String, Object> result = new HashMap<>();
         if (jobId == null) {
@@ -814,15 +905,18 @@ public class BossJobService implements JobPlatformService {
             return Map.of("success", false, "message", "另一平台正在使用抓取浏览器，请稍候再试");
         }
         String sanitizedCustom = (customGreeting != null && !customGreeting.isBlank()) ? customGreeting.trim() : null;
+        Page deliveryPage = null;
         try {
             runningSince = System.currentTimeMillis();
             currentStartedAt = LocalDateTime.now();
             currentTaskMode = "SINGLE_DELIVER";
             playwrightManager.ensurePlatformReady(PLATFORM);
-            Page page = playwrightManager.getBossPage();
+            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM);
+            deliveryPage = page;
             if (page == null) {
                 result.put("success", false);
-                result.put("message", "Boss页面未初始化");
+                result.put("skipped", true);
+                result.put("message", "未能打开后台工作页，已保留原页面，未发送");
                 return result;
             }
             if (!playwrightManager.isLoggedIn(PLATFORM)) {
@@ -832,22 +926,29 @@ public class BossJobService implements JobPlatformService {
                 return result;
             }
 
-            if (shouldStop()) return Map.of("success", false, "message", "已停止打招呼");
+            if (shouldStop() || cancelled.getAsBoolean()) return Map.of("success", false, "skipped", true, "message", "已停止打招呼");
             playwrightManager.pauseBossMonitoring();
 
             BossConfig config = configService.getBossConfig();
             Boss boss = bossProvider.getObject();
             boss.setPage(page);
             boss.setConfig(config);
-            boss.setShouldStopCallback(this::shouldStop);
+            boss.setShouldStopCallback(() -> shouldStop() || cancelled.getAsBoolean());
             boss.prepare();
 
             Boss.SingleDeliverResult delivery = playwrightManager.callTrackingLoginExpiry(PLATFORM,
-                    () -> enforceGlobalBlacklistGuard
-                            ? boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
-                                    resumeId, trackId, expectedResume, true)
-                            : boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
-                                    resumeId, trackId, expectedResume),
+                    () -> {
+                        if (cancelled.getAsBoolean()) {
+                            return new Boss.SingleDeliverResult(false, false,
+                                    com.zeqi.worker.utils.DeliveryBlock.NONE, "已停止，未发送", true, false,
+                                    Boss.ImageResumeOutcome.NOT_REQUESTED);
+                        }
+                        return enforceGlobalBlacklistGuard
+                                ? boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
+                                        resumeId, trackId, expectedResume, true)
+                                : boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
+                                        resumeId, trackId, expectedResume);
+                    },
                     resultValue -> resultValue.block().loginExpired());
             boolean ok = delivery.success();
             Boss.ImageResumeOutcome imageOutcome = delivery.imageResumeOutcome() != null
@@ -933,6 +1034,10 @@ public class BossJobService implements JobPlatformService {
             result.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "Boss 打招呼失败"));
             return result;
         } finally {
+            if (deliveryPage != null) {
+                playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, deliveryPage,
+                        Boolean.TRUE.equals(result.get("riskPaused")) || Boolean.TRUE.equals(result.get("unconfirmed")));
+            }
             runningSince = 0L;
             currentStartedAt = null;
             currentTaskMode = "IDLE";
@@ -1028,6 +1133,7 @@ public class BossJobService implements JobPlatformService {
 
     public void recordRunHistory(RunHistoryItem item) {
         if (item == null) return;
+        if (scanHistory != null) scanHistory.record("boss", item);
         synchronized (recentRuns) {
             recentRuns.addFirst(item);
             while (recentRuns.size() > MAX_RECENT_RUNS) {
@@ -1047,6 +1153,10 @@ public class BossJobService implements JobPlatformService {
             return recentRuns.peekFirst();
         }
     }
+
+    public String currentScanId() { return taskState.scanId(); }
+
+    public boolean stopScan(String runId) { return taskState.requestStop(runId); }
 
     public String getCurrentTaskMode() {
         return currentTaskMode;
@@ -1199,6 +1309,7 @@ public class BossJobService implements JobPlatformService {
     }
 
     public boolean shouldStop() {
-        return taskState.isStopping();
+        return taskState.isStopping()
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested(PLATFORM));
     }
 }

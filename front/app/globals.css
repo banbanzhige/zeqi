@@ -1129,3 +1129,12 @@ html.whale .auth-lock-aside {
     ),
     linear-gradient(160deg, #f5f9ff 0%, #e4effc 100%);
 }
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

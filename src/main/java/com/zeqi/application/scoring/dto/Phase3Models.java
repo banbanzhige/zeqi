@@ -303,6 +303,7 @@ public final class Phase3Models {
         private String jobName;
         private String status;         // QUEUED / COLLECTING / ANALYZING / DONE / FAILED / CANCELLED
         private Integer priority;
+        private String taskSource;
         private boolean forceRefreshCompany;
         private String errorMessage;
         private Integer retryCount;
@@ -332,6 +333,8 @@ public final class Phase3Models {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class AiAdvisorPolicyDto {
         private boolean autoEnabled;
+        private String autoRule;
+        private Integer autoMinScore;
         @Builder.Default
         private List<String> autoGrades = new ArrayList<>(); // 如 ["S", "A"] 或 ["S"]
         /** 每日 AI 研判上限：0 表示不限，正整数表示自定义上限（默认 10） */

@@ -118,6 +118,52 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(advantage.postDataJSON().useAi, false)
   })
 
+  test('简历中心保留被拒绝的开场白，收到对应岗位的受理凭据后才关闭', async (t) => {
+    const draft = '您好，想了解活动策划岗位。'
+    const resume = {
+      id: 78, title: '模拟优化稿', resumeKind: 'TAILORED', targetPlatform: 'boss',
+      targetJobId: 42, targetJobTitle: '活动策划', targetTrackId: 3, summaryText: draft,
+    }
+    const selection = { resumeId: 78, trackId: 3, source: 'JOB_TAILORED', imageSha256: null }
+    const requests = []
+    let release
+    const waiting = new Promise(resolve => { release = resolve })
+    const page = await openPage(t, '/resumes?resumeId=78', async (endpoint, request) => {
+      if (endpoint === '/api/resumes') return { success: true, resumes: [resume] }
+      if (endpoint === '/api/resumes/78') return { success: true, resume, sanitizedText: '活动策划经历' }
+      if (endpoint === '/api/boss/config/resume-preview') return { ...selection, selection, hasImage: false }
+      if (endpoint !== '/api/scoring/boss/batch-deliver/enqueue') return { success: false }
+      const payload = request.postDataJSON()
+      requests.push(payload)
+      if (requests.length === 1) {
+        await waiting
+        return { __raw: true, response: { status: 409, json: { success: false, message: '岗位已变化，请核对' } } }
+      }
+      return { success: true, receipt: {
+        requestId: payload.requestId, jobId: 42, platform: 'boss', itemId: 'item-42', runId: 'run-42',
+      } }
+    })
+    await page.getByRole('tab', { name: /定制简历与打招呼/ }).click()
+    await page.getByRole('button', { name: '立即去 Boss 打招呼' }).click()
+    const modal = page.getByRole('dialog', { name: '发送打招呼前确认' })
+    const confirm = modal.getByRole('button', { name: '确认并发送打招呼' })
+    await confirm.click()
+    try {
+      await modal.getByText('正在确认是否加入队列，请稍候').waitFor()
+      assert.equal(await modal.getByRole('button', { name: /正在确认是否加入/ }).isDisabled(), true)
+    } finally { release() }
+    await modal.getByText('岗位已变化，请核对').waitFor()
+    assert.equal(await modal.locator('textarea').inputValue(), draft)
+    await confirm.click()
+    await modal.waitFor({ state: 'detached' })
+    await page.getByText(/已加入 Boss 打招呼队列/).waitFor()
+    assert.equal(requests.length, 2)
+    assert.deepEqual(requests[1].items[0].expectedResume, selection)
+    assert.equal(requests[1].items[0].customGreeting, draft)
+    assert.equal(requests[1].items[0].trackId, 3)
+    assert.equal(requests[1].items[0].jobId, 42)
+  })
+
   test('holding Enter only opens the AI confirmation', async (t) => {
     const page = await openPage(t, '/resumes', resumeApi(true))
     await page.getByRole('tab', { name: '在线体检与首屏优化' }).click()

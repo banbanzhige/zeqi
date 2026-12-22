@@ -22,6 +22,12 @@ public class PlatformCapabilities {
     public static final String DELIVERY_ONE_CLICK_APPLY = "ONE_CLICK_APPLY";
     public static final String DELIVERY_EXTERNAL_LINK_ONLY = "EXTERNAL_LINK_ONLY";
 
+    public enum ExecutionTransport { BROWSER, HTTP }
+
+    @Builder.Default
+    private ExecutionTransport executionTransport = ExecutionTransport.BROWSER;
+    /** 仅适用于可分步派发的只读工作页，未声明的浏览器插件默认独占。 */
+    private boolean supportsInterleavedRead;
     private String platform;
     private String displayName;
     private String shortLabel;

@@ -1,7 +1,9 @@
 package com.zeqi.worker.wpin;
 
+import com.zeqi.worker.service.DeliveryAttempt;
 import com.microsoft.playwright.Page;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.service.JobTrackService;
@@ -15,6 +17,7 @@ import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.service.WpinService;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -39,6 +42,7 @@ import java.util.regex.Pattern;
 /**
  * M6：外聘网（https://www.wpinjobs.com）登录后受控浏览器采集器。
  * <p>
+ * 2026-12-21 本地模拟覆盖工作页回收、锁外评分与队列停止检查，未在招聘网站投递。
  * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 卡 + 多页 .qspage + 3 跨地区详情页交叉核验：
  * 列表容器 J_allListBox > J_jobsList、分页 /jobs/jobs_list/page/2.htm、月薪与小数年薪格式、
  * 投递接口 /ajax_personal/resume_apply.htm 均 100% 对齐）。
@@ -649,15 +653,42 @@ public class WpinCollector {
             BooleanSupplier stopRequested,
             Consumer<JobProgressMessage> progressSink
     ) {
+        return collectPages(explicitTrackId, fullMode, stopRequested, progressSink).finish();
+    }
+
+    /** 由调度器在工作页关闭、归还浏览器名额后执行。这里只保留本轮本地结算数据。 */
+    @FunctionalInterface
+    public interface Collected {
+        CollectionResult finish();
+    }
+
+    public Collected collectPages(
+            Long explicitTrackId,
+            boolean fullMode,
+            BooleanSupplier stopRequested,
+            Consumer<JobProgressMessage> progressSink
+    ) {
         if (playwrightManager == null || wpinService == null) {
-            return CollectionResult.builder()
+            return () -> CollectionResult.builder()
                     .summaryMessage("外聘网采集服务或浏览器管理器未就绪")
                     .build();
         }
         WpinConfigDto cfg = wpinService.getConfig();
         List<ScanTask> scanTasks = buildScanTasks(cfg, explicitTrackId);
         if (scanTasks.isEmpty()) {
-            return CollectionResult.builder().summaryMessage("请先开启「平台自选期望推荐流」或「关键词搜索」并配置采集方向").build();
+            return () -> CollectionResult.builder().summaryMessage("请先开启「平台自选期望推荐流」或「关键词搜索」并配置采集方向").build();
+        }
+        // 同一关键词可能供多个方向共用。按首次出现的方向排序，每轮只解析一次名称。
+        var tracks = new LinkedHashMap<Long, JobTrackEntity>();
+        if (progressSink instanceof MonitorProgress && jobTrackService != null) {
+            for (Long id : scanTasks.stream().flatMap(task -> task.trackIds().stream()).distinct().toList()) {
+                try {
+                    tracks.put(id, jobTrackService.getTrackEntityById(id));
+                } catch (RuntimeException unavailable) {
+                    log.debug("外聘网方向名称暂不可用，继续采集");
+                    tracks.put(id, null);
+                }
+            }
         }
         List<String> targetRegions = cfg.getTargetRegions() != null ? cfg.getTargetRegions() : List.of();
         int perTaskCap = fullMode
@@ -667,7 +698,7 @@ public class WpinCollector {
         int dailyDetailCap = cfg.getDailyDetailBudget();
 
         if (!playwrightManager.ensureLoggedInOrWake(ScoringModels.PLATFORM_WPIN)) {
-            return CollectionResult.builder()
+            return () -> CollectionResult.builder()
                     .loginExpired(true)
                     .summaryMessage("请先登录外聘网账号后再启动采集")
                     .build();
@@ -676,7 +707,10 @@ public class WpinCollector {
                 fullMode ? "正在启动外聘网深度全量采集..." : "正在使用已登录受控浏览器快速扫描外聘网...",
                 0, scanTasks.size());
 
-        return playwrightManager.callWithReadOnlyTab(ScoringModels.PLATFORM_WPIN, page -> {
+        var targets = new ScoringTargets();
+        CollectionResult result;
+        try {
+            result = playwrightManager.callWithScanTab(ScoringModels.PLATFORM_WPIN, page -> {
             int scanned = 0;
             int newlyInserted = 0;
             int detailFetched = 0;
@@ -685,13 +719,12 @@ public class WpinCollector {
             boolean listReadFailed = false;
             String riskVerifyUrl = null;
             Map<String, WpinJobEntity> needDetails = new LinkedHashMap<>();
-            Set<Long> scannedTrackIds = new LinkedHashSet<>();
-            boolean scannedUnbound = false;
             boolean sessionBootstrapped = false;
 
             for (int kwIdx = 0; kwIdx < scanTasks.size(); kwIdx++) {
                 if (stopRequested != null && stopRequested.getAsBoolean()) break;
                 ScanTask task = scanTasks.get(kwIdx);
+                if (progressSink instanceof MonitorProgress progress) progress.selectOwners(task.trackIds(), tracks);
                 int kwScanned = 0;
                 String nextListUrl = isNonBlank(task.directStartUrl())
                         ? task.directStartUrl()
@@ -756,8 +789,8 @@ public class WpinCollector {
                         kwScanned++;
                         if (outcome.insertedNew()) newlyInserted++;
                         if (outcome.entity() != null) {
-                            scannedTrackIds.addAll(task.trackIds());
-                            scannedUnbound |= task.trackIds().isEmpty();
+                            targets.tracks.addAll(task.trackIds());
+                            targets.unbound |= task.trackIds().isEmpty();
                         }
 
                         boolean alreadyHasJd = existing != null && isNonBlank(existing.getJobDescription())
@@ -784,15 +817,12 @@ public class WpinCollector {
                     nextListUrl = parsedNext.isEmpty()
                             ? (isNonBlank(task.directStartUrl()) ? null : buildListUrl(task.keyword(), pageNo + 1))
                             : parsedNext;
-                    page.waitForTimeout(260);
+                    com.zeqi.worker.manager.BackgroundReads.pause(page, 260);
                 }
                 if (riskPaused || loginExpired) break;
             }
 
-            // 阶段 1 完成后立刻跑一次初筛重算，让页面在补全详情的同时马上呈现出已采列表岗位与分数
-            if (scanned > 0 && !loginExpired) {
-                rescoreCollectedTracks(scannedTrackIds, scannedUnbound);
-            }
+            if (progressSink instanceof MonitorProgress progress) progress.clearTrack();
 
             // 阶段 2：优先走同源快速 fetch 批量补全缺少 JD 的详情页（遇阿里云 WAF 滑块或登录失效立即暂停）
             int detailCap = Math.min(perRunDetailCap, needDetails.size());
@@ -855,12 +885,8 @@ public class WpinCollector {
 
                     wpinService.upsertJob(patch, true, List.of(), null);
                     detailFetched++;
-                    page.waitForTimeout(detailFetchedPage.viaFetch() ? 320 : 900);
+                    com.zeqi.worker.manager.BackgroundReads.pause(page, detailFetchedPage.viaFetch() ? 320 : 900);
                 }
-            }
-
-            if (detailFetched > 0) {
-                rescoreCollectedTracks(scannedTrackIds, scannedUnbound);
             }
 
             String summary;
@@ -888,7 +914,28 @@ public class WpinCollector {
                     .riskVerifyUrl(riskVerifyUrl)
                     .summaryMessage(summary)
                     .build();
-        });
+        }, () -> stopRequested != null && stopRequested.getAsBoolean());
+        } catch (RuntimeException failure) {
+            // 详情阶段或页面读取抛异常时，释放浏览器后再为本轮已落库岗位补做规则评分，且保留原始异常语义。
+            var ids = List.copyOf(targets.tracks);
+            boolean unbound = targets.unbound;
+            return () -> {
+                rescoreCollectedTracks(ids, unbound);
+                throw failure;
+            };
+        }
+        // 同一方向的列表和详情合并重评一次，不占用浏览器等待本地计算。
+        var ids = List.copyOf(targets.tracks);
+        boolean unbound = targets.unbound;
+        return () -> {
+            rescoreCollectedTracks(ids, unbound);
+            return result;
+        };
+    }
+
+    private static final class ScoringTargets {
+        final Set<Long> tracks = new LinkedHashSet<>();
+        boolean unbound;
     }
 
     private List<ScanTask> buildScanTasks(WpinConfigDto cfg, Long explicitTrackId) {
@@ -931,6 +978,10 @@ public class WpinCollector {
      * 外聘网受控单岗一键投递（调用站内原生 `/ajax_personal/resume_apply.htm?jid={extId}` 并严格核验 JSON 回执，零盲猜）。
      */
     public SingleDeliverResult deliverSingleJob(WpinJobEntity job) {
+        return deliverSingleJob(job, () -> false);
+    }
+
+    public SingleDeliverResult deliverSingleJob(WpinJobEntity job, java.util.function.BooleanSupplier cancelled) {
         if (job == null || !safe(job.getExternalJobId()).matches("[0-9]{1,18}")) {
             return new SingleDeliverResult(false, false, "未投递", "岗位信息缺失或缺少外聘网外部 ID");
         }
@@ -959,6 +1010,9 @@ public class WpinCollector {
                             "该外聘网岗位已关闭或下线，已自动标记为停招并跳过", false, false, false, true, true);
                 }
 
+                if (cancelled.getAsBoolean()) return new SingleDeliverResult(false, false, "未投递",
+                        "已停止，未发送", false, false, false, true, false);
+                DeliveryAttempt.submit("正在提交申请并核对结果");
                 Object raw = page.evaluate("""
                         async (jid) => {
                           const controller = new AbortController();
@@ -1058,12 +1112,12 @@ public class WpinCollector {
         return new SingleDeliverResult(false, false, "未投递", message, true, false, false);
     }
 
-    private void rescoreCollectedTracks(Set<Long> trackIds, boolean scannedUnbound) {
+    private void rescoreCollectedTracks(List<Long> trackIds, boolean scannedUnbound) {
         if (preScreenScoringService == null) return;
         if (jobTrackService != null) {
             for (Long trackId : trackIds) {
                 try {
-                    preScreenScoringService.rescoreAllJobs(ScoringModels.PLATFORM_WPIN,
+                    preScreenScoringService.rescoreAfterScan(ScoringModels.PLATFORM_WPIN,
                             jobTrackService.getProfileForTrack(trackId), trackId);
                 } catch (Exception e) {
                     log.debug("外聘网方向 {} 初筛重算失败: {}", trackId, e.getMessage());
@@ -1072,8 +1126,8 @@ public class WpinCollector {
         }
         if (scannedUnbound && preferenceProfileService != null) {
             try {
-                preScreenScoringService.rescoreAllJobs(ScoringModels.PLATFORM_WPIN,
-                        preferenceProfileService.getOrCreateActiveProfile());
+                preScreenScoringService.rescoreAfterScan(ScoringModels.PLATFORM_WPIN,
+                        preferenceProfileService.getOrCreateActiveProfile(), null);
             } catch (Exception e) {
                 log.debug("外聘网默认方向初筛重算失败: {}", e.getMessage());
             }

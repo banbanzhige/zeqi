@@ -140,15 +140,24 @@ public final class ResumeSanitizer {
     }
 
     static String sanitizeResumeForTailoring(String value, String resumeTitle) {
-        if (value == null || value.isBlank()) return "";
+        return sanitizeResumeWithReportForExternalAi(value, resumeTitle).sanitizedText();
+    }
+
+    /**
+     * 面向外部 AI / MCP 外发前的完整简历脱敏（先剥离编辑器按档案名自动生成的首行 {@code # <resumeTitle>}，再执行完整增强脱敏）。
+     */
+    public static SanitizeReport sanitizeResumeWithReportForExternalAi(String value, String resumeTitle) {
+        if (value == null || value.isBlank()) {
+            return new SanitizeReport("", SanitizeSummaryDto.empty());
+        }
         String text = value.strip();
         int lineEnd = text.indexOf('\n');
         String firstLine = (lineEnd < 0 ? text : text.substring(0, lineEnd)).strip();
-        // 编辑器按档案名生成的标题只用于本地识别，正文已包含所需事实。
-        if (resumeTitle != null && firstLine.equals("# " + resumeTitle.strip())) {
+        // 编辑器按档案名生成的标题只用于本地识别，正文已包含所需事实，避免将含姓名的档案标题外泄。
+        if (resumeTitle != null && !resumeTitle.isBlank() && firstLine.equals("# " + resumeTitle.strip())) {
             text = lineEnd < 0 ? "" : text.substring(lineEnd + 1).stripLeading();
         }
-        return sanitizeForExternalAi(text);
+        return sanitizeResumeWithReport(text);
     }
 
     /**

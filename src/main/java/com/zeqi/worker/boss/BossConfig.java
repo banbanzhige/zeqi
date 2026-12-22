@@ -147,6 +147,12 @@ public class BossConfig {
     private Integer monitorIntervalMinutes = DEFAULT_MONITOR_INTERVAL_MINUTES;
     /** 允许运行的时间段（HH:mm-HH:mm） */
     private String monitorActiveHours = DEFAULT_MONITOR_ACTIVE_HOURS;
+
+    public void setMonitorActiveHours(String hours) {
+        // 仅兼容旧版 Boss 的全天约定，避免把其他平台的空时段扩大成全天自动联系。
+        monitorActiveHours = "00:00-00:00".equals(hours) ? "00:00-23:59" : hours;
+    }
+
     /** 监控模式每个关键词最多扫描卡片数 */
     private Integer monitorMaxScan = DEFAULT_MONITOR_MAX_SCAN;
     /** 深度建库模式每个关键词最多扫描卡片数 */

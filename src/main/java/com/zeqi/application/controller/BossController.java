@@ -25,7 +25,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -37,6 +36,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class BossController {
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.zeqi.worker.service.ManualBatchDeliverService manualDeliveries;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.zeqi.application.service.ConfigService configService;
+
     private static final ObjectMapper objectMapper = new ObjectMapper();
 
     private final BossJobService bossJobService;
@@ -87,7 +93,7 @@ public class BossController {
             ));
         }
 
-        CompletableFuture.runAsync(() -> bossJobService.executeDelivery(this::sendBossProgress));
+        Thread.ofVirtual().name("boss-manual").start(() -> bossJobService.executeDelivery(this::sendBossProgress));
 
         return ResponseEntity.ok(Map.of(
                 "status", "started",
@@ -103,15 +109,7 @@ public class BossController {
     ) {
         Map<String, Object> response = new HashMap<>();
         try {
-            if (!playwrightManager.ensureLoggedInOrWake("boss")) {
-                response.put("success", false);
-                response.put("message", playwrightManager.isPlatformReady("boss")
-                        ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
-                        : "请先点击「去登录 Boss」扫码登录");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-            if (bossJobService.isRunning()) {
+            if (bossJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy("boss"))) {
                 long seconds = bossJobService.runningForMillis() / 1000;
                 response.put("success", false);
                 response.put("message", String.format(
@@ -129,7 +127,24 @@ public class BossController {
             if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
                 return ResponseEntity.badRequest().body(Map.of("success", false, "message", BossJobService.AUTO_GREETING_CHANGED));
             }
-            CompletableFuture.runAsync(() -> bossJobService.executeDelivery(requestedTrackId, expectedAutoGreet, forcePureCollect, pm -> {
+            boolean readOnly = configService != null && com.zeqi.worker.boss.Boss.supportsReadOnlyKeywords(
+                    configService.getBossConfig(), com.zeqi.worker.boss.Boss.ExecutionMode.FULL_DELIVERY, forcePureCollect);
+            if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")
+                    && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan("boss"))) {
+                response.put("success", false);
+                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("status", "busy");
+                return ResponseEntity.badRequest().body(response);
+            }
+            if (!playwrightManager.ensureLoggedInOrWake("boss")) {
+                response.put("success", false);
+                response.put("message", playwrightManager.isPlatformReady("boss")
+                        ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
+                        : "请先点击「去登录 Boss」扫码登录");
+                response.put("status", "not_logged_in");
+                return ResponseEntity.badRequest().body(response);
+            }
+            Thread.ofVirtual().name("boss-manual").start(() -> bossJobService.executeDelivery(requestedTrackId, expectedAutoGreet, forcePureCollect, pm -> {
                 sendBossProgress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
             }));
@@ -262,7 +277,15 @@ public class BossController {
                 ? String.valueOf(body.get("customGreeting"))
                 : null;
         Boolean sendImgResume = parseOptionalBoolean(body != null ? body.get("sendImgResume") : null);
-        Boolean allowRepeatChat = parseOptionalBoolean(body != null ? body.get("allowRepeatChat") : null);
+        if (body != null && body.containsKey("sendImgResume") && sendImgResume == null) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请重新确认是否发送图片简历"));
+        }
+        Boolean requestedSendImgResume = Boolean.TRUE.equals(sendImgResume);
+        Boolean repeat = parseOptionalBoolean(body != null ? body.get("allowRepeatChat") : null);
+        if (body != null && body.containsKey("allowRepeatChat") && repeat == null) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请重新确认是否允许再次沟通"));
+        }
+        boolean allowRepeatChat = Boolean.TRUE.equals(repeat);
         Long resumeId = parseOptionalLong(body != null ? body.get("resumeId") : null);
         Long trackId = parseOptionalLong(body != null ? body.get("trackId") : null);
         PreviewSelection expected = null;
@@ -275,9 +298,11 @@ public class BossController {
                     parseOptionalLong(selection.get("trackId")), source,
                     selection.get("imageSha256") instanceof String digest ? digest : null);
         }
-        Map<String, Object> result = expected == null
-                ? bossJobService.deliverSingleJob(id, customGreeting, sendImgResume, allowRepeatChat, resumeId, trackId)
-                : bossJobService.deliverSingleJob(id, customGreeting, sendImgResume, allowRepeatChat, resumeId, trackId, expected);
+        PreviewSelection selection = expected;
+        java.util.function.Supplier<Map<String, Object>> action = () -> selection == null
+                ? bossJobService.deliverSingleJob(id, customGreeting, requestedSendImgResume, allowRepeatChat, resumeId, trackId)
+                : bossJobService.deliverSingleJob(id, customGreeting, requestedSendImgResume, allowRepeatChat, resumeId, trackId, selection);
+        var result = manualDeliveries == null ? action.get() : manualDeliveries.legacy("boss", id, trackId, action);
         boolean ok = Boolean.TRUE.equals(result.get("success"));
         return ok ? ResponseEntity.ok(result) : ResponseEntity.badRequest().body(result);
     }

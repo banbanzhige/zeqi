@@ -8,6 +8,7 @@ import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.service.PendingQueueCountService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.dto.JobProgressMessage;
+import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zeqi.worker.service.BossJobService;
@@ -25,7 +26,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.atomic.AtomicBoolean;
+import com.zeqi.worker.service.PlatformTaskState;
 import java.util.function.Consumer;
 
 /**
@@ -40,7 +41,7 @@ import java.util.function.Consumer;
 public class GxrcMonitorScheduler {
 
     private static final DateTimeFormatter DT_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-    private static final int MAX_RECENT_RUNS = 10;
+    private static final int MAX_RECENT_RUNS = 20;
 
     private final GxrcService gxrcService;
     private final GxrcCollector collector;
@@ -60,10 +61,18 @@ public class GxrcMonitorScheduler {
     @Autowired(required = false)
     private NotificationRhythmService notificationRhythmService;
 
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicBoolean stopRequested = new AtomicBoolean(false);
+    private final PlatformTaskState scanState = new PlatformTaskState();
+    private volatile String currentTriggerSource;
+    private volatile MonitorProgress currentProgress;
     private final PendingQueueWaterlineGuard waterlineGuard = new PendingQueueWaterlineGuard();
     private final Deque<BossJobService.RunHistoryItem> recentRuns = new ConcurrentLinkedDeque<>();
+    private com.zeqi.worker.service.ScanHistory scanHistory;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void restoreScanHistory(com.zeqi.worker.service.ScanHistory history) {
+        scanHistory = history;
+        recentRuns.addAll(history.recent("gxrc"));
+    }
 
     private volatile boolean monitorEnabledSnapshot;
     private volatile boolean pausedByRisk = false;
@@ -105,7 +114,7 @@ public class GxrcMonitorScheduler {
     }
 
     public boolean isRunning() {
-        return running.get();
+        return scanState.isRunning();
     }
 
     public void onConfigUpdated(boolean allowClearRisk) {
@@ -117,6 +126,9 @@ public class GxrcMonitorScheduler {
             monitorEnabledSnapshot = cfg.isMonitorEnabled();
             if (!monitorEnabledSnapshot) {
                 nextScanAt = null;
+            } else if (!pausedByRisk) {
+                nextScanAt = com.zeqi.worker.service.ScanHistory.afterEdit(LocalDateTime.now(), 30,
+                        cfg.getMonitorIntervalMinutes(), cfg.getMonitorActiveHours(), recentRuns.peekFirst());
             }
         } catch (Exception ignored) {
         }
@@ -132,9 +144,23 @@ public class GxrcMonitorScheduler {
         if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
     }
 
+    public boolean stopScan(String runId) { return scanState.requestStop(runId); }
+
+    public Map<String, Object> queueStatus() {
+        var status = getStatusSnapshot(false);
+        status.put("runId", scanState.scanId());
+        MonitorProgress progress = currentProgress;
+        if (progress != null) progress.appendTrack(status);
+        status.put("stopping", scanState.isStopping());
+        status.put("currentTriggerSource", currentTriggerSource);
+        status.put("recentRuns", new ArrayList<>(recentRuns));
+        LocalDateTime next = nextScanAt;
+        status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));
+        return status;
+    }
+
     public boolean requestStop() {
-        if (!running.get()) return false;
-        stopRequested.set(true);
+        if (!scanState.requestStop()) return false;
         lastMessage = "正在安全停止本轮广西人才网采集…";
         return true;
     }
@@ -184,12 +210,14 @@ public class GxrcMonitorScheduler {
 
         LocalDateTime now = LocalDateTime.now();
         if (!PlatformMonitorCoordinator.isWithinActiveHours(cfg.getMonitorActiveHours(), now.toLocalTime())) {
+            nextScanAt = PlatformMonitorCoordinator.nextActiveTime(cfg.getMonitorActiveHours(), now, nextScanAt);
             lastMessage = "当前处于静默时段（允许时段: " + cfg.getMonitorActiveHours() + "）";
             return;
         }
-        if (running.get()) return;
+        if (scanState.isRunning()) return;
         if (nextScanAt == null) {
-            nextScanAt = now.plusSeconds(30);
+            nextScanAt = com.zeqi.worker.service.ScanHistory.initialDue(now, 30, cfg.getMonitorIntervalMinutes(),
+                    recentRuns.peekFirst());
             return;
         }
         if (now.isBefore(nextScanAt)) return;
@@ -226,16 +254,12 @@ public class GxrcMonitorScheduler {
             lastMessage = "请先登录广西人才网账号后再启动采集";
             return false;
         }
-        if (!running.compareAndSet(false, true)) {
-            return false;
-        }
-        if (monitorCoordinator != null && !monitorCoordinator.tryAcquireBrowserSlot(ScoringModels.PLATFORM_GXRC)) {
-            running.set(false);
-            lastMessage = "当前已有其他平台占用抓岗浏览器，请稍后再试";
+        if (!scanState.tryStartScan()) {
             return false;
         }
 
-        stopRequested.set(false);
+
+        currentTriggerSource = trigger;
         pausedByRisk = false;
         accountMismatchWarning = false;
         riskVerifyUrl = null;
@@ -245,26 +269,44 @@ public class GxrcMonitorScheduler {
         currentProgressCurrent = 0;
         currentProgressTotal = 0;
 
-        CompletableFuture.runAsync(() -> executeRun(explicitTrackId, trigger, fullMode));
+        Thread.startVirtualThread(() -> executeRun(explicitTrackId, trigger, fullMode));
         return true;
     }
 
     void executeRun(Long explicitTrackId, String trigger, boolean fullMode) {
         LocalDateTime runStart = startedAt != null ? startedAt : LocalDateTime.now();
         GxrcCollector.CollectionResult result = null;
+        PlatformMonitorCoordinator.Run run = null;
+        boolean deferredByBusy = false;
+        java.util.function.BooleanSupplier stopSignal = () -> scanState.isStopping()
+                || (monitorCoordinator != null && monitorCoordinator.isStopRequested(ScoringModels.PLATFORM_GXRC));
         try {
-            result = collector.executeCollection(
-                    explicitTrackId,
-                    fullMode,
-                    stopRequested::get,
-                    msg -> {
-                        currentProgressMessage = msg.getMessage();
-                        if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
-                        if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
-                        Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
-                        if (sink != null) sink.accept(msg);
-                    }
-            );
+            if (monitorCoordinator != null) {
+                currentProgressMessage = "正在等待后台浏览器名额";
+                run = monitorCoordinator.awaitScan(ScoringModels.PLATFORM_GXRC, PlatformMonitorCoordinator.Operation.READ_ONLY_STEP,
+                        stopSignal, java.time.Duration.ofSeconds(20));
+                if (run == null) {
+                    deferredByBusy = !stopSignal.getAsBoolean();
+                    lastMessage = deferredByBusy ? "浏览器繁忙，本轮已顺延（2 分钟后重试）" : "本轮已停止";
+                    return;
+                }
+            }
+            var progress = new MonitorProgress(scanState.scanId(), msg -> {
+                currentProgressMessage = msg.getMessage();
+                if (msg.getCurrent() != null) currentProgressCurrent = msg.getCurrent();
+                if (msg.getTotal() != null) currentProgressTotal = msg.getTotal();
+                Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
+                if (sink != null) sink.accept(msg);
+            });
+            currentProgress = progress;
+            GxrcCollector.Collected collected;
+            try {
+                collected = collector.collectPages(explicitTrackId, fullMode, stopSignal, progress);
+            } finally {
+                // callWithScanTab 已关闭本轮临时页，评分和通知只保留账号与维护保护。
+                if (run != null) run.releaseBrowser();
+            }
+            result = collected.finish();
             if (result != null) {
                 lastScannedCount = result.getScannedCount();
                 lastNewJobCount = result.getNewJobCount();
@@ -294,28 +336,37 @@ public class GxrcMonitorScheduler {
             log.error("广西人才网采集异常", e);
             lastMessage = "广西人才网采集异常: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
         } finally {
-            if (monitorCoordinator != null) {
-                monitorCoordinator.releaseBrowserSlot(ScoringModels.PLATFORM_GXRC);
-            }
             LocalDateTime finished = LocalDateTime.now();
-            lastScanAt = finished;
+            if (!deferredByBusy) {
+                lastScanAt = finished;
+            }
             try {
                 GxrcConfigDto cfg = gxrcService.getConfig();
                 monitorEnabledSnapshot = cfg.isMonitorEnabled();
-                nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk && (result == null || !result.isStoppedByUser())
-                        ? PlatformMonitorCoordinator.computeNextJitteredRun(finished, cfg.getMonitorIntervalMinutes())
-                        : null;
+                if (deferredByBusy) {
+                    nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk ? finished.plusMinutes(2) : null;
+                } else {
+                    nextScanAt = cfg.isMonitorEnabled() && !pausedByRisk && (result == null || !result.isStoppedByUser())
+                            ? PlatformMonitorCoordinator.computeNextJitteredRun(finished, cfg.getMonitorIntervalMinutes())
+                            : null;
+                }
             } catch (Exception ignored) {
                 nextScanAt = null;
             } finally {
-                recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
-                currentTaskMode = null;
-                currentProgressMessage = null;
-                stopRequested.set(false);
-                if (pendingQueueCountService != null) {
-                    pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
+                try {
+                    if (!deferredByBusy) {
+                        recordHistory(runStart, finished, fullMode ? "FULL_DELIVERY" : trigger, result);
+                    }
+                    if (pendingQueueCountService != null) {
+                        pendingQueueCountService.invalidate(ScoringModels.PLATFORM_GXRC);
+                    }
+                } finally {
+                    currentTaskMode = null;
+                    currentProgressMessage = null;
+                    currentProgress = null;
+                    if (run != null) run.close();
+                    scanState.finish();
                 }
-                running.set(false);
                 if (result != null && result.isLoginExpired() && !result.isRiskPaused()) {
                     Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
                     if (sink != null) {
@@ -336,13 +387,13 @@ public class GxrcMonitorScheduler {
         GxrcConfigDto cfg = detailed ? gxrcService.getConfig() : null;
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("platform", ScoringModels.PLATFORM_GXRC);
-        boolean active = running.get();
+        boolean active = scanState.isRunning();
         map.put("running", active);
         map.put("isRunning", active);
         map.put("isLoggedIn", playwrightManager != null && playwrightManager.isLoggedIn(ScoringModels.PLATFORM_GXRC));
         map.put("savedSession", playwrightManager != null && playwrightManager.hasSavedSession(ScoringModels.PLATFORM_GXRC));
         map.put("loginChecked", playwrightManager == null || playwrightManager.isLoginChecked(ScoringModels.PLATFORM_GXRC));
-        map.put("stopping", active && stopRequested.get());
+        map.put("stopping", active && scanState.isStopping());
         map.put("lastRun", recentRuns.peekFirst());
         map.put("pausedByRisk", detailed ? isRiskPaused() : readCachedRiskPaused());
         map.put("riskVerifyUrl", riskVerifyUrl);
@@ -413,6 +464,7 @@ public class GxrcMonitorScheduler {
                 0,
                 result != null ? result.getSummaryMessage() : lastMessage
         );
+        if (scanHistory != null) scanHistory.record("gxrc", item);
         recentRuns.addFirst(item);
         while (recentRuns.size() > MAX_RECENT_RUNS) {
             recentRuns.removeLast();

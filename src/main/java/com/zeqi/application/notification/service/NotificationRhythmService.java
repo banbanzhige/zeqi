@@ -24,10 +24,7 @@ import com.zeqi.application.scoring.service.JobChangeLogService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
 import com.zeqi.application.service.BossService;
-import com.zeqi.worker.scheduler.BossMonitorScheduler;
-import com.zeqi.worker.scheduler.Job51MonitorScheduler;
-import com.zeqi.worker.scheduler.LiepinMonitorScheduler;
-import com.zeqi.worker.scheduler.ZhilianMonitorScheduler;
+import com.zeqi.application.scoring.platform.PlatformMonitorPluginRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -95,15 +92,7 @@ public class NotificationRhythmService {
     private JobApplicationTrackerMapper trackerMapper;
 
     @Autowired(required = false)
-    private ObjectProvider<BossMonitorScheduler> bossSchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<ZhilianMonitorScheduler> zhilianSchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<LiepinMonitorScheduler> liepinSchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<Job51MonitorScheduler> job51SchedulerProvider;
-    @Autowired(required = false)
-    private ObjectProvider<com.zeqi.worker.gxrc.GxrcMonitorScheduler> gxrcSchedulerProvider;
+    private ObjectProvider<PlatformMonitorPluginRegistry> monitorPlugins;
 
     public void setCommSnapshotMapperForTesting(PlatformCommSnapshotMapper commSnapshotMapper) {
         this.commSnapshotMapper = commSnapshotMapper;
@@ -528,6 +517,54 @@ public class NotificationRhythmService {
             return dispatchDigestMessage(preview, slotDedupKey, false);
         }
         return null;
+    }
+
+    public record DigestPlan(long revision, boolean globalEnabled, boolean enabled, List<String> times,
+                             boolean subscribed, String nextAt, boolean sending, List<DeliveryStatus> recent) {}
+    public record DeliveryStatus(Long id, String eventType, String channelType, String status, String createdAt) {}
+
+    /** 任务中心只读配置和投递计数，不在心跳中生成简报、不请求岗位或通道凭据。 */
+    public DigestPlan digestPlan(LocalDateTime now) {
+        var policy = dispatchService.readStoredPolicy();
+        var times = digestTimes(policy);
+        boolean subscribed = dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_DAILY_DIGEST);
+        String next = null;
+        if (policy.isEnabled() && policy.isDigestEnabled() && subscribed) {
+            next = times.stream().map(time -> {
+                var slot = now.toLocalDate().atTime(time);
+                if (now.isAfter(slot.plusMinutes(15)) || dispatchService.hasProcessedDedupKey(digestSlotKey(slot))) {
+                    slot = slot.plusDays(1);
+                }
+                return slot;
+            }).min(Comparator.naturalOrder()).map(LocalDateTime::toString).orElse(null);
+        }
+        var recent = dispatchService.listRecentLogs(20).stream()
+                .map(log -> new DeliveryStatus(log.getId(), log.getEventType(), log.getChannelType(),
+                        log.getStatus(), log.getCreatedAt())).toList();
+        return new DigestPlan(policy.getRevision() == null ? 0L : policy.getRevision(), policy.isEnabled(),
+                policy.isDigestEnabled(), times.stream().map(LocalTime::toString).toList(),
+                subscribed, next, digestInFlight.get(), recent);
+    }
+
+    public void changeDigestPlan(Long revision, Boolean enabled, List<String> times) {
+        var current = dispatchService.readStoredPolicy();
+        if (revision == null || !revision.equals(current.getRevision())) {
+            throw new IllegalStateException("提醒规则已变化，请刷新后再修改");
+        }
+        if (enabled == null && times == null) throw new IllegalArgumentException("请选择要修改的简报设置");
+        if (enabled != null) current.setDigestEnabled(enabled);
+        if (times != null) {
+            if (times.isEmpty() || times.size() > 2 || new HashSet<>(times).size() != times.size()
+                    || times.stream().anyMatch(t -> t == null || !t.matches("(?:[01][0-9]|2[0-3]):[0-5][0-9]"))) {
+                throw new IllegalArgumentException("请选择一到两个不同的简报时间");
+            }
+            current.setDigestTimes(List.copyOf(times));
+        }
+        try {
+            dispatchService.updatePolicy(current);
+        } catch (NotificationDispatchService.PolicyConflictException changed) {
+            throw new IllegalStateException("提醒规则已变化，请刷新后再修改");
+        }
     }
 
     public DigestPreviewDto previewDailyDigest() {
@@ -1217,37 +1254,18 @@ public class NotificationRhythmService {
 
     private List<String> inspectUnhealthyPlatforms() {
         List<String> alerts = new ArrayList<>();
-        checkSchedulerStatus(alerts, "Boss直聘", bossSchedulerProvider != null ? bossSchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "智联招聘", zhilianSchedulerProvider != null ? zhilianSchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "猎聘", liepinSchedulerProvider != null ? liepinSchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "51job", job51SchedulerProvider != null ? job51SchedulerProvider.getIfAvailable() : null);
-        checkSchedulerStatus(alerts, "广西人才网", gxrcSchedulerProvider != null ? gxrcSchedulerProvider.getIfAvailable() : null);
-        return alerts;
-    }
-
-    private void checkSchedulerStatus(List<String> alerts, String label, Object scheduler) {
-        if (scheduler == null) return;
-        try {
-            Map<String, Object> snap;
-            if (scheduler instanceof BossMonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof ZhilianMonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof LiepinMonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof Job51MonitorScheduler s) snap = s.getStatusSnapshot();
-            else if (scheduler instanceof com.zeqi.worker.gxrc.GxrcMonitorScheduler s) snap = s.getStatusSnapshot();
-            else return;
-
-            boolean pausedByRisk = Boolean.TRUE.equals(snap.get("pausedByRisk"));
-            boolean monitorEnabled = Boolean.TRUE.equals(snap.get("monitorEnabled"));
-            boolean isLoggedIn = Boolean.TRUE.equals(snap.get("isLoggedIn"));
-            boolean loginChecked = Boolean.TRUE.equals(snap.get("loginChecked"))
-                    || Boolean.TRUE.equals(snap.get("bossLoginChecked"));
-            if (pausedByRisk) {
-                String reason = snap.get("pauseReason") != null ? String.valueOf(snap.get("pauseReason")) : "触发安全验证暂停监控";
-                alerts.add("**" + label + "**：" + reason);
-            } else if (monitorEnabled && loginChecked && !isLoggedIn) {
-                alerts.add("**" + label + "**：定时监控已开启但登录态已失效，请重新扫码登录");
+        var registry = monitorPlugins == null ? null : monitorPlugins.getIfAvailable();
+        if (registry != null) {
+            for (var plugin : registry.all()) {
+                try {
+                    plugin.inspectHealth().ifPresent(reason ->
+                            alerts.add("**" + plugin.capabilities().getDisplayName() + "**：" + reason));
+                } catch (RuntimeException unavailable) {
+                    log.debug("暂时无法读取平台巡检状态 {}", plugin.platform());
+                }
             }
-        } catch (Exception ignore) {}
+        }
+        return alerts;
     }
 
     private BossJobDataEntity loadJobView(String normPlatform, Long id) {
