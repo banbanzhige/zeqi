@@ -2465,13 +2465,13 @@ public class UserResumeService {
                 ? normalizeUserDraft(req.getDraft(), existing.getStructuredMarkdown())
                 : currentDraft;
 
-        String nextSummary = existing.getSummaryText() != null ? existing.getSummaryText() : "";
+        String nextSummary = existing.getSummaryText();
         if (req.getSummaryText() != null) {
             nextSummary = truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getSummaryText().trim()), 500);
         } else if (req.getDraft() != null && req.getDraft().getSummaryText() != null) {
             nextSummary = truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getDraft().getSummaryText().trim()), 500);
         }
-        nextDraft.setSummaryText(nextSummary);
+        nextDraft.setSummaryText(nextSummary != null ? nextSummary : "");
 
         String nextMarkdown;
         if (req.isRebuildMarkdownFromDraft()) {
@@ -2801,6 +2801,14 @@ public class UserResumeService {
      * 将当前简历版本的 Markdown 正文直接渲染为高清排版长图并保存为该版本专属 Boss 图片简历。
      */
     public SyncBossImageResult renderMarkdownToBossImage(Long id) throws IOException {
+        return renderMarkdownToBossImage(id, null);
+    }
+
+    /**
+     * 将当前简历版本的 Markdown 正文直接渲染为高清排版长图；
+     * 可选附带仅本次渲染在内存中生效的本机抬头联系方式（绝不落库覆盖脱敏正文，绝不外发给 AI）。
+     */
+    public SyncBossImageResult renderMarkdownToBossImage(Long id, ResumeModels.LocalContactHeaderDto contactHeader) throws IOException {
         UserResumeEntity entity = requireResume(id);
         String markdown = entity.getStructuredMarkdown() != null && !entity.getStructuredMarkdown().isBlank()
                 ? entity.getStructuredMarkdown()
@@ -2809,7 +2817,8 @@ public class UserResumeService {
             throw new IllegalArgumentException("当前简历没有可渲染的正文内容，请先填写或识别简历正文");
         }
 
-        BufferedImage rendered = renderMarkdownToImage(entity.getTitle(), markdown);
+        HydratedLocalExport hydrated = hydrateMarkdownForLocalRender(markdown, contactHeader);
+        BufferedImage rendered = renderMarkdownToImage(entity.getTitle(), hydrated.markdown(), hydrated.headerMetaItems());
         String chosenFormat = "png";
         byte[] encoded = encodeImage(rendered, "png", 1.0f);
         if (encoded.length > PNG_SWITCH_THRESHOLD_BYTES) {
@@ -3715,9 +3724,10 @@ public class UserResumeService {
             String storedMd = entity.getStructuredMarkdown() != null ? entity.getStructuredMarkdown().trim() : "";
             if (payload != null && payload.isManuallyEditedText()) {
                 tailorReport.setTailoredMarkdown(storedMd);
-            } else if (!storedMd.isBlank() && !ResumeTailorService.isChecklistOnlyMarkdown(storedMd)) {
+            } else if (!storedMd.isBlank() && !ResumeTailorService.needsLegacySynthesisUpgrade(storedMd)) {
                 tailorReport.setTailoredMarkdown(storedMd);
-            } else if (ResumeTailorService.isChecklistOnlyMarkdown(tailorReport.getTailoredMarkdown())) {
+            } else if (ResumeTailorService.needsLegacySynthesisUpgrade(storedMd)
+                    || ResumeTailorService.needsLegacySynthesisUpgrade(tailorReport.getTailoredMarkdown())) {
                 UserResumeEntity parent = entity.getParentResumeId() != null
                         ? userResumeMapper.selectById(entity.getParentResumeId()) : null;
                 StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
@@ -3745,16 +3755,17 @@ public class UserResumeService {
             StoredParsePayload parentPayload,
             ParsedResumeDraftDto fallbackDraft
     ) {
-        ParsedResumeDraftDto sourceDraft = parentPayload != null && parentPayload.getDraft() != null
-                ? parentPayload.getDraft() : fallbackDraft;
+        ParsedResumeDraftDto parentDraft = parentPayload != null ? parentPayload.getDraft() : null;
+        ParsedResumeDraftDto sourceDraft = parentDraft != null ? parentDraft : fallbackDraft;
         String sourceText = "";
         if (parent != null) {
-            String rawParentMd = sourceDraft != null && sourceDraft.getStructuredMarkdown() != null
-                    && !sourceDraft.getStructuredMarkdown().isBlank()
-                    ? sourceDraft.getStructuredMarkdown()
-                    : (parent.getSanitizedText() != null && !parent.getSanitizedText().isBlank()
-                    ? parent.getSanitizedText()
-                    : (parent.getSummaryText() != null ? parent.getSummaryText() : ""));
+            // 严禁在母版缺少 parsed_profile_json 时回退读取定制子稿自身的污染正文，必须严格以母版字段为真源
+            String rawParentMd = firstNonBlank(
+                    parentDraft != null ? parentDraft.getStructuredMarkdown() : null,
+                    parent.getStructuredMarkdown(),
+                    parent.getSanitizedText(),
+                    parent.getSummaryText()
+            );
             sourceText = ResumeSanitizer.sanitizeResumeForTailoring(rawParentMd, parent.getTitle());
         }
         return ResumeTailorService.buildSynthesizedTailoredResumeMarkdown(tailorReport, sourceDraft, sourceText);
@@ -3992,10 +4003,127 @@ public class UserResumeService {
         }
     }
 
+    public record HydratedLocalExport(String markdown, List<String> headerMetaItems) {}
+
+    private static final Pattern LEGACY_CONTACT_PROMPT_PATTERN = Pattern.compile(
+            "(?:\\s*\\|\\s*)?联系方式\\s*[:：]\\s*\\[投递前请补回[^\\]]*\\](?:\\s*\\|\\s*)?"
+    );
+    private static final Pattern WECHAT_MASK_WITH_QQ_GUARD = Pattern.compile(
+            "(?i)(qq(?:\\s*(?:账号|号|id))?(?:\\s*[:：=]\\s*|\\s+))?\\[已脱敏(?:即时通讯账号|微信)\\]"
+    );
+
+    /**
+     * 仅在本地渲染图片简历的内存中还原脱敏占位符并提取抬头联系项（与前端 tailored-resume-print.ts 口径完全对齐，绝不回写数据库）。
+     */
+    public static HydratedLocalExport hydrateMarkdownForLocalRender(
+            String markdown,
+            ResumeModels.LocalContactHeaderDto contact
+    ) {
+        String text = markdown == null ? "" : markdown.replace("\r\n", "\n").replace('\r', '\n');
+        if (contact == null || !contact.hasAny()) {
+            return new HydratedLocalExport(stripLegacyContactPrompt(text), Collections.emptyList());
+        }
+        String name = trimLimited(contact.getName(), 30);
+        String phone = trimLimited(contact.getPhone(), 30);
+        String email = trimLimited(contact.getEmail(), 60);
+        String wechat = trimLimited(contact.getWechat(), 40);
+        String city = trimLimited(contact.getCity(), 30);
+
+        boolean replacedName = false;
+        boolean replacedPhone = false;
+        boolean replacedEmail = false;
+        boolean replacedWechat = false;
+
+        if (!name.isEmpty() && text.contains("[已脱敏姓名]")) {
+            text = text.replace("[已脱敏姓名]", name);
+            replacedName = true;
+        }
+        if (!phone.isEmpty() && Pattern.compile("\\[已脱敏(?:手机号|手机|电话)\\]").matcher(text).find()) {
+            text = text.replaceAll("\\[已脱敏(?:手机号|手机|电话)\\]", Matcher.quoteReplacement(phone));
+            replacedPhone = true;
+        }
+        if (!email.isEmpty() && text.contains("[已脱敏邮箱]")) {
+            text = text.replace("[已脱敏邮箱]", email);
+            replacedEmail = true;
+        }
+        if (!wechat.isEmpty()) {
+            Matcher m = WECHAT_MASK_WITH_QQ_GUARD.matcher(text);
+            StringBuilder sb = new StringBuilder();
+            while (m.find()) {
+                if (m.group(1) != null) {
+                    m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)));
+                } else {
+                    replacedWechat = true;
+                    m.appendReplacement(sb, Matcher.quoteReplacement(wechat));
+                }
+            }
+            m.appendTail(sb);
+            text = sb.toString();
+        }
+
+        text = stripLegacyContactPrompt(text);
+
+        String[] lines = text.split("\n");
+        StringBuilder headerZone = new StringBuilder();
+        for (int i = 0; i < Math.min(8, lines.length); i++) {
+            headerZone.append(lines[i]).append('\n');
+        }
+        String headerZoneStr = headerZone.toString();
+
+        List<String> headerMetaItems = new ArrayList<>();
+        if (!name.isEmpty() && !replacedName && !headerZoneStr.contains(name)) {
+            headerMetaItems.add(name);
+        }
+        if (!phone.isEmpty() && !replacedPhone && !text.contains(phone)) {
+            headerMetaItems.add("电话：" + phone);
+        }
+        if (!email.isEmpty() && !replacedEmail && !text.contains(email)) {
+            headerMetaItems.add("邮箱：" + email);
+        }
+        if (!wechat.isEmpty() && !replacedWechat && !text.contains(wechat)) {
+            headerMetaItems.add("微信：" + wechat);
+        }
+        if (!city.isEmpty() && !headerZoneStr.contains(city)) {
+            headerMetaItems.add("城市：" + city);
+        }
+        return new HydratedLocalExport(text, headerMetaItems);
+    }
+
+    private static String stripLegacyContactPrompt(String text) {
+        if (text == null || !text.contains("投递前请补回")) return text == null ? "" : text;
+        String[] lines = text.split("\n", -1);
+        List<String> out = new ArrayList<>(lines.length);
+        for (String line : lines) {
+            if (!line.contains("投递前请补回")) {
+                out.add(line);
+                continue;
+            }
+            String cleaned = LEGACY_CONTACT_PROMPT_PATTERN.matcher(line).replaceAll(" | ");
+            cleaned = cleaned.replaceAll("^(>\\s*)\\|\\s*", "$1")
+                    .replaceAll("\\s*\\|\\s*$", "")
+                    .replaceAll("\\s*\\|\\s*\\|\\s*", " | ")
+                    .trim();
+            if (!cleaned.isEmpty() && !cleaned.equals(">")) {
+                out.add(cleaned);
+            }
+        }
+        return String.join("\n", out);
+    }
+
+    private static String trimLimited(String raw, int maxLen) {
+        if (raw == null) return "";
+        String cleaned = CONTROL_CHARS.matcher(raw).replaceAll("").trim();
+        return cleaned.length() <= maxLen ? cleaned : cleaned.substring(0, maxLen).trim();
+    }
+
     /**
      * 使用 Java2D 将 Markdown 简历渲染为高清 A4 比例长图（支持中文自动换行与简洁视觉层级）。
      */
     static BufferedImage renderMarkdownToImage(String fallbackTitle, String markdown) {
+        return renderMarkdownToImage(fallbackTitle, markdown, Collections.emptyList());
+    }
+
+    static BufferedImage renderMarkdownToImage(String fallbackTitle, String markdown, List<String> headerMetaItems) {
         final int width = 1120;
         final int marginX = 68;
         final int contentWidth = width - marginX * 2;
@@ -4006,6 +4134,7 @@ public class UserResumeService {
         Font h3Font = new Font(fontFamily, Font.BOLD, 17);
         Font bodyFont = new Font(fontFamily, Font.PLAIN, 16);
         Font quoteFont = new Font(fontFamily, Font.PLAIN, 15);
+        Font contactFont = new Font(fontFamily, Font.PLAIN, 15);
         Font footerFont = new Font(fontFamily, Font.PLAIN, 12);
 
         String normalized = markdown.replace("\r\n", "\n").replace('\r', '\n').trim();
@@ -4013,6 +4142,17 @@ public class UserResumeService {
             normalized = "# " + fallbackTitle.trim() + "\n\n" + normalized;
         }
         String[] rawLines = normalized.split("\n");
+        String contactBarText = headerMetaItems != null && !headerMetaItems.isEmpty()
+                ? String.join("  ·  ", headerMetaItems)
+                : "";
+        boolean hasH1Line = false;
+        for (String rawLine : rawLines) {
+            if (rawLine.trim().startsWith("# ")) {
+                hasH1Line = true;
+                break;
+            }
+        }
+        boolean injectedContactBar = false;
 
         BufferedImage probe = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB);
         Graphics2D pg = probe.createGraphics();
@@ -4022,6 +4162,18 @@ public class UserResumeService {
         List<DrawOp> ops = new ArrayList<>();
         int cursorY = 54;
         final int maxCanvasHeight = 5600;
+
+        if (!contactBarText.isEmpty() && !hasH1Line) {
+            FontMetrics cfm = pg.getFontMetrics(contactFont);
+            List<String> wrappedContact = wrapText(contactBarText, cfm, contentWidth);
+            for (String cw : wrappedContact) {
+                ops.add(new DrawOp("CONTACT_BAR", cw, cursorY, 26));
+                cursorY += 26;
+            }
+            ops.add(new DrawOp("H1_LINE", "", cursorY + 2, 10));
+            cursorY += 18;
+            injectedContactBar = true;
+        }
 
         for (String rawLine : rawLines) {
             if (cursorY >= maxCanvasHeight - 120) {
@@ -4044,6 +4196,16 @@ public class UserResumeService {
                 for (String w : wrapped) {
                     ops.add(new DrawOp("H1", w, cursorY, 40));
                     cursorY += 40;
+                }
+                if (!contactBarText.isEmpty() && !injectedContactBar) {
+                    FontMetrics cfm = pg.getFontMetrics(contactFont);
+                    List<String> wrappedContact = wrapText(contactBarText, cfm, contentWidth);
+                    for (String cw : wrappedContact) {
+                        ops.add(new DrawOp("CONTACT_BAR", cw, cursorY, 26));
+                        cursorY += 26;
+                    }
+                    cursorY += 4;
+                    injectedContactBar = true;
                 }
                 ops.add(new DrawOp("H1_LINE", "", cursorY + 2, 10));
                 cursorY += 18;
@@ -4137,6 +4299,11 @@ public class UserResumeService {
                     g.setFont(h1Font);
                     g.setColor(slate900);
                     g.drawString(op.text(), marginX, op.y() + 28);
+                }
+                case "CONTACT_BAR" -> {
+                    g.setFont(contactFont);
+                    g.setColor(slate500);
+                    g.drawString(op.text(), marginX, op.y() + 19);
                 }
                 case "H1_LINE" -> {
                     g.setColor(teal500);

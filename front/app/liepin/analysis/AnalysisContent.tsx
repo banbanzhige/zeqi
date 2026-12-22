@@ -13,6 +13,7 @@ import PageHeader from "@/app/components/PageHeader"
 import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 import { parseSalary } from "@/lib/salary"
+import { exportTextFile } from "@/lib/file-export"
 
 type NameValue = { name: string; value: number }
 type BucketValue = { bucket: string; value: number }
@@ -235,13 +236,12 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
       const csv = [header, ...rows]
         .map((r) => r.map((v) => (String(v).includes(",") ? `"${String(v).replace(/"/g, '""')}"` : String(v))).join(","))
         .join("\n")
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `liepin_jobs_${new Date().toISOString().slice(0, 10)}.csv`
-      a.click()
-      URL.revokeObjectURL(url)
+      const res = await exportTextFile(
+        `liepin_jobs_${new Date().toISOString().slice(0, 10)}.csv`,
+        "\uFEFF" + csv,
+        { mimeType: "text/csv;charset=utf-8;", fallbackExt: "csv" }
+      )
+      if (!res.ok) setExportError(res.error)
     } catch (e) {
       console.error("export CSV failed", e)
       setExportError("导出 CSV 失败，请稍后重试")

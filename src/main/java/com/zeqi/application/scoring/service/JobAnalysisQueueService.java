@@ -776,10 +776,13 @@ public class JobAnalysisQueueService {
                 return true;
             }
             boolean forceRefresh = Integer.valueOf(1).equals(task.getForceRefreshCompany());
+            CompanyResearchService.PlatformCardHint cardHint = new CompanyResearchService.PlatformCardHint(
+                    taskPlatform, job.getPlatformCompanyNumber(), task.getJobKey(), job.getJobUrl());
             CompanyResearchService.CompanyResearchContext research = forceRefresh
                     ? companyResearchService.getOrResearchCompany(
-                            job.getCompanyName(), job.getIndustry(), job.getLocation(), true, task.getCreatedAt())
-                    : companyResearchService.getOrResearchCompany(job.getCompanyName(), job.getIndustry(), job.getLocation(), false);
+                            job.getCompanyName(), job.getIndustry(), job.getLocation(), true, task.getCreatedAt(), cardHint)
+                    : companyResearchService.getOrResearchCompany(
+                            job.getCompanyName(), job.getIndustry(), job.getLocation(), false, cardHint);
 
             if (cancelledTaskIds.contains(taskId)) {
                 markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");

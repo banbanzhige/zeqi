@@ -38,7 +38,8 @@ import {
   type QueueSummary,
   type ResumeTailorPack,
 } from "./AiDeepReportPanel"
-import { printTailoredResumeMarkdown } from "./tailored-resume-print"
+import { buildLocalExportMarkdown, printTailoredResumeMarkdown } from "./tailored-resume-print"
+import { exportTextFile } from "@/lib/file-export"
 import BossGreetingConfirmModal, {
   type GreetingDeliveryOptions,
   type GreetingTargetJob,
@@ -823,12 +824,26 @@ export default function AiAdvisorPanel({
     })
   }
 
+  const isZhilianUrl = (url?: string | null) => {
+    if (!url) return false
+    try {
+      const host = new URL(url).hostname.toLowerCase()
+      return host === "zhaopin.com" || host.endsWith(".zhaopin.com")
+    } catch {
+      return false
+    }
+  }
+
   const requestRefreshCompany = () => {
     const companyName = selectedPoolItem?.companyName || report?.companyName
     if (!companyName || refreshingCompany) return
+    if (!report?.searchConfigured && platform === "zhilian") {
+      void handleRefreshCompany()
+      return
+    }
     confirmAiAction({
       title: "确认刷新公司联网背调？",
-      description: `将重新联网检索「${companyName}」公开信息并刷新 14 天缓存。`,
+      description: `将重新联网检索「${companyName}」公开信息${platform === "zhilian" ? "与智联公司/职Q名片" : ""}并刷新 14 天缓存。`,
       note: "按当前设置使用外部搜索服务或大模型联网查询企业公开信息。",
       confirmLabel: "确认刷新",
       onConfirm: () => void handleRefreshCompany(),
@@ -920,6 +935,9 @@ export default function AiAdvisorPanel({
           companyName,
           industry: selectedPoolItem?.industry || "",
           cityHint: selectedPoolItem?.location || "",
+          platform,
+          jobId: selectedJobId != null ? String(selectedJobId) : "",
+          jobKey: report?.jobKey || "",
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -969,18 +987,25 @@ export default function AiAdvisorPanel({
     }
   }
 
-  const downloadMarkdown = (filename: string, content: string) => {
+  const downloadMarkdown = async (filename: string, content: string, includeLocalContact = false) => {
     if (!content) return
-    const safeName = filename.replace(/[\\/:*?"<>|\r\n]+/g, "_").replace(/\s+/g, "_").slice(0, 80)
-    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement("a")
-    link.href = url
-    link.download = safeName.endsWith(".md") ? safeName : `${safeName}.md`
-    document.body.appendChild(link)
-    link.click()
-    document.body.removeChild(link)
-    URL.revokeObjectURL(url)
+    const payload = includeLocalContact ? buildLocalExportMarkdown(content) : content
+    const res = await exportTextFile(filename, payload, {
+      mimeType: "text/markdown;charset=utf-8",
+      fallbackExt: "md",
+    })
+    if (!res.ok) {
+      setNotice({ success: false, text: res.error })
+      return
+    }
+    if (res.cancelled) return
+    setNotice({
+      success: true,
+      text:
+        res.method === "desktop-dialog" && res.path
+          ? `已保存文件：${res.path}`
+          : `已导出「${res.fileName}」，请前往系统「下载」目录查看。`,
+    })
   }
 
   const handleGenerateResumeTailor = async (jobId: number, force = false) => {
@@ -1965,7 +1990,7 @@ export default function AiAdvisorPanel({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      {report?.searchConfigured && selectedPoolItem.companyName && (
+                      {(report?.searchConfigured || platform === "zhilian") && selectedPoolItem.companyName && (
                         <Button
                           type="button"
                           size="sm"
@@ -1975,7 +2000,7 @@ export default function AiAdvisorPanel({
                           className="h-7 px-2.5 text-[11.5px]"
                         >
                           <RefreshCw className={`mr-1 h-3 w-3 ${refreshingCompany ? "animate-spin" : ""}`} />
-                          刷新背调
+                          {!report?.searchConfigured && platform === "zhilian" ? "拉取智联名片" : "刷新背调"}
                         </Button>
                       )}
                       <Button
@@ -2543,14 +2568,24 @@ export default function AiAdvisorPanel({
                                   <span className="font-semibold text-foreground">{rf.title}</span>
                                 </div>
                                 {rf.sourceUrl ? (
-                                  <a
-                                    href={rf.sourceUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
-                                  >
-                                    核对来源 <ExternalLink className="h-3 w-3" />
-                                  </a>
+                                  isZhilianUrl(rf.sourceUrl) ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => void openInControlledBrowser(rf.sourceUrl!, "zhilian")}
+                                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                                    >
+                                      核对来源 <ExternalLink className="h-3 w-3" />
+                                    </button>
+                                  ) : (
+                                    <a
+                                      href={rf.sourceUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                                    >
+                                      核对来源 <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  )
                                 ) : (
                                   <span className="text-[10.5px] text-muted-foreground">待核实</span>
                                 )}
@@ -2611,6 +2646,7 @@ export default function AiAdvisorPanel({
 
                         <CompanyResearchSection
                           key={`${platform}:${selectedPoolItem.jobId}`}
+                          platform={platform}
                           companyName={selectedPoolItem.companyName || report.companyName}
                           industry={selectedPoolItem.industry}
                           location={selectedPoolItem.location}
@@ -3307,9 +3343,10 @@ export default function AiAdvisorPanel({
                                     size="sm"
                                     variant="outline"
                                     onClick={() =>
-                                      downloadMarkdown(
+                                      void downloadMarkdown(
                                         `定制简历_${selectedPoolItem.companyName || "公司"}_${selectedPoolItem.jobName || selectedPoolItem.jobId}.md`,
-                                        report.resumeTailor!.tailoredResumeMarkdown!
+                                        report.resumeTailor!.tailoredResumeMarkdown!,
+                                        true
                                       )
                                     }
                                     className="h-8 text-xs bg-white dark:bg-black/20 border-emerald-500/40 text-emerald-700 dark:text-emerald-300"

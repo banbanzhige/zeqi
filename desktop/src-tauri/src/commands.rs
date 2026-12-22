@@ -4,6 +4,7 @@ use tauri::{ipc::Invoke, AppHandle, Manager, Wry};
 
 use crate::backend::{self, spawn_backend_worker, stop_backend_gracefully};
 use crate::close_behavior::{save_preferred_close_behavior, CloseBehavior};
+use crate::platform;
 use crate::state::{AppState, StartupState, DEFAULT_PORT};
 use crate::theme::{apply_window_theme, save_preferred_window_theme, DesktopTheme};
 use crate::tray::initiate_app_exit;
@@ -16,7 +17,8 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + '
         set_window_theme,
         get_close_behavior,
         set_close_behavior,
-        perform_window_close
+        perform_window_close,
+        save_exported_file
     ]
 }
 
@@ -157,6 +159,53 @@ fn retry_backend(app: AppHandle) -> Result<(), String> {
     }
     spawn_backend_worker(app);
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveExportedFileResult {
+    saved: bool,
+    path: Option<String>,
+    file_name: Option<String>,
+}
+
+#[tauri::command]
+async fn save_exported_file(
+    app: AppHandle,
+    default_name: String,
+    content: String,
+) -> Result<SaveExportedFileResult, String> {
+    if content.len() > platform::MAX_EXPORT_FILE_BYTES {
+        return Err("导出内容超过 10MB 上限".into());
+    }
+    let (safe_name, ext) = platform::sanitize_export_filename(&default_name)?;
+    let initial_dir = app.path().download_dir().ok();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(target) = platform::pick_export_save_path(
+            &safe_name,
+            &ext,
+            initial_dir.as_deref(),
+        )? else {
+            return Ok(SaveExportedFileResult {
+                saved: false,
+                path: None,
+                file_name: None,
+            });
+        };
+        let saved_path = platform::save_export_target(target, &content)?;
+        let file_name = saved_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string);
+        Ok(SaveExportedFileResult {
+            saved: true,
+            path: Some(saved_path.to_string_lossy().to_string()),
+            file_name,
+        })
+    })
+    .await
+    .map_err(|e| format!("保存导出文件任务异常中断: {e}"))?
 }
 
 #[cfg(test)]

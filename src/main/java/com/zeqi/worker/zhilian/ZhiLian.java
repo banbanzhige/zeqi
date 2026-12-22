@@ -2964,9 +2964,11 @@ public class ZhiLian {
         String financingStage = stateDraft != null ? stateDraft.financingStage() : null;
         String industry = stateDraft != null ? stateDraft.industry() : null;
         String companyScale = stateDraft != null ? stateDraft.companyScale() : null;
+        String companyNumber = stateDraft != null ? stateDraft.companyNumber() : null;
 
         if (isBlank(jd) && isBlank(addr) && isBlank(intro) && isBlank(hrName) && isBlank(hrTitle)
-                && isBlank(labelsJson) && isBlank(financingStage) && isBlank(industry) && isBlank(companyScale)) {
+                && isBlank(labelsJson) && isBlank(financingStage) && isBlank(industry) && isBlank(companyScale)
+                && isBlank(companyNumber)) {
             return false;
         }
         // 提取完成后落库前再次核验目标岗位，防止提取期间页面重定向或异步跳转导致串岗写错 JD
@@ -2989,9 +2991,10 @@ public class ZhiLian {
             if (!isBlank(financingStage)) expectedJob.setFinancingStage(financingStage);
             if (!isBlank(industry)) expectedJob.setIndustry(industry);
             if (!isBlank(companyScale)) expectedJob.setCompanyScale(companyScale);
+            if (!isBlank(companyNumber)) expectedJob.setCompanyNumber(companyNumber);
         }
         if (rowId != null && zhilianService != null) {
-            zhilianService.updateDetailFields(rowId, jd, addr, intro, hrName, hrTitle, labelsJson, financingStage, industry, companyScale);
+            zhilianService.updateDetailFields(rowId, jd, addr, intro, hrName, hrTitle, labelsJson, financingStage, industry, companyScale, companyNumber);
         }
         return true;
     }
@@ -3003,8 +3006,21 @@ public class ZhiLian {
             String financingStage,
             String companyScale,
             String industry,
-            List<String> labels
-    ) {}
+            List<String> labels,
+            String companyNumber
+    ) {
+        public ZhilianDetailDraft(
+                String jobDescription,
+                String companyAddress,
+                String introduce,
+                String financingStage,
+                String companyScale,
+                String industry,
+                List<String> labels
+        ) {
+            this(jobDescription, companyAddress, introduce, financingStage, companyScale, industry, labels, null);
+        }
+    }
 
     private static final Pattern ZHILIAN_INITIAL_STATE_PATTERN = Pattern.compile(
             "__INITIAL_STATE__\\s*=\\s*(\\{.*?\\})\\s*;?\\s*</script>",
@@ -3035,6 +3051,15 @@ public class ZhiLian {
             String financing = firstText(dc, "financingStageName", "property", "propertyName");
             String scale = firstText(dc, "companySize");
             String industry = firstText(dc, "industryNameLevel");
+            String companyNumber = firstText(dc, "companyNumber", "rootCompanyNumber");
+            if (isBlank(companyNumber)) {
+                companyNumber = firstText(dp, "companyNumber");
+            }
+            if (isBlank(companyNumber)) {
+                List<String> cands = com.zeqi.application.scoring.service.ZhilianCompanyCardFetcher
+                        .candidateCompanyNumbers(firstText(dc, "url", "companyUrl"), null, null);
+                if (!cands.isEmpty()) companyNumber = cands.getFirst();
+            }
 
             LinkedHashSet<String> labels = new LinkedHashSet<>();
             collectStringArray(dp.path("welfareTags"), labels);
@@ -3044,7 +3069,7 @@ public class ZhiLian {
             for (String cat : new String[]{ firstText(dp, "subJobTypeLevelName"), firstText(dp, "jobTypeLevelName") }) {
                 if (!isBlank(cat) && cat.trim().length() <= 20) labels.add(cat.trim());
             }
-            return new ZhilianDetailDraft(jd, addr, intro, financing, scale, industry, new ArrayList<>(labels));
+            return new ZhilianDetailDraft(jd, addr, intro, financing, scale, industry, new ArrayList<>(labels), companyNumber);
         } catch (Exception e) {
             log.debug("解析智联详情 __INITIAL_STATE__ 失败: {}", e.getMessage());
             return null;
@@ -3261,6 +3286,13 @@ public class ZhiLian {
                 e.setExperience(extractNamedOrText(item, "workingExp", "workExperience"));
                 e.setDegree(extractNamedOrText(item, "education", "eduLevel"));
                 e.setCompanyName(firstText(item, "companyName", "company.name"));
+                String companyNum = firstText(item, "rootCompanyNumber", "companyNumber");
+                if (isBlank(companyNum)) {
+                    List<String> cands = com.zeqi.application.scoring.service.ZhilianCompanyCardFetcher
+                            .candidateCompanyNumbers(firstText(item, "companyUrl"), null, null);
+                    if (!cands.isEmpty()) companyNum = cands.getFirst();
+                }
+                if (!isBlank(companyNum)) e.setCompanyNumber(companyNum.trim());
                 e.setIndustry(firstText(item, "industryName", "industry"));
                 e.setCompanyScale(extractNamedOrText(item, "companySize", "companyScale"));
                 String financing = extractNamedOrText(item, "financingStage", "financingStageName", "property", "propertyName");
@@ -3398,6 +3430,7 @@ public class ZhiLian {
         if (isBlank(target.getExperience()) && !isBlank(source.getExperience())) target.setExperience(source.getExperience());
         if (isBlank(target.getDegree()) && !isBlank(source.getDegree())) target.setDegree(source.getDegree());
         if (isBlank(target.getCompanyName()) && !isBlank(source.getCompanyName())) target.setCompanyName(source.getCompanyName());
+        if (isBlank(target.getCompanyNumber()) && !isBlank(source.getCompanyNumber())) target.setCompanyNumber(source.getCompanyNumber());
         if (!isBlank(source.getIndustry())) target.setIndustry(source.getIndustry());
         if (!isBlank(source.getCompanyScale())) target.setCompanyScale(source.getCompanyScale());
         if (!isBlank(source.getFinancingStage())) target.setFinancingStage(source.getFinancingStage());

@@ -207,6 +207,12 @@
           "markdownDescription": "Enables the retry_backend command without any pre-configured scope."
         },
         {
+          "description": "Enables the save_exported_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-exported-file",
+          "markdownDescription": "Enables the save_exported_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_close_behavior command without any pre-configured scope.",
           "type": "string",
           "const": "allow-set-close-behavior",
@@ -247,6 +253,12 @@
           "type": "string",
           "const": "deny-retry-backend",
           "markdownDescription": "Denies the retry_backend command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_exported_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-exported-file",
+          "markdownDescription": "Denies the save_exported_file command without any pre-configured scope."
         },
         {
           "description": "Denies the set_close_behavior command without any pre-configured scope.",

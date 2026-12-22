@@ -61,3 +61,52 @@ export async function performDesktopWindowClose(
 export function isDesktopClosePreferenceSaveError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'kind' in error && error.kind === 'save_preference'
 }
+
+export type DesktopSaveExportedFileResult =
+  | { handled: false }
+  | { handled: true; saved: false }
+  | { handled: true; saved: true; path: string | null; fileName: string | null }
+
+/**
+ * 优先通过 Tauri 桌面壳原生「另存为」对话框保存导出文本文件（.md / .txt / .csv / .json）。
+ * 非桌面端或旧版桌面壳未提供该命令时返回 `{ handled: false }`，交由调用方平滑回退浏览器下载。
+ */
+export async function saveExportedFileViaDesktop(
+  defaultName: string,
+  content: string
+): Promise<DesktopSaveExportedFileResult> {
+  const invoke = getTauriInvoke()
+  if (!invoke) return { handled: false }
+  try {
+    const raw = (await invoke('save_exported_file', {
+      defaultName,
+      content,
+    })) as { saved?: boolean; path?: string | null; fileName?: string | null } | null
+    if (!raw || typeof raw.saved !== 'boolean') {
+      return { handled: false }
+    }
+    if (!raw.saved) {
+      return { handled: true, saved: false }
+    }
+    return {
+      handled: true,
+      saved: true,
+      path: typeof raw.path === 'string' && raw.path.trim() ? raw.path.trim() : null,
+      fileName: typeof raw.fileName === 'string' && raw.fileName.trim() ? raw.fileName.trim() : null,
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error ?? '')
+    const lower = msg.toLowerCase()
+    // 兼容旧版桌面壳（热更新后前端先于壳版本升级）未注册该命令或权限时平滑降级到浏览器下载
+    if (
+      lower.includes('not found') ||
+      lower.includes('not allowed') ||
+      lower.includes('unknown command') ||
+      lower.includes('permission') ||
+      lower.includes('command save_exported_file')
+    ) {
+      return { handled: false }
+    }
+    throw error instanceof Error ? error : new Error(msg || '原生保存文件失败')
+  }
+}

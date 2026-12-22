@@ -175,4 +175,7 @@ public class BossJobDataEntity {
 
     @TableField(exist = false)
     private String riskFlagsJson;
+
+    @TableField(exist = false)
+    private String platformCompanyNumber;
 }

@@ -12,6 +12,7 @@ import PageHeader from "@/app/components/PageHeader"
 import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
 import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
 import { parseSalary } from "@/lib/salary"
+import { exportTextFile } from "@/lib/file-export"
 
 type NameValue = { name: string; value: number }
 type BucketValue = { bucket: string; value: number }
@@ -231,15 +232,10 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
       ])
 
       const csv = [header.join(","), ...rows.map((r) => r.map((v) => String(v).replace(/"/g, '""')).join(","))].join("\n")
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `zhilian_jobs_${Date.now()}.csv`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
+      await exportTextFile(`zhilian_jobs_${Date.now()}.csv`, "\uFEFF" + csv, {
+        mimeType: "text/csv;charset=utf-8;",
+        fallbackExt: "csv",
+      })
     } catch (e) {
       console.error("export csv failed", e)
     } finally {

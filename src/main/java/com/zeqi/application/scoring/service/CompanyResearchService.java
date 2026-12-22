@@ -77,6 +77,9 @@ public class CompanyResearchService {
     @Autowired(required = false)
     private AiService aiService;
 
+    @Autowired(required = false)
+    private ZhilianCompanyCardFetcher zhilianCompanyCardFetcher;
+
     @Autowired
     public CompanyResearchService(
             CompanyResearchCacheMapper cacheMapper,
@@ -90,6 +93,27 @@ public class CompanyResearchService {
 
     public void setAiServiceForTesting(AiService aiService) {
         this.aiService = aiService;
+    }
+
+    public void setZhilianCompanyCardFetcherForTesting(ZhilianCompanyCardFetcher fetcher) {
+        this.zhilianCompanyCardFetcher = fetcher;
+    }
+
+    /** 平台公开企业名片查询线索（如智联企业编号 CZ... 或岗位编号 CC...J...，用于按需拉取公司主页与职Q职场名片） */
+    public record PlatformCardHint(
+            String platform,
+            String companyNumber,
+            String jobKey,
+            String jobUrl
+    ) {
+        public static PlatformCardHint none() {
+            return new PlatformCardHint(null, null, null, null);
+        }
+
+        public boolean isZhilian() {
+            if (ScoringModels.PLATFORM_ZHILIAN.equalsIgnoreCase(platform)) return true;
+            return !ZhilianCompanyCardFetcher.candidateCompanyNumbers(companyNumber, jobKey, jobUrl).isEmpty();
+        }
     }
 
     public record CompanyResearchContext(
@@ -177,7 +201,9 @@ public class CompanyResearchService {
             int staleReportsMarked
     ) {
         public boolean refreshed() {
-            return context.webSearchEnabled() && !context.fromCache() && !context.evidences().isEmpty();
+            boolean hasPublicPayload = context.webSearchEnabled()
+                    || (context.snapshot() != null && context.snapshot().getPlatformCard() != null);
+            return hasPublicPayload && !context.fromCache() && !context.evidences().isEmpty();
         }
     }
 
@@ -280,7 +306,8 @@ public class CompanyResearchService {
     static boolean hasUsablePublicCache(CompanyResearchCacheEntity cache, LocalDateTime now) {
         if (cache == null || cache.getExpiresAt() == null || !cache.getExpiresAt().isAfter(now)) return false;
         CompanySnapshotDto snapshot = parseSnapshot(cache.getSnapshotJson());
-        return snapshot != null && snapshot.isWebSearchEnabled() && !parseEvidences(cache.getEvidencesJson()).isEmpty();
+        if (snapshot == null || parseEvidences(cache.getEvidencesJson()).isEmpty()) return false;
+        return snapshot.isWebSearchEnabled() || snapshot.getPlatformCard() != null;
     }
 
     static String reportedCacheSourceKey(CompanySnapshotDto snapshot, String exactKey) {
@@ -298,7 +325,17 @@ public class CompanyResearchService {
             String cityHint,
             boolean forceRefresh
     ) {
-        return getOrResearchCompany(companyName, industry, cityHint, forceRefresh, null);
+        return getOrResearchCompany(companyName, industry, cityHint, forceRefresh, null, PlatformCardHint.none());
+    }
+
+    public CompanyResearchContext getOrResearchCompany(
+            String companyName,
+            String industry,
+            String cityHint,
+            boolean forceRefresh,
+            PlatformCardHint cardHint
+    ) {
+        return getOrResearchCompany(companyName, industry, cityHint, forceRefresh, null, cardHint);
     }
 
     CompanyResearchContext getOrResearchCompany(
@@ -307,6 +344,17 @@ public class CompanyResearchService {
             String cityHint,
             boolean forceRefresh,
             LocalDateTime refreshRequestedAt
+    ) {
+        return getOrResearchCompany(companyName, industry, cityHint, forceRefresh, refreshRequestedAt, PlatformCardHint.none());
+    }
+
+    CompanyResearchContext getOrResearchCompany(
+            String companyName,
+            String industry,
+            String cityHint,
+            boolean forceRefresh,
+            LocalDateTime refreshRequestedAt,
+            PlatformCardHint cardHint
     ) {
         String normalizedName = normalizeCompanyName(companyName);
         cityHint = GeoLocationService.extractCity(cityHint, null);
@@ -319,9 +367,26 @@ public class CompanyResearchService {
         ReentrantLock lock = lockForResearchKey(canonicalEntityNameForCacheShare(normalizedName));
         lock.lock();
         try {
-            return getOrResearchCompanyLocked(normalizedName, industry, cityHint, exactKey, forceRefresh, refreshRequestedAt);
+            return getOrResearchCompanyLocked(
+                    normalizedName, industry, cityHint, exactKey, forceRefresh, refreshRequestedAt,
+                    cardHint != null ? cardHint : PlatformCardHint.none());
         } finally {
             lock.unlock();
+        }
+    }
+
+    private boolean canFetchZhilianCard(PlatformCardHint cardHint) {
+        return zhilianCompanyCardFetcher != null && cardHint != null && cardHint.isZhilian();
+    }
+
+    private ZhilianCompanyCardFetcher.FetchResult fetchZhilianCardQuietly(String companyName, PlatformCardHint cardHint) {
+        if (!canFetchZhilianCard(cardHint)) return null;
+        try {
+            return zhilianCompanyCardFetcher.fetch(
+                    companyName, cardHint.companyNumber(), cardHint.jobKey(), cardHint.jobUrl());
+        } catch (Exception e) {
+            log.debug("拉取智联公司名片失败 (company={}): {}", companyName, e.getMessage());
+            return null;
         }
     }
 
@@ -331,7 +396,8 @@ public class CompanyResearchService {
             String cityHint,
             String exactKey,
             boolean forceRefresh,
-            LocalDateTime refreshRequestedAt
+            LocalDateTime refreshRequestedAt,
+            PlatformCardHint cardHint
     ) {
         LocalDateTime now = LocalDateTime.now();
         CompanyResearchCacheEntity existing = findCachedEntity(exactKey);
@@ -348,6 +414,7 @@ public class CompanyResearchService {
             }
         }
         boolean searchConfigured = webSearchService != null && webSearchService.isConfigured();
+        boolean zhilianHintAvailable = canFetchZhilianCard(cardHint);
 
         if (mayReuseCache && evidenceCache != null && evidenceCache.getExpiresAt() != null
                 && evidenceCache.getExpiresAt().isAfter(now)) {
@@ -356,12 +423,24 @@ public class CompanyResearchService {
             // 批量任务共用入队时间。先获得锁的任务刷新，其余只接受此次入队后生成的证据。
             LocalDateTime cachedUpdatedAt = cachedSnap != null && cachedSnap.getUpdatedAt() != null
                     ? cachedSnap.getUpdatedAt() : evidenceCache.getUpdatedAt();
-            if (cachedSnap != null && cachedSnap.isWebSearchEnabled() && !cachedEvidences.isEmpty()
+            boolean cacheSatisfiesSearchMode = cachedSnap != null && !cachedEvidences.isEmpty()
+                    && (cachedSnap.isWebSearchEnabled() || (!searchConfigured && cachedSnap.getPlatformCard() != null));
+            if (cacheSatisfiesSearchMode
                     && (!forceRefresh || (cachedUpdatedAt != null
                             && !cachedUpdatedAt.isBefore(refreshRequestedAt)))) {
                 List<RedFlagDto> cachedRisks = parseRedFlags(evidenceCache.getRedFlagsJson());
                 if (WebSearchService.PROVIDER_LLM_NATIVE.equals(cachedSnap.getSearchProvider())) {
                     revalidateNativeCitations(cachedEvidences, cachedRisks, normalizedName);
+                }
+                // 已有联网缓存但尚未附带智联公开名片时，按需一次性补全智联名片并增量升版（仅发生一次，后续14天直接命中缓存）
+                if (cachedSnap.getPlatformCard() == null && zhilianHintAvailable) {
+                    ZhilianCompanyCardFetcher.FetchResult cardResult = fetchZhilianCardQuietly(normalizedName, cardHint);
+                    if (cardResult != null && cardResult.hasData()) {
+                        CompanySnapshotDto mergedSnap = mergePlatformCardIntoSnapshot(cachedSnap, cardResult);
+                        List<EvidenceItemDto> mergedEvidences = mergePlatformCardEvidences(cachedEvidences, cardResult.evidences());
+                        List<RedFlagDto> mergedRisks = mergePlatformCardRisks(cachedRisks, cardResult.redFlags());
+                        return persistCache(mergedSnap, mergedEvidences, mergedRisks, Collections.emptyList());
+                    }
                 }
                 String sourceKey = evidenceCache.getResearchKey() != null && !evidenceCache.getResearchKey().isBlank()
                         ? evidenceCache.getResearchKey() : exactKey;
@@ -375,7 +454,7 @@ public class CompanyResearchService {
                 cachedSnap.setUserNotesUpdatedAt(existingNotesAt);
                 return new CompanyResearchContext(
                         normalizedName,
-                        true,
+                        cachedSnap.isWebSearchEnabled(),
                         cachedSnap.getSearchProvider(),
                         true,
                         evidenceCache.getCacheVersion() != null ? evidenceCache.getCacheVersion() : 1,
@@ -391,8 +470,15 @@ public class CompanyResearchService {
             }
         }
 
+        // 无论是否配置外部搜索 Key，智联岗位按需抓取公开公司主页与职Q职场名片（零登录、零搜索 Key）
+        ZhilianCompanyCardFetcher.FetchResult zhilianCard = fetchZhilianCardQuietly(normalizedName, cardHint);
+
         // 0-Key 降级模式：未开启模型原生联网（也未配置外部搜索 Key）
         if (!searchConfigured) {
+            if (zhilianCard != null && zhilianCard.hasData()) {
+                CompanySnapshotDto cardSnap = buildSnapshotFromPlatformCardOnly(normalizedName, industry, cityHint, zhilianCard);
+                return persistCache(cardSnap, zhilianCard.evidences(), zhilianCard.redFlags(), Collections.emptyList());
+            }
             int version = existing != null && existing.getCacheVersion() != null ? existing.getCacheVersion() : 0;
             return buildLocalFallbackContext(
                     normalizedName,
@@ -405,10 +491,10 @@ public class CompanyResearchService {
             );
         }
 
-        // 模型原生联网模式（Responses API web_search 工具，不支持时自动优雅降级为 0-Key 本地模式）
+        // 模型原生联网模式（Responses API web_search 工具，不支持时自动优雅降级为 0-Key 本地模式或智联名片模式）
         String provider = webSearchService.getConfiguredProvider();
         if (WebSearchService.PROVIDER_LLM_NATIVE.equals(provider)) {
-            return executeNativeLlmCompanyResearch(normalizedName, industry, cityHint, existing);
+            return executeNativeLlmCompanyResearch(normalizedName, industry, cityHint, existing, zhilianCard);
         }
 
         // 外置引擎（博查 Bocha / Tavily）：执行 3 组中文社区与企业定向联网检索
@@ -441,6 +527,11 @@ public class CompanyResearchService {
         }
 
         if (collected.isEmpty()) {
+            if (zhilianCard != null && zhilianCard.hasData()) {
+                warnings.add("联网检索未返回有效结果，已自动保留智联公司主页与职Q职场名片背调资料");
+                CompanySnapshotDto cardSnap = buildSnapshotFromPlatformCardOnly(normalizedName, industry, cityHint, zhilianCard);
+                return persistCache(cardSnap, zhilianCard.evidences(), zhilianCard.redFlags(), warnings);
+            }
             CompanySnapshotDto oldSnap = existing != null ? parseSnapshot(existing.getSnapshotJson()) : null;
             List<EvidenceItemDto> oldEvidences = existing != null
                     ? parseEvidences(existing.getEvidencesJson()) : List.of();
@@ -482,6 +573,11 @@ public class CompanyResearchService {
                 .searchProvider(provider)
                 .build();
 
+        if (zhilianCard != null && zhilianCard.hasData()) {
+            snapshot = mergePlatformCardIntoSnapshot(snapshot, zhilianCard);
+            collected = mergePlatformCardEvidences(collected, zhilianCard.evidences());
+            extractedRisks = mergePlatformCardRisks(extractedRisks, zhilianCard.redFlags());
+        }
         return persistCache(snapshot, collected, extractedRisks, warnings);
     }
 
@@ -489,15 +585,20 @@ public class CompanyResearchService {
      * 手动刷新单个公司的联网背调缓存，并将依赖该公司的既有 AI_DEEP 报告标为 stale_flag = 1（绝不级联重跑 AI）。
      */
     public RefreshResult refreshCompanyResearch(String companyName, String industry, String cityHint) {
+        return refreshCompanyResearch(companyName, industry, cityHint, PlatformCardHint.none());
+    }
+
+    public RefreshResult refreshCompanyResearch(String companyName, String industry, String cityHint, PlatformCardHint cardHint) {
         String normalizedName = normalizeCompanyName(companyName);
         if (normalizedName.isBlank()) {
             throw new IllegalArgumentException("请提供需要刷新的公司名称");
         }
-        if (webSearchService == null || !webSearchService.isConfigured()) {
+        boolean searchReady = webSearchService != null && webSearchService.isConfigured();
+        if (!searchReady && !canFetchZhilianCard(cardHint)) {
             throw new IllegalStateException("尚未开启联网背调，请先在「设置 → 大模型 API 与推理配置」打开「模型原生联网背调」");
         }
 
-        CompanyResearchContext ctx = getOrResearchCompany(normalizedName, industry, cityHint, true);
+        CompanyResearchContext ctx = getOrResearchCompany(normalizedName, industry, cityHint, true, null, cardHint);
         return new RefreshResult(ctx, ctx.staleReportsMarked());
     }
 
@@ -635,10 +736,109 @@ public class CompanyResearchService {
                         cacheMapper.updateById(entity);
                     }
                     int marked = cacheMapper != null ? markCompanyAiReportsStale(key, nextVersion, now) : 0;
-                    return new CompanyResearchContext(snapshot.getCompanyName(), true, snapshot.getSearchProvider(),
+                    return new CompanyResearchContext(snapshot.getCompanyName(), snapshot.isWebSearchEnabled(), snapshot.getSearchProvider(),
                             false, nextVersion, now, expiresAt, snapshot, evidences, redFlags, warnings, marked, keptNotes);
                 }
         );
+    }
+
+    private static CompanySnapshotDto buildSnapshotFromPlatformCardOnly(
+            String companyName,
+            String industry,
+            String cityHint,
+            ZhilianCompanyCardFetcher.FetchResult cardResult
+    ) {
+        var card = cardResult.card();
+        String profileSnippet = ZhilianCompanyCardFetcher.buildCompanyProfileSnippet(card);
+        String zqSnippet = ZhilianCompanyCardFetcher.buildZhiQSnippet(card);
+        return CompanySnapshotDto.builder()
+                .companyName(companyName)
+                .legalEntityName(cardResult.legalEntityName() != null ? cardResult.legalEntityName() : "")
+                .industry(industry != null ? industry.trim() : "")
+                .cityHint(cityHint != null ? cityHint.trim() : "")
+                .businessSummary(!profileSnippet.isBlank()
+                        ? "智联公开公司档案：" + profileSnippet
+                        : "已获取智联公开企业名片，其余维度基于岗位详情与同社矩阵综合研判。")
+                .fundingAndScale(card != null && card.getRegisteredCapital() != null && !card.getRegisteredCapital().isBlank()
+                        ? "工商注册资本 " + card.getRegisteredCapital()
+                                + (card.getBusinessType() != null && !card.getBusinessType().isBlank() ? "（" + card.getBusinessType() + "）" : "")
+                                + "；未开启外部联网检索，暂无额外融资/财报核验。"
+                        : "参考岗位页面与智联企业名片，未开启外部联网检索，暂无额外融资/财报核验。")
+                .reputationSummary(!zqSnippet.isBlank()
+                        ? zqSnippet
+                        : "已抓取智联公开公司主页信息（职Q暂无公开评分或面经样本）。")
+                .webSearchEnabled(false)
+                .searchProvider(WebSearchService.PROVIDER_NONE)
+                .platformCard(card)
+                .build();
+    }
+
+    private static CompanySnapshotDto mergePlatformCardIntoSnapshot(
+            CompanySnapshotDto base,
+            ZhilianCompanyCardFetcher.FetchResult cardResult
+    ) {
+        if (base == null || cardResult == null || !cardResult.hasData()) return base;
+        base.setPlatformCard(cardResult.card());
+        if ((base.getLegalEntityName() == null || base.getLegalEntityName().isBlank())
+                && cardResult.legalEntityName() != null && !cardResult.legalEntityName().isBlank()) {
+            base.setLegalEntityName(cardResult.legalEntityName());
+        }
+        String zqSnippet = ZhilianCompanyCardFetcher.buildZhiQSnippet(cardResult.card());
+        if (!zqSnippet.isBlank()) {
+            String rep = base.getReputationSummary() != null ? base.getReputationSummary().trim() : "";
+            if (rep.isBlank() || rep.contains("未发现明确高危舆情") || rep.contains("未命中高危")) {
+                base.setReputationSummary(truncate(rep.isBlank() ? ("智联职Q：" + zqSnippet) : (rep + "；智联职Q：" + zqSnippet), 320));
+            }
+        }
+        return base;
+    }
+
+    private static List<EvidenceItemDto> mergePlatformCardEvidences(
+            List<EvidenceItemDto> existing,
+            List<EvidenceItemDto> cardEvidences
+    ) {
+        List<EvidenceItemDto> out = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        if (existing != null) {
+            for (EvidenceItemDto ev : existing) {
+                if (ev == null) continue;
+                String u = WebSearchService.normalizeValidHttpUrl(ev.getUrl());
+                if (u == null || seen.add(u)) out.add(ev);
+            }
+        }
+        if (cardEvidences != null) {
+            for (EvidenceItemDto ev : cardEvidences) {
+                if (ev == null) continue;
+                String u = WebSearchService.normalizeValidHttpUrl(ev.getUrl());
+                if (u != null && seen.add(u)) out.add(ev);
+            }
+        }
+        return out;
+    }
+
+    private static List<RedFlagDto> mergePlatformCardRisks(
+            List<RedFlagDto> existing,
+            List<RedFlagDto> cardRisks
+    ) {
+        List<RedFlagDto> out = new ArrayList<>();
+        Set<String> titles = new HashSet<>();
+        if (existing != null) {
+            for (RedFlagDto rf : existing) {
+                if (rf == null) continue;
+                out.add(rf);
+                if (rf.getTitle() != null) titles.add(rf.getTitle().trim());
+            }
+        }
+        if (cardRisks != null) {
+            for (RedFlagDto rf : cardRisks) {
+                if (rf == null || out.size() >= 6) continue;
+                String t = rf.getTitle() != null ? rf.getTitle().trim() : "";
+                if (t.isEmpty() || titles.add(t)) {
+                    out.add(rf);
+                }
+            }
+        }
+        return out;
     }
 
     private record QuerySpec(String topic, String topicLabel, String dimensionHint, String query) {}
@@ -651,12 +851,18 @@ public class CompanyResearchService {
             String companyName,
             String industry,
             String cityHint,
-            CompanyResearchCacheEntity existing
+            CompanyResearchCacheEntity existing,
+            ZhilianCompanyCardFetcher.FetchResult zhilianCard
     ) {
         int oldVer = existing != null && existing.getCacheVersion() != null ? existing.getCacheVersion() : 0;
         String existingNotes = existing != null && existing.getUserNotes() != null ? existing.getUserNotes().trim() : "";
         LocalDateTime existingNotesAt = existing != null ? existing.getUserNotesUpdatedAt() : null;
         if (aiService == null) {
+            if (zhilianCard != null && zhilianCard.hasData()) {
+                CompanySnapshotDto cardSnap = buildSnapshotFromPlatformCardOnly(companyName, industry, cityHint, zhilianCard);
+                return persistCache(cardSnap, zhilianCard.evidences(), zhilianCard.redFlags(),
+                        List.of("AI 服务未就绪，已保留智联公开企业名片与职Q面经资料"));
+            }
             return buildLocalFallbackContext(companyName, industry, cityHint, oldVer,
                     List.of("AI 服务未就绪，已降级为纯本地深度评估"), existingNotes, existingNotesAt);
         }
@@ -693,6 +899,11 @@ public class CompanyResearchService {
 
         AiService.AiChatResult res = aiService.sendWebSearchCompletion(sysPrompt, userPrompt, 60);
         if (res == null || !res.webSearchApplied()) {
+            if (zhilianCard != null && zhilianCard.hasData()) {
+                CompanySnapshotDto cardSnap = buildSnapshotFromPlatformCardOnly(companyName, industry, cityHint, zhilianCard);
+                return persistCache(cardSnap, zhilianCard.evidences(), zhilianCard.redFlags(),
+                        List.of("当前模型网关未启用或暂不支持原生联网搜索，已自动采用智联公开企业名片与职Q口碑资料"));
+            }
             return buildLocalFallbackContext(
                     companyName,
                     industry,
@@ -730,6 +941,11 @@ public class CompanyResearchService {
         }
 
         if (collected.isEmpty()) {
+            if (zhilianCard != null && zhilianCard.hasData()) {
+                CompanySnapshotDto cardSnap = buildSnapshotFromPlatformCardOnly(companyName, industry, cityHint, zhilianCard);
+                return persistCache(cardSnap, zhilianCard.evidences(), zhilianCard.redFlags(),
+                        List.of("模型原生联网未返回有效网页引用，已保留智联公开企业名片与职Q口碑资料"));
+            }
             return buildLocalFallbackContext(companyName, industry, cityHint, oldVer,
                     List.of("模型原生联网未返回有效网页引用，保持原有缓存，本次仅依据本地资料研判"),
                     existingNotes, existingNotesAt);
@@ -787,6 +1003,11 @@ public class CompanyResearchService {
                 .searchProvider(WebSearchService.PROVIDER_LLM_NATIVE)
                 .build();
 
+        if (zhilianCard != null && zhilianCard.hasData()) {
+            snapshot = mergePlatformCardIntoSnapshot(snapshot, zhilianCard);
+            collected = mergePlatformCardEvidences(collected, zhilianCard.evidences());
+            risks = mergePlatformCardRisks(risks, zhilianCard.redFlags());
+        }
         return persistCache(snapshot, collected, risks, List.of());
     }
 

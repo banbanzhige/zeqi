@@ -5,6 +5,7 @@ import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { API_BASE } from "@/lib/api"
+import { openInControlledBrowser } from "@/lib/controlled-browser"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
@@ -60,6 +61,36 @@ export type InterviewQuestionItem = {
   purpose?: string
 }
 
+export type PlatformCompanyCard = {
+  platform?: string | null
+  sourceLabel?: string | null
+  companyNumber?: string | null
+  companyProfileUrl?: string | null
+  communityUrl?: string | null
+  reliableScore?: string | null
+  creditSummary?: string | null
+  creditTags?: string[]
+  workScheduleSummary?: string | null
+  locateTime?: string | null
+  interviewInviteCount?: number | null
+  businessStatus?: string | null
+  businessType?: string | null
+  establishedDate?: string | null
+  registeredCapital?: string | null
+  welfareTags?: string[]
+  overallRating?: number | null
+  reviewCount?: number | null
+  dimensionRatings?: Record<string, number>
+  interviewCount?: number | null
+  interviewDifficulty?: number | null
+  questionCount?: number | null
+  salarySampleCount?: number | null
+  reviewSamples?: string[]
+  interviewSamples?: string[]
+  salarySamples?: string[]
+  fetchedAt?: string | null
+}
+
 export type CompanySnapshot = {
   companyName?: string
   legalEntityName?: string
@@ -76,6 +107,7 @@ export type CompanySnapshot = {
   expiresAt?: string
   userNotes?: string | null
   userNotesUpdatedAt?: string | null
+  platformCard?: PlatformCompanyCard | null
 }
 
 export type EntryAngle = {
@@ -375,10 +407,25 @@ export default function AiDeepReportPanel({
     })
   }
 
+  const isZhilianUrl = (url?: string | null) => {
+    if (!url) return false
+    try {
+      const host = new URL(url).hostname.toLowerCase()
+      return host === "zhaopin.com" || host.endsWith(".zhaopin.com")
+    } catch {
+      return false
+    }
+  }
+
   const requestRefreshCompanyCache = () => {
+    if (!report?.searchConfigured && platform === "zhilian") {
+      // 0-Key 智联公司主页与职Q公开名片抓取不调用外部大模型或付费搜索，直接执行
+      void handleRefreshCompanyCache()
+      return
+    }
     confirmAiAction({
       title: "确认刷新公司联网背调？",
-      description: `将重新联网检索「${job.companyName || "该公司"}」公开信息并更新 14 天缓存，不会级联重跑该公司其他岗位。`,
+      description: `将重新联网检索「${job.companyName || "该公司"}」公开信息${platform === "zhilian" ? "与智联公司/职Q名片" : ""}并更新 14 天缓存，不会级联重跑该公司其他岗位。`,
       note: "按当前设置使用外部搜索服务或大模型联网查询企业公开信息。",
       confirmLabel: "确认刷新",
       onConfirm: () => void handleRefreshCompanyCache(),
@@ -460,6 +507,10 @@ export default function AiDeepReportPanel({
           companyName: job.companyName,
           industry: job.industry || "",
           cityHint: job.location || "",
+          platform,
+          jobId: String(job.id),
+          jobKey: report?.jobKey || "",
+          jobUrl: job.jobUrl || "",
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -603,21 +654,38 @@ export default function AiDeepReportPanel({
               {showSanitizedPreview ? "收起脱敏简历预览" : "核对外发脱敏简历预览"}
             </button>
 
-            <Button
-              type="button"
-              size="sm"
-              disabled={Boolean(isRunning) || !report?.aiConfigured}
-              onClick={() =>
-                requestStartAnalysis(
-                  "确认发起 AI 深度分析？",
-                  `即将对「${job.jobName || "当前岗位"}」执行 AI 深度评估，产出 10 维打分、风险红旗与定制开场白。`
-                )
-              }
-              className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
-            >
-              <Sparkles className="mr-1.5 h-3.5 w-3.5" />
-              {isRunning ? "分析队列运行中..." : "立即开始 AI 深度分析"}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {platform === "zhilian" && job.companyName && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={refreshingCompany || Boolean(isRunning)}
+                  onClick={requestRefreshCompanyCache}
+                  className="h-8 px-3 text-xs bg-white/85 dark:bg-blacksection"
+                >
+                  <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${refreshingCompany ? "animate-spin" : ""}`} />
+                  {report?.searchConfigured
+                    ? (report?.companySnapshot?.platformCard ? "刷新背调与名片" : "拉取背调与智联名片")
+                    : (report?.companySnapshot?.platformCard ? "刷新智联名片" : "拉取智联名片与面经")}
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                disabled={Boolean(isRunning) || !report?.aiConfigured}
+                onClick={() =>
+                  requestStartAnalysis(
+                    "确认发起 AI 深度分析？",
+                    `即将对「${job.jobName || "当前岗位"}」执行 AI 深度评估，产出 10 维打分、风险红旗与定制开场白。`
+                  )
+                }
+                className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+              >
+                <Sparkles className="mr-1.5 h-3.5 w-3.5" />
+                {isRunning ? "分析队列运行中..." : "立即开始 AI 深度分析"}
+              </Button>
+            </div>
           </div>
 
           {showSanitizedPreview && sanitizedPreview && (
@@ -640,6 +708,26 @@ export default function AiDeepReportPanel({
                 </div>
               )}
             </div>
+          )}
+
+          {(report?.companySnapshot || report?.companyUserNotes) && (
+            <CompanyResearchSection
+              compact
+              platform={platform}
+              companyName={job.companyName || report?.companyName}
+              industry={job.industry}
+              location={job.location}
+              snapshot={report?.companySnapshot}
+              evidences={report?.evidences || []}
+              userNotes={report?.companyUserNotes}
+              userNotesUpdatedAt={report?.companyUserNotesUpdatedAt}
+              onNotesSaved={(notes) => {
+                setReport((prev) => prev ? withSavedCompanyNotes(prev, notes) : prev)
+                void loadReport(true)
+                onCompanyNotesChanged?.(job.id, notes)
+                onReportNotice?.({ success: true, text: notes.message })
+              }}
+            />
           )}
         </div>
       ) : (
@@ -677,7 +765,11 @@ export default function AiDeepReportPanel({
                       }`}
                     >
                       <Globe className="h-3 w-3" />
-                      {report.webSearchEnabled ? `已联网(${providerLabel(report.searchProvider)})` : "0-Key 本地评估"}
+                      {report.webSearchEnabled
+                        ? `已联网(${providerLabel(report.searchProvider)})${report.companySnapshot?.platformCard ? " + 智联名片" : ""}`
+                        : report.companySnapshot?.platformCard
+                        ? "本地评估 + 智联名片"
+                        : "0-Key 本地评估"}
                     </span>
                     {report.modelUsed && <span className="truncate max-w-[160px]">· {report.modelUsed}</span>}
                     {report.summary?.analyzedAt && <span>· {formatDateTime(report.summary.analyzedAt)}</span>}
@@ -686,8 +778,14 @@ export default function AiDeepReportPanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {report.searchConfigured && job.companyName && (
-                  <Tooltip content="仅刷新该公司联网背调缓存并标记旧报告待重评，绝不级联重跑全公司岗位">
+                {(report.searchConfigured || platform === "zhilian") && job.companyName && (
+                  <Tooltip
+                    content={
+                      !report.searchConfigured && platform === "zhilian"
+                        ? "免登录抓取智联公司主页（靠谱分/作息/工商）与职Q口碑面经，更新 14 天背调缓存"
+                        : "仅刷新该公司联网背调缓存并标记旧报告待重评，绝不级联重跑全公司岗位"
+                    }
+                  >
                     <Button
                       type="button"
                       size="sm"
@@ -697,7 +795,7 @@ export default function AiDeepReportPanel({
                       className="h-7 px-2.5 text-[11px] bg-white/80 dark:bg-blacksection"
                     >
                       <RefreshCw className={`mr-1 h-3 w-3 ${refreshingCompany ? "animate-spin" : ""}`} />
-                      刷新公司背调
+                      {!report.searchConfigured && platform === "zhilian" ? "刷新智联名片" : "刷新公司背调"}
                     </Button>
                   </Tooltip>
                 )}
@@ -954,14 +1052,24 @@ export default function AiDeepReportPanel({
                         <span className="font-semibold text-foreground">{rf.title}</span>
                       </div>
                       {rf.sourceUrl ? (
-                        <a
-                          href={rf.sourceUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0"
-                        >
-                          核对来源 <ExternalLink className="h-3 w-3" />
-                        </a>
+                        isZhilianUrl(rf.sourceUrl) ? (
+                          <button
+                            type="button"
+                            onClick={() => void openInControlledBrowser(rf.sourceUrl!, "zhilian")}
+                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+                          >
+                            核对来源 <ExternalLink className="h-3 w-3" />
+                          </button>
+                        ) : (
+                          <a
+                            href={rf.sourceUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+                          >
+                            核对来源 <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )
                       ) : (
                         <span className="text-[10.5px] text-muted-foreground">待核实</span>
                       )}
@@ -1041,6 +1149,7 @@ export default function AiDeepReportPanel({
           {(report.companySnapshot || job.companyName) && (
             <CompanyResearchSection
               compact
+              platform={platform}
               companyName={job.companyName || report.companyName}
               industry={job.industry}
               location={job.location}

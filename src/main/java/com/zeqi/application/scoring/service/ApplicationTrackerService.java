@@ -2,8 +2,10 @@ package com.zeqi.application.scoring.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
+import com.zeqi.application.scoring.dto.Phase3Models.RejectionReviewDto;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobApplicationTrackerEntity;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
@@ -85,6 +87,13 @@ public class ApplicationTrackerService implements ApplicationRunner {
     public static final Set<String> INTERVIEW_STAGES = Set.of(
             STAGE_INTERVIEW_SCHEDULED, STAGE_INTERVIEWING
     );
+
+    public static final List<String> VALID_STOPPED_ROUNDS = List.of(
+            "SCREENING", "WRITTEN_TEST", "ROUND_1", "ROUND_2", "FINAL", "HR_SALARY", "GHOSTED", "OTHER"
+    );
+
+    private static final ObjectMapper TRACKER_JSON = new ObjectMapper();
+    private static final DateTimeFormatter REVIEW_TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     private final JobApplicationTrackerMapper trackerMapper;
     private final BossService bossService;
@@ -482,6 +491,154 @@ public class ApplicationTrackerService implements ApplicationRunner {
             }
             return toDto(existing, job.getSalary(), false);
         });
+    }
+
+    /**
+     * 按平台与本地岗位 ID 保存「面试未通过经验总结」结构化复盘（若尚未入轨则自动以 REJECTED 入轨，不覆盖已有阶段锁定外的其他笔记）。
+     */
+    public ApplicationTrackerDto upsertRejectionReviewByJob(
+            String platform,
+            Long jobId,
+            RejectionReviewDto rawReview
+    ) {
+        if (trackerMapper == null) {
+            throw new IllegalStateException("投后追踪服务未初始化");
+        }
+        String p = ScoringModels.normalizePlatform(platform);
+        BossJobDataEntity job = requireTrackerJob(p, jobId);
+        String jobKey = BossService.buildBossJobKey(job);
+        LocalDateTime now = LocalDateTime.now();
+        RejectionReviewDto normalized = sanitizeRejectionReview(rawReview, now);
+        String serialized = normalized != null ? writeRejectionReviewJson(normalized) : null;
+
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeTrackerWriteLock, () -> {
+            JobApplicationTrackerEntity existing = findEntity(p, jobKey);
+            if (existing == null) {
+                existing = newTracker(p, jobKey, job, STAGE_REJECTED, now);
+                existing.setManualStageLocked(1);
+                existing.setStageUpdatedSource(SOURCE_MANUAL);
+                existing.setRejectionReviewJson(serialized);
+                trackerMapper.insert(existing);
+                return toDto(existing, job.getSalary(), false);
+            }
+            if (existing.getRemovedAt() != null) {
+                throw new RemovedTrackerException();
+            }
+            trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
+                    .eq("id", existing.getId())
+                    .set("rejection_review_json", serialized)
+                    .set("updated_at", now));
+            existing.setRejectionReviewJson(serialized);
+            existing.setUpdatedAt(now);
+            return toDto(existing, job.getSalary(), false);
+        });
+    }
+
+    /**
+     * 按跟进记录 ID 保存「面试未通过经验总结」（同时支持库内与库外沟通同步岗位）。
+     */
+    public ApplicationTrackerDto upsertRejectionReviewByTrackerId(
+            Long trackerId,
+            RejectionReviewDto rawReview
+    ) {
+        if (trackerMapper == null) {
+            throw new IllegalStateException("投后追踪服务未初始化");
+        }
+        if (trackerId == null || trackerId <= 0) {
+            throw new IllegalArgumentException("请提供有效的跟进记录 ID");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        RejectionReviewDto normalized = sanitizeRejectionReview(rawReview, now);
+        String serialized = normalized != null ? writeRejectionReviewJson(normalized) : null;
+
+        return ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeTrackerWriteLock, () -> {
+            JobApplicationTrackerEntity existing = trackerMapper.selectById(trackerId);
+            if (existing == null) {
+                throw new IllegalArgumentException("未找到对应的跟进记录");
+            }
+            if (existing.getRemovedAt() != null) {
+                throw new RemovedTrackerException();
+            }
+            trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
+                    .eq("id", existing.getId())
+                    .set("rejection_review_json", serialized)
+                    .set("updated_at", now));
+            existing.setRejectionReviewJson(serialized);
+            existing.setUpdatedAt(now);
+            return toDto(existing, null, false);
+        });
+    }
+
+    public static String normalizeStoppedRound(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        return VALID_STOPPED_ROUNDS.contains(upper) ? upper : "OTHER";
+    }
+
+    public static String stoppedRoundLabel(String stoppedRound) {
+        if (stoppedRound == null || stoppedRound.isBlank()) return null;
+        return switch (stoppedRound.trim().toUpperCase(Locale.ROOT)) {
+            case "SCREENING" -> "简历初筛";
+            case "WRITTEN_TEST" -> "笔试 / 测评";
+            case "ROUND_1" -> "一面（业务 / 专业面）";
+            case "ROUND_2" -> "二面 / 复试";
+            case "FINAL" -> "终面 / 总监面";
+            case "HR_SALARY" -> "HR 面 / 谈薪阶段";
+            case "GHOSTED" -> "面试后无回音";
+            default -> "其他阶段";
+        };
+    }
+
+    public static RejectionReviewDto sanitizeRejectionReview(RejectionReviewDto raw, LocalDateTime now) {
+        if (raw == null) return null;
+        String stoppedRound = normalizeStoppedRound(raw.getStoppedRound());
+        List<String> cleanTags = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        if (raw.getReasonTags() != null) {
+            for (String tag : raw.getReasonTags()) {
+                String cleaned = clampNullable(tag, 32);
+                if (cleaned != null && seen.add(cleaned.toLowerCase(Locale.ROOT))) {
+                    cleanTags.add(cleaned);
+                    if (cleanTags.size() >= 8) break;
+                }
+            }
+        }
+        String questions = clampNullable(raw.getStumbledQuestions(), 1500);
+        String reflection = clampNullable(raw.getReflectionSummary(), 1500);
+        RejectionReviewDto dto = RejectionReviewDto.builder()
+                .stoppedRound(stoppedRound)
+                .stoppedRoundLabel(stoppedRoundLabel(stoppedRound))
+                .reasonTags(cleanTags)
+                .stumbledQuestions(questions)
+                .reflectionSummary(reflection)
+                .updatedAt(now != null ? now.format(REVIEW_TS_FMT) : raw.getUpdatedAt())
+                .build();
+        return dto.hasContent() ? dto : null;
+    }
+
+    public static RejectionReviewDto parseRejectionReview(String json) {
+        if (json == null || json.isBlank()) return null;
+        try {
+            RejectionReviewDto dto = TRACKER_JSON.readValue(json, RejectionReviewDto.class);
+            if (dto == null || !dto.hasContent()) return null;
+            if (dto.getStoppedRound() != null && (dto.getStoppedRoundLabel() == null || dto.getStoppedRoundLabel().isBlank())) {
+                dto.setStoppedRoundLabel(stoppedRoundLabel(dto.getStoppedRound()));
+            }
+            if (dto.getReasonTags() == null) {
+                dto.setReasonTags(new ArrayList<>());
+            }
+            return dto;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String writeRejectionReviewJson(RejectionReviewDto dto) {
+        try {
+            return TRACKER_JSON.writeValueAsString(dto);
+        } catch (Exception e) {
+            throw new IllegalStateException("序列化复盘内容失败", e);
+        }
     }
 
     private BossJobDataEntity requireTrackerJob(String platform, Long jobId) {
@@ -1491,6 +1648,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
                 .nextActionAt(e.getNextActionAt())
                 .salaryNotes(e.getSalaryNotes())
                 .userNotes(e.getUserNotes())
+                .rejectionReview(parseRejectionReview(e.getRejectionReviewJson()))
                 .hasInterviewPrep(hasInterviewPrep)
                 .manualStageLocked(isManualStageLocked(e))
                 .stageUpdatedSource(e.getStageUpdatedSource())

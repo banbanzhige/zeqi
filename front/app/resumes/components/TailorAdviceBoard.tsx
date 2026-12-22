@@ -33,6 +33,7 @@ import {
   Trash2,
   Upload,
   UserRound,
+  Wand2,
 } from 'lucide-react'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { Button } from '@/components/ui/button'
@@ -52,10 +53,12 @@ import { isImeSafeEnter } from '@/lib/utils'
 import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
 import {
   LOCAL_PRINT_CONTACT_STORAGE_KEY,
+  buildLocalExportMarkdown,
   hasLocalPrintContact,
   parseLocalPrintContact,
   printTailoredResumeMarkdown,
 } from '@/app/boss/analysis/tailored-resume-print'
+import { exportTextFile } from '@/lib/file-export'
 import AdoptRewriteToMasterModal from './AdoptRewriteToMasterModal'
 import PrintContactModal from './PrintContactModal'
 import ResumeMarkdownPreview from './ResumeMarkdownPreview'
@@ -134,6 +137,8 @@ export default function TailorAdviceBoard({
   parentMaster,
   saving,
   regenerating,
+  composingAi = false,
+  aiConfigured = false,
   imageBusy,
   imageVersion,
   editingTitle,
@@ -144,6 +149,7 @@ export default function TailorAdviceBoard({
   onCancelEditTitle,
   onSaveGreeting,
   onSaveTailoredMarkdown,
+  onComposeWithAi,
   onRenderTailoredImage,
   onNotice,
   onRegenerate,
@@ -162,6 +168,8 @@ export default function TailorAdviceBoard({
   parentMaster: ResumeSummary | null
   saving: boolean
   regenerating: boolean
+  composingAi?: boolean
+  aiConfigured?: boolean
   imageBusy: boolean
   imageVersion: number
   editingTitle: boolean
@@ -172,6 +180,7 @@ export default function TailorAdviceBoard({
   onCancelEditTitle: () => void
   onSaveGreeting: (greeting: string) => Promise<void>
   onSaveTailoredMarkdown?: (markdown: string) => Promise<void>
+  onComposeWithAi?: (adoptedIndexes: number[]) => Promise<void>
   onRenderTailoredImage?: (markdown: string) => Promise<void>
   onNotice?: (n: { type: 'success' | 'error' | 'warning' | 'info'; text: string }) => void
   onRegenerate: () => Promise<void>
@@ -341,22 +350,28 @@ export default function TailorAdviceBoard({
     }
   }
 
-  const handleDownloadMarkdown = () => {
+  const handleDownloadMarkdown = async () => {
     const content = tailoredDraft.trim()
     if (!content) return
-    try {
-      const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${exportBaseName}.md`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
-    } catch {
-      onNotice?.({ type: 'error', text: '导出 Markdown 文件失败，请稍后重试' })
+    const exportContent = buildLocalExportMarkdown(content)
+    const res = await exportTextFile(`${exportBaseName}.md`, exportContent, {
+      mimeType: 'text/markdown;charset=utf-8',
+      fallbackExt: 'md',
+    })
+    if (!res.ok) {
+      onNotice?.({ type: 'error', text: res.error })
+      return
     }
+    if (res.cancelled) return
+    setCopiedKey('exported_md')
+    window.setTimeout(() => setCopiedKey((prev) => (prev === 'exported_md' ? null : prev)), 2000)
+    onNotice?.({
+      type: 'success',
+      text:
+        res.method === 'desktop-dialog' && res.path
+          ? `已保存定制简历 Markdown：${res.path}`
+          : `已导出定制简历「${res.fileName}」，请前往系统「下载」目录查看${hasContactHeader ? '（已自动代入本机抬头资料）' : ''}。`,
+    })
   }
 
   const copyableAllText = useMemo(() => {
@@ -505,7 +520,7 @@ export default function TailorAdviceBoard({
                         >
                           <span className="inline-flex items-center gap-2">
                             <UserRound className="h-3.5 w-3.5 text-primary/80" />
-                            <span>导出 PDF 抬头资料</span>
+                            <span>本机导出抬头资料</span>
                           </span>
                           {hasContactHeader && (
                             <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300">
@@ -518,7 +533,7 @@ export default function TailorAdviceBoard({
                           role="menuitem"
                           onClick={() => {
                             setExportMenuOpen(false)
-                            handleDownloadMarkdown()
+                            void handleDownloadMarkdown()
                           }}
                           className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-foreground hover:bg-primary/10 hover:text-primary cursor-pointer"
                         >
@@ -1136,7 +1151,7 @@ export default function TailorAdviceBoard({
                       微调
                     </button>
                   </div>
-                  <Tooltip content="设置仅存本机的姓名/手机/邮箱，存 PDF 时自动补齐抬头并还原脱敏占位符（绝不外发 AI）">
+                  <Tooltip content="设置仅存本机的姓名/手机/邮箱，存 PDF、导出 .md 与一键生成图片简历时自动补齐抬头并还原脱敏占位符（绝不外发 AI）">
                     <Button
                       type="button"
                       size="sm"
@@ -1151,6 +1166,32 @@ export default function TailorAdviceBoard({
                       )}
                     </Button>
                   </Tooltip>
+                  {onComposeWithAi && tailorReport && (
+                    <Tooltip
+                      maxWidth={320}
+                      content={
+                        aiConfigured
+                          ? '默认 0-Token 已产出干净可投的定制正文；点击可按需让 AI 零编造把全部改写建议（或你已勾选的条目）自然融进工作与项目经历中。'
+                          : '请先在「设置 → AI 模型」中配置模型后，再使用 AI 融合润色成稿。'
+                      }
+                    >
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={!aiConfigured || composingAi || saving || regenerating}
+                        onClick={() => void onComposeWithAi(doneIndexes)}
+                        className="h-8 rounded-xl px-2.5 text-xs shadow-none border-primary/35 text-primary hover:bg-primary/10"
+                      >
+                        {composingAi ? (
+                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="mr-1 h-3.5 w-3.5" />
+                        )}
+                        {composingAi ? 'AI 融合中…' : 'AI 融合润色'}
+                      </Button>
+                    </Tooltip>
+                  )}
                   <Button
                     type="button"
                     size="sm"
@@ -1164,11 +1205,15 @@ export default function TailorAdviceBoard({
                     type="button"
                     size="sm"
                     variant="outline"
-                    onClick={handleDownloadMarkdown}
+                    onClick={() => void handleDownloadMarkdown()}
                     className="h-8 rounded-xl px-2 text-xs shadow-none"
                   >
-                    <Download className="mr-1 h-3 w-3" />
-                    .md
+                    {copiedKey === 'exported_md' ? (
+                      <Check className="mr-1 h-3 w-3 text-emerald-600" />
+                    ) : (
+                      <Download className="mr-1 h-3 w-3" />
+                    )}
+                    {copiedKey === 'exported_md' ? '已导出' : '.md'}
                   </Button>
                   <Button
                     type="button"
@@ -1200,7 +1245,7 @@ export default function TailorAdviceBoard({
               </CardHeader>
               <CardContent className="space-y-2.5">
                 <p className="text-[11.5px] text-muted-foreground leading-5">
-                  择栖仅单向同步平台简历、不会自动回写。导出 PDF 前可点上方「抬头资料」本机还原联系方式，并核对替换
+                  择栖仅单向同步平台简历、不会自动回写。导出 PDF / .md 或生成右侧图片简历时均会自动代入上方「抬头资料」（绝不外发 AI），请先核对替换
                   <span className="mx-1 rounded bg-amber-100 dark:bg-amber-950/70 px-1 py-0.2 text-amber-900 dark:text-amber-300 font-medium">
                     [待补充真实数据]
                   </span>
@@ -1508,6 +1553,21 @@ export default function TailorAdviceBoard({
                   )}
                 </div>
 
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px]">
+                  <span className="text-muted-foreground">
+                    {hasContactHeader
+                      ? '一键生成时将自动代入你配置的本机抬头资料（仅渲染入图，不改脱敏正文）'
+                      : '暂未配置本机抬头资料，生成的图片简历将保持脱敏占位'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPrintContactOpen(true)}
+                    className="font-medium text-primary hover:underline shrink-0 cursor-pointer"
+                  >
+                    {hasContactHeader ? '修改抬头资料' : '去设置抬头资料'}
+                  </button>
+                </div>
+
                 {resume.imagePredatesSuggestion && (
                   <p className="text-xs text-amber-800 dark:text-amber-300">
                     优化建议已更新，若已修改简历请重新生成或上传定稿图。
@@ -1546,7 +1606,7 @@ export default function TailorAdviceBoard({
           onNotice?.({
             type: 'success',
             text: ok
-              ? '已保存本机导出抬头资料（仅存本机浏览器，不上传、不发给 AI），点击「存 PDF」将自动补齐联系方式。'
+              ? '已保存本机导出抬头资料（仅存本机，绝不外发 AI），导出 PDF / .md 与一键生成图片简历将自动补齐联系方式。'
               : '已清空本机导出抬头资料。',
           })
         }}

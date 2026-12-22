@@ -10,6 +10,7 @@ import com.zeqi.application.scoring.dto.M3DecisionModels.*;
 import com.zeqi.application.scoring.dto.Phase3Models.RedFlagDto;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.DimensionScore;
+import com.zeqi.application.scoring.entity.JobApplicationTrackerEntity;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.JobEvaluationHistoryMapper;
@@ -567,6 +568,77 @@ class M3DecisionSystemTest {
         assertNotNull(intel.loadImageFile(image.getFileName()));
         assertTrue(intel.deleteIntelLog(secondIntel.getId()));
         assertNull(intel.loadImageFile(image.getFileName()));
+    }
+
+    @Test
+    void rejectionReviewSavesAggregatesAndGeneratesSanitizedAiInsight(@TempDir Path tempDir) {
+        SqlSessionTemplate tpl = m3Database(tempDir);
+        JobIntelLogMapper intelMapper = tpl.getMapper(JobIntelLogMapper.class);
+        JobEvaluationHistoryMapper historyMapper = tpl.getMapper(JobEvaluationHistoryMapper.class);
+        JobEvaluationMapper evalMapper = tpl.getMapper(JobEvaluationMapper.class);
+        JobApplicationTrackerMapper trackerMapper = tpl.getMapper(JobApplicationTrackerMapper.class);
+
+        BossJobDataEntity first = sampleJob(801L, "启明数据", "数据分析师", "15-22K", "杭州");
+        BossJobDataEntity second = sampleJob(802L, "蓝鲸电商", "电商运营主管", "16-24K", "杭州");
+        BossJobDataEntity active = sampleJob(803L, "清风科技", "产品经理", "18-26K", "杭州");
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(mockBossAdapter(first, second, active)));
+
+        JobIntelService intel = new JobIntelService(intelMapper, historyMapper, evalMapper, null);
+        intel.setAdapterRegistry(registry);
+        ApplicationTrackerService tracker = new ApplicationTrackerService(trackerMapper, null, evalMapper);
+        tracker.setAdapterRegistry(registry);
+        OfferDecisionService offer = new OfferDecisionService(intel, trackerMapper, evalMapper, null);
+        offer.setAdapterRegistry(registry);
+
+        tracker.upsertJobTracker("boss", first.getId(), "REJECTED", "一面", null, null, null);
+        tracker.upsertJobTracker("boss", second.getId(), "REJECTED", "二面", null, null, null);
+        tracker.upsertJobTracker("boss", active.getId(), "INTERVIEWING", "一面", null, null, null);
+
+        var savedFirst = tracker.upsertRejectionReviewByJob("boss", first.getId(),
+                com.zeqi.application.scoring.dto.Phase3Models.RejectionReviewDto.builder()
+                        .stoppedRound("ROUND_1")
+                        .reasonTags(List.of("项目 / 业务成果没讲透", "专业能力深度不够"))
+                        .stumbledQuestions("追问漏斗转化归因方法，手机 13800138000 联系 HR 没给细反馈")
+                        .reflectionSummary("补齐核心项目的转化率拆解案例")
+                        .build());
+        assertNotNull(savedFirst.getRejectionReview());
+        assertEquals("一面（业务 / 专业面）", savedFirst.getRejectionReview().getStoppedRoundLabel());
+
+        var secondTracker = trackerMapper.selectList(new com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<JobApplicationTrackerEntity>()
+                .eq("source_row_id", second.getId())).getFirst();
+        var savedSecond = tracker.upsertRejectionReviewByTrackerId(secondTracker.getId(),
+                com.zeqi.application.scoring.dto.Phase3Models.RejectionReviewDto.builder()
+                        .stoppedRound("ROUND_2")
+                        .reasonTags(List.of("项目 / 业务成果没讲透", "薪资预期不匹配"))
+                        .stumbledQuestions("追问大促复盘 ROI 口径")
+                        .reflectionSummary("提前准备 3 个量化复盘模板")
+                        .build());
+        assertEquals("二面 / 复试", savedSecond.getRejectionReview().getStoppedRoundLabel());
+
+        OfferWorkspaceResponse rejectedOnly = offer.getOfferWorkspace("REJECTED");
+        assertEquals(2, rejectedOnly.getRejectedCount());
+        assertEquals(2, rejectedOnly.getItems().size());
+        assertNotNull(rejectedOnly.getRejectionSummary());
+        assertEquals(2, rejectedOnly.getRejectionSummary().getTotalRejected());
+        assertEquals(2, rejectedOnly.getRejectionSummary().getReviewedCount());
+        assertEquals(2, rejectedOnly.getRejectionSummary().getReasonTagCounts().get("项目 / 业务成果没讲透"));
+        assertEquals(1, rejectedOnly.getRejectionSummary().getStoppedRoundCounts().get("一面（业务 / 专业面）"));
+        assertEquals(2, rejectedOnly.getRejectionSummary().getRecentDigests().size());
+
+        offer.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            assertTrue(expectJson);
+            assertFalse(user.contains("13800138000"), "发往 AI 的复盘文本必须先完成本地脱敏");
+            assertTrue(user.contains("漏斗转化归因方法"));
+            return new com.zeqi.application.service.AiService.AiChatResult(
+                    "{\"executiveSummary\":\"核心瓶颈在于项目成果量化表达不足\",\"commonPatterns\":[\"连续两次因项目成果未讲透止步\"],\"priorityActions\":[\"用 STAR 梳理 2 个核心转化案例\"],\"questionDrills\":[\"演练漏斗转化与大促 ROI 追问\"]}",
+                    "", "mock-model", 120, 80, 200, 40L);
+        });
+        AiRejectionInsightDto insight = offer.generateAiRejectionInsight(null);
+        assertEquals(2, insight.getSampleCount());
+        assertEquals("核心瓶颈在于项目成果量化表达不足", insight.getExecutiveSummary());
+        assertEquals(1, insight.getCommonPatterns().size());
+        assertEquals(1, insight.getPriorityActions().size());
+        assertEquals(1, insight.getQuestionDrills().size());
     }
 
     private static OfferJobRef offerRef(BossJobDataEntity job, long trackId) {

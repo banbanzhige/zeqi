@@ -254,6 +254,8 @@ public class OfferDecisionService {
 
             String resumeSentStatus = tr != null ? ApplicationTrackerService.normalizeResumeSentStatus(tr.getResumeSentStatus()) : null;
             String resumeSentLabel = ApplicationTrackerService.resumeSentLabel(resumeSentStatus);
+            com.zeqi.application.scoring.dto.Phase3Models.RejectionReviewDto rejectionReview =
+                    tr != null ? ApplicationTrackerService.parseRejectionReview(tr.getRejectionReviewJson()) : null;
             ApplicationTrackerDto trackerDto = tr != null ? ApplicationTrackerDto.builder()
                     .id(tr.getId())
                     .platform(p)
@@ -272,6 +274,7 @@ public class OfferDecisionService {
                     .nextActionAt(tr.getNextActionAt())
                     .salaryNotes(tr.getSalaryNotes())
                     .userNotes(tr.getUserNotes())
+                    .rejectionReview(rejectionReview)
                     .manualStageLocked(ApplicationTrackerService.isManualStageLocked(tr))
                     .stageUpdatedSource(tr.getStageUpdatedSource())
                     .appliedAt(tr.getAppliedAt())
@@ -316,6 +319,7 @@ public class OfferDecisionService {
                     .externalUrl(latestComm != null && isNonBlank(latestComm.getExternalUrl())
                             ? latestComm.getExternalUrl()
                             : (job != null ? job.getJobUrl() : null))
+                    .rejectionReview(rejectionReview)
                     .tracker(trackerDto)
                     .latestComm(latestComm)
                     .build());
@@ -329,6 +333,7 @@ public class OfferDecisionService {
                 .thenComparing(d -> d.getUpdatedAt() != null ? d.getUpdatedAt() : "", Comparator.reverseOrder()));
 
         List<OfferWorkspaceItemDto> filtered = filterWorkspaceByStage(allItems, stageFilter);
+        RejectionReviewSummaryDto rejectionSummary = buildRejectionReviewSummary(allItems);
 
         return OfferWorkspaceResponse.builder()
                 .totalCount(allItems.size())
@@ -336,13 +341,176 @@ public class OfferDecisionService {
                         + stageCounts.getOrDefault(ApplicationTrackerService.STAGE_INTERVIEWING, 0))
                 .offerCount(stageCounts.getOrDefault(ApplicationTrackerService.STAGE_OFFER, 0))
                 .repliedCount(stageCounts.getOrDefault(ApplicationTrackerService.STAGE_REPLIED, 0))
+                .rejectedCount(stageCounts.getOrDefault(ApplicationTrackerService.STAGE_REJECTED, 0))
                 .intelEnrichedCount(intelEnriched)
+                .rejectionSummary(rejectionSummary)
                 .stageCounts(stageCounts)
                 .items(filtered)
                 .aiConfigured(isAiConfigured())
                 .totalUnreadCommCount(totalUnreadComm)
                 .commSyncStates(commSyncStates)
                 .pendingCommItems(pendingCommItems)
+                .build();
+    }
+
+    /**
+     * 0-Key 纯本地聚合「未通过」岗位的止步轮次、高频失利归因与历次被问倒问题摘录。
+     */
+    public static RejectionReviewSummaryDto buildRejectionReviewSummary(List<OfferWorkspaceItemDto> allItems) {
+        if (allItems == null || allItems.isEmpty()) {
+            return RejectionReviewSummaryDto.builder().build();
+        }
+        int totalRejected = 0;
+        int reviewedCount = 0;
+        Map<String, Integer> roundCounts = new LinkedHashMap<>();
+        Map<String, Integer> reasonCountsRaw = new HashMap<>();
+        List<RejectionQuestionDigestDto> digests = new ArrayList<>();
+
+        for (OfferWorkspaceItemDto item : allItems) {
+            if (item == null || !ApplicationTrackerService.STAGE_REJECTED.equals(item.getStage())) {
+                continue;
+            }
+            totalRejected++;
+            var review = item.getRejectionReview();
+            boolean hasStructured = review != null && review.hasContent();
+            boolean hasNotes = isNonBlank(item.getUserNotes());
+            if (hasStructured || hasNotes) {
+                reviewedCount++;
+            }
+            if (review != null) {
+                String roundLabel = isNonBlank(review.getStoppedRoundLabel())
+                        ? review.getStoppedRoundLabel()
+                        : ApplicationTrackerService.stoppedRoundLabel(review.getStoppedRound());
+                if (isNonBlank(roundLabel)) {
+                    roundCounts.merge(roundLabel, 1, Integer::sum);
+                }
+                if (review.getReasonTags() != null) {
+                    for (String tag : review.getReasonTags()) {
+                        if (isNonBlank(tag)) {
+                            reasonCountsRaw.merge(tag.trim(), 1, Integer::sum);
+                        }
+                    }
+                }
+                if (isNonBlank(review.getStumbledQuestions()) || isNonBlank(review.getReflectionSummary())) {
+                    digests.add(RejectionQuestionDigestDto.builder()
+                            .platform(item.getPlatform())
+                            .jobId(item.getJobId())
+                            .jobKey(item.getJobKey())
+                            .companyName(safe(item.getCompanyName()))
+                            .jobName(safe(item.getJobName()))
+                            .stoppedRoundLabel(roundLabel)
+                            .questions(safe(review.getStumbledQuestions()))
+                            .reflection(safe(review.getReflectionSummary()))
+                            .updatedAt(isNonBlank(review.getUpdatedAt()) ? review.getUpdatedAt() : item.getUpdatedAt())
+                            .build());
+                }
+            }
+        }
+
+        Map<String, Integer> sortedReasons = new LinkedHashMap<>();
+        reasonCountsRaw.entrySet().stream()
+                .sorted((a, b) -> {
+                    int cmp = Integer.compare(b.getValue(), a.getValue());
+                    return cmp != 0 ? cmp : a.getKey().compareTo(b.getKey());
+                })
+                .limit(12)
+                .forEach(e -> sortedReasons.put(e.getKey(), e.getValue()));
+
+        digests.sort((a, b) -> safe(b.getUpdatedAt()).compareTo(safe(a.getUpdatedAt())));
+        if (digests.size() > 20) {
+            digests = new ArrayList<>(digests.subList(0, 20));
+        }
+
+        return RejectionReviewSummaryDto.builder()
+                .totalRejected(totalRejected)
+                .reviewedCount(reviewedCount)
+                .stoppedRoundCounts(roundCounts)
+                .reasonTagCounts(sortedReasons)
+                .recentDigests(digests)
+                .build();
+    }
+
+    /**
+     * 可选 AI 跨岗提炼「面试未通过」共性短板与下轮改进清单（脱敏外发，严格基于用户真实记录，绝不编造经历）。
+     */
+    public AiRejectionInsightDto generateAiRejectionInsight(Long trackId) {
+        if (!isAiConfigured()) {
+            throw new IllegalStateException("尚未配置可用的 AI 模型，请先前往「设置 → AI 模型」完成配置（0-Key 复盘记录与错题本导出已可独立使用）");
+        }
+        OfferWorkspaceResponse workspace = getOfferWorkspace(ApplicationTrackerService.STAGE_REJECTED);
+        List<OfferWorkspaceItemDto> rejectedItems = workspace.getItems() == null
+                ? Collections.emptyList()
+                : workspace.getItems().stream()
+                .filter(it -> trackId == null || trackId <= 0 || Objects.equals(trackId, it.getTrackId()))
+                .filter(it -> (it.getRejectionReview() != null && it.getRejectionReview().hasContent())
+                        || isNonBlank(it.getUserNotes()))
+                .limit(20)
+                .toList();
+
+        if (rejectedItems.isEmpty()) {
+            throw new IllegalArgumentException("当前尚未记录任何「未通过」岗位的复盘内容或笔记，请先在至少 1 个未通过岗位中填写复盘后再使用 AI 提炼");
+        }
+
+        StringBuilder userPrompt = new StringBuilder();
+        userPrompt.append("### 求职者近期未通过岗位的真实复盘记录（共 ").append(rejectedItems.size()).append(" 份，均已本地脱敏）\n\n");
+        int idx = 1;
+        for (OfferWorkspaceItemDto item : rejectedItems) {
+            var rv = item.getRejectionReview();
+            userPrompt.append(idx++).append(". 岗位：").append(safe(item.getJobName()))
+                    .append("（平台：").append(safe(item.getPlatformLabel())).append("）");
+            if (isNonBlank(item.getListedSalary())) {
+                userPrompt.append(" | 挂牌薪资：").append(item.getListedSalary());
+            }
+            userPrompt.append("\n");
+            if (rv != null) {
+                if (isNonBlank(rv.getStoppedRoundLabel())) {
+                    userPrompt.append("   - 止步轮次：").append(rv.getStoppedRoundLabel()).append("\n");
+                }
+                if (rv.getReasonTags() != null && !rv.getReasonTags().isEmpty()) {
+                    userPrompt.append("   - 失利归因标签：").append(String.join("、", rv.getReasonTags())).append("\n");
+                }
+                if (isNonBlank(rv.getStumbledQuestions())) {
+                    userPrompt.append("   - 被问倒/卡壳问题：").append(cleanStr(rv.getStumbledQuestions(), 400)).append("\n");
+                }
+                if (isNonBlank(rv.getReflectionSummary())) {
+                    userPrompt.append("   - 个人复盘与反思：").append(cleanStr(rv.getReflectionSummary(), 400)).append("\n");
+                }
+            }
+            if (isNonBlank(item.getUserNotes())) {
+                userPrompt.append("   - 面试备忘笔记：").append(cleanStr(item.getUserNotes(), 300)).append("\n");
+            }
+            userPrompt.append("\n");
+        }
+
+        String sysPrompt = """
+                你是「择栖 ZeQi」的冷静、务实、全行业通用的求职复盘教练。
+                请仅基于用户提供的真实未通过复盘记录，帮助求职者客观提炼共性失利模式与可执行改进计划，不要安慰套话、不要制造焦虑、严禁编造记录里未出现的面试题或经历。
+
+                请严格只返回一个合法 JSON 对象（不要输出 Markdown 代码块标记或多余说明）：
+                {
+                  "executiveSummary": "1~2 句总评，直指当前最影响通过率的 1~2 个关键瓶颈(<=180字)",
+                  "commonPatterns": [
+                    "从多份记录中提炼出的共性失利规律(<=120字，最多4条)"
+                  ],
+                  "priorityActions": [
+                    "下周立刻可执行的补强行动建议(<=140字，最多5条)"
+                  ],
+                  "questionDrills": [
+                    "基于记录里卡壳问题整理出的针对性演练/准备要点(<=160字，最多5条)"
+                  ]
+                }
+                """;
+
+        AiService.AiChatResult res = callLlm(sysPrompt, userPrompt.toString(), true);
+        JSONObject root = parseJsonLenient(res != null ? res.content() : "");
+        return AiRejectionInsightDto.builder()
+                .sampleCount(rejectedItems.size())
+                .executiveSummary(cleanStr(root.optString("executiveSummary", ""), 260))
+                .commonPatterns(readStringList(root.optJSONArray("commonPatterns"), 4, 160))
+                .priorityActions(readStringList(root.optJSONArray("priorityActions"), 5, 180))
+                .questionDrills(readStringList(root.optJSONArray("questionDrills"), 5, 200))
+                .modelUsed(res != null ? safe(res.modelUsed()) : "")
+                .generatedAt(LocalDateTime.now().format(TS_FMT))
                 .build();
     }
 

@@ -32,6 +32,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
+import { exportTextFile } from '@/lib/file-export'
 import { isImeSafeEnter } from '@/lib/utils'
 
 export interface SkillCategoryMeta {
@@ -779,20 +780,22 @@ export default function SkillCatalogPanel({
     try {
       const pack = await fetchExportJson()
       const jsonStr = JSON.stringify(pack, null, 2)
-      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
       const dateStr = new Date().toISOString().slice(0, 10)
-      a.href = url
-      a.download = `zeqi-skill-pack-${exportScope}-${dateStr}.json`
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
-      setFeedback({
-        success: true,
-        text: `已导出词包（共 ${Array.isArray(pack.entries) ? pack.entries.length : 0} 条词条）`,
+      const res = await exportTextFile(`zeqi-skill-pack-${exportScope}-${dateStr}.json`, jsonStr, {
+        mimeType: 'application/json;charset=utf-8',
+        fallbackExt: 'json',
       })
+      if (!res.ok) {
+        setFeedback({ success: false, text: res.error })
+      } else if (!res.cancelled) {
+        setFeedback({
+          success: true,
+          text:
+            res.method === 'desktop-dialog' && res.path
+              ? `已导出词包至 ${res.path}（共 ${Array.isArray(pack.entries) ? pack.entries.length : 0} 条词条）`
+              : `已导出词包「${res.fileName}」（共 ${Array.isArray(pack.entries) ? pack.entries.length : 0} 条词条）`,
+        })
+      }
     } catch {
       setFeedback({ success: false, text: '导出词包失败，请重试' })
     } finally {

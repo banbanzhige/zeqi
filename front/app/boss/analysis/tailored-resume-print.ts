@@ -81,16 +81,34 @@ export function hasLocalPrintContact(contact?: LocalPrintContact | null): boolea
   )
 }
 
+function stripLegacyContactPrompt(text: string): string {
+  if (!text.includes("投递前请补回")) return text
+  return text
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("投递前请补回")) return line
+      const cleaned = line
+        .replace(/(?:\s*\|\s*)?联系方式\s*[:：]\s*\[投递前请补回[^\]]*\](?:\s*\|\s*)?/g, " | ")
+        .replace(/^(>\s*)\|\s*/, "$1")
+        .replace(/\s*\|\s*$/, "")
+        .replace(/\s*\|\s*\|\s*/g, " | ")
+        .trim()
+      return cleaned === ">" ? "" : cleaned
+    })
+    .filter((line, idx, arr) => !(line === "" && arr[idx - 1] === ""))
+    .join("\n")
+}
+
 /**
- * 仅用于本机打印 / 导出正式 PDF：
- * 1) 按 ResumeSanitizer 精确占位符还原已填写的真实联系方式；
+ * 仅用于本机打印 / 导出正式 PDF、.md 或图片简历：
+ * 1) 按 ResumeSanitizer 精确占位符还原已填写的真实联系方式，并清理旧版遗留的「[投递前请补回...]」提示；
  * 2) 若用户配置了抬头资料但正文中未包含对应联系方式，返回可直接渲染在 H1 标题下方的联系抬头项。
  */
 export function hydrateMarkdownForLocalExport(
   markdown: string,
   contact: LocalPrintContact
 ): { markdown: string; headerMetaItems: string[] } {
-  let text = markdown
+  let text = markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
   let replacedName = false
   let replacedPhone = false
   let replacedEmail = false
@@ -125,8 +143,10 @@ export function hydrateMarkdownForLocalExport(
     )
   }
 
-  // 若用户填了抬头资料且正文前部未出现对应联系方式，则在打印版顶部自动生成清爽的商务抬头栏
-  const headerZone = text.replace(/\r\n/g, "\n").split("\n").slice(0, 8).join("\n")
+  text = stripLegacyContactPrompt(text)
+
+  // 若用户填了抬头资料且正文前部未出现对应联系方式，则在打印版/导出稿顶部自动生成清爽的商务抬头栏
+  const headerZone = text.split("\n").slice(0, 8).join("\n")
   const headerMetaItems: string[] = []
   if (contact.name && !replacedName && !headerZone.includes(contact.name)) {
     headerMetaItems.push(contact.name)
@@ -145,6 +165,31 @@ export function hydrateMarkdownForLocalExport(
   }
 
   return { markdown: text, headerMetaItems }
+}
+
+/**
+ * 为本地导出 `.md` 文件生成带本机抬头联系方式的纯净 Markdown（绝不改写数据库脱敏底稿，绝不外发 AI）。
+ */
+export function buildLocalExportMarkdown(
+  markdown: string,
+  contactOverride?: LocalPrintContact | null
+): string {
+  const contact =
+    contactOverride !== undefined ? (contactOverride ?? EMPTY_LOCAL_PRINT_CONTACT) : loadLocalPrintContact()
+  const hydrated = hydrateMarkdownForLocalExport(markdown, contact)
+  if (hydrated.headerMetaItems.length === 0) {
+    return hydrated.markdown.trim()
+  }
+  const contactLine = `> ${hydrated.headerMetaItems.join(" | ")}`
+  const lines = hydrated.markdown.split("\n")
+  const h1Index = lines.findIndex((l) => l.trim().startsWith("# "))
+  if (h1Index >= 0) {
+    const before = lines.slice(0, h1Index + 1)
+    const after = lines.slice(h1Index + 1)
+    while (after.length > 0 && after[0].trim() === "") after.shift()
+    return [...before, "", contactLine, ...(after.length > 0 ? ["", ...after] : [])].join("\n").trim()
+  }
+  return `${contactLine}\n\n${hydrated.markdown}`.trim()
 }
 
 function escapeHtml(raw: string): string {

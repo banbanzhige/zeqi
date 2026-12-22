@@ -11,7 +11,7 @@ pub mod updater;
 
 use std::sync::atomic::Ordering;
 
-use tauri::webview::PageLoadEvent;
+use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use backend::{append_fallback_launcher_log, spawn_backend_worker, stop_backend_gracefully};
@@ -105,6 +105,19 @@ pub fn run() {
                     open_external_url(url.as_str());
                 }
                 tauri::webview::NewWindowResponse::Deny
+            })
+            .on_download(|webview, event| {
+                if let DownloadEvent::Requested { destination, .. } = event {
+                    let dl_dir = webview.app_handle().path().download_dir().ok();
+                    match platform::resolve_download_destination(dl_dir.as_deref(), destination.as_path()) {
+                        Some(resolved) => {
+                            *destination = resolved;
+                            return true;
+                        }
+                        None => return false,
+                    }
+                }
+                true
             })
             .build()
             .map_err(|e| {
@@ -232,6 +245,7 @@ mod tests {
                 "get_close_behavior",
                 "set_close_behavior",
                 "perform_window_close",
+                "save_exported_file",
             ] {
                 assert!(
                     authority
@@ -259,6 +273,7 @@ mod tests {
             "get_close_behavior",
             "set_close_behavior",
             "perform_window_close",
+            "save_exported_file",
         ] {
             assert!(
                 authority
@@ -267,7 +282,7 @@ mod tests {
                 "external remote origin must NOT be allowed to call {cmd}"
             );
         }
-        // 本地启动页允许调用全部启动/主题/关闭行为命令
+        // 本地启动页允许调用全部启动/主题/关闭行为/导出保存命令
         for cmd in [
             "get_startup_state",
             "open_logs_dir",
@@ -276,6 +291,7 @@ mod tests {
             "get_close_behavior",
             "set_close_behavior",
             "perform_window_close",
+            "save_exported_file",
         ] {
             assert!(
                 authority

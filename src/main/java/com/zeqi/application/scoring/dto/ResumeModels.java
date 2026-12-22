@@ -274,6 +274,54 @@ public final class ResumeModels {
     }
 
     /**
+     * 仅用于本机渲染图片简历的瞬时抬头联系方式（不落库、不覆盖脱敏正文、绝不外发给 AI）。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class LocalContactHeaderDto {
+        private String name;
+        private String phone;
+        private String email;
+        private String wechat;
+        private String city;
+
+        public boolean hasAny() {
+            return (name != null && !name.isBlank())
+                    || (phone != null && !phone.isBlank())
+                    || (email != null && !email.isBlank())
+                    || (wechat != null && !wechat.isBlank())
+                    || (city != null && !city.isBlank());
+        }
+    }
+
+    /**
+     * 按当前 Markdown 正文渲染 Boss 图片简历的请求体（可附带仅本次渲染生效的本机抬头资料）。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class RenderMarkdownImageRequest {
+        private LocalContactHeaderDto contactHeader;
+    }
+
+    /**
+     * 可选「AI 零编造融合为成稿」请求体：将母版完整履历与已选改写建议平滑整合为干净的定制版完整简历。
+     */
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ComposeTailoredMarkdownRequest {
+        /** 可选：仅采纳的改写建议下标列表（为空时默认综合全部改写建议） */
+        private List<Integer> adoptedIndexes;
+        /** 可选：用户额外交代的成稿侧重说明 */
+        private String userInstruction;
+    }
+
+    /**
      * 供简历中心「AI 岗位定制」下拉检索的轻量岗位候选项。
      */
     @Data

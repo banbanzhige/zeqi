@@ -253,9 +253,11 @@ public class AiDeepAnalysisService {
 
         long effectiveTrackId = resolveTrackId(requestedTrackId);
         PreferenceProfileDto profile = loadProfileForTrack(effectiveTrackId);
+        CompanyResearchService.PlatformCardHint cardHint = new CompanyResearchService.PlatformCardHint(
+                normPlatform, job.getPlatformCompanyNumber(), jobKey, job.getJobUrl());
         CompanyResearchContext research = researchContext != null
                 ? researchContext
-                : companyResearchService.getOrResearchCompany(job.getCompanyName(), job.getIndustry(), job.getLocation(), false);
+                : companyResearchService.getOrResearchCompany(job.getCompanyName(), job.getIndustry(), job.getLocation(), false, cardHint);
         if (!Objects.equals(researchKeyForJob(job), research.researchKey())) {
             throw new IllegalArgumentException("公司背调与该岗位主体不匹配");
         }
@@ -344,6 +346,10 @@ public class AiDeepAnalysisService {
         if (eval == null) {
             CompanySnapshotDto cachedSnap = latestCache != null
                     ? CompanyResearchService.parseSnapshot(latestCache.getSnapshotJson()) : null;
+            List<EvidenceItemDto> cachedEvidences = latestCache != null
+                    ? CompanyResearchService.parseEvidences(latestCache.getEvidencesJson()) : Collections.emptyList();
+            List<RedFlagDto> cachedRedFlags = latestCache != null
+                    ? CompanyResearchService.parseRedFlags(latestCache.getRedFlagsJson()) : Collections.emptyList();
             if (cachedSnap != null) {
                 cachedSnap.setUserNotes(latestUserNotes);
                 cachedSnap.setUserNotesUpdatedAt(latestUserNotesAt);
@@ -357,6 +363,8 @@ public class AiDeepAnalysisService {
                     .preScreenSummary(preSummary)
                     .latestCompanyCacheVersion(latestCacheVer)
                     .companySnapshot(cachedSnap)
+                    .evidences(cachedEvidences)
+                    .redFlags(cachedRedFlags)
                     .companyUserNotes(latestUserNotes)
                     .companyUserNotesUpdatedAt(latestUserNotesAt)
                     .activeTask(activeTask)
@@ -421,7 +429,8 @@ public class AiDeepAnalysisService {
         if (resumeTailor != null) {
             markResumeTailorStaleness(resumeTailor, eval, profile, resumeTailorJobInputHash(job), reportContextStale);
             if (!resumeTailor.isStale() && !resumeTailor.isExplicitSourceResume()
-                    && !isNonBlank(resumeTailor.getTailoredResumeMarkdown())) {
+                    && (!isNonBlank(resumeTailor.getTailoredResumeMarkdown())
+                    || ResumeTailorService.needsLegacySynthesisUpgrade(resumeTailor.getTailoredResumeMarkdown()))) {
                 if (!isNonBlank(resumeTailor.getSourceResumeTitle())) {
                     resumeTailor.setSourceResumeTitle(resume.title());
                 }
@@ -1089,10 +1098,11 @@ public class AiDeepAnalysisService {
             String resumeInputHash,
             JobIntelService.SanitizedIntelContext intelCtx
     ) {
-        // 1. 允许溯源的真实 URL 白名单（仅来源于本次真实检索结果，未联网时白名单为空）
+        // 1. 允许溯源的真实 URL 白名单（来源于本次真实联网检索或服务端直采的智联公开企业名片/职Q页面）
         Map<String, EvidenceItemDto> verifiedByUrl = new LinkedHashMap<>();
-        if (research.webSearchEnabled() && research.evidences() != null) {
+        if (research.evidences() != null) {
             for (EvidenceItemDto ev : research.evidences()) {
+                if (ev == null || (!research.webSearchEnabled() && !ev.isVerified())) continue;
                 String norm = WebSearchService.normalizeValidHttpUrl(ev.getUrl());
                 if (norm != null) {
                     verifiedByUrl.putIfAbsent(norm, ev);
@@ -1886,9 +1896,15 @@ public class AiDeepAnalysisService {
             sb.append("- 资金与行业：").append(safe(research.snapshot().getFundingAndScale())).append("\n");
             sb.append("- 舆情与社区口碑：").append(safe(research.snapshot().getReputationSummary())).append("\n");
         } else {
-            sb.append("【重要护栏】本次未开启联网搜索引擎（0-Key 纯本地深度评估模式）。\n");
-            sb.append("1. 请仅基于上述真实简历、完整 JD、本地市场薪资水位、空置异动历史与同社矩阵做深入分析；\n");
-            sb.append("2. 严禁编造公司财报、融资金额、裁员传闻或任何外部链接（evidences[].url 与 redFlags[].sourceUrl 必须为 null）；\n");
+            sb.append("【重要护栏】本次未开启外部联网搜索引擎（0-Key 本地优先深度评估模式）。\n");
+            sb.append("1. 请基于上述真实简历、完整 JD、本地市场薪资水位、空置异动历史、同社矩阵");
+            if (research.snapshot() != null && research.snapshot().getPlatformCard() != null) {
+                sb.append("以及下方已采集的【平台公开企业名片与面试口碑】做深入分析；\n");
+                sb.append("2. 严禁编造公司财报、融资金额或未在下方列出的外部链接；如引用下方平台名片/职Q的真实 URL，仅限下方列出的精确链接；\n");
+            } else {
+                sb.append("做深入分析；\n");
+                sb.append("2. 严禁编造公司财报、融资金额、裁员传闻或任何外部链接（evidences[].url 与 redFlags[].sourceUrl 必须为 null）；\n");
+            }
             if (!intelCtx.supportedExternalDims().isEmpty()) {
                 sb.append("3. 仅以下客观维度可引用第七节的对应一手证据：")
                         .append(String.join("、", new TreeSet<>(intelCtx.supportedExternalDims())))
@@ -1896,6 +1912,9 @@ public class AiDeepAnalysisService {
             } else {
                 sb.append("3. project_funding（团队资源与项目资金）和 industry_outlook（行业未来前景）必须标为 status=\"UNKNOWN\"、score=null。\n");
             }
+        }
+        if (research.snapshot() != null && research.snapshot().getPlatformCard() != null) {
+            appendPlatformCardPromptSection(sb, research.snapshot().getPlatformCard(), research.evidences());
         }
         if (isNonBlank(research.userNotes())) {
             sb.append("\n### 六、用户人工核实背调备注（高可信度一手信息，已脱敏）\n");
@@ -1911,6 +1930,120 @@ public class AiDeepAnalysisService {
         return sb.toString();
     }
 
+    private static void appendPlatformCardPromptSection(
+            StringBuilder sb,
+            PlatformCompanyCardDto card,
+            List<EvidenceItemDto> evidences
+    ) {
+        if (card == null) return;
+        sb.append("\n#### 平台公开企业名片与面试口碑（").append(safe(card.getSourceLabel())).append("）\n");
+        if (isNonBlank(card.getReliableScore())) {
+            sb.append("- 平台靠谱分：").append(card.getReliableScore());
+            if (isNonBlank(card.getCreditSummary())) sb.append("（").append(card.getCreditSummary()).append("）");
+            sb.append("\n");
+        }
+        if (card.getCreditTags() != null && !card.getCreditTags().isEmpty()) {
+            sb.append("- 企业信用认证标签：").append(String.join("、", card.getCreditTags())).append("\n");
+        }
+        if (isNonBlank(card.getWorkScheduleSummary()) || isNonBlank(card.getLocateTime()) || card.getInterviewInviteCount() != null) {
+            List<String> ops = new ArrayList<>();
+            if (isNonBlank(card.getWorkScheduleSummary())) ops.add("作息：" + card.getWorkScheduleSummary());
+            if (isNonBlank(card.getLocateTime())) ops.add(card.getLocateTime());
+            if (card.getInterviewInviteCount() != null && card.getInterviewInviteCount() > 0) {
+                ops.add("累计发面邀 " + card.getInterviewInviteCount() + " 次");
+            }
+            sb.append("- 招聘与作息信号：").append(String.join(" | ", ops)).append("\n");
+        }
+        if (isNonBlank(card.getBusinessStatus()) || isNonBlank(card.getEstablishedDate()) || isNonBlank(card.getRegisteredCapital())) {
+            List<String> biz = new ArrayList<>();
+            if (isNonBlank(card.getBusinessStatus())) biz.add("经营状态：" + card.getBusinessStatus());
+            if (isNonBlank(card.getBusinessType())) biz.add(card.getBusinessType());
+            if (isNonBlank(card.getEstablishedDate())) biz.add("成立：" + card.getEstablishedDate());
+            if (isNonBlank(card.getRegisteredCapital())) biz.add("注册资本：" + card.getRegisteredCapital());
+            sb.append("- 工商核验摘要：").append(String.join(" | ", biz)).append("\n");
+        }
+        if (card.getOverallRating() != null || card.getReviewCount() != null || card.getInterviewCount() != null) {
+            List<String> stats = new ArrayList<>();
+            if (card.getOverallRating() != null) {
+                stats.add(String.format(Locale.ROOT, "职Q综合评分 %.1f/5.0", card.getOverallRating()));
+            }
+            if (card.getReviewCount() != null && card.getReviewCount() > 0) {
+                stats.add("员工点评 " + card.getReviewCount() + " 条");
+            }
+            if (card.getInterviewCount() != null && card.getInterviewCount() > 0) {
+                String diff = card.getInterviewDifficulty() != null
+                        ? String.format(Locale.ROOT, "（平均难度 %.1f/5.0）", card.getInterviewDifficulty())
+                        : "";
+                stats.add("面试经验 " + card.getInterviewCount() + " 条" + diff);
+            }
+            if (card.getQuestionCount() != null && card.getQuestionCount() > 0) {
+                stats.add("问答 " + card.getQuestionCount() + " 条");
+            }
+            sb.append("- 口碑与面经概览：").append(String.join(" | ", stats)).append("\n");
+        }
+        if (card.getDimensionRatings() != null && !card.getDimensionRatings().isEmpty()) {
+            List<String> dims = new ArrayList<>();
+            card.getDimensionRatings().forEach((k, v) -> dims.add(k + " " + v + "%"));
+            sb.append("- 六维员工满意度：").append(String.join("、", dims)).append("\n");
+        }
+        if (card.getReviewSamples() != null && !card.getReviewSamples().isEmpty()) {
+            sb.append("- 员工匿名点评精选（已脱敏）：\n");
+            for (String sample : card.getReviewSamples()) {
+                sb.append("  * ").append(truncate(sample, 150)).append("\n");
+            }
+        }
+        if (card.getInterviewSamples() != null && !card.getInterviewSamples().isEmpty()) {
+            sb.append("- 真实面试经验精选（已脱敏）：\n");
+            for (String sample : card.getInterviewSamples()) {
+                sb.append("  * ").append(truncate(sample, 150)).append("\n");
+            }
+        }
+        if (card.getSalarySamples() != null && !card.getSalarySamples().isEmpty()) {
+            sb.append("- 员工分享薪资参考：").append(String.join("；", card.getSalarySamples())).append("\n");
+        }
+        List<String> urls = new ArrayList<>();
+        if (isNonBlank(card.getCompanyProfileUrl())) urls.add(card.getCompanyProfileUrl());
+        if (isNonBlank(card.getCommunityUrl())) urls.add(card.getCommunityUrl());
+        if (!urls.isEmpty()) {
+            sb.append("- 对应官方核验链接（可用于 evidences[].url 或 redFlags[].sourceUrl 精确引用）：")
+                    .append(String.join(" | ", urls)).append("\n");
+        }
+        sb.append("- 使用要求：请结合上述真实公司名片、作息、口碑与面试经验完善 company_stability、welfare_fit、companySnapshot.reputationSummary、redFlags 与 interviewQuestions；匿名样本仅代表部分员工体验，勿夸大为绝对结论。\n");
+    }
+
+    private static void appendPlatformCardInterviewPrepSection(StringBuilder sb, PlatformCompanyCardDto card) {
+        if (card == null) return;
+        List<String> header = new ArrayList<>();
+        if (card.getOverallRating() != null) {
+            header.add(String.format(Locale.ROOT, "职Q综合 %.1f/5.0", card.getOverallRating()));
+        }
+        if (card.getInterviewCount() != null && card.getInterviewCount() > 0) {
+            String diff = card.getInterviewDifficulty() != null
+                    ? String.format(Locale.ROOT, "/难度 %.1f", card.getInterviewDifficulty())
+                    : "";
+            header.add("面经 " + card.getInterviewCount() + " 条" + diff);
+        }
+        if (isNonBlank(card.getWorkScheduleSummary())) {
+            header.add("作息 " + card.getWorkScheduleSummary());
+        }
+        if (!header.isEmpty()) {
+            sb.append("- 平台企业名片参考（").append(safe(card.getSourceLabel())).append("）：")
+                    .append(String.join(" | ", header)).append("\n");
+        }
+        if (card.getInterviewSamples() != null && !card.getInterviewSamples().isEmpty()) {
+            sb.append("- 往期真实面试经验参考（请据此贴近该司真实考察风格设计预测题与反问）：\n");
+            for (String sample : card.getInterviewSamples()) {
+                sb.append("  * ").append(truncate(sample, 140)).append("\n");
+            }
+        }
+        if (card.getReviewSamples() != null && !card.getReviewSamples().isEmpty()) {
+            sb.append("- 员工匿名点评参考（用于提炼反问核实点，勿当绝对定论）：\n");
+            for (String sample : card.getReviewSamples().subList(0, Math.min(2, card.getReviewSamples().size()))) {
+                sb.append("  * ").append(truncate(sample, 130)).append("\n");
+            }
+        }
+    }
+
     private static CompanySnapshotDto mergeCompanySnapshot(JSONObject snapObj, CompanyResearchContext research) {
         CompanySnapshotDto base = research.snapshot();
         CompanySnapshotDto.CompanySnapshotDtoBuilder b = CompanySnapshotDto.builder()
@@ -1924,6 +2057,7 @@ public class AiDeepAnalysisService {
                 .updatedAt(research.updatedAt())
                 .expiresAt(research.expiresAt())
                 .sourceResearchKey(research.effectiveCacheKey())
+                .platformCard(base != null ? base.getPlatformCard() : null)
                 .userNotes(base != null ? base.getUserNotes() : (isNonBlank(research.userNotes()) ? research.userNotes() : null))
                 .userNotesUpdatedAt(base != null ? base.getUserNotesUpdatedAt() : null);
 
@@ -2137,6 +2271,9 @@ public class AiDeepAnalysisService {
         }
         if (snapshot != null && isNonBlank(snapshot.getReputationSummary())) {
             sb.append("- 公司风评摘要：").append(snapshot.getReputationSummary()).append("\n");
+        }
+        if (snapshot != null && snapshot.getPlatformCard() != null) {
+            appendPlatformCardInterviewPrepSection(sb, snapshot.getPlatformCard());
         }
         if (isNonBlank(companyUserNotes)) {
             sb.append("- 用户人工背调备注（一手核实信息，已脱敏）：")
@@ -2576,8 +2713,8 @@ public class AiDeepAnalysisService {
     }
 
     /**
-     * R3：将 Stage 3 微调方案与母版结构化项目块/脱敏履历无编造合并为「岗位定制版完整简历 Markdown」，
-     * 支持一键导出 .md 或浏览器纯净打印为 PDF 投递。
+     * R3：将 Stage 3 微调方案与母版结构化项目块/脱敏履历无编造合并为纯净的「岗位定制版完整简历 Markdown」，
+     * 去除内部批注与重复章节，仅保留可直接投递的简历正文，支持一键导出 .md、纯净打印 PDF 与渲染图片简历。
      */
     public static String buildTailoredResumeMarkdown(
             BossJobDataEntity job,
@@ -2587,14 +2724,27 @@ public class AiDeepAnalysisService {
             List<ParsedResumeProjectDto> structuredProjects
     ) {
         StringBuilder md = new StringBuilder();
-        String positioning = isNonBlank(pack.getTargetPositioning())
-                ? pack.getTargetPositioning().trim()
-                : (job != null && isNonBlank(job.getJobName()) ? job.getJobName().trim() : "求职简历");
-        md.append("# 个人简历 · ").append(positioning).append("\n\n");
+        String rawPositioning = isNonBlank(pack.getTargetPositioning()) ? pack.getTargetPositioning().trim() : "";
+        String jobName = job != null && isNonBlank(job.getJobName()) ? job.getJobName().trim() : "";
+        final int maxH1PositioningLen = 24;
+        String h1Title;
+        boolean positioningInMeta = false;
+        if (!rawPositioning.isEmpty() && rawPositioning.length() <= maxH1PositioningLen) {
+            h1Title = rawPositioning;
+        } else if (!jobName.isEmpty()) {
+            h1Title = jobName;
+            positioningInMeta = !rawPositioning.isEmpty() && !rawPositioning.equals(jobName);
+        } else if (!rawPositioning.isEmpty()) {
+            h1Title = "求职简历";
+            positioningInMeta = true;
+        } else {
+            h1Title = "求职简历";
+        }
+        md.append("# 个人简历 · ").append(h1Title).append("\n\n");
 
         List<String> metaParts = new ArrayList<>();
-        if (job != null && isNonBlank(job.getCompanyName()) && isNonBlank(job.getJobName())) {
-            metaParts.add("目标岗位：" + job.getCompanyName().trim() + " · " + job.getJobName().trim());
+        if (!jobName.isEmpty()) {
+            metaParts.add("求职意向：" + jobName);
         }
         if (profile != null && isNonBlank(profile.getUserDegree())) {
             metaParts.add("学历：" + profile.getUserDegree().trim());
@@ -2602,33 +2752,89 @@ public class AiDeepAnalysisService {
         if (profile != null && isNonBlank(profile.getHomeCity())) {
             metaParts.add("意向城市：" + profile.getHomeCity().trim());
         }
-        metaParts.add("联系方式：[投递前请补回真实姓名 / 手机 / 邮箱]");
-        md.append("> ").append(String.join(" | ", metaParts)).append("\n\n");
+        if (positioningInMeta) {
+            metaParts.add("核心定位：" + rawPositioning);
+        }
+        if (!metaParts.isEmpty()) {
+            md.append("> ").append(String.join(" | ", metaParts)).append("\n\n");
+        }
+
+        // 预先划分改写建议：已锚定到真实结构化项目的保留原项目归属，其余非项目类/未匹配建议按章节归位，绝不静默丢弃
+        List<ResumeRewriteItemDto> allRewrites = pack.getRewriteSuggestions() != null
+                ? pack.getRewriteSuggestions() : Collections.emptyList();
+        Set<Integer> anchoredRewriteIndexes = new LinkedHashSet<>();
+        if (structuredProjects != null && !structuredProjects.isEmpty()) {
+            for (ParsedResumeProjectDto proj : structuredProjects) {
+                if (proj == null || !isNonBlank(proj.getName())) continue;
+                anchoredRewriteIndexes.addAll(findAnchoredRewriteIndexes(proj.getName(), allRewrites));
+            }
+        }
+
+        List<ResumeRewriteItemDto> summaryRewrites = new ArrayList<>();
+        List<ResumeRewriteItemDto> skillRewrites = new ArrayList<>();
+        List<ResumeRewriteItemDto> unmatchedProjectRewrites = new ArrayList<>();
+        LinkedHashMap<String, List<ResumeRewriteItemDto>> sectionRewrites = new LinkedHashMap<>();
+        for (int i = 0; i < allRewrites.size(); i++) {
+            if (anchoredRewriteIndexes.contains(i)) continue;
+            ResumeRewriteItemDto rw = allRewrites.get(i);
+            if (rw == null || !isNonBlank(rw.getSuggestedRewrite())) continue;
+            String bucket = classifyRewriteSection(rw.getSection());
+            switch (bucket) {
+                case "SUMMARY" -> summaryRewrites.add(rw);
+                case "SKILLS" -> skillRewrites.add(rw);
+                case "PROJECT" -> unmatchedProjectRewrites.add(rw);
+                case "OTHER" -> {
+                    if (isNonBlank(rw.getProjectName())) {
+                        unmatchedProjectRewrites.add(rw);
+                    } else {
+                        String customKey = isNonBlank(rw.getSection())
+                                ? "CUSTOM:" + cleanRewriteSectionHeading(rw.getSection())
+                                : "OTHER";
+                        sectionRewrites.computeIfAbsent(customKey, k -> new ArrayList<>()).add(rw);
+                    }
+                }
+                default -> sectionRewrites.computeIfAbsent(bucket, k -> new ArrayList<>()).add(rw);
+            }
+        }
 
         // 1. 定制版个人优势 / 总结
-        if (isNonBlank(pack.getTailoredSummary())) {
+        boolean hasSummary = isNonBlank(pack.getTailoredSummary()) || !summaryRewrites.isEmpty();
+        if (hasSummary) {
             md.append("## 个人优势\n\n");
-            md.append(pack.getTailoredSummary().trim()).append("\n\n");
+            String tailoredSummary = isNonBlank(pack.getTailoredSummary()) ? pack.getTailoredSummary().trim() : "";
+            if (!tailoredSummary.isEmpty()) {
+                md.append(tailoredSummary).append("\n");
+            }
+            for (ResumeRewriteItemDto rw : summaryRewrites) {
+                String text = rw.getSuggestedRewrite().trim();
+                if (!isTextAlreadyCovered(text, tailoredSummary)) {
+                    md.append("- ").append(text).append("\n");
+                }
+            }
+            md.append("\n");
         }
 
         // 2. 核心技能（仅基于真实技能，按 JD 命中/建议突出词优先前置排序，绝不添加 GAP 缺口词）
         List<String> orderedSkills = buildPrioritizedRealSkills(profile, pack);
-        if (!orderedSkills.isEmpty()) {
+        boolean hasSkills = !orderedSkills.isEmpty() || !skillRewrites.isEmpty();
+        if (hasSkills) {
             md.append("## 核心技能\n\n");
-            md.append(String.join(" · ", orderedSkills)).append("\n\n");
+            if (!orderedSkills.isEmpty()) {
+                md.append(String.join(" · ", orderedSkills)).append("\n");
+            }
+            for (ResumeRewriteItemDto rw : skillRewrites) {
+                md.append("- ").append(rw.getSuggestedRewrite().trim()).append("\n");
+            }
+            md.append("\n");
         }
 
-        // 3. 锚定项目块合并改写（优先前置已命中本岗改写建议的真实项目）
-        List<ResumeRewriteItemDto> allRewrites = pack.getRewriteSuggestions() != null
-                ? pack.getRewriteSuggestions() : Collections.emptyList();
-        Set<Integer> consumedRewriteIndexes = new LinkedHashSet<>();
-
+        // 3. 锚定项目块合并改写（优先前置已命中本岗改写建议的真实项目；未匹配到结构化项目的项目类改写也干净纳入）
+        List<ParsedResumeProjectDto> orderedProjects = new ArrayList<>();
         if (structuredProjects != null && !structuredProjects.isEmpty()) {
-            List<ParsedResumeProjectDto> orderedProjects = new ArrayList<>();
             List<ParsedResumeProjectDto> remainingProjects = new ArrayList<>();
             for (ParsedResumeProjectDto proj : structuredProjects) {
                 if (proj == null || !isNonBlank(proj.getName())) continue;
-                boolean hasAnchoredRewrite = findAnchoredRewriteIndexes(proj.getName(), allRewrites).size() > 0;
+                boolean hasAnchoredRewrite = !findAnchoredRewriteIndexes(proj.getName(), allRewrites).isEmpty();
                 if (hasAnchoredRewrite) {
                     orderedProjects.add(proj);
                 } else {
@@ -2636,63 +2842,455 @@ public class AiDeepAnalysisService {
                 }
             }
             orderedProjects.addAll(remainingProjects);
+        }
 
-            if (!orderedProjects.isEmpty()) {
-                md.append("## 核心项目经历\n\n");
-                for (ParsedResumeProjectDto proj : orderedProjects) {
-                    md.append("### ").append(proj.getName().trim());
-                    if (isNonBlank(proj.getRole())) md.append("（").append(proj.getRole().trim()).append("）");
-                    if (isNonBlank(proj.getPeriod())) md.append(" · ").append(proj.getPeriod().trim());
-                    md.append("\n");
-                    if (proj.getTechStack() != null && !proj.getTechStack().isEmpty()) {
-                        md.append("- **涉及技能/工具**：").append(String.join("、", proj.getTechStack())).append("\n");
+        boolean hasProjects = !orderedProjects.isEmpty() || !unmatchedProjectRewrites.isEmpty();
+        if (hasProjects) {
+            md.append("## 核心项目经历\n\n");
+            for (ParsedResumeProjectDto proj : orderedProjects) {
+                md.append("### ").append(proj.getName().trim());
+                if (isNonBlank(proj.getRole())) md.append("（").append(proj.getRole().trim()).append("）");
+                if (isNonBlank(proj.getPeriod())) md.append(" · ").append(proj.getPeriod().trim());
+                md.append("\n");
+                if (proj.getTechStack() != null && !proj.getTechStack().isEmpty()) {
+                    md.append("- **涉及技能/工具**：").append(String.join("、", proj.getTechStack())).append("\n");
+                }
+                List<Integer> matchedIdxs = findAnchoredRewriteIndexes(proj.getName(), allRewrites);
+                List<ResumeRewriteItemDto> matchedRewrites = new ArrayList<>();
+                for (Integer rwIdx : matchedIdxs) {
+                    ResumeRewriteItemDto rw = allRewrites.get(rwIdx);
+                    if (rw != null && isNonBlank(rw.getSuggestedRewrite())) {
+                        matchedRewrites.add(rw);
+                        md.append("- ").append(rw.getSuggestedRewrite().trim()).append("\n");
                     }
-                    List<Integer> matchedIdxs = findAnchoredRewriteIndexes(proj.getName(), allRewrites);
-                    if (!matchedIdxs.isEmpty()) {
-                        for (Integer rwIdx : matchedIdxs) {
-                            consumedRewriteIndexes.add(rwIdx);
-                            ResumeRewriteItemDto rw = allRewrites.get(rwIdx);
-                            md.append("- **定制优化表述**：").append(rw.getSuggestedRewrite().trim()).append("\n");
+                }
+                if (proj.getHighlights() != null && !proj.getHighlights().isEmpty()) {
+                    for (String h : proj.getHighlights()) {
+                        if (isNonBlank(h) && !isHighlightCoveredByRewrites(h, matchedRewrites)) {
+                            md.append("- ").append(h.trim()).append("\n");
                         }
                     }
-                    if (proj.getHighlights() != null && !proj.getHighlights().isEmpty()) {
-                        for (String h : proj.getHighlights()) {
-                            if (isNonBlank(h)) {
-                                md.append("- ").append(h.trim()).append("\n");
-                            }
-                        }
+                }
+                md.append("\n");
+            }
+            if (!unmatchedProjectRewrites.isEmpty()) {
+                appendGroupedRewrites(md, unmatchedProjectRewrites);
+            }
+        }
+
+        // 4. 从母版提取未重复的客观事实章节（工作经历、实习经历、教育背景、荣誉证书等），并将非项目类改写无损合并到对应章节
+        appendPreservedMotherSections(md, sanitizedResume, hasSummary, hasSkills, hasProjects, sectionRewrites);
+
+        return md.toString().trim();
+    }
+
+    private static boolean isTextAlreadyCovered(String candidate, String existing) {
+        if (!isNonBlank(candidate) || !isNonBlank(existing)) return false;
+        String normC = normalizeCompactText(candidate);
+        String normE = normalizeCompactText(existing);
+        return !normC.isEmpty() && normE.contains(normC);
+    }
+
+    private static void appendGroupedRewrites(StringBuilder md, List<ResumeRewriteItemDto> rewrites) {
+        LinkedHashMap<String, List<ResumeRewriteItemDto>> namedGroups = new LinkedHashMap<>();
+        List<ResumeRewriteItemDto> unnamed = new ArrayList<>();
+        for (ResumeRewriteItemDto rw : rewrites) {
+            if (rw == null || !isNonBlank(rw.getSuggestedRewrite())) continue;
+            if (isNonBlank(rw.getProjectName())) {
+                namedGroups.computeIfAbsent(rw.getProjectName().trim(), k -> new ArrayList<>()).add(rw);
+            } else {
+                unnamed.add(rw);
+            }
+        }
+        for (Map.Entry<String, List<ResumeRewriteItemDto>> entry : namedGroups.entrySet()) {
+            md.append("### ").append(entry.getKey()).append("\n");
+            for (ResumeRewriteItemDto rw : entry.getValue()) {
+                md.append("- ").append(rw.getSuggestedRewrite().trim()).append("\n");
+            }
+            md.append("\n");
+        }
+        if (!unnamed.isEmpty()) {
+            for (ResumeRewriteItemDto rw : unnamed) {
+                md.append("- ").append(rw.getSuggestedRewrite().trim()).append("\n");
+            }
+            md.append("\n");
+        }
+    }
+
+    private static String classifyRewriteSection(String section) {
+        if (!isNonBlank(section)) return "OTHER";
+        String norm = section.replaceAll("[\\s·•・()（）【】\\[\\]：:_-]+", "").toLowerCase(Locale.ROOT);
+        if (norm.contains("个人优势") || norm.contains("个人总结") || norm.contains("自我评价")
+                || norm.contains("核心优势") || norm.contains("个人简介") || norm.contains("职业概述")
+                || norm.contains("求职总结") || norm.equals("优势") || norm.equals("简介")) {
+            return "SUMMARY";
+        }
+        if (norm.contains("核心技能") || norm.contains("专业技能") || norm.contains("技能特长")
+                || norm.contains("技能清单") || norm.contains("技术栈") || norm.contains("擅长技能")
+                || norm.equals("技能") || norm.equals("专业能力")) {
+            return "SKILLS";
+        }
+        if (norm.contains("项目经历") || norm.contains("项目经验") || norm.contains("核心项目")
+                || norm.contains("代表项目") || norm.contains("主要项目") || norm.equals("项目")) {
+            return "PROJECT";
+        }
+        if (norm.contains("工作经历") || norm.contains("工作履历") || norm.contains("职业经历")
+                || norm.contains("任职经历") || norm.contains("实习经历") || norm.contains("工作与实习")
+                || norm.equals("工作") || norm.equals("实习") || norm.equals("履历")) {
+            return "WORK";
+        }
+        if (norm.contains("教育背景") || norm.contains("教育经历") || norm.contains("学历背景")
+                || norm.contains("校园经历") || norm.contains("在校经历") || norm.equals("教育")) {
+            return "EDUCATION";
+        }
+        if (norm.contains("荣誉") || norm.contains("获奖") || norm.contains("证书")) {
+            return "AWARDS";
+        }
+        return "OTHER";
+    }
+
+    private static String cleanRewriteSectionHeading(String rawSection) {
+        String cleaned = rawSection.replaceAll("^[#\\s【\\[]+|[】\\]:：\\s]+$", "").trim();
+        return cleaned.isEmpty() ? "核心履历亮点" : cleaned;
+    }
+
+    private static String headingForRewriteBucket(String bucketKey) {
+        if (bucketKey == null) return "核心履历亮点";
+        if (bucketKey.startsWith("CUSTOM:")) {
+            return cleanRewriteSectionHeading(bucketKey.substring("CUSTOM:".length()));
+        }
+        return switch (bucketKey) {
+            case "WORK" -> "工作经历";
+            case "EDUCATION" -> "教育背景";
+            case "AWARDS" -> "荣誉证书";
+            default -> "核心履历亮点";
+        };
+    }
+
+    private static boolean isHighlightCoveredByRewrites(String highlight, List<ResumeRewriteItemDto> matchedRewrites) {
+        if (!isNonBlank(highlight) || matchedRewrites == null || matchedRewrites.isEmpty()) return false;
+        String normH = normalizeCompactText(highlight);
+        if (normH.length() < 4) return false;
+        for (ResumeRewriteItemDto rw : matchedRewrites) {
+            if (rw == null) continue;
+            for (String candidate : new String[]{ rw.getOriginalFocus(), rw.getSuggestedRewrite() }) {
+                String normC = normalizeCompactText(candidate);
+                if (normC.length() < 4) continue;
+                if (normC.contains(normH) || normH.contains(normC)) {
+                    return true;
+                }
+                int shared = longestCommonSubstringLen(normH, normC);
+                int baseLen = Math.min(normH.length(), normC.length());
+                if (shared >= 6 && shared * 2 >= baseLen) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeCompactText(String raw) {
+        if (raw == null) return "";
+        return raw.toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s\\p{Punct}，。、；：！？（）【】《》“”‘’·•—-]+", "");
+    }
+
+    private static int longestCommonSubstringLen(String a, String b) {
+        if (a.isEmpty() || b.isEmpty()) return 0;
+        int n = Math.min(a.length(), 160);
+        int m = Math.min(b.length(), 160);
+        int[] prev = new int[m + 1];
+        int best = 0;
+        for (int i = 1; i <= n; i++) {
+            int[] curr = new int[m + 1];
+            char ca = a.charAt(i - 1);
+            for (int j = 1; j <= m; j++) {
+                if (ca == b.charAt(j - 1)) {
+                    curr[j] = prev[j - 1] + 1;
+                    if (curr[j] > best) best = curr[j];
+                }
+            }
+            prev = curr;
+        }
+        return best;
+    }
+
+    private static final java.util.regex.Pattern PLAIN_RESUME_HEADING = java.util.regex.Pattern.compile(
+            "^[【\\[]?(个人简历|基本信息|个人资料|个人信息|求职意向|联系方式|联系信息|个人优势|个人总结|自我评价|核心优势|个人简介|职业概述|"
+                    + "核心技能|专业技能|技能特长|技能清单|技术栈|擅长技能|"
+                    + "项目经历|项目经验|核心项目|核心项目经历|代表项目|主要项目|"
+                    + "工作经历|工作履历|职业经历|任职经历|实习经历|工作与实习经历|"
+                    + "教育背景|教育经历|学历背景|校园经历|在校经历|"
+                    + "荣誉奖项|获奖情况|荣誉证书|资格证书|专业证书|证书|语言能力|作品集|出版物|社会实践|培训经历|其他信息)[】\\]]?[:：]?$"
+    );
+
+    private static final java.util.regex.Pattern CONTACT_OR_META_SEGMENT = java.util.regex.Pattern.compile(
+            "^(?:\\[已脱敏[^\\]]+]|(?:姓名|电话|手机|手机号|联系电话|联系方式|邮箱|电子邮箱|email|e-mail|微信|微信号|wechat|qq|性别|年龄|出生年月|现居|居住地|所在地|城市|意向城市|求职意向|期望职位|期望薪资|政治面貌|籍贯|到岗时间)\\s*[:：].*)$",
+            java.util.regex.Pattern.CASE_INSENSITIVE
+    );
+
+    private static void appendPreservedMotherSections(
+            StringBuilder out,
+            String sanitizedResume,
+            boolean hasSummary,
+            boolean hasSkills,
+            boolean hasProjects,
+            LinkedHashMap<String, List<ResumeRewriteItemDto>> sectionRewrites
+    ) {
+        Set<String> consumedBuckets = new LinkedHashSet<>();
+        if (isNonBlank(sanitizedResume)) {
+            String[] rawLines = sanitizedResume.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+            record MotherSection(String title, boolean isH1, List<String> lines) {}
+            List<MotherSection> sections = new ArrayList<>();
+            String currentTitle = null;
+            boolean currentIsH1 = false;
+            List<String> currentLines = new ArrayList<>();
+            boolean sawH2OrPlainHeading = false;
+
+            for (String rawLine : rawLines) {
+                String trimmed = rawLine.trim();
+                if (trimmed.matches("^---+$")) {
+                    continue;
+                }
+                boolean isH1Line = trimmed.startsWith("# ") && !trimmed.startsWith("##");
+                String detectedHeading = detectMotherSectionHeading(trimmed);
+                if (detectedHeading != null) {
+                    if (!isH1Line) {
+                        sawH2OrPlainHeading = true;
                     }
-                    md.append("\n");
+                    if (currentTitle != null || !currentLines.isEmpty()) {
+                        sections.add(new MotherSection(currentTitle, currentIsH1, currentLines));
+                    }
+                    currentTitle = detectedHeading;
+                    currentIsH1 = isH1Line;
+                    currentLines = new ArrayList<>();
+                    continue;
+                }
+                currentLines.add(rawLine);
+            }
+            if (currentTitle != null || !currentLines.isEmpty()) {
+                sections.add(new MotherSection(currentTitle, currentIsH1, currentLines));
+            }
+
+            if (!sawH2OrPlainHeading) {
+                List<String> cleanedPlain = new ArrayList<>();
+                for (String rawLine : rawLines) {
+                    String t = rawLine.trim();
+                    if (t.isEmpty() || t.matches("^---+$")) continue;
+                    if (t.startsWith("# ") && !t.startsWith("##")) continue;
+                    if (t.contains("[投递前请补回") || isContactOrMetaLine(t)) continue;
+                    cleanedPlain.add(t);
+                }
+                if (!cleanedPlain.isEmpty()) {
+                    out.append("## 履历与教育背景\n\n");
+                    for (String line : cleanedPlain) {
+                        out.append(line).append("\n");
+                    }
+                    out.append("\n");
+                }
+            } else {
+                for (MotherSection sec : sections) {
+                    List<String> body = trimBlankEdges(sec.lines());
+                    if (body.isEmpty()) continue;
+                    if (shouldSkipMotherSection(sec.title(), sec.isH1(), body, hasSummary, hasSkills, hasProjects)) {
+                        continue;
+                    }
+                    List<String> filteredBody = new ArrayList<>();
+                    for (String line : body) {
+                        String t = line.trim();
+                        if (t.contains("[投递前请补回") || isContactOrMetaLine(t)) continue;
+                        filteredBody.add(line);
+                    }
+                    if (filteredBody.isEmpty()) continue;
+
+                    String bucketKey = resolveMatchingRewriteBucket(sec.title(), sectionRewrites, consumedBuckets);
+                    List<ResumeRewriteItemDto> matchedRewrites = bucketKey != null
+                            ? sectionRewrites.get(bucketKey)
+                            : Collections.emptyList();
+                    if (bucketKey != null) {
+                        consumedBuckets.add(bucketKey);
+                    }
+
+                    if (isNonBlank(sec.title())) {
+                        out.append("## ").append(sec.title().trim()).append("\n\n");
+                    }
+                    if (matchedRewrites.isEmpty()) {
+                        for (String line : filteredBody) {
+                            out.append(line.stripTrailing()).append("\n");
+                        }
+                        out.append("\n");
+                    } else {
+                        appendSectionBodyWithRewrites(out, filteredBody, matchedRewrites);
+                    }
                 }
             }
         }
 
-        // 未绑定到具体项目块的其他微调建议（工作履历 / 核心技能 / 通用亮点）
-        List<ResumeRewriteItemDto> remainingRewrites = new ArrayList<>();
-        for (int i = 0; i < allRewrites.size(); i++) {
-            if (!consumedRewriteIndexes.contains(i) && isNonBlank(allRewrites.get(i).getSuggestedRewrite())) {
-                remainingRewrites.add(allRewrites.get(i));
+        // 将未能合入已有母版章节的非项目类改写，以干净的正式简历板块输出，绝不静默丢弃
+        if (sectionRewrites != null && !sectionRewrites.isEmpty()) {
+            for (Map.Entry<String, List<ResumeRewriteItemDto>> entry : sectionRewrites.entrySet()) {
+                if (consumedBuckets.contains(entry.getKey())) continue;
+                List<ResumeRewriteItemDto> items = entry.getValue();
+                if (items == null || items.isEmpty()) continue;
+                out.append("## ").append(headingForRewriteBucket(entry.getKey())).append("\n\n");
+                appendGroupedRewrites(out, items);
             }
         }
-        if (!remainingRewrites.isEmpty()) {
-            md.append("## 本岗重点微调表述（请合并至对应履历位置）\n\n");
-            for (ResumeRewriteItemDto rw : remainingRewrites) {
-                String label = isNonBlank(rw.getProjectName())
-                        ? safe(rw.getSection()) + " · " + rw.getProjectName().trim()
-                        : safe(rw.getSection());
-                md.append("- **[").append(label).append("]** ").append(rw.getSuggestedRewrite().trim()).append("\n");
+    }
+
+    private static String resolveMatchingRewriteBucket(
+            String sectionTitle,
+            LinkedHashMap<String, List<ResumeRewriteItemDto>> sectionRewrites,
+            Set<String> consumedBuckets
+    ) {
+        if (!isNonBlank(sectionTitle) || sectionRewrites == null || sectionRewrites.isEmpty()) {
+            return null;
+        }
+        String canonical = classifyRewriteSection(sectionTitle);
+        if (!"OTHER".equals(canonical) && sectionRewrites.containsKey(canonical) && !consumedBuckets.contains(canonical)) {
+            return canonical;
+        }
+        String customKey = "CUSTOM:" + cleanRewriteSectionHeading(sectionTitle);
+        if (sectionRewrites.containsKey(customKey) && !consumedBuckets.contains(customKey)) {
+            return customKey;
+        }
+        return null;
+    }
+
+    private static void appendSectionBodyWithRewrites(
+            StringBuilder out,
+            List<String> body,
+            List<ResumeRewriteItemDto> rewrites
+    ) {
+        Set<Integer> emitted = new LinkedHashSet<>();
+        String bodyJoinedLower = String.join("\n", body).toLowerCase(Locale.ROOT);
+        for (String line : body) {
+            String trimmed = line.trim();
+            int hitIdx = -1;
+            for (int i = 0; i < rewrites.size(); i++) {
+                if (emitted.contains(i)) continue;
+                if (isHighlightCoveredByRewrites(trimmed, List.of(rewrites.get(i)))) {
+                    hitIdx = i;
+                    break;
+                }
             }
-            md.append("\n");
+            if (hitIdx >= 0) {
+                emitted.add(hitIdx);
+                out.append("- ").append(rewrites.get(hitIdx).getSuggestedRewrite().trim()).append("\n");
+            } else {
+                out.append(line.stripTrailing()).append("\n");
+            }
         }
-
-        // 4. 完整原简历脱敏底稿（保留教育背景、完整任职时间轴与未改写模块，避免丢失事实）
-        if (isNonBlank(sanitizedResume)) {
-            md.append("---\n\n");
-            md.append("## 完整履历与教育背景（母版已脱敏底稿）\n\n");
-            md.append(sanitizedResume.trim()).append("\n");
+        for (int i = 0; i < rewrites.size(); i++) {
+            if (emitted.contains(i)) continue;
+            ResumeRewriteItemDto rw = rewrites.get(i);
+            if (isNonBlank(rw.getProjectName())
+                    && !bodyJoinedLower.contains(rw.getProjectName().trim().toLowerCase(Locale.ROOT))) {
+                out.append("### ").append(rw.getProjectName().trim()).append("\n");
+            }
+            out.append("- ").append(rw.getSuggestedRewrite().trim()).append("\n");
         }
+        out.append("\n");
+    }
 
-        return md.toString().trim();
+    private static String detectMotherSectionHeading(String trimmedLine) {
+        if (trimmedLine.isEmpty()) return null;
+        if (trimmedLine.startsWith("# ") && !trimmedLine.startsWith("##")) {
+            return trimmedLine.substring(2).trim();
+        }
+        if (trimmedLine.startsWith("## ") && !trimmedLine.startsWith("###")) {
+            return trimmedLine.substring(3).trim();
+        }
+        if (trimmedLine.length() <= 16 && PLAIN_RESUME_HEADING.matcher(trimmedLine).matches()) {
+            return trimmedLine.replaceAll("^[【\\[]|[】\\]]?[:：]?$", "").trim();
+        }
+        return null;
+    }
+
+    private static boolean shouldSkipMotherSection(
+            String title,
+            boolean isH1,
+            List<String> body,
+            boolean hasSummary,
+            boolean hasSkills,
+            boolean hasProjects
+    ) {
+        if (!isNonBlank(title)) {
+            return true;
+        }
+        if (isPureContactOrMetaBlock(body)) {
+            return true;
+        }
+        String norm = title.replaceAll("[\\s·•・()（）【】\\[\\]：:_-]+", "").toLowerCase(Locale.ROOT);
+        if (norm.contains("个人简历") || norm.endsWith("简历") || norm.contains("已脱敏姓名")
+                || norm.equals("基本信息") || norm.equals("个人资料") || norm.equals("个人信息")
+                || norm.equals("基本资料") || norm.equals("个人概况")
+                || norm.equals("求职意向") || norm.equals("联系方式") || norm.equals("联系信息")
+                || norm.contains("母版已脱敏底稿") || norm.contains("请合并至对应履历位置")) {
+            return true;
+        }
+        // 母版顶部一级标题（# 姓名 / # 候选人抬头）只承接个人抬头与联系方式，绝不降级成正文二级章节落在个人优势下方
+        if (isH1) {
+            return true;
+        }
+        if (hasSummary && (norm.contains("个人优势") || norm.contains("个人总结")
+                || norm.contains("自我评价") || norm.contains("核心优势")
+                || norm.contains("个人简介") || norm.contains("职业概述"))) {
+            return true;
+        }
+        if (hasSkills && (norm.contains("核心技能") || norm.contains("专业技能")
+                || norm.contains("技能特长") || norm.contains("技能清单")
+                || norm.contains("技术栈") || norm.contains("擅长技能"))) {
+            return true;
+        }
+        if (hasProjects && (norm.contains("项目经历") || norm.contains("项目经验")
+                || norm.contains("核心项目") || norm.contains("代表项目") || norm.contains("主要项目"))) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isPureContactOrMetaBlock(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return true;
+        boolean sawNonBlank = false;
+        for (String line : lines) {
+            String trimmed = line != null ? line.trim() : "";
+            if (trimmed.isEmpty() || trimmed.matches("^---+$")) continue;
+            sawNonBlank = true;
+            if (!isContactOrMetaLine(trimmed)) {
+                return false;
+            }
+        }
+        return sawNonBlank;
+    }
+
+    private static boolean isContactOrMetaLine(String rawLine) {
+        if (!isNonBlank(rawLine)) return false;
+        String cleaned = rawLine.trim()
+                .replaceFirst("^[>\\-*•]+\\s*", "")
+                .replace("**", "")
+                .trim();
+        if (cleaned.isEmpty()) return true;
+        if (cleaned.contains("[投递前请补回")) return true;
+        String[] parts = cleaned.split("\\s*[|｜]\\s*");
+        boolean matchedAny = false;
+        for (String part : parts) {
+            String p = part.trim();
+            if (p.isEmpty()) continue;
+            if (!CONTACT_OR_META_SEGMENT.matcher(p).matches()) {
+                return false;
+            }
+            matchedAny = true;
+        }
+        return matchedAny;
+    }
+
+    private static List<String> trimBlankEdges(List<String> lines) {
+        int start = 0;
+        int end = lines.size();
+        while (start < end && lines.get(start).trim().isEmpty()) start++;
+        while (end > start && lines.get(end - 1).trim().isEmpty()) end--;
+        return start >= end ? Collections.emptyList() : lines.subList(start, end);
     }
 
     private static List<String> buildPrioritizedRealSkills(PreferenceProfileDto profile, ResumeTailorPackDto pack) {
@@ -2744,6 +3342,11 @@ public class AiDeepAnalysisService {
         for (int i = 0; i < rewrites.size(); i++) {
             ResumeRewriteItemDto rw = rewrites.get(i);
             if (rw == null || !isNonBlank(rw.getSuggestedRewrite())) continue;
+            String bucket = classifyRewriteSection(rw.getSection());
+            if ("SUMMARY".equals(bucket) || "SKILLS".equals(bucket)
+                    || "EDUCATION".equals(bucket) || "AWARDS".equals(bucket)) {
+                continue;
+            }
             String targetName = rw.getProjectName() != null ? rw.getProjectName().trim().toLowerCase(Locale.ROOT) : "";
             if (!targetName.isEmpty() && (targetName.equals(normProj) || targetName.contains(normProj) || normProj.contains(targetName))) {
                 matched.add(i);

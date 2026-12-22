@@ -99,6 +99,7 @@ public class CanonicalJob {
     private String introduce;
     private String financingStage;
     private String companyScale;
+    private String companyNumber;
 
     // 招聘者信息
     private String hrName;
@@ -267,6 +268,7 @@ public class CanonicalJob {
         v.setCompanyNature(this.companyNature);
         v.setCompanyTier(this.companyTier);
         v.setRiskFlagsJson(this.riskFlagsJson);
+        v.setPlatformCompanyNumber(this.companyNumber);
         v.setCreatedAt(this.createdAt);
         v.setUpdatedAt(this.updatedAt);
         return v;

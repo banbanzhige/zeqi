@@ -13,6 +13,7 @@ import PageHeader from "@/app/components/PageHeader"
 import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { createTimeoutSignal, isImeSafeEnter } from "@/lib/utils"
+import { exportTextFile } from "@/lib/file-export"
 import BossGreetingConfirmModal, {
   type GreetingDeliveryOptions,
   type GreetingTargetJob,
@@ -2415,13 +2416,22 @@ const AnalysisContent = memo(function AnalysisContent({
               .join(",")
           )
           .join("\n")
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `${platform}_recommendations_${new Date().toISOString().slice(0, 10)}.csv`
-      a.click()
-      URL.revokeObjectURL(url)
+      const exportRes = await exportTextFile(
+        `${platform}_recommendations_${new Date().toISOString().slice(0, 10)}.csv`,
+        csv,
+        { mimeType: "text/csv;charset=utf-8;", fallbackExt: "csv" }
+      )
+      if (!exportRes.ok) {
+        setActionNotice({ success: false, text: exportRes.error })
+      } else if (!exportRes.cancelled) {
+        setActionNotice({
+          success: true,
+          text:
+            exportRes.method === "desktop-dialog" && exportRes.path
+              ? `已导出 CSV：${exportRes.path}`
+              : `已导出「${exportRes.fileName}」，请前往系统「下载」目录查看。`,
+        })
+      }
     } catch (e) {
       console.error("export CSV failed", e)
       setActionNotice({ success: false, text: "导出 CSV 失败，请稍后重试" })

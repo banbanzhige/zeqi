@@ -1685,8 +1685,30 @@ public class ScoringController {
             String companyName = body != null ? body.get("companyName") : null;
             String industry = body != null ? body.get("industry") : null;
             String cityHint = body != null ? body.get("cityHint") : null;
+            String platform = body != null ? body.get("platform") : null;
+            String companyNumber = body != null ? body.get("companyNumber") : null;
+            String jobKey = body != null ? body.get("jobKey") : null;
+            String jobUrl = body != null ? body.get("jobUrl") : null;
+            String jobIdStr = body != null ? body.get("jobId") : null;
+            if (platform != null && !platform.isBlank() && jobIdStr != null && !jobIdStr.isBlank() && adapterRegistry != null) {
+                try {
+                    long parsedJobId = Long.parseLong(jobIdStr.trim());
+                    PlatformJobAdapter adapter = adapterRegistry.find(ScoringModels.normalizePlatform(platform)).orElse(null);
+                    var canonical = adapter != null ? adapter.getJobById(parsedJobId) : null;
+                    if (canonical != null) {
+                        if (companyNumber == null || companyNumber.isBlank()) companyNumber = canonical.getCompanyNumber();
+                        if (jobKey == null || jobKey.isBlank()) jobKey = canonical.getJobKey();
+                        if (jobUrl == null || jobUrl.isBlank()) jobUrl = canonical.getJobUrl();
+                        if (companyName == null || companyName.isBlank()) companyName = canonical.getCompanyName();
+                        if (industry == null || industry.isBlank()) industry = canonical.getIndustry();
+                        if (cityHint == null || cityHint.isBlank()) cityHint = canonical.getLocation();
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+            CompanyResearchService.PlatformCardHint cardHint = new CompanyResearchService.PlatformCardHint(
+                    platform, companyNumber, jobKey, jobUrl);
             CompanyResearchService.RefreshResult result =
-                    companyResearchService.refreshCompanyResearch(companyName, industry, cityHint);
+                    companyResearchService.refreshCompanyResearch(companyName, industry, cityHint, cardHint);
             if (!result.refreshed()) {
                 resp.put("success", false);
                 resp.put("cacheVersion", result.context().cacheVersion());

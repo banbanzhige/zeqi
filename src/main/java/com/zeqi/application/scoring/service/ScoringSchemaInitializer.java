@@ -328,6 +328,7 @@ public class ScoringSchemaInitializer {
         if ("zhilian_data".equals(table)) {
             addColumnIfMissing(stmt, cols, table, "industry", "TEXT");
             addColumnIfMissing(stmt, cols, table, "company_scale", "TEXT");
+            addColumnIfMissing(stmt, cols, table, "company_number", "TEXT");
             addColumnIfMissing(stmt, cols, table, "hr_name", "TEXT");
             addColumnIfMissing(stmt, cols, table, "hr_title", "TEXT");
             addColumnIfMissing(stmt, cols, table, "jd_complete", "INTEGER");
@@ -910,6 +911,7 @@ public class ScoringSchemaInitializer {
                     resume_sent_status TEXT,
                     manual_stage_locked INTEGER NOT NULL DEFAULT 0,
                     stage_updated_source TEXT,
+                    rejection_review_json TEXT,
                     created_at TEXT,
                     updated_at TEXT
                 )
@@ -919,6 +921,7 @@ public class ScoringSchemaInitializer {
         boolean hasResumeSentStatus = false;
         boolean hasManualStageLocked = false;
         boolean hasStageUpdatedSource = false;
+        boolean hasRejectionReviewJson = false;
         try (ResultSet rs = stmt.executeQuery("PRAGMA table_info('job_application_tracker')")) {
             while (rs.next()) {
                 String col = rs.getString("name");
@@ -927,6 +930,7 @@ public class ScoringSchemaInitializer {
                 if ("resume_sent_status".equals(col)) hasResumeSentStatus = true;
                 if ("manual_stage_locked".equals(col)) hasManualStageLocked = true;
                 if ("stage_updated_source".equals(col)) hasStageUpdatedSource = true;
+                if ("rejection_review_json".equals(col)) hasRejectionReviewJson = true;
             }
         }
         if (!hasRemovedAt) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN removed_at TEXT");
@@ -934,6 +938,7 @@ public class ScoringSchemaInitializer {
         if (!hasResumeSentStatus) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN resume_sent_status TEXT");
         if (!hasManualStageLocked) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN manual_stage_locked INTEGER NOT NULL DEFAULT 0");
         if (!hasStageUpdatedSource) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN stage_updated_source TEXT");
+        if (!hasRejectionReviewJson) stmt.executeUpdate("ALTER TABLE job_application_tracker ADD COLUMN rejection_review_json TEXT");
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_app_tracker_platform_key ON job_application_tracker(platform, job_key)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_app_tracker_stage ON job_application_tracker(platform, stage, updated_at DESC)");
     }

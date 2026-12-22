@@ -176,6 +176,7 @@ public class ZhilianPlatformJobAdapter implements PlatformJobAdapter {
                 .id(e.getId())
                 .jobKey(buildZhilianJobKey(e))
                 .companyName(e.getCompanyName())
+                .companyNumber(e.getCompanyNumber())
                 .jobName(e.getJobTitle())
                 .salary(e.getSalary())
                 .location(e.getLocation())

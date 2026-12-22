@@ -20,11 +20,10 @@ type Props = {
 }
 
 /**
- * 本机导出 PDF 抬头联系方式设置弹窗：
- * - 严格仅存储在用户本机浏览器 localStorage，绝不上传服务端、绝不发给外部大模型；
+ * 本机导出抬头联系方式设置弹窗：
+ * - 严格仅存储在用户本机浏览器 localStorage，绝不上传云端、绝不发给外部大模型；
  * - 所有输入字段与预览均带 privacy-mask-strong，支持全局 Alt + P 隐私遮蔽；
- * - 点击「存 PDF / 打印 A4」时自动将正文中 [已脱敏姓名]/[已脱敏手机号]/[已脱敏邮箱]/[已脱敏即时通讯账号] 还原，
- *   若正文中未含占位符则在 PDF 标题下方自动渲染一行商务抬头栏。
+ * - 导出 PDF、导出 .md 或一键生成专属 Boss 图片简历时，自动还原正文中的脱敏占位符并在抬头补齐联系方式。
  */
 export default function PrintContactModal({ open, onClose, onSaved }: Props) {
   if (!open || typeof document === 'undefined') return null
@@ -73,7 +72,7 @@ function PrintContactModalContent({
       className="fixed inset-0 z-[9990] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
       role="dialog"
       aria-modal="true"
-      aria-label="设置本机导出 PDF 抬头资料"
+      aria-label="设置本机导出抬头资料"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose()
       }}
@@ -86,10 +85,10 @@ function PrintContactModalContent({
           <div className="space-y-1">
             <div className="flex items-center gap-2 text-sm font-bold text-foreground">
               <UserRound className="h-4 w-4 text-primary" />
-              <span>导出 PDF 抬头资料（仅存本机）</span>
+              <span>导出抬头资料（仅存本机）</span>
             </div>
             <p className="text-[11.5px] text-muted-foreground leading-5">
-              点击「存 PDF」时自动还原正文中的脱敏占位符并在抬头补齐联系方式，无需每次导出前手动重填。
+              在「存 PDF」「导出 .md」或「一键生成图片简历」时，自动还原脱敏占位符并在抬头补齐联系方式（仅本机生效、不改库中脱敏正文）。
             </p>
           </div>
           <button
@@ -162,7 +161,7 @@ function PrintContactModalContent({
 
         {previewItems.length > 0 && (
           <div className="rounded-xl border border-border/80 bg-muted/35 px-3 py-2 space-y-1">
-            <div className="text-[10.5px] font-medium text-muted-foreground">PDF 抬头预览效果</div>
+            <div className="text-[10.5px] font-medium text-muted-foreground">抬头预览效果（PDF / .md / 图片简历通用）</div>
             <div className="text-xs text-foreground/90 privacy-mask-strong">
               {previewItems.join(' · ')}
             </div>

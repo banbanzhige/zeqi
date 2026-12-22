@@ -69,9 +69,11 @@ import { openInControlledBrowser } from '@/lib/controlled-browser'
 import { getPlatformOnlineResumeUrl } from '@/lib/platforms'
 import { isImeSafeEnter } from '@/lib/utils'
 import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
+import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import {
   LOCAL_PRINT_CONTACT_STORAGE_KEY,
   hasLocalPrintContact,
+  loadLocalPrintContact,
   parseLocalPrintContact,
   printTailoredResumeMarkdown,
 } from '@/app/boss/analysis/tailored-resume-print'
@@ -237,8 +239,10 @@ export default function ResumesCenterPage() {
   }>({})
 
   const [dragging, setDragging] = useState(false)
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const [busyStage, setBusyStage] = useState<string | null>(null)
   const [imageBusy, setImageBusy] = useState(false)
+  const [composingTailoredAi, setComposingTailoredAi] = useState(false)
   const [imageVersion, setImageVersion] = useState(() => Date.now())
   const [zoomImageOpen, setZoomImageOpen] = useState(false)
   const [sanitizeExpanded, setSanitizeExpanded] = useState(false)
@@ -351,6 +355,8 @@ export default function ResumesCenterPage() {
     greetingIntroduce: String(p.greetingIntroduce || ''),
   })
 
+  const hasLoadedListRef = useRef(false)
+
   const loadList = async (opts?: {
     selectMasterId?: number | null
     selectTailoredId?: number | null
@@ -360,7 +366,9 @@ export default function ResumesCenterPage() {
     hasUrlJobIntent?: boolean
   }) => {
     try {
-      setLoading(true)
+      if (!hasLoadedListRef.current) {
+        setLoading(true)
+      }
       const [resList, resProfile, resTracks] = await Promise.allSettled([
         fetch(`${API_BASE}/api/resumes`).then((r) => r.json()),
         fetch(`${API_BASE}/api/scoring/profile`).then((r) => r.json()),
@@ -462,6 +470,7 @@ export default function ResumesCenterPage() {
     } catch {
       setNotice({ type: 'error', text: '无法加载简历档案列表，请确认后端服务运行正常。' })
     } finally {
+      hasLoadedListRef.current = true
       setLoading(false)
     }
   }
@@ -1235,8 +1244,12 @@ export default function ResumesCenterPage() {
         }
         if (inspectIdRef.current !== selectedResume.id) return
       }
+      const localContact = loadLocalPrintContact()
+      const hasContact = hasLocalPrintContact(localContact)
       const res = await fetch(`${API_BASE}/api/resumes/${selectedResume.id}/render-markdown-image`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(hasContact ? { contactHeader: localContact } : {}),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
@@ -1542,6 +1555,66 @@ export default function ResumesCenterPage() {
     } finally {
       setRegeneratingAdvice(false)
     }
+  }
+
+  const handleComposeTailoredMarkdown = async (adoptedIndexes: number[]) => {
+    if (!selectedResume || composingTailoredAi) return
+    const targetId = selectedResume.id
+    const pickedCount = adoptedIndexes.length
+    confirmAiAction({
+      title: '使用 AI 零编造融合为完整简历？',
+      description:
+        pickedCount > 0
+          ? `将基于来源母版完整履历与你已勾选的 ${pickedCount} 条改写建议，由 AI 融合润色为可直接投递的定制版正文（覆盖当前右侧草稿，来源母版不受影响）。`
+          : '将基于来源母版完整履历与全部改写建议，由 AI 融合润色为自然连贯、可直接投递的定制版正文（覆盖当前草稿，来源母版不受影响）。',
+      confirmLabel: '确认 AI 融合润色',
+      onConfirm: async () => {
+        setComposingTailoredAi(true)
+        setNotice(null)
+        try {
+          const res = await fetch(`${API_BASE}/api/resumes/${targetId}/compose-tailored-markdown`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(pickedCount > 0 ? { adoptedIndexes } : {}),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || !data.success || !data.resume) {
+            setNotice({ type: 'error', text: data.message || 'AI 融合定制版简历失败' })
+            return
+          }
+          if (inspectIdRef.current === targetId) {
+            const nextDetail: ResumeDetailState = {
+              resume: data.resume,
+              draft: data.draft || detail?.draft || {
+                coreSkills: [],
+                bonusSkills: [],
+                suggestedTargetRoles: [],
+                projects: [],
+                structuredMarkdown: '',
+                summaryText: '',
+              },
+              sanitizedText: data.sanitizedText ?? detail?.sanitizedText ?? '',
+              summaryText: data.summaryText ?? data.resume.summaryText ?? '',
+              sanitizeSummary: data.sanitizeSummary ?? detail?.sanitizeSummary,
+              warnings: Array.isArray(data.warnings) ? data.warnings : detail?.warnings ?? [],
+              tailorReport: data.tailorReport ?? detail?.tailorReport ?? null,
+            }
+            detailRequest.current++
+            setDetail(nextDetail)
+            setMarkdownDraft(nextDetail.draft.structuredMarkdown || '')
+          }
+          setResumes((prev) => prev.map((r) => (r.id === data.resume.id ? data.resume : r)))
+          setNotice({
+            type: 'success',
+            text: data.message || '已完成 AI 融合润色，可直接预览、存 PDF、导出 .md 或生成图片简历。',
+          })
+        } catch {
+          setNotice({ type: 'error', text: 'AI 融合定制版简历时发生网络异常，请稍后重试。' })
+        } finally {
+          setComposingTailoredAi(false)
+        }
+      },
+    })
   }
 
   const currentImageUrl =
@@ -2497,7 +2570,7 @@ export default function ResumesCenterPage() {
 
             {/* 全宽主工作台 */}
             <div className="min-w-0 space-y-4">
-              {loadingDetail || !selectedResume || !detail ? (
+              {(loadingDetail && !detail) || !selectedResume || !detail || detail.resume.id !== selectedResume.id ? (
                 <Card>
                   <CardContent className="p-12 text-center text-sm text-muted-foreground">
                     <Loader2 className="h-5 w-5 animate-spin inline mr-2 text-teal-600" />
@@ -3069,7 +3142,7 @@ export default function ResumesCenterPage() {
                   )}
                 </div>
 
-                {loadingDetail || !selectedResume || !detail ? (
+                {!selectedResume || !detail || detail.resume.id !== selectedResume.id ? (
                   <Card>
                     <CardContent className="p-12 text-center text-sm text-muted-foreground">
                       <Loader2 className="h-5 w-5 animate-spin inline mr-2 text-violet-600" />
@@ -3078,6 +3151,7 @@ export default function ResumesCenterPage() {
                   </Card>
                 ) : (
                   <TailorAdviceBoard
+                    key={selectedResume.id}
                     resume={selectedResume}
                     tailorReport={detail.tailorReport}
                     summaryText={detail.summaryText}
@@ -3089,6 +3163,8 @@ export default function ResumesCenterPage() {
                     }
                     saving={savingContent}
                     regenerating={regeneratingAdvice}
+                    composingAi={composingTailoredAi}
+                    aiConfigured={aiConfigured}
                     imageBusy={imageBusy}
                     imageVersion={imageVersion}
                     editingTitle={editingTitle}
@@ -3109,6 +3185,7 @@ export default function ResumesCenterPage() {
                     onSaveTailoredMarkdown={async (markdown) => {
                       await handleSaveContent({ structuredMarkdown: markdown }, '已保存岗位定制版简历正文')
                     }}
+                    onComposeWithAi={handleComposeTailoredMarkdown}
                     onRenderTailoredImage={async (markdown) => {
                       await handleRenderMarkdownImage(markdown)
                     }}
@@ -3413,11 +3490,13 @@ export default function ResumesCenterPage() {
           setNotice({
             type: 'success',
             text: ok
-              ? '已保存本机导出抬头资料（仅存本机浏览器，不上传、不发给 AI），点击「导出 / 打印 A4 PDF」将自动补齐联系方式。'
+              ? '已保存本机导出抬头资料（仅存本机，绝不外发 AI），导出 PDF / .md 与一键生成图片简历将自动补齐联系方式。'
               : '已清空本机导出抬头资料。',
           })
         }}
       />
+
+      {aiConfirmDialog}
 
       <BossGreetingConfirmModal
         job={greetingModalJob}

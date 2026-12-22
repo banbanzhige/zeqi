@@ -23,6 +23,13 @@ import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { OFFERS_BADGE_REFRESH_EVENT, notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
 import CommReplyAdvisorModal, { type CommReplySnapshotRef } from './components/CommReplyAdvisorModal'
+import {
+  RejectionReviewCard,
+  RejectionSummaryPanel,
+  type AiRejectionInsight,
+  type RejectionReview,
+  type RejectionReviewSummary,
+} from './components/RejectionReviewCard'
 import SponsorModal from '@/app/env-config/components/SponsorModal'
 import {
   isChatFirstPlatform,
@@ -49,6 +56,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Ban,
+  BookOpen,
   CalendarClock,
   Check,
   ChevronDown,
@@ -177,6 +185,7 @@ type WorkspaceItem = {
   workScheduleLabel?: string
   updatedAt?: string | null
   externalUrl?: string | null
+  rejectionReview?: RejectionReview | null
   tracker?: ApplicationTracker | null
   latestComm?: PlatformCommSnapshot | null
 }
@@ -186,7 +195,9 @@ type WorkspaceData = {
   interviewingCount: number
   offerCount: number
   repliedCount: number
+  rejectedCount?: number
   intelEnrichedCount: number
+  rejectionSummary?: RejectionReviewSummary | null
   stageCounts: Record<string, number>
   items: WorkspaceItem[]
   aiConfigured: boolean
@@ -310,6 +321,7 @@ const STAGE_FILTERS = [
   { key: 'INTERVIEW', label: '面试中' },
   { key: 'OFFER', label: '已拿 Offer' },
   { key: 'INTEL', label: '已有情报' },
+  { key: 'REJECTED', label: '未通过复盘' },
   { key: 'CLOSED', label: '已结束' },
 ] as const
 
@@ -458,7 +470,9 @@ function OffersWorkbenchInner() {
   const [loading, setLoading] = useState(true)
   const [workspace, setWorkspace] = useState<WorkspaceData | null>(null)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  const [detailSubTab, setDetailSubTab] = useState<'intel' | 'negotiation'>('intel')
+  const [detailSubTab, setDetailSubTab] = useState<'intel' | 'negotiation' | 'review'>('intel')
+  const [aiRejectionInsight, setAiRejectionInsight] = useState<AiRejectionInsight | null>(null)
+  const [generatingRejectionAi, setGeneratingRejectionAi] = useState(false)
   const [detailRefreshTick, setDetailRefreshTick] = useState(0)
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const [offerCelebration, setOfferCelebration] = useState<{ companyName: string; jobName: string } | null>(null)
@@ -755,6 +769,10 @@ function OffersWorkbenchInner() {
         item.latestComm?.hrName,
         item.latestComm?.hrTitle,
         item.latestComm?.lastMessagePreview,
+        item.rejectionReview?.stoppedRoundLabel,
+        item.rejectionReview?.reasonTags?.join(' '),
+        item.rejectionReview?.stumbledQuestions,
+        item.rejectionReview?.reflectionSummary,
       ])
     )
   }, [followResumeItems, followSearchTerms])
@@ -795,20 +813,60 @@ function OffersWorkbenchInner() {
     setDraftOffDbUserNotes(selectedItem?.userNotes || '')
   }, [effectiveSelectedKey, selectedItem?.interviewRound, selectedItem?.nextActionAt, selectedItem?.salaryNotes, selectedItem?.userNotes])
 
+  // 选中「未通过」岗位时自动聚焦至「未通过复盘」子 Tab，非未通过且无历史复盘时回退至一手情报
+  useEffect(() => {
+    if (!selectedItem) return
+    if (selectedItem.stage === 'REJECTED') {
+      setDetailSubTab('review')
+    } else {
+      setDetailSubTab((prev) => (prev === 'review' ? 'intel' : prev))
+    }
+  }, [effectiveSelectedKey, selectedItem?.stage])
+
   // 阶段筛选芯片实时计数
   const filterCounts = useMemo<Partial<Record<string, number>>>(() => {
     if (!workspace) return {}
     const sc = workspace.stageCounts || {}
-    const closed = (sc.REJECTED ?? 0) + (sc.WITHDRAWN ?? 0)
+    const rejected = workspace.rejectedCount ?? sc.REJECTED ?? 0
+    const closed = rejected + (sc.WITHDRAWN ?? 0)
     return {
       ALL: workspace.totalCount,
       ACTIVE: Math.max(0, workspace.totalCount - closed),
       INTERVIEW: workspace.interviewingCount,
       OFFER: workspace.offerCount,
       INTEL: workspace.intelEnrichedCount,
+      REJECTED: rejected,
       CLOSED: closed,
     }
   }, [workspace])
+
+  const handleGenerateAiRejectionInsight = () => {
+    if (generatingRejectionAi) return
+    confirmAiAction({
+      title: '使用 AI 提炼面试未通过共性短板？',
+      description: '将汇总当前所有已填写复盘经验或面试笔记的「未通过」岗位（脱敏处理后发送），提炼共性失利模式、优先改进动作与卡壳题补强建议。',
+      confirmLabel: '确认 AI 提炼',
+      onConfirm: async () => {
+        setGeneratingRejectionAi(true)
+        try {
+          const res = await fetch(`${API_BASE}/api/scoring/offers/rejection-summary/ai`, {
+            method: 'POST',
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || !data.success || !data.insight) {
+            setNotice({ ok: false, text: data.message || 'AI 提炼未通过经验总结失败' })
+            return
+          }
+          setAiRejectionInsight(data.insight as AiRejectionInsight)
+          setNotice({ ok: true, text: data.message || '已提炼近期面试未通过的共性短板与改进建议' })
+        } catch {
+          setNotice({ ok: false, text: 'AI 提炼复盘总结失败，请检查模型配置与后端连接' })
+        } finally {
+          setGeneratingRejectionAi(false)
+        }
+      },
+    })
+  }
 
   const updateJobStageOrSchedule = async (
     item: WorkspaceItem,
@@ -2083,6 +2141,17 @@ function OffersWorkbenchInner() {
             </div>
           )}
 
+          {stageFilter === 'REJECTED' && workspace?.rejectionSummary && (
+            <RejectionSummaryPanel
+              summary={workspace.rejectionSummary}
+              aiConfigured={Boolean(workspace.aiConfigured)}
+              aiInsight={aiRejectionInsight}
+              generatingAi={generatingRejectionAi}
+              onGenerateAi={handleGenerateAiRejectionInsight}
+              onNotice={(n) => setNotice(n)}
+            />
+          )}
+
           {loading && !workspace ? (
             <Card className="py-14 text-center text-xs text-muted-foreground">正在加载跨平台跟进与情报档案...</Card>
           ) : !workspace || followResumeItems.length === 0 ? (
@@ -2357,6 +2426,20 @@ function OffersWorkbenchInner() {
                             <span className={`rounded-full border px-2 py-0.2 text-[10.5px] font-medium ${stMeta.chipCls}`}>
                               {item.stageLabel || trackerStageLabel(item.stage, item.platform)}
                             </span>
+                            {item.stage === 'REJECTED' && (
+                              item.rejectionReview ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.2 text-[10px] font-medium text-amber-900 dark:text-amber-200">
+                                  <BookOpen className="h-2.5 w-2.5" />
+                                  {item.rejectionReview.stoppedRoundLabel
+                                    ? `已复盘·${item.rejectionReview.stoppedRoundLabel.split('（')[0]}`
+                                    : '已复盘'}
+                                </span>
+                              ) : (
+                                <span className="rounded-full border border-dashed border-amber-500/40 px-1.5 py-0.2 text-[10px] text-amber-700 dark:text-amber-300">
+                                  待复盘
+                                </span>
+                              )
+                            )}
                             {isChatFirstPlatform(item.platform) && (() => {
                               const rBadge = resumeSentBadgeMeta(item.resumeSentStatus || item.tracker?.resumeSentStatus)
                               return rBadge ? (
@@ -2732,48 +2815,86 @@ function OffersWorkbenchInner() {
                         )}
                       </div>
 
-                      {/* 详情子切换：清雅底部下划线 Tab（减少同屏实心深青色块竞争） */}
-                      {selectedItem.jobId != null && (
+                      {/* 详情子切换：清雅底部下划线 Tab（未通过岗位自动优先突出「未通过复盘」） */}
+                      {(selectedItem.jobId != null || selectedItem.stage === 'REJECTED' || Boolean(selectedItem.rejectionReview)) && (
                         <div className="flex items-center gap-5 border-b border-slate-200/80 dark:border-white/10 -mx-4 sm:-mx-5 px-4 sm:px-5 -mb-4 sm:-mb-5 pt-1">
                           <div data-tour-anchor="offers-intel-tabs" className="inline-flex items-center gap-5">
+                          {(selectedItem.stage === 'REJECTED' || Boolean(selectedItem.rejectionReview)) && (
+                            <button
+                              type="button"
+                              onClick={() => setDetailSubTab('review')}
+                              className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 text-xs transition-colors -mb-px cursor-pointer ${
+                                detailSubTab === 'review'
+                                  ? 'border-amber-600 dark:border-amber-400 text-amber-800 dark:text-amber-300 font-semibold'
+                                  : 'border-transparent text-muted-foreground hover:text-foreground font-medium'
+                              }`}
+                            >
+                              <BookOpen className="h-3.5 w-3.5" />
+                              <span>未通过复盘</span>
+                              {selectedItem.rejectionReview && (
+                                <span className="rounded-full bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-800 dark:text-amber-200">
+                                  已记
+                                </span>
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setDetailSubTab('intel')}
-                            className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 text-xs transition-colors -mb-px ${
+                            className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 text-xs transition-colors -mb-px cursor-pointer ${
                               detailSubTab === 'intel'
                                 ? 'border-primary text-primary font-semibold'
                                 : 'border-transparent text-muted-foreground hover:text-foreground font-medium'
                             }`}
                           >
                             <MessageSquarePlus className="h-3.5 w-3.5" />
-                            <span>一手情报与重评</span>
-                            <span className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
-                              detailSubTab === 'intel'
-                                ? 'bg-primary/12 text-primary'
-                                : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
-                            }`}>
-                              {selectedItem.intelCount}
-                            </span>
+                            <span>{selectedItem.jobId != null ? '一手情报与重评' : '沟通与备忘'}</span>
+                            {selectedItem.jobId != null && (
+                              <span className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
+                                detailSubTab === 'intel'
+                                  ? 'bg-primary/12 text-primary'
+                                  : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                              }`}>
+                                {selectedItem.intelCount}
+                              </span>
+                            )}
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setDetailSubTab('negotiation')}
-                            className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 text-xs transition-colors -mb-px ${
-                              detailSubTab === 'negotiation'
-                                ? 'border-primary text-primary font-semibold'
-                                : 'border-transparent text-muted-foreground hover:text-foreground font-medium'
-                            }`}
-                          >
-                            <Wallet className="h-3.5 w-3.5" />
-                            <span>谈薪与有效时薪</span>
-                          </button>
+                          {selectedItem.jobId != null && (
+                            <button
+                              type="button"
+                              onClick={() => setDetailSubTab('negotiation')}
+                              className={`inline-flex items-center gap-1.5 border-b-2 pb-2.5 text-xs transition-colors -mb-px cursor-pointer ${
+                                detailSubTab === 'negotiation'
+                                  ? 'border-primary text-primary font-semibold'
+                                  : 'border-transparent text-muted-foreground hover:text-foreground font-medium'
+                              }`}
+                            >
+                              <Wallet className="h-3.5 w-3.5" />
+                              <span>谈薪与有效时薪</span>
+                            </button>
+                          )}
                           </div>
                         </div>
                       )}
                     </div>
 
                     <div className="p-4 sm:p-5">
-                      {selectedItem.jobId == null ? (
+                      {detailSubTab === 'review' && (selectedItem.stage === 'REJECTED' || Boolean(selectedItem.rejectionReview)) ? (
+                        <RejectionReviewCard
+                          key={`offers-review:${offerKey(selectedItem)}`}
+                          platform={selectedItem.platform}
+                          jobId={selectedItem.jobId}
+                          trackerId={selectedItem.tracker?.id}
+                          companyName={selectedItem.companyName}
+                          jobName={selectedItem.jobName}
+                          review={selectedItem.rejectionReview}
+                          onSaved={async () => {
+                            setDetailRefreshTick((v) => v + 1)
+                            await loadWorkspace()
+                          }}
+                          onNotice={(n) => setNotice(n)}
+                        />
+                      ) : selectedItem.jobId == null ? (
                         <div className="space-y-3 text-xs">
                           <div className="rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-white/[0.025] px-3.5 py-2.5 text-muted-foreground">
                             该岗位来自平台沟通/投递只读同步，暂未收录在本地岗位库中；你可以在这里直接维护阶段、面试排期、薪资备忘与沟通笔记。

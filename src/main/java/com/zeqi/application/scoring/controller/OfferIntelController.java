@@ -373,6 +373,81 @@ public class OfferIntelController {
         }
     }
 
+    @PutMapping("/{platform}/jobs/{id}/rejection-review")
+    public ResponseEntity<Map<String, Object>> saveJobRejectionReview(
+            @PathVariable String platform,
+            @PathVariable Long id,
+            @RequestBody(required = false) com.zeqi.application.scoring.dto.Phase3Models.RejectionReviewDto review
+    ) {
+        if (applicationTrackerService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "投后追踪服务未就绪"));
+        }
+        try {
+            var dto = applicationTrackerService.upsertRejectionReviewByJob(platform, id, review);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "tracker", dto,
+                    "message", "已保存该岗位的未通过复盘经验"
+            ));
+        } catch (ApplicationTrackerService.RemovedTrackerException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("保存岗位未通过复盘失败: platform={}, id={}", platform, id, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "保存未通过复盘失败"));
+        }
+    }
+
+    @PutMapping("/offers/trackers/{trackerId}/rejection-review")
+    public ResponseEntity<Map<String, Object>> saveTrackerRejectionReview(
+            @PathVariable Long trackerId,
+            @RequestBody(required = false) com.zeqi.application.scoring.dto.Phase3Models.RejectionReviewDto review
+    ) {
+        if (applicationTrackerService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "投后追踪服务未就绪"));
+        }
+        try {
+            var dto = applicationTrackerService.upsertRejectionReviewByTrackerId(trackerId, review);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "tracker", dto,
+                    "message", "已保存该岗位的未通过复盘经验"
+            ));
+        } catch (ApplicationTrackerService.RemovedTrackerException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("success", false, "message", e.getMessage()));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("按 trackerId 保存未通过复盘失败: trackerId={}", trackerId, e);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "保存未通过复盘失败"));
+        }
+    }
+
+    @PostMapping("/offers/rejection-summary/ai")
+    public ResponseEntity<Map<String, Object>> generateAiRejectionSummary(
+            @RequestParam(required = false) Long trackId
+    ) {
+        try {
+            AiRejectionInsightDto insight = offerDecisionService.generateAiRejectionInsight(trackId);
+            return ResponseEntity.ok(Map.of(
+                    "success", true,
+                    "insight", insight,
+                    "message", "已基于 " + insight.getSampleCount() + " 份真实复盘提炼共性短板与改进建议"
+            ));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.error("AI 提炼面试未通过经验总结失败", e);
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "AI 提炼复盘总结失败")
+            ));
+        }
+    }
+
     // ==================== T-16：跨平台只读沟通与投递进展同步 ====================
 
     @GetMapping("/offers/badge-summary")

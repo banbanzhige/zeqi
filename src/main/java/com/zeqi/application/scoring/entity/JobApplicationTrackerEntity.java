@@ -69,6 +69,9 @@ public class JobApplicationTrackerEntity {
     @TableField("stage_updated_source")
     private String stageUpdatedSource; // DELIVERY / AUTO_SYNC / MANUAL / CLAIM
 
+    @TableField("rejection_review_json")
+    private String rejectionReviewJson; // 面试未通过结构化复盘经验 JSON
+
     @TableField("created_at")
     private LocalDateTime createdAt;
 

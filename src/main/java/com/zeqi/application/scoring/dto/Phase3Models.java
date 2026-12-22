@@ -8,7 +8,9 @@ import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Phase 3：AI 参谋两段式深度研判、联网公司背调缓存、按需面试腹稿与异步队列 DTO 模型定义
@@ -95,6 +97,47 @@ public final class Phase3Models {
     @NoArgsConstructor
     @AllArgsConstructor
     @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class PlatformCompanyCardDto {
+        private String platform;               // 来源平台（如 zhilian）
+        private String sourceLabel;            // 展示标签（如 智联公司主页与职Q职场名片）
+        private String companyNumber;          // 平台公开企业编号（如 CZ120160390）
+        private String companyProfileUrl;      // 平台公司主页公开链接
+        private String communityUrl;           // 平台职场社区/点评页公开链接（如 zq.zhaopin.com）
+        private String reliableScore;          // 平台靠谱分（如 4.3）
+        private String creditSummary;          // 认证说明（如 智联 x 芝麻企业信用 联合认证）
+        @Builder.Default
+        private List<String> creditTags = new ArrayList<>();
+        private String workScheduleSummary;    // 工作时间/休假/加班标签（如 09:00 ~ 18:00 · 周末双休）
+        private String locateTime;             // 平台入驻时长（如 已入驻20年11个月）
+        private Integer interviewInviteCount;  // 平台累计发出面邀次数
+        private String businessStatus;         // 工商经营状态（如 存续）
+        private String businessType;           // 企业类型
+        private String establishedDate;        // 成立时间
+        private String registeredCapital;      // 注册资本
+        @Builder.Default
+        private List<String> welfareTags = new ArrayList<>();
+        private Double overallRating;          // 综合评分（5分制，如 4.2）
+        private Integer reviewCount;           // 员工点评总数
+        @Builder.Default
+        private Map<String, Integer> dimensionRatings = new LinkedHashMap<>(); // 六维满意度百分比
+        private Integer interviewCount;        // 面试经验总数
+        private Double interviewDifficulty;    // 面试难度值（5分制，如 2.8）
+        private Integer questionCount;         // 公司问答总数
+        private Integer salarySampleCount;     // 员工分享薪资样本数
+        @Builder.Default
+        private List<String> reviewSamples = new ArrayList<>();
+        @Builder.Default
+        private List<String> interviewSamples = new ArrayList<>();
+        @Builder.Default
+        private List<String> salarySamples = new ArrayList<>();
+        private String fetchedAt;              // 抓取日期（YYYY-MM-DD）
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class CompanySnapshotDto {
         private String companyName;
         private String legalEntityName;
@@ -113,6 +156,8 @@ public final class Phase3Models {
         private LocalDateTime userNotesUpdatedAt;
         /** 若本报告复用了跨平台缺行业共享缓存，记录实际来源缓存的 research_key，便于版本失效精准联动 */
         private String sourceResearchKey;
+        /** 平台公开企业名片与面试口碑（如智联公司主页靠谱分/作息/工商 + 职Q评分/员工点评/真实面经） */
+        private PlatformCompanyCardDto platformCard;
     }
 
     @Data
@@ -401,6 +446,31 @@ public final class Phase3Models {
     @NoArgsConstructor
     @AllArgsConstructor
     @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class RejectionReviewDto {
+        /** 止步轮次：SCREENING | WRITTEN_TEST | ROUND_1 | ROUND_2 | FINAL | HR_SALARY | GHOSTED | OTHER */
+        private String stoppedRound;
+        private String stoppedRoundLabel;
+        @Builder.Default
+        private List<String> reasonTags = new ArrayList<>();
+        /** 被问倒的高频题或追问卡点 */
+        private String stumbledQuestions;
+        /** 核心短板与下轮改进动作 */
+        private String reflectionSummary;
+        private String updatedAt;
+
+        public boolean hasContent() {
+            return (stoppedRound != null && !stoppedRound.isBlank())
+                    || (reasonTags != null && !reasonTags.isEmpty())
+                    || (stumbledQuestions != null && !stumbledQuestions.isBlank())
+                    || (reflectionSummary != null && !reflectionSummary.isBlank());
+        }
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
     public static class ApplicationTrackerDto {
         private Long id;
         private String platform;
@@ -417,6 +487,7 @@ public final class Phase3Models {
         private String nextActionAt;
         private String salaryNotes;
         private String userNotes;
+        private RejectionReviewDto rejectionReview;
         private boolean hasInterviewPrep;
         private boolean manualStageLocked;
         private String stageUpdatedSource;

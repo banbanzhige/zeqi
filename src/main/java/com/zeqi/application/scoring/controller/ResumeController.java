@@ -530,11 +530,16 @@ public class ResumeController {
 
     /**
      * 将当前简历的 Markdown 正文直接渲染为高清 Boss 图片简历（无需先导出 PDF）。
+     * 支持可选传入仅本次渲染在内存中生效的本机抬头联系方式（不落库、不外发 AI）。
      */
     @PostMapping("/{id}/render-markdown-image")
-    public ResponseEntity<Map<String, Object>> renderMarkdownToBossImage(@PathVariable Long id) {
+    public ResponseEntity<Map<String, Object>> renderMarkdownToBossImage(
+            @PathVariable Long id,
+            @RequestBody(required = false) ResumeModels.RenderMarkdownImageRequest body
+    ) {
         try {
-            UserResumeService.SyncBossImageResult result = userResumeService.renderMarkdownToBossImage(id);
+            ResumeModels.LocalContactHeaderDto contactHeader = body != null ? body.getContactHeader() : null;
+            UserResumeService.SyncBossImageResult result = userResumeService.renderMarkdownToBossImage(id, contactHeader);
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("resume", result.resume());
@@ -543,9 +548,11 @@ public class ResumeController {
             resp.put("height", result.height());
             resp.put("format", result.format());
             resp.put("sizeBytes", result.sizeBytes());
+            boolean hasContact = contactHeader != null && contactHeader.hasAny();
             resp.put("message", String.format(
-                    "已根据当前简历正文渲染生成高清图片简历（%d×%d %s）",
-                    result.width(), result.height(), result.format().toUpperCase()
+                    "已根据当前简历正文渲染生成高清图片简历（%d×%d %s%s）",
+                    result.width(), result.height(), result.format().toUpperCase(),
+                    hasContact ? "，已代入本机抬头资料" : ""
             ));
             return ResponseEntity.ok(resp);
         } catch (NoSuchElementException e) {
@@ -555,6 +562,43 @@ public class ResumeController {
         } catch (Exception e) {
             log.error("正文渲染图片简历失败 (id={})", id, e);
             return ResponseEntity.internalServerError().body(errorBody("正文渲染图片失败：" + e.getMessage()));
+        }
+    }
+
+    /**
+     * 可选：由 AI 将来源母版完整履历与当前优化建议零编造融合为干净、连贯的可投递定制版完整简历。
+     */
+    @PostMapping("/{id}/compose-tailored-markdown")
+    public ResponseEntity<Map<String, Object>> composeTailoredMarkdown(
+            @PathVariable Long id,
+            @RequestBody(required = false) ResumeModels.ComposeTailoredMarkdownRequest body
+    ) {
+        if (resumeTailorService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(errorBody("AI 简历融合组件未启用"));
+        }
+        try {
+            UserResumeService.ResumeDetailResult detail = resumeTailorService.composeTailoredMarkdownWithAi(id, body);
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", true);
+            resp.put("resume", detail.resume());
+            resp.put("draft", detail.draft());
+            resp.put("sanitizedText", detail.sanitizedText());
+            resp.put("summaryText", detail.summaryText());
+            resp.put("sanitizeSummary", detail.sanitizeSummary());
+            resp.put("warnings", detail.warnings());
+            resp.put("tailorReport", detail.tailorReport());
+            resp.put("message", "已由 AI 零编造融合为完整定制版简历，可直接预览、存 PDF、导出 .md 或生成图片简历");
+            return ResponseEntity.ok(resp);
+        } catch (NoSuchElementException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(errorBody(e.getMessage()));
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(errorBody(e.getMessage()));
+        } catch (Exception e) {
+            log.error("AI 融合定制版完整简历失败 (id={})", id, e);
+            return ResponseEntity.internalServerError().body(errorBody("AI 融合定制版简历失败：" + e.getMessage()));
         }
     }
 

@@ -9,6 +9,7 @@ fn main() {
                 "get_close_behavior",
                 "set_close_behavior",
                 "perform_window_close",
+                "save_exported_file",
             ]),
         ),
     )

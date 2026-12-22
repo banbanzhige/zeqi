@@ -792,6 +792,221 @@ public class ResumeTailorService {
     }
 
     /**
+     * 判断未手工编辑的定制版正文是否仍属于早期拼接形态（含「母版已脱敏底稿」「请合并至对应履历位置」或仅建议清单），
+     * 读取时可 0-Token 自动升级为纯净可投递版本。
+     */
+    public static boolean needsLegacySynthesisUpgrade(String markdown) {
+        if (isChecklistOnlyMarkdown(markdown)) return true;
+        return markdown.contains("母版已脱敏底稿")
+                || markdown.contains("请合并至对应履历位置")
+                || markdown.contains("**定制优化表述**：");
+    }
+
+    /**
+     * 可选能力：调用 AI 将来源母版完整履历与本岗结构化改写建议零编造融合为一篇自然连贯、可直接投递的纯净简历 Markdown，
+     * 落盘至当前定制版简历正文（标记为已编辑，后续读取不再覆盖）。
+     */
+    public UserResumeService.ResumeDetailResult composeTailoredMarkdownWithAi(
+            Long tailoredResumeId,
+            ResumeModels.ComposeTailoredMarkdownRequest req
+    ) throws java.io.IOException {
+        if (tailoredResumeId == null || tailoredResumeId <= 0) {
+            throw new IllegalArgumentException("请提供有效的定制版简历 ID");
+        }
+        UserResumeService.ResumeDetailResult detail = userResumeService.getResumeDetail(tailoredResumeId);
+        ResumeSummaryDto summary = detail.resume();
+        if (!ResumeModels.KIND_TAILORED.equalsIgnoreCase(summary.getResumeKind())) {
+            throw new IllegalArgumentException("仅支持对「AI 岗位优化」定制记录执行 AI 融合润色");
+        }
+        ResumeTailorWorkbenchDto report = detail.tailorReport();
+        if (report == null) {
+            throw new IllegalArgumentException("当前优化记录缺少结构化改写方案，请先重新生成优化建议");
+        }
+        if (llmCaller == null) {
+            throw new IllegalStateException("AI 调用组件未初始化，请先在「设置 → AI 模型」完成配置");
+        }
+        if (configService != null && !isAiConfigured()) {
+            throw new IllegalStateException("尚未配置可用的 AI 模型（Base URL / API Key / Model），请先前往「设置 → AI 模型」配置后再使用 AI 融合润色");
+        }
+
+        // 读取母版脱敏全文与结构化画像作为唯一事实真源
+        UserResumeService.ResumeDetailResult parentDetail = null;
+        Long parentId = summary.getParentResumeId() != null ? summary.getParentResumeId() : report.getSourceResumeId();
+        if (parentId != null && parentId > 0) {
+            try {
+                parentDetail = userResumeService.getResumeDetail(parentId);
+            } catch (Exception ignored) {
+                parentDetail = null;
+            }
+        }
+        ParsedResumeDraftDto sourceDraft = parentDetail != null ? parentDetail.draft() : detail.draft();
+        String sourceTitle = parentDetail != null ? parentDetail.resume().getTitle() : summary.getTitle();
+        String rawSourceMd = firstNonBlank(
+                sourceDraft != null ? sourceDraft.getStructuredMarkdown() : null,
+                parentDetail != null ? parentDetail.sanitizedText() : null,
+                detail.draft() != null ? detail.draft().getStructuredMarkdown() : null,
+                detail.sanitizedText()
+        );
+        String sanitizedSourceMd = ResumeSanitizer.sanitizeResumeForTailoring(rawSourceMd, sourceTitle);
+        if (sanitizedSourceMd.isBlank()) {
+            throw new IllegalArgumentException("未找到可用的来源母版正文，请先完善原版简历正文后再执行融合润色");
+        }
+
+        List<ResumeRewriteItemDto> allRewrites = report.getRewriteSuggestions() != null
+                ? report.getRewriteSuggestions() : Collections.emptyList();
+        List<ResumeRewriteItemDto> selectedRewrites = new ArrayList<>();
+        if (req != null && req.getAdoptedIndexes() != null && !req.getAdoptedIndexes().isEmpty()) {
+            for (Integer idx : req.getAdoptedIndexes()) {
+                if (idx != null && idx >= 0 && idx < allRewrites.size()) {
+                    ResumeRewriteItemDto item = allRewrites.get(idx);
+                    if (item != null && !safe(item.getSuggestedRewrite()).isBlank()) {
+                        selectedRewrites.add(item);
+                    }
+                }
+            }
+        }
+        if (selectedRewrites.isEmpty()) {
+            for (ResumeRewriteItemDto item : allRewrites) {
+                if (item != null && !safe(item.getSuggestedRewrite()).isBlank()) {
+                    selectedRewrites.add(item);
+                }
+            }
+        }
+
+        String userInstruction = req != null && req.getUserInstruction() != null
+                ? ResumeSanitizer.sanitizeForExternalAi(req.getUserInstruction().trim())
+                : "";
+        String sysPrompt = buildComposeSystemPrompt();
+        String userPrompt = buildComposeUserPrompt(report, sourceDraft, sanitizedSourceMd, selectedRewrites, userInstruction);
+
+        AiService.AiChatResult chatResult = llmCaller.call(sysPrompt, userPrompt, false, LLM_TIMEOUT_SECONDS);
+        String composed = cleanComposedResumeMarkdown(chatResult != null ? chatResult.content() : "");
+        composed = truncate(ResumeSanitizer.sanitizeForExternalAi(composed), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+        if (composed.length() < 60) {
+            throw new IllegalStateException("AI 生成的定制成稿内容过短，已保留原内容，请稍后重试");
+        }
+
+        UserResumeService.ResumeDetailResult updated = userResumeService.updateResumeContent(
+                tailoredResumeId,
+                ResumeModels.UpdateResumeContentRequest.builder()
+                        .structuredMarkdown(composed)
+                        .build()
+        );
+        log.info("已完成 AI 零编造融合定制版完整简历: resumeId={}, model={}, len={}",
+                tailoredResumeId, chatResult != null ? chatResult.modelUsed() : "", composed.length());
+        return updated;
+    }
+
+    private static String buildComposeSystemPrompt() {
+        return """
+                你是「择栖 ZeQi」的资深简历执笔顾问。
+                你的任务：将【求职者脱敏母版简历】与【本岗优化建议】融合改写为一篇**结构清晰、自然流畅、可直接导出 PDF 投递给 HR 的中文 Markdown 完整简历**。
+
+                【严禁违反的硬性底线】
+                1. 严格零编造：只能基于母版中的真实公司、职位、时间、学历、项目和技能重组表达；严禁虚构任何未出现过的经历、证书、数字或「真实缺口(GAP)」技能；缺少量化数字时保留 `[待补充真实数据，如：...]` 占位符。
+                2. 严禁出现修改建议或底稿痕迹：输出正文必须是一份干净的正式简历，**绝对不要**出现「修改建议」「原表述」「建议改写」「定制优化表述」「请合并至对应履历位置」「母版底稿」「已为您优化」等解释性前后缀，不要重复罗列同一段经历的新旧两个版本。
+                3. 严禁泄露或臆造隐私：保留原文中的 `[已脱敏姓名]` / `[已脱敏手机号]` 等占位符（若原文未含联系方式则不要写“请补回联系方式”之类的提示语，由导出抬头自动补齐）。
+                4. 通用清晰排版：
+                   - 顶部一行 `# 个人简历 · <针对本岗的精炼定位>`，下一行用 `> 求职意向：... | 学历：... | 意向城市：...`（仅写已有真实字段，不要把目标公司名写进简历抬头）；
+                   - 依次用标准 `## ` 组织真实存在的板块（如 `## 个人优势`、`## 核心技能`、`## 工作经历`、`## 核心项目经历`、`## 教育背景`、`## 荣誉证书` 等，严格贴合求职者真实行业，不要强行套用无关栏目）；
+                   - 只输出纯 Markdown 简历正文，不要输出 ```markdown 代码块标记或额外说明。
+                """;
+    }
+
+    private static String buildComposeUserPrompt(
+            ResumeTailorWorkbenchDto report,
+            ParsedResumeDraftDto sourceDraft,
+            String sanitizedSourceMd,
+            List<ResumeRewriteItemDto> selectedRewrites,
+            String userInstruction
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("### 一、求职者脱敏母版简历（唯一事实来源，所有公司/时间/学历/项目必须以此为准）\n");
+        if (sourceDraft != null) {
+            if (sourceDraft.getUserDegree() != null && !sourceDraft.getUserDegree().isBlank()) {
+                sb.append("- 学历：").append(ResumeSanitizer.sanitizeField(sourceDraft.getUserDegree())).append("\n");
+            }
+            if (sourceDraft.getHomeCity() != null && !sourceDraft.getHomeCity().isBlank()) {
+                sb.append("- 意向城市：").append(ResumeSanitizer.sanitizeField(sourceDraft.getHomeCity())).append("\n");
+            }
+            if (sourceDraft.getCoreSkills() != null && !sourceDraft.getCoreSkills().isEmpty()) {
+                sb.append("- 真实核心技能：").append(ResumeSanitizer.joinSanitizedFields(sourceDraft.getCoreSkills(), "、")).append("\n");
+            }
+            if (sourceDraft.getBonusSkills() != null && !sourceDraft.getBonusSkills().isEmpty()) {
+                sb.append("- 真实加分技能：").append(ResumeSanitizer.joinSanitizedFields(sourceDraft.getBonusSkills(), "、")).append("\n");
+            }
+        }
+        sb.append("- 母版完整正文：\n").append(truncate(sanitizedSourceMd, 6000)).append("\n\n");
+
+        sb.append("### 二、目标岗位与待融入的定制优化要点\n");
+        sb.append("- 目标岗位：").append(safe(report.getTargetJobTitle())).append("\n");
+        if (!safe(report.getTargetPositioning()).isBlank()) {
+            sb.append("- 建议定位标题：").append(report.getTargetPositioning().trim()).append("\n");
+        }
+        if (!safe(report.getTailoredSummary()).isBlank()) {
+            sb.append("- 定制个人优势参考：").append(report.getTailoredSummary().trim()).append("\n");
+        }
+        if (report.getKeywordAlignments() != null && !report.getKeywordAlignments().isEmpty()) {
+            List<String> highlightKws = new ArrayList<>();
+            List<String> gapKws = new ArrayList<>();
+            for (ResumeKeywordAlignmentDto kw : report.getKeywordAlignments()) {
+                if (kw == null || safe(kw.getKeyword()).isBlank()) continue;
+                if ("GAP".equalsIgnoreCase(kw.getStatus())) {
+                    gapKws.add(kw.getKeyword().trim());
+                } else {
+                    highlightKws.add(kw.getKeyword().trim());
+                }
+            }
+            if (!highlightKws.isEmpty()) {
+                sb.append("- 可前置突出的真实匹配关键词：").append(String.join("、", highlightKws)).append("\n");
+            }
+            if (!gapKws.isEmpty()) {
+                sb.append("- 真实缺口词（严禁写入简历）：").append(String.join("、", gapKws)).append("\n");
+            }
+        }
+        if (report.getPriorityOrder() != null && !report.getPriorityOrder().isEmpty()) {
+            sb.append("- 建议前置展示顺序：").append(String.join("；", report.getPriorityOrder())).append("\n");
+        }
+        if (!selectedRewrites.isEmpty()) {
+            sb.append("- 请自然融入对应经历/项目中的改写要点（替换旧表述，绝不新旧重复）：\n");
+            int idx = 1;
+            for (ResumeRewriteItemDto rw : selectedRewrites) {
+                sb.append("  ").append(idx++).append(". [").append(safe(rw.getSection()));
+                if (!safe(rw.getProjectName()).isBlank()) sb.append(" · ").append(rw.getProjectName().trim());
+                sb.append("] ").append(rw.getSuggestedRewrite().trim()).append("\n");
+            }
+        }
+        if (report.getTrimSuggestions() != null && !report.getTrimSuggestions().isEmpty()) {
+            sb.append("- 建议适度弱化/精简的内容：").append(String.join("；", report.getTrimSuggestions())).append("\n");
+        }
+        if (!userInstruction.isBlank()) {
+            sb.append("\n### 三、求职者补充要求\n").append(truncate(userInstruction, 400)).append("\n");
+        }
+        return ResumeSanitizer.sanitizeField(sb.toString());
+    }
+
+    static String cleanComposedResumeMarkdown(String raw) {
+        if (raw == null) return "";
+        String text = raw.replace("\r\n", "\n").replace('\r', '\n').trim();
+        if (text.startsWith("```")) {
+            int firstNl = text.indexOf('\n');
+            if (firstNl > 0) {
+                text = text.substring(firstNl + 1);
+            }
+            if (text.endsWith("```")) {
+                text = text.substring(0, text.length() - 3);
+            }
+            text = text.trim();
+        }
+        // 若模型在 H1 前输出了简短礼貌开场白（如“以下是融合后的简历：”），定位首个一级标题截净
+        int h1Idx = text.indexOf("\n# ");
+        if (!text.startsWith("# ") && h1Idx > 0 && h1Idx < 120) {
+            text = text.substring(h1Idx + 1).trim();
+        }
+        return text;
+    }
+
+    /**
      * 零编造、0-Token 将结构化岗位优化建议与来源原版简历合并为「岗位定制版完整简历 Markdown」，
      * 与「AI 参谋 → 简历优化与导出」共用同一合成内核，支持一键预览、打印存 PDF、导出 .md 与渲染图片简历。
      */

@@ -692,6 +692,7 @@ public class ZhilianService {
         if (nonBlank(incoming.getDegree())) update.setDegree(incoming.getDegree().trim());
         if (nonBlank(incoming.getIndustry()) && !nonBlank(existing.getIndustry())) update.setIndustry(incoming.getIndustry().trim());
         if (nonBlank(incoming.getCompanyScale()) && !nonBlank(existing.getCompanyScale())) update.setCompanyScale(incoming.getCompanyScale().trim());
+        if (nonBlank(incoming.getCompanyNumber()) && !nonBlank(existing.getCompanyNumber())) update.setCompanyNumber(incoming.getCompanyNumber().trim());
         if (nonBlank(incoming.getFinancingStage()) && !nonBlank(existing.getFinancingStage())) update.setFinancingStage(incoming.getFinancingStage().trim());
         if (nonBlank(incoming.getCompanyAddress()) && !nonBlank(existing.getCompanyAddress())) update.setCompanyAddress(incoming.getCompanyAddress().trim());
         if (nonBlank(incoming.getIntroduce()) && !nonBlank(existing.getIntroduce())) update.setIntroduce(incoming.getIntroduce().trim());
@@ -782,18 +783,25 @@ public class ZhilianService {
 
     public void updateDetailFields(Long id, String jobDescription, String companyAddress, String introduce, String hrName,
                                    String hrTitle, String jobLabels, String financingStage, String industry, String companyScale) {
+        updateDetailFields(id, jobDescription, companyAddress, introduce, hrName, hrTitle, jobLabels, financingStage, industry, companyScale, null);
+    }
+
+    public void updateDetailFields(Long id, String jobDescription, String companyAddress, String introduce, String hrName,
+                                   String hrTitle, String jobLabels, String financingStage, String industry, String companyScale,
+                                   String companyNumber) {
         if (id == null) return;
         ScoringWriteLock.LOCK.lock();
         try {
             updateDetailFieldsLocked(id, jobDescription, companyAddress, introduce, hrName, hrTitle,
-                    jobLabels, financingStage, industry, companyScale);
+                    jobLabels, financingStage, industry, companyScale, companyNumber);
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }
     }
 
     private void updateDetailFieldsLocked(Long id, String jobDescription, String companyAddress, String introduce, String hrName,
-                                          String hrTitle, String jobLabels, String financingStage, String industry, String companyScale) {
+                                          String hrTitle, String jobLabels, String financingStage, String industry, String companyScale,
+                                          String companyNumber) {
         LocalDateTime now = LocalDateTime.now();
         ZhilianJobDataEntity existing = zhilianJobDataMapper.selectById(id);
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
@@ -824,6 +832,10 @@ public class ZhilianService {
         }
         if (nonBlank(companyScale) && (existing == null || !nonBlank(existing.getCompanyScale()))) {
             upd.setCompanyScale(companyScale.trim());
+            hasDetailPayload = true;
+        }
+        if (nonBlank(companyNumber) && (existing == null || !nonBlank(existing.getCompanyNumber()))) {
+            upd.setCompanyNumber(companyNumber.trim());
             hasDetailPayload = true;
         }
         upd.setLastDetailFetchedAt(now);

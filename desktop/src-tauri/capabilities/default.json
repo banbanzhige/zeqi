@@ -12,6 +12,7 @@
     "allow-set-window-theme",
     "allow-get-close-behavior",
     "allow-set-close-behavior",
-    "allow-perform-window-close"
+    "allow-perform-window-close",
+    "allow-save-exported-file"
   ]
 }

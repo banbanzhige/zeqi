@@ -428,8 +428,60 @@ public final class M3DecisionModels {
         private String workScheduleLabel;
         private String updatedAt;
         private String externalUrl;
+        private Phase3Models.RejectionReviewDto rejectionReview;
         private ApplicationTrackerDto tracker;
         private PlatformCommSnapshotDto latestComm;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class RejectionQuestionDigestDto {
+        private String platform;
+        private Long jobId;
+        private String jobKey;
+        private String companyName;
+        private String jobName;
+        private String stoppedRoundLabel;
+        private String questions;
+        private String reflection;
+        private String updatedAt;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class RejectionReviewSummaryDto {
+        private int totalRejected;
+        private int reviewedCount;
+        @Builder.Default
+        private Map<String, Integer> stoppedRoundCounts = new LinkedHashMap<>();
+        @Builder.Default
+        private Map<String, Integer> reasonTagCounts = new LinkedHashMap<>();
+        @Builder.Default
+        private List<RejectionQuestionDigestDto> recentDigests = new ArrayList<>();
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class AiRejectionInsightDto {
+        private int sampleCount;
+        private String executiveSummary;
+        @Builder.Default
+        private List<String> commonPatterns = new ArrayList<>();
+        @Builder.Default
+        private List<String> priorityActions = new ArrayList<>();
+        @Builder.Default
+        private List<String> questionDrills = new ArrayList<>();
+        private String modelUsed;
+        private String generatedAt;
     }
 
     @Data
@@ -442,7 +494,9 @@ public final class M3DecisionModels {
         private int interviewingCount;
         private int offerCount;
         private int repliedCount;
+        private int rejectedCount;
         private int intelEnrichedCount;
+        private RejectionReviewSummaryDto rejectionSummary;
         @Builder.Default
         private Map<String, Integer> stageCounts = new LinkedHashMap<>();
         @Builder.Default
