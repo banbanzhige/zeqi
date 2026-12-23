@@ -202,7 +202,8 @@ function DisclaimerModal({
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const [checked, setChecked] = useState(false)
   const [showFullTerms, setShowFullTerms] = useState(false)
-  const [presenceEnabled, setPresenceEnabled] = useState(true)
+  // 在线状态首次引导默认关闭，用户主动打开开关后确认才开启
+  const [presenceEnabled, setPresenceEnabled] = useState(false)
   const [showPresenceJson, setShowPresenceJson] = useState(false)
   const [presencePreviewJson, setPresencePreviewJson] = useState<string | null>(null)
   const [presenceEndpointHost, setPresenceEndpointHost] = useState<string>('')
@@ -220,7 +221,8 @@ function DisclaimerModal({
       if (!active || !snap) return
       if (snap.previewPayloadJson) setPresencePreviewJson(snap.previewPayloadJson)
       if (snap.endpointHost) setPresenceEndpointHost(snap.endpointHost)
-      if (snap.mode === 'OFFLINE') setPresenceEnabled(false)
+      // 已明确开启过的用户重走引导（如声明版本更新）时保持开启；UNSET/OFFLINE 保持默认关闭
+      if (snap.mode === 'ONLINE') setPresenceEnabled(true)
     })
     return () => {
       active = false
@@ -477,7 +479,7 @@ function DisclaimerModal({
         <div className="shrink-0 border-t border-border/70 bg-[#fafbfd] dark:bg-[#0e131d] px-6 py-4">
           {isGate ? (
             <div className="space-y-3">
-              {/* 可选：在线状态默认开启，Switch 开关一键可关、大白话说明（确认前严格不发请求） */}
+              {/* 可选：在线状态默认关闭，用户主动打开才开启、大白话说明（确认前严格不发请求） */}
               {(() => {
                 const info = describePresencePayload(presencePreviewJson)
                 return (
@@ -489,7 +491,7 @@ function DisclaimerModal({
                         </div>
                         <p className="text-[11px] leading-[1.55] text-muted-foreground">
                           {presenceEnabled
-                            ? '开启后可同步看到正在一起用择栖找工作的小伙伴人数，随时可关闭；仅向公益统计服务器发送临时随机编号、版本号、系统与架构、运行形态共 5 项环境字段，不含简历或任何个人求职信息。'
+                            ? '开启后可同步看到正在一起用择栖找工作的小伙伴人数，随时可关闭；仅向公益统计服务器发送临时随机编号、版本号、系统类型、设备架构与发行类型共 5 项环境字段，不含简历或任何个人求职信息。'
                             : '已关闭，不连接公益统计服务器；进入后随时可在左上角重新开启。'}
                         </p>
                       </div>
@@ -527,11 +529,11 @@ function DisclaimerModal({
                             </li>
                             <li>
                               <span className="font-medium text-foreground/90">系统与架构（os / arch）：</span>
-                              {info.osLabel} · {info.archLabel}
+                              {info.osLabel} · {info.archLabel}（架构如 x64 / arm64，仅用于区分设备类型）
                             </li>
                             <li>
                               <span className="font-medium text-foreground/90">运行形态（dist）：</span>
-                              {info.distLabel}
+                              {info.distLabel}（桌面版 / Docker 版 / 服务版）
                             </li>
                             {presenceEndpointHost && (
                               <li>

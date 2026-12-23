@@ -375,7 +375,8 @@ class SoeCollectorsAndSchedulerM2Test {
 
         for (String title : List.of("秩序维护员（代招）", "物业管理专员（代招）", "采购专员（代招）", "管理培训生（代招）")) {
             List<String> titleProxyRisk = SoeRiskTagDetector.detect(title, "负责日常工作执行。", null);
-            assertTrue(titleProxyRisk.contains("第三方代招"),
+            // 融合后单标签统一为「代招」（本 PR 标签），上游词表与统一判定保留，不重复打「第三方代招」
+            assertTrue(titleProxyRisk.contains("代招") && !titleProxyRisk.contains("第三方代招"),
                     "含管理/采购词的代招岗位不得被误豁免: " + title + " -> " + titleProxyRisk);
         }
 
@@ -385,6 +386,14 @@ class SoeCollectorsAndSchedulerM2Test {
                 null
         );
         assertTrue(clean.isEmpty(), "否定词（未委托任何第三方代招/非第三方委托招聘/非第三方代招）及宁德时代招聘/新一代招聘不得误报: " + clean);
+
+        // 代招排雷：标题/正文正向出现须标出，否定表述与“时代招聘”跨词子串不得误伤
+        assertTrue(SoeRiskTagDetector.detect("秩序维护员（代招）", null, null).contains("代招"));
+        assertTrue(SoeRiskTagDetector.detect("Java开发", "受客户委托代招，入职后与人力公司签约。", null).contains("代招"));
+        assertTrue(SoeRiskTagDetector.detect("代招Java开发", null, null).contains("代招"));
+        assertFalse(SoeRiskTagDetector.detect("秩序维护员", "企业直招，非代招，直接与本公司签订合同。", null).contains("代招"));
+        assertFalse(SoeRiskTagDetector.detect("秩序维护员", "本岗位不是代招，拒绝代招中介。", null).contains("代招"));
+        assertFalse(SoeRiskTagDetector.detect("新时代招聘专员", "负责新时代招聘渠道运营。", null).contains("代招"));
 
         // SSRF 防护校验
         assertThrows(IllegalArgumentException.class, () -> SoeSourceValidator.validatePublicHttpUrl("http://127.0.0.1:8080/rss", false));
