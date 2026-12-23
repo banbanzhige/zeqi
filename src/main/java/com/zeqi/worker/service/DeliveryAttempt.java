@@ -133,6 +133,16 @@ public final class DeliveryAttempt {
         return !submitted && (expired || cancelled.getAsBoolean());
     }
 
+    /** 已发起文字提交等待回执，或已触发图片上传等待平台回执期间，安全退出不能把等待窗口截短。 */
+    synchronized boolean isAwaitingReceipt() {
+        return (submitted && !textConfirmed) || uploading;
+    }
+
+    /** 图片简历已触发上传，等待平台回执期间无论是安全退出还是停止后续，都保留原回执期限。 */
+    synchronized boolean isUploading() {
+        return uploading;
+    }
+
     synchronized Map<String, Object> expire() {
         expired = true;
         if (textConfirmed) return Map.of("success", true, "imageResumeStatus", uploading ? "UNCONFIRMED" : "FAILED",

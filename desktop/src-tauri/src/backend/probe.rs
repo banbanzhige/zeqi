@@ -125,7 +125,7 @@ pub(super) fn exit_step(port: u16, token: &str, owner: &str, step: &str) -> Opti
     }
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(750)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     stream.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
     let path = if step == "commit" { String::new() } else { format!("/{step}") };
     let req = format!(

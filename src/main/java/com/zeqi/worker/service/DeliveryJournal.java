@@ -118,6 +118,27 @@ final class DeliveryJournal {
         if (affected != 1) throw new IllegalStateException("投递记录已变化，请先核对本轮结果");
     }
 
+    /** 同一次在途投递超时后若拿到确定回执，仅按精确 (platform, run_id, item_id) 与预期原态纠正，绝不波及历史或已人工核对记录。 */
+    boolean reconcileLateReceipt(DeliveryRecord next, String expectedStatus, String expectedImageStatus) {
+        int affected = runWrite(() -> {
+            if (expectedImageStatus != null) {
+                return db.update("""
+                        UPDATE manual_deliver_queue_record
+                        SET status=?,image_status=?,result_code=?,job_closed=?,updated_at=?
+                        WHERE platform=? AND run_id=? AND item_id=? AND status=? AND image_status=?
+                        """, next.status(), next.imageResumeStatus(), next.resultCode(), next.jobClosed(), next.updatedAt(),
+                        next.platform(), next.runId(), next.itemId(), expectedStatus, expectedImageStatus);
+            }
+            return db.update("""
+                    UPDATE manual_deliver_queue_record
+                    SET status=?,image_status=?,result_code=?,job_closed=?,updated_at=?
+                    WHERE platform=? AND run_id=? AND item_id=? AND status=?
+                    """, next.status(), next.imageResumeStatus(), next.resultCode(), next.jobClosed(), next.updatedAt(),
+                    next.platform(), next.runId(), next.itemId(), expectedStatus);
+        });
+        return affected == 1;
+    }
+
     boolean blocked(String platform, String key, long jobId) {
         return Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM manual_deliver_queue_record

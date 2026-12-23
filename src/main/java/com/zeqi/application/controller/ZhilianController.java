@@ -445,7 +445,7 @@ public class ZhilianController {
             if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("zhilian")
                     && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan("zhilian"))) {
                 response.put("success", false);
-                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("message", monitorCoordinator.describeBusyMessage("zhilian", readOnly ? null : "开启了自动投递"));
                 response.put("status", "busy");
                 return ResponseEntity.badRequest().body(response);
             }

@@ -29,7 +29,7 @@ export function FloatingTopBar({
   if (center) {
     return (
       <div
-        className={`flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-2 xl:gap-x-3 gap-y-2 xl:grid xl:grid-cols-[1fr_auto_1fr] xl:items-center px-0.5 py-0.5 ${className}`}
+        className={`flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-2 xl:gap-x-3 gap-y-2 xl:grid xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] xl:items-center px-0.5 py-0.5 ${className}`}
       >
         <div className="flex items-center gap-2 min-w-0 shrink-0">{left}</div>
         <div className="max-w-full xl:justify-self-center">{center}</div>

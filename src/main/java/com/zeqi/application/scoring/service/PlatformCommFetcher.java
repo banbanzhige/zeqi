@@ -123,8 +123,22 @@ public interface PlatformCommFetcher {
             NumericReconcileOrigin numericReconcileOrigin,
             String interviewEvidence,
             String interviewEventKey,
-            LocalDateTime interviewEventAt
+            LocalDateTime interviewEventAt,
+            boolean hasImChat
     ) {
+        public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
+                String companyName, String jobName, String salaryText, String hrName, String hrTitle,
+                String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
+                boolean lastMessageFromHr, LocalDateTime lastActivityAt, String lastActivityLabel,
+                String externalUrl, String rawSource, String cardType, String deliveryEventId,
+                NumericReconcileOrigin numericReconcileOrigin, String interviewEvidence,
+                String interviewEventKey, LocalDateTime interviewEventAt) {
+            this(platform, externalThreadKey, externalJobKey, companyName, jobName, salaryText, hrName,
+                    hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview, lastMessageFromHr,
+                    lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType, deliveryEventId,
+                    numericReconcileOrigin, interviewEvidence, interviewEventKey, interviewEventAt,
+                    PlatformCommSyncService.isZhilianImSource(rawSource));
+        }
         public FetchedCommItem(String platform, String externalThreadKey, String externalJobKey,
                 String companyName, String jobName, String salaryText, String hrName, String hrTitle,
                 String commStatus, String commStatusLabel, int unreadCount, String lastMessagePreview,
@@ -173,21 +187,21 @@ public interface PlatformCommFetcher {
             return new FetchedCommItem(platform, externalThreadKey, externalJobKey, companyName, jobName,
                     salaryText, hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
                     lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType,
-                    deliveryEventId, origin, interviewEvidence, interviewEventKey, interviewEventAt);
+                    deliveryEventId, origin, interviewEvidence, interviewEventKey, interviewEventAt, hasImChat);
         }
 
         public FetchedCommItem withInterviewEvidence(String evidence) {
             return new FetchedCommItem(platform, externalThreadKey, externalJobKey, companyName, jobName,
                     salaryText, hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
                     lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType,
-                    deliveryEventId, numericReconcileOrigin, evidence, interviewEventKey, interviewEventAt);
+                    deliveryEventId, numericReconcileOrigin, evidence, interviewEventKey, interviewEventAt, hasImChat);
         }
 
         public FetchedCommItem withInterviewSignal(String evidence, String eventKey, LocalDateTime eventAt) {
             return new FetchedCommItem(platform, externalThreadKey, externalJobKey, companyName, jobName,
                     salaryText, hrName, hrTitle, commStatus, commStatusLabel, unreadCount, lastMessagePreview,
                     lastMessageFromHr, lastActivityAt, lastActivityLabel, externalUrl, rawSource, cardType,
-                    deliveryEventId, numericReconcileOrigin, evidence, eventKey, eventAt);
+                    deliveryEventId, numericReconcileOrigin, evidence, eventKey, eventAt, hasImChat);
         }
 
         public FetchedCommItem(

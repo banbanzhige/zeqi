@@ -20,6 +20,7 @@ declare global {
     __zeqiExitExpired?: (id: string) => void
     __zeqiPendingDeliveryExit?: [string, boolean]
     __zeqiPendingClosePrompt?: boolean
+    __zeqiPendingExitCheckFailed?: string
   }
 }
 
@@ -73,6 +74,11 @@ export default function DesktopCloseGuard() {
       openPrompt(...window.__zeqiPendingDeliveryExit)
       delete window.__zeqiPendingDeliveryExit
       window.__zeqiPendingClosePrompt = false
+    } else if (typeof window.__zeqiPendingExitCheckFailed === 'string') {
+      const pendingId = window.__zeqiPendingExitCheckFailed || undefined
+      delete window.__zeqiPendingExitCheckFailed
+      openPrompt(pendingId, false)
+      setCloseError('check')
     } else if (window.__zeqiPendingClosePrompt) {
       window.__zeqiPendingClosePrompt = false
       openPrompt()

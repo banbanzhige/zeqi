@@ -195,9 +195,8 @@ public class ZhilianJobService implements JobPlatformService {
             if (scan == null) {
                 if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
                 taskState.finish();
-                String active = monitorCoordinator.getActiveBrowserPlatform();
                 rawCb.accept(JobProgressMessage.warning(PLATFORM,
-                        "另一平台正在使用抓取浏览器（" + active + "），请稍候再试"));
+                        monitorCoordinator.describeBusyMessage(PLATFORM, readOnly ? null : "开启了自动投递")));
                 return null;
             }
         }
@@ -613,7 +612,7 @@ public class ZhilianJobService implements JobPlatformService {
                 if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
                 taskState.finish();
                 result.put("success", false);
-                result.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                result.put("message", monitorCoordinator.describeBusyMessage(PLATFORM, "需要独占执行投递"));
                 return result;
             }
         }

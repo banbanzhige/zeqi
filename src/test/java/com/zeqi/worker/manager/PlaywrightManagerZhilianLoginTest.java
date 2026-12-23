@@ -308,11 +308,11 @@ class PlaywrightManagerZhilianLoginTest {
         callback.getValue().accept(main);
         verify(pm, never()).checkZhilianLoginStatus(any());
         pm.beginEventWait();
-        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin", false);
         verify(pm, never()).checkZhilianLoginStatus(any());
         pm.endEventWait();
-        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
-        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin", false);
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin", false);
         verify(pm).checkZhilianLoginStatus(home);
     }
 
@@ -338,7 +338,7 @@ class PlaywrightManagerZhilianLoginTest {
         pm.getInitializedPlatforms().add("zhilian");
         pm.getScanPages().put(scan, "zhilian");
         doReturn(true).when(pm).isInitialized();
-        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin");
+        ReflectionTestUtils.invokeMethod(pm, "probeNextLogin", false);
         assertTrue(pm.isLoggedIn("zhilian"));
         assertNotSame(user, pm.getZhilianPage());
         assertNotSame(scan, pm.getZhilianPage());

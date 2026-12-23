@@ -8,7 +8,7 @@ use tauri::tray::TrayIconBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
-use crate::backend::{finish_backend, next_exit_id, open_logs_dir, request_exit_step};
+use crate::backend::{finish_backend, log_launcher_event, next_exit_id, open_logs_dir, request_exit_step};
 use crate::close_behavior::is_loopback_workbench_url;
 use crate::platform::open_path_in_os;
 use crate::state::AppState;
@@ -57,7 +57,14 @@ pub(crate) fn initiate_app_exit(app: &AppHandle) {
                     }
                 }
             }
-            _ => abort_exit(&app, &id, true),
+            Some(false) => {
+                log_launcher_event(&app, "exit prepare returned BUSY but close prompt window was not ready");
+                abort_exit(&app, &id, true);
+            }
+            None => {
+                log_launcher_event(&app, "exit prepare check failed or timed out");
+                abort_exit(&app, &id, true);
+            }
         }
     });
 }
@@ -111,6 +118,10 @@ fn abort_exit(app: &AppHandle, id: &str, failed: bool) {
     }
     let cancelled = request_exit_step(app, id, "cancel") == Some(true);
     if failed || !cancelled {
+        log_launcher_event(
+            app,
+            &format!("exit aborted (failed={}, cancel_ok={})", failed, cancelled),
+        );
         show_and_focus_main(app);
         if let Some(win) = app.get_webview_window("main") {
             if !cancelled && state.close_prompt_ready.load(Ordering::SeqCst)
@@ -120,9 +131,14 @@ fn abort_exit(app: &AppHandle, id: &str, failed: bool) {
                 if let Ok(mut prompt) = state.exit_prompt.lock() {
                     *prompt = Some(force_id.clone());
                 }
-                let _ = win.eval(format!("window.__zeqiExitCheckFailed?.('{force_id}')"));
+                let js = format!(
+                    "window.__zeqiExitCheckFailed ? window.__zeqiExitCheckFailed('{force_id}') : (window.__zeqiPendingExitCheckFailed = '{force_id}')"
+                );
+                let _ = win.eval(js);
             } else {
-                let _ = win.eval("window.__zeqiExitCheckFailed?.()");
+                let _ = win.eval(
+                    "window.__zeqiExitCheckFailed ? window.__zeqiExitCheckFailed() : (window.__zeqiPendingExitCheckFailed = '')",
+                );
             }
         }
     }
@@ -137,7 +153,11 @@ fn commit_exit(app: &AppHandle, id: &str) {
             Some(false) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(350));
             }
-            _ => { abort_exit(app, id, true); return; }
+            _ => {
+                log_launcher_event(app, "exit commit timed out or returned unexpected status");
+                abort_exit(app, id, true);
+                return;
+            }
         }
     }
 }

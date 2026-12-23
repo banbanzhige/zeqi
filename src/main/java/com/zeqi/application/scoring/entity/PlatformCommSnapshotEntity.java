@@ -85,6 +85,10 @@ public class PlatformCommSnapshotEntity {
     @TableField("raw_source")
     private String rawSource;
 
+    /** 是否已核实存在真实聊天会话（多来源合并时独立保留，避免被投递凭证来源覆盖聊天入口） */
+    @TableField("has_im_chat")
+    private Integer hasImChat;
+
     /** M4：列表级只读卡片类型 EXCHANGE_CONTACT / RESUME_REQUEST / INTERVIEW_CARD / NONE */
     @TableField("card_type")
     private String cardType;

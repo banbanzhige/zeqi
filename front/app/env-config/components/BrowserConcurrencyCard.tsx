@@ -139,6 +139,10 @@ export default function BrowserConcurrencyCard() {
     state?.capacityMode === 'AUTO' ||
     (state?.capacityMode === 'CUSTOM' && state.configuredCapacity === 1)
   const isCustomMulti = state?.capacityMode === 'CUSTOM' && state.configuredCapacity >= 2
+  const bossExclusiveReason = snapshot?.activities?.find((a) => a.platform === 'boss')?.snapshot
+    ?.exclusiveReadReason
+  const activeExclusiveLabel =
+    !offline && coordinator?.hasExclusiveRun ? coordinator.exclusivePlatformLabel : null
 
   return (
     <Card className="animate-in fade-in slide-in-from-bottom-4 duration-300">
@@ -273,6 +277,23 @@ export default function BrowserConcurrencyCard() {
               })}
             </div>
           </div>
+        </div>
+
+        <div className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground space-y-1">
+          <p>
+            <strong className="font-medium text-foreground">并行说明：</strong>
+            各平台只读采集（含 Boss直聘关键词搜索、求职期望推荐与优先最新排序）均支持多平台并行；仅开启自动打招呼/自动投递，或执行手动投递时会自动独占浏览器，等其他平台结束后再运行；央国企公开源不占浏览器名额。
+          </p>
+          {bossExclusiveReason && (
+            <p className="text-amber-800 dark:text-amber-300">
+              当前 Boss直聘{bossExclusiveReason}，定时监控时将独占浏览器（关闭自动打招呼后即可与其他平台并行采集）。
+            </p>
+          )}
+          {activeExclusiveLabel && (
+            <p className="text-amber-800 dark:text-amber-300">
+              正在运行独占任务：{activeExclusiveLabel}，其余平台采集将等其结束后自动继续。
+            </p>
+          )}
         </div>
 
         {!state && !loading && (offline || loadError) && (

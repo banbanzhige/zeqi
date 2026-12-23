@@ -429,6 +429,73 @@ public class PlatformMonitorCoordinator {
         return active == null ? null : active.platform;
     }
 
+    public String displayName(String rawPlatform) {
+        if (rawPlatform == null || rawPlatform.isBlank()) return "其他平台";
+        String key = account(rawPlatform);
+        PlatformCapabilities cap = registered.get(key);
+        if (cap != null && cap.getDisplayName() != null && !cap.getDisplayName().isBlank()) {
+            return cap.getDisplayName();
+        }
+        return ScoringModels.platformLabel(key);
+    }
+
+    public synchronized java.util.List<String> activeBrowserPlatformLabels() {
+        return accounts.values().stream()
+                .filter(run -> run.usingBrowser)
+                .map(run -> displayName(run.platform))
+                .distinct()
+                .toList();
+    }
+
+    public synchronized String formatActiveBrowserPlatforms() {
+        var labels = activeBrowserPlatformLabels();
+        return labels.isEmpty() ? "其他平台" : String.join("、", labels);
+    }
+
+    /** 统一生成面向普通用户的抓取浏览器繁忙提示，杜绝出现 null 或内部英文平台码。 */
+    public synchronized String describeBusyMessage(String requestingPlatform, String exclusiveReason) {
+        if (maintenanceFrozen || browserMaintenanceLocked) {
+            return "择栖正在维护或重启采集浏览器，请稍候再试";
+        }
+        var activeRuns = accounts.values().stream().filter(run -> run.usingBrowser).toList();
+        var delivery = activeRuns.stream().filter(r -> r.operation == Operation.DELIVERY).findFirst();
+        if (delivery.isPresent()) {
+            return "正在处理" + displayName(delivery.get().platform) + "投递任务，请等待平台返回结果后再试";
+        }
+        String activeText = formatActiveBrowserPlatforms();
+        var exclusiveRun = activeRuns.stream()
+                .filter(r -> r.operation != Operation.READ_ONLY_STEP)
+                .findFirst();
+        if (exclusiveRun.isPresent()) {
+            return displayName(exclusiveRun.get().platform) + "正在独占浏览器采集，请等待其结束后再试";
+        }
+        if (exclusiveReason != null && !exclusiveReason.isBlank()) {
+            String reqLabel = requestingPlatform != null && !requestingPlatform.isBlank()
+                    ? displayName(requestingPlatform) : "当前平台";
+            if (!activeRuns.isEmpty()) {
+                return reqLabel + "本轮" + exclusiveReason + "，需要独占浏览器，请等待" + activeText + "采集结束";
+            }
+            return reqLabel + "本轮" + exclusiveReason + "，需要独占浏览器，请稍候再试";
+        }
+        int used = activeRuns.size();
+        int cap = capacity();
+        if (used >= cap && !activeRuns.isEmpty()) {
+            return activeText + "正在采集，已达到并行上限（" + used + "/" + cap + "），请稍候再试";
+        }
+        if (!activeRuns.isEmpty()) {
+            return activeText + "正在使用抓取浏览器，请稍候再试";
+        }
+        return "抓取浏览器正忙，请稍候再试";
+    }
+
+    public synchronized String describeMonitorWaitMessage(String requestingPlatform, String exclusiveReason) {
+        String activeText = formatActiveBrowserPlatforms();
+        if (exclusiveReason != null && !exclusiveReason.isBlank()) {
+            return "等待" + activeText + "结束（本轮" + exclusiveReason + "，需要独占浏览器）";
+        }
+        return "等待其他平台抓取任务完成（当前占用：" + activeText + "）";
+    }
+
     public synchronized boolean isAnotherPlatformRunning(String platform) {
         String key = account(platform);
         return accounts.values().stream().anyMatch(run -> run.usingBrowser && !run.platform.equals(key));
@@ -438,6 +505,10 @@ public class PlatformMonitorCoordinator {
         Map<String, Object> snap = new LinkedHashMap<>();
         String active = getActiveBrowserPlatform();
         ActiveTrackInfo track = getActiveTrackInfo();
+        var activeLabels = activeBrowserPlatformLabels();
+        var exclusiveRun = accounts.values().stream()
+                .filter(run -> run.usingBrowser && run.operation != Operation.READ_ONLY_STEP)
+                .findFirst();
         snap.put("busy", hasActiveRuns());
         snap.put("browserCapacity", capacity());
         snap.put("capacityMode", policy.mode());
@@ -447,8 +518,10 @@ public class PlatformMonitorCoordinator {
         snap.put("activities", accounts.values().stream()
                 .map(run -> new Activity(run.platform, run.id, run.operation, run.usingBrowser, run.track)).toList());
         snap.put("activePlatform", active);
-        snap.put("activePlatformLabel", active == null ? null : registered.containsKey(active)
-                ? registered.get(active).getDisplayName() : ScoringModels.platformLabel(active));
+        snap.put("activePlatformLabel", active == null ? null : displayName(active));
+        snap.put("activePlatformLabels", activeLabels);
+        snap.put("hasExclusiveRun", exclusiveRun.isPresent());
+        snap.put("exclusivePlatformLabel", exclusiveRun.map(run -> displayName(run.platform)).orElse(null));
         snap.put("activeTrackId", track != null ? track.trackId() : null);
         snap.put("activeTrackName", track != null ? track.trackName() : null);
         return snap;

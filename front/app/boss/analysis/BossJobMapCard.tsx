@@ -427,6 +427,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
   useEffect(() => {
     let cancelled = false
     let localMap: LType.Map | null = null
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null
 
     const init = async () => {
       if (!mapContainerRef.current || mapRef.current) return
@@ -466,8 +467,9 @@ const BossJobMapCard = memo(function BossJobMapCard({
       setMapReady(true)
 
       // 容器刚渲染完触发一次尺寸校正，防止 Tab 切换时瓦片灰块
-      setTimeout(() => {
-        localMap?.invalidateSize()
+      resizeTimer = setTimeout(() => {
+        if (cancelled || !localMap || mapRef.current !== localMap) return
+        localMap.invalidateSize()
       }, 150)
     }
 
@@ -475,6 +477,10 @@ const BossJobMapCard = memo(function BossJobMapCard({
 
     return () => {
       cancelled = true
+      if (resizeTimer) {
+        clearTimeout(resizeTimer)
+        resizeTimer = null
+      }
       if (localMap) {
         localMap.remove()
       }

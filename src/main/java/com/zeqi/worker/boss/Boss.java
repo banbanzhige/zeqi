@@ -675,14 +675,23 @@ public class Boss {
         return executeWithSummary(new AtomicInteger());
     }
 
-    /** 期望切换和最新排序须同步验证选中项、刷新请求归属及缓存替换，未拆开前保留独占。
-     * 深度建库不切换最新排序。关键词可能来自方向，派发前不能只看平台的关键词列表。 */
+    /**
+     * 所有只读采集通道（关键词搜索、平台求职期望推荐、增量优先最新排序）均已接入独立后台标签页分步交错执行；
+     * 仅开启自动打招呼（外发写操作）时保留独占，防止与投递/页面状态产生竞争。
+     */
     public static boolean supportsReadOnlyKeywords(BossConfig settings, ExecutionMode mode, boolean forcePureCollect) {
         return settings != null && mode != null
-                && (forcePureCollect || !Boolean.TRUE.equals(settings.getAutoGreet()))
-                && !Boolean.FALSE.equals(settings.getEnableKeywordSearch())
-                && !Boolean.TRUE.equals(settings.getEnableExpectFeed())
-                && (mode != ExecutionMode.MONITOR_SCAN || !Boolean.TRUE.equals(settings.getMonitorPreferLatestSort()));
+                && (forcePureCollect || !Boolean.TRUE.equals(settings.getAutoGreet()));
+    }
+
+    /** 当 Boss 本轮不能走共享只读采集时，返回面向普通用户的中文原因；可并行时返回 null。 */
+    public static String describeExclusiveReadReason(BossConfig settings, ExecutionMode mode, boolean forcePureCollect) {
+        if (supportsReadOnlyKeywords(settings, mode, forcePureCollect)) return null;
+        if (settings == null || mode == null) return "当前采集模式需要独占浏览器";
+        if (!forcePureCollect && Boolean.TRUE.equals(settings.getAutoGreet())) {
+            return "开启了自动打招呼";
+        }
+        return "当前采集模式需要独占浏览器";
     }
 
     /** 仅供独立后台页的关键词纯采集使用。 */
@@ -1209,10 +1218,63 @@ public class Boss {
             }
             """;
 
+    private static final String EXPECTATION_TAB_SELECTORS =
+            ".expect-list a, .expect-list li, .expect-item, .recommend-expect-list a, "
+                    + ".recommend-expect-list li, [data-expect-id]";
+
+    private boolean pageNeedsAttentionOnPlaywright() {
+        return hitLoginExpired || isBossLoginRedirectUrl(page.url()) || isSecurityVerifyUrl(page.url());
+    }
+
+    private boolean waitForExpectationTabReady(String label) {
+        if (readSteps == null) {
+            page.waitForSelector(EXPECTATION_TAB_SELECTORS, new Page.WaitForSelectorOptions().setTimeout(4_000));
+            return true;
+        }
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(4);
+        while (System.nanoTime() < deadline) {
+            warnIfSecurityCheck(label);
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                throw new CancellationException("用户取消任务");
+            }
+            if (browserRead(() -> page.locator(EXPECTATION_TAB_SELECTORS).count() > 0)) {
+                return true;
+            }
+            PlaywrightUtil.sleepMs(100);
+        }
+        return browserRead(() -> page.locator(EXPECTATION_TAB_SELECTORS).count() > 0);
+    }
+
+    private boolean waitForExpectationTabActive(List<String> target, String label) {
+        if (readSteps == null) {
+            page.waitForCondition(() -> "ALREADY_ACTIVE".equals(page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target)),
+                    new Page.WaitForConditionOptions().setTimeout(2_000));
+            return "ALREADY_ACTIVE".equals(page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target));
+        }
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+        while (System.nanoTime() < deadline) {
+            warnIfSecurityCheck(label);
+            if ("ALREADY_ACTIVE".equals(browserRead(() -> page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target)))) {
+                return true;
+            }
+            PlaywrightUtil.sleepMs(100);
+        }
+        return "ALREADY_ACTIVE".equals(browserRead(() -> page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target)));
+    }
+
     private boolean trySelectExpectationTab(
             com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity expect,
             Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId,
             Map<String, String> entryDetails
+    ) {
+        return trySelectExpectationTab(expect, listSnapshotsByEncryptId, entryDetails, null);
+    }
+
+    private boolean trySelectExpectationTab(
+            com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity expect,
+            Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId,
+            Map<String, String> entryDetails,
+            ListEvents events
     ) {
         if (page == null || expect == null) return false;
         String posName = expect.getPositionName() != null ? expect.getPositionName().trim() : "";
@@ -1230,48 +1292,77 @@ public class Boss {
         };
         boolean refreshListenerAttached = false;
         try {
-            page.waitForSelector(".expect-list a, .expect-list li, .expect-item, .recommend-expect-list a, "
-                    + ".recommend-expect-list li, [data-expect-id]", new Page.WaitForSelectorOptions().setTimeout(4_000));
-            Object status = page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target);
+            if (!waitForExpectationTabReady(label)) return false;
+            Object status = browserRead(() -> page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target));
             if ("ALREADY_ACTIVE".equals(status)) return true;
             if (!"CLICK".equals(status)) return false;
 
             listSnapshotsByEncryptId.clear();
             entryDetails.clear();
             Map<String, Map<String, ListCardSnapshot>> refreshed = new HashMap<>();
-            Locator tab = page.locator("[data-zeqi-expect-target='1']").first();
-            page.onRequest(refreshListener);
-            refreshListenerAttached = true;
-            Response response = page.waitForResponse(
-                    r -> isBossJobListApiUrl(r.url()) && refreshRequests.contains(r.request())
-                            && isSuccessfulHttpResponse(r) && collectListCardSnapshots(r.text(), refreshed),
-                    new Page.WaitForResponseOptions().setTimeout(8_000),
-                    () -> {
-                        warnIfSecurityCheck(label);
-                        clickStarted.set(true);
-                        tab.click(new Locator.ClickOptions().setTimeout(4_000));
-                    }
-            );
-            warnIfSecurityCheck(label);
-            if (response == null) return false;
+            if (readSteps != null) {
+                warnIfSecurityCheck(label);
+                String body = readSteps.readAfterAction(
+                        page,
+                        Boss::isBossJobListApiUrl,
+                        () -> {
+                            if (events != null) events.resetBuffers();
+                            page.locator("[data-zeqi-expect-target='1']").first()
+                                    .click(new Locator.ClickOptions().setTimeout(4_000));
+                        },
+                        Duration.ofSeconds(8),
+                        this::pageNeedsAttentionOnPlaywright
+                );
+                warnIfSecurityCheck(label);
+                if (body == null) return false;
+                inspectBossApiResponseAuthStatus(body, "expect-tab");
+                warnIfSecurityCheck(label);
+                if (!collectListCardSnapshots(body, refreshed)) return false;
+            } else {
+                Locator tab = page.locator("[data-zeqi-expect-target='1']").first();
+                page.onRequest(refreshListener);
+                refreshListenerAttached = true;
+                Response response = page.waitForResponse(
+                        r -> isBossJobListApiUrl(r.url()) && refreshRequests.contains(r.request())
+                                && isSuccessfulHttpResponse(r) && collectListCardSnapshots(r.text(), refreshed),
+                        new Page.WaitForResponseOptions().setTimeout(8_000),
+                        () -> {
+                            warnIfSecurityCheck(label);
+                            clickStarted.set(true);
+                            tab.click(new Locator.ClickOptions().setTimeout(4_000));
+                        }
+                );
+                warnIfSecurityCheck(label);
+                if (response == null) return false;
+            }
 
-            page.waitForCondition(() -> "ALREADY_ACTIVE".equals(page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target)),
-                    new Page.WaitForConditionOptions().setTimeout(2_000));
-            if (!"ALREADY_ACTIVE".equals(page.evaluate(EXPECTATION_TAB_PROBE_SCRIPT, target))) return false;
+            if (!waitForExpectationTabActive(target, label)) return false;
             listSnapshotsByEncryptId.clear();
             listSnapshotsByEncryptId.putAll(refreshed);
             return true;
-        } catch (SecurityVerifyPausedException e) {
+        } catch (CancellationException | SecurityVerifyPausedException e) {
             throw e;
+        } catch (TimeoutException e) {
+            warnIfSecurityCheck(label);
+            log.warn("【自选期望·{}】等待 Boss 期望列表刷新超时，本轮跳过：{}", label, e.getMessage());
+            return false;
         } catch (RuntimeException e) {
-            if (page.isClosed()) return false;
+            if (browserRead(() -> page.isClosed())) return false;
             warnIfSecurityCheck(label);
             log.warn("【自选期望·{}】未确认 Boss 期望标签已激活并刷新列表，本轮跳过：{}", label, e.getMessage());
             return false;
         } finally {
             try {
-                if (refreshListenerAttached) page.offRequest(refreshListener);
-                page.evaluate("() => document.querySelectorAll('[data-zeqi-expect-target]').forEach(el => el.removeAttribute('data-zeqi-expect-target'))");
+                if (readSteps != null) {
+                    readSteps.cleanup(() -> {
+                        if (!page.isClosed()) {
+                            page.evaluate("() => document.querySelectorAll('[data-zeqi-expect-target]').forEach(el => el.removeAttribute('data-zeqi-expect-target'))");
+                        }
+                    });
+                } else {
+                    if (refreshListenerAttached) page.offRequest(refreshListener);
+                    page.evaluate("() => document.querySelectorAll('[data-zeqi-expect-target]').forEach(el => el.removeAttribute('data-zeqi-expect-target'))");
+                }
             } catch (SecurityVerifyPausedException e) {
                 throw e;
             } catch (RuntimeException e) {
@@ -1332,6 +1423,24 @@ public class Boss {
             } finally {
                 page.offResponse(received);
             }
+        }
+
+        void resetBuffers() {
+            requests.clear();
+            lists.clear();
+            details.clear();
+        }
+
+        ListBodies swapBuffers(ListBodies replacement) {
+            var previous = new ListBodies(List.copyOf(lists), List.copyOf(details));
+            requests.clear();
+            lists.clear();
+            details.clear();
+            if (replacement != null) {
+                lists.addAll(replacement.lists());
+                details.addAll(replacement.details());
+            }
+            return previous;
         }
 
         void drain(Map<String, Map<String, ListCardSnapshot>> snapshots, Map<String, String> entryDetails) {
@@ -1402,7 +1511,7 @@ public class Boss {
             openJobListWithRetry(keyword, url, cityCode);
             warnIfSecurityCheck(keyword);
             if (expectToActivate != null) {
-                if (!trySelectExpectationTab(expectToActivate, listSnapshotsByEncryptId, entryDetails)) {
+                if (!trySelectExpectationTab(expectToActivate, listSnapshotsByEncryptId, entryDetails, events)) {
                     return;
                 }
             }
@@ -1412,7 +1521,7 @@ public class Boss {
             if (executionMode == ExecutionMode.MONITOR_SCAN
                     && config != null
                     && Boolean.TRUE.equals(config.getMonitorPreferLatestSort())) {
-                usingLatestSort = trySwitchToLatestSort(keyword, listSnapshotsByEncryptId, entryDetails::clear);
+                usingLatestSort = trySwitchToLatestSort(keyword, listSnapshotsByEncryptId, entryDetails::clear, events);
             }
 
             // 1. 基于 footer 出现滚动到底，确保加载全部岗位
@@ -2766,15 +2875,16 @@ public class Boss {
      * 尝试在 Boss 岗位列表页切换为「最新」排序；若当前账号/网页版式无该排序入口，平滑回退默认推荐序。
      */
     boolean trySwitchToLatestSort(String keyword, Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId) {
-        return trySwitchToLatestSort(keyword, listSnapshotsByEncryptId, () -> {});
+        return trySwitchToLatestSort(keyword, listSnapshotsByEncryptId, () -> {}, null);
     }
 
     private boolean trySwitchToLatestSort(String keyword,
                                           Map<String, Map<String, ListCardSnapshot>> listSnapshotsByEncryptId,
-                                          Runnable clearEntryDetails) {
+                                          Runnable clearEntryDetails,
+                                          ListEvents events) {
         if (page == null) return false;
         try {
-            Object raw = page.evaluate(LATEST_SORT_PROBE_SCRIPT);
+            Object raw = browserRead(() -> page.evaluate(LATEST_SORT_PROBE_SCRIPT));
             JSONObject probe = new JSONObject(String.valueOf(raw));
             String status = probe.optString("status", "NOT_FOUND");
             String label = probe.optString("label", "最新");
@@ -2801,38 +2911,94 @@ public class Boss {
             }
 
             clearEntryDetails.run();
-            Locator target = page.locator("[data-zeqi-latest-sort-target='1']").first();
+            java.util.concurrent.atomic.AtomicReference<ListBodies> backupEvents =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            String sortBody = null;
             Response sortResp = null;
-            try {
-                sortResp = page.waitForResponse(
-                        r -> {
-                            try {
-                                return isBossJobListApiUrl(r.url());
-                            } catch (SecurityVerifyPausedException e) {
-                                throw e;
-                            } catch (Throwable ignore) {
-                                return false;
+            boolean responseSeen = false;
+            boolean httpOk = false;
+            int failedHttpStatus = -1;
+            if (readSteps != null) {
+                warnIfSecurityCheck(keyword);
+                try {
+                    sortBody = readSteps.readAfterAction(
+                            page,
+                            Boss::isBossJobListApiUrl,
+                            () -> {
+                                if (events != null) backupEvents.set(events.swapBuffers(null));
+                                page.locator("[data-zeqi-latest-sort-target='1']").first()
+                                        .click(new Locator.ClickOptions().setTimeout(5_000));
+                            },
+                            Duration.ofSeconds(8),
+                            this::pageNeedsAttentionOnPlaywright
+                    );
+                    if (sortBody != null) {
+                        responseSeen = true;
+                        httpOk = true;
+                    }
+                } catch (CancellationException | SecurityVerifyPausedException e) {
+                    throw e;
+                } catch (com.zeqi.worker.manager.ReadOnlyBrowserSteps.ResponseFailedException failedErr) {
+                    responseSeen = true;
+                    httpOk = false;
+                    failedHttpStatus = failedErr.status();
+                    log.warn("【{}】点击「{}」排序后列表接口返回异常（status={}，{}），准备回退默认推荐排序",
+                            keyword, label, failedHttpStatus, failedErr.getMessage());
+                } catch (com.zeqi.worker.manager.ReadOnlyBrowserSteps.RequestTimedOutException timeoutErr) {
+                    responseSeen = true;
+                    httpOk = false;
+                    failedHttpStatus = -1;
+                    log.warn("【{}】点击「{}」排序后目标列表接口 8 秒内未返回响应，准备回退默认推荐排序",
+                            keyword, label);
+                } catch (Throwable clickErr) {
+                    log.info("【{}】点击「{}」排序后未在 8 秒内收到新列表响应（{}），检查页面状态",
+                            keyword, label, clickErr.getMessage());
+                }
+            } else {
+                Locator target = page.locator("[data-zeqi-latest-sort-target='1']").first();
+                try {
+                    sortResp = page.waitForResponse(
+                            r -> {
+                                try {
+                                    return isBossJobListApiUrl(r.url());
+                                } catch (SecurityVerifyPausedException e) {
+                                    throw e;
+                                } catch (Throwable ignore) {
+                                    return false;
+                                }
+                            },
+                            new Page.WaitForResponseOptions().setTimeout(8_000),
+                            () -> {
+                                warnIfSecurityCheck(keyword);
+                                target.click(new Locator.ClickOptions().setTimeout(5_000));
                             }
-                        },
-                        new Page.WaitForResponseOptions().setTimeout(8_000),
-                        () -> {
-                            warnIfSecurityCheck(keyword);
-                            target.click(new Locator.ClickOptions().setTimeout(5_000));
-                        }
-                );
-            } catch (SecurityVerifyPausedException e) {
-                throw e;
-            } catch (Throwable clickErr) {
-                log.info("【{}】点击「{}」排序后未在 8 秒内收到新列表响应（{}），检查页面状态",
-                        keyword, label, clickErr.getMessage());
+                    );
+                } catch (SecurityVerifyPausedException e) {
+                    throw e;
+                } catch (Throwable clickErr) {
+                    log.info("【{}】点击「{}」排序后未在 8 秒内收到新列表响应（{}），检查页面状态",
+                            keyword, label, clickErr.getMessage());
+                }
+                if (sortResp != null) {
+                    responseSeen = true;
+                    httpOk = isSuccessfulHttpResponse(sortResp);
+                    if (httpOk) {
+                        try {
+                            sortBody = sortResp.text();
+                        } catch (SecurityVerifyPausedException e) {
+                            throw e;
+                        } catch (Throwable ignore) {}
+                    }
+                }
             }
 
-            if (sortResp != null) {
-                boolean httpOk = isSuccessfulHttpResponse(sortResp);
+            if (responseSeen) {
                 boolean payloadOk = false;
-                if (httpOk) {
+                if (httpOk && sortBody != null) {
                     try {
-                        payloadOk = collectListCardSnapshots(sortResp.text(), listSnapshotsByEncryptId);
+                        inspectBossApiResponseAuthStatus(sortBody, "latest-sort");
+                        warnIfSecurityCheck(keyword);
+                        payloadOk = collectListCardSnapshots(sortBody, listSnapshotsByEncryptId);
                     } catch (SecurityVerifyPausedException e) {
                         throw e;
                     } catch (Throwable ignore) {}
@@ -2849,22 +3015,23 @@ public class Boss {
                 if (listSnapshotsByEncryptId != null && listSnapshotsByEncryptId.isEmpty() && !backupSnapshots.isEmpty()) {
                     listSnapshotsByEncryptId.putAll(backupSnapshots);
                 }
+                if (events != null && backupEvents.get() != null) {
+                    ListBodies restore = backupEvents.get();
+                    browserAction(() -> events.swapBuffers(restore));
+                }
                 warnIfSecurityCheck(keyword);
                 log.warn("【{}】点击「{}」排序后列表接口刷新失败（status={}），已恢复旧快照并回退默认推荐排序",
-                        keyword, label, safeResponseStatus(sortResp));
+                        keyword, label, sortResp != null ? safeResponseStatus(sortResp) : (httpOk ? 200 : failedHttpStatus));
                 if (progressCallback != null) {
                     progressCallback.accept("【" + keyword + "】切换「最新」排序刷新失败，已回退默认推荐排序", null, null);
                 }
                 return false;
             }
 
-            if (listSnapshotsByEncryptId != null && listSnapshotsByEncryptId.isEmpty() && !backupSnapshots.isEmpty()) {
-                listSnapshotsByEncryptId.putAll(backupSnapshots);
-            }
             warnIfSecurityCheck(keyword);
             // 若接口路径不同但按钮已切换为激活态，也视为成功
             try {
-                Object afterRaw = page.evaluate(LATEST_SORT_PROBE_SCRIPT);
+                Object afterRaw = browserRead(() -> page.evaluate(LATEST_SORT_PROBE_SCRIPT));
                 JSONObject afterProbe = new JSONObject(String.valueOf(afterRaw));
                 if ("ALREADY_ACTIVE".equals(afterProbe.optString("status"))) {
                     PlaywrightUtil.sleep(1);
@@ -2875,23 +3042,38 @@ public class Boss {
                     }
                     return true;
                 }
-            } catch (SecurityVerifyPausedException e) {
+            } catch (CancellationException | SecurityVerifyPausedException e) {
                 throw e;
             } catch (Throwable ignore) {}
 
+            if (listSnapshotsByEncryptId != null && listSnapshotsByEncryptId.isEmpty() && !backupSnapshots.isEmpty()) {
+                listSnapshotsByEncryptId.putAll(backupSnapshots);
+            }
+            if (events != null && backupEvents.get() != null) {
+                ListBodies restore = backupEvents.get();
+                browserAction(() -> events.swapBuffers(restore));
+            }
             log.info("【{}】未能确认切换到「{}」排序，已自动回退默认推荐排序", keyword, label);
             if (progressCallback != null) {
                 progressCallback.accept("【" + keyword + "】未能确认切换「最新」排序，已回退默认推荐排序", null, null);
             }
             return false;
-        } catch (SecurityVerifyPausedException e) {
+        } catch (CancellationException | SecurityVerifyPausedException e) {
             throw e;
         } catch (Throwable e) {
             log.warn("【{}】尝试切换「最新」排序异常，已自动回退默认推荐排序：{}", keyword, e.getMessage());
             return false;
         } finally {
             try {
-                page.evaluate("() => document.querySelectorAll('[data-zeqi-latest-sort-target]').forEach(el => el.removeAttribute('data-zeqi-latest-sort-target'))");
+                if (readSteps != null) {
+                    readSteps.cleanup(() -> {
+                        if (!page.isClosed()) {
+                            page.evaluate("() => document.querySelectorAll('[data-zeqi-latest-sort-target]').forEach(el => el.removeAttribute('data-zeqi-latest-sort-target'))");
+                        }
+                    });
+                } else {
+                    page.evaluate("() => document.querySelectorAll('[data-zeqi-latest-sort-target]').forEach(el => el.removeAttribute('data-zeqi-latest-sort-target'))");
+                }
             } catch (SecurityVerifyPausedException e) {
                 throw e;
             } catch (Throwable ignore) {}
@@ -4582,6 +4764,9 @@ public class Boss {
                     }
                 } catch (SecurityVerifyPausedException e) {
                     throw e;
+                } catch (java.util.concurrent.CancellationException cancelled) {
+                    log.info("上传图片简历前已收到停止请求，未发起图片上传：{}", imagePath.getFileName());
+                    return ImageResumeOutcome.FAILED;
                 } catch (Throwable uploadErr) {
                     log.warn("提交图片简历后遇到页面切换或控件异常，不自动重试上传以避免重复发送：{}", uploadErr.getMessage());
                     if (!targetPage.isClosed()) {

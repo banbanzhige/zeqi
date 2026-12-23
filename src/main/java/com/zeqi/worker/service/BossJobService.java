@@ -243,12 +243,18 @@ public class BossJobService implements JobPlatformService {
         long scanSession = playwrightManager.sessionGeneration(PLATFORM);
         boolean sharedRead = false;
         boolean outbound = !forcePureCollect;
+        String exclusiveReason = null;
         if (monitorCoordinator != null && configService != null) {
             try {
                 var config = configService.getBossConfig();
                 outbound = !forcePureCollect && Boolean.TRUE.equals(config.getAutoGreet());
                 sharedRead = Boss.supportsReadOnlyKeywords(config, mode, forcePureCollect)
-                        && (jobTrackServiceProvider != null || config.getKeywords() != null && !config.getKeywords().isEmpty());
+                        && (jobTrackServiceProvider != null
+                        || Boolean.TRUE.equals(config.getEnableExpectFeed())
+                        || (config.getKeywords() != null && !config.getKeywords().isEmpty()));
+                if (!sharedRead) {
+                    exclusiveReason = Boss.describeExclusiveReadReason(config, mode, forcePureCollect);
+                }
             }
             catch (RuntimeException ignored) { /* 读取失败时保持独占，在任务内给出原因。 */ }
         }
@@ -259,7 +265,8 @@ public class BossJobService implements JobPlatformService {
         if (monitorCoordinator != null && run == null) {
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
-            rawCb.accept(JobProgressMessage.warning(PLATFORM, "另一平台正在使用抓取浏览器，请稍候再试"));
+            rawCb.accept(JobProgressMessage.warning(PLATFORM,
+                    monitorCoordinator.describeBusyMessage(PLATFORM, exclusiveReason)));
             return null;
         }
 
@@ -902,7 +909,7 @@ public class BossJobService implements JobPlatformService {
         if (monitorCoordinator != null && !monitorCoordinator.tryAcquireBrowserSlot(PLATFORM)) {
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(PLATFORM);
             taskState.finish();
-            return Map.of("success", false, "message", "另一平台正在使用抓取浏览器，请稍候再试");
+            return Map.of("success", false, "message", monitorCoordinator.describeBusyMessage(PLATFORM, "需要独占执行打招呼"));
         }
         String sanitizedCustom = (customGreeting != null && !customGreeting.isBlank()) ? customGreeting.trim() : null;
         Page deliveryPage = null;

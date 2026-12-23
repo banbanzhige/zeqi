@@ -15,6 +15,27 @@ import java.util.function.Supplier;
 
 /** 一轮只读采集的派发边界。页面和请求对象仅在控制线程上解引用。 */
 public final class ReadOnlyBrowserSteps {
+    /** 已捕获到目标请求，但请求失败或返回非 2xx HTTP 状态码。 */
+    public static final class ResponseFailedException extends IllegalStateException {
+        private final int status;
+
+        public ResponseFailedException(String message, int status) {
+            super(message);
+            this.status = status;
+        }
+
+        public int status() {
+            return status;
+        }
+    }
+
+    /** 已捕获到目标请求，但在预算内未收到响应完成（区别于未发出匹配请求）。 */
+    public static final class RequestTimedOutException extends TimeoutException {
+        public RequestTimedOutException(String message) {
+            super(message);
+        }
+    }
+
     private final PlaywrightManager manager;
     private final PlatformMonitorCoordinator.Run run;
     private final BooleanSupplier stopped;
@@ -114,10 +135,16 @@ public final class ReadOnlyBrowserSteps {
                     if (event.failure != null) throw event.failure;
                     if (!event.finished || expired(deadline)) return null;
                     var response = event.target.response();
-                    if (response == null || !response.ok()) throw new IllegalStateException("未取得有效的岗位响应");
+                    if (response == null || !response.ok()) {
+                        int code = response != null ? response.status() : -1;
+                        throw new ResponseFailedException("未取得有效的岗位响应", code);
+                    }
                     return response.text();
                 });
                 if (result != null && !expired(deadline)) return result;
+            }
+            if (event.matched) {
+                throw new RequestTimedOutException("目标岗位请求响应超时");
             }
             throw new TimeoutException("等待岗位响应超时");
         } finally {
@@ -137,6 +164,7 @@ public final class ReadOnlyBrowserSteps {
     private static final class GetEvent {
         private final Consumer<Request> started;
         private Request target;
+        private volatile boolean matched;
         private boolean active;
         private boolean finished;
         private RuntimeException failure;
@@ -144,14 +172,17 @@ public final class ReadOnlyBrowserSteps {
             if (active && request == target) finished = true;
         };
         private final Consumer<Request> failed = request -> {
-            if (active && request == target) failure = new IllegalStateException("岗位请求未完成");
+            if (active && request == target) failure = new ResponseFailedException("岗位请求未完成", -1);
         };
 
         GetEvent(Predicate<String> matches) {
             started = request -> {
                 if (!active || target != null || failure != null) return;
                 try {
-                    if ("GET".equalsIgnoreCase(request.method()) && matches.test(request.url())) target = request;
+                    if ("GET".equalsIgnoreCase(request.method()) && matches.test(request.url())) {
+                        target = request;
+                        matched = true;
+                    }
                 } catch (RuntimeException e) {
                     failure = e;
                 }

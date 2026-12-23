@@ -352,4 +352,337 @@ class DeliveryJournalTest {
             assertEquals(1, calls.get(), "瞬时 SQLITE_BUSY 恢复后不应把整个投递服务永久锁死到重启");
         } finally { queue.shutdown(); }
     }
+
+    @ParameterizedTest
+    @ValueSource(ints = {5, 10, 30})
+    void desktopSafeExitPreservesReceiptWindowDuringImageUpload(int receiptDelaySeconds) throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        var pollsAfterStop = new java.util.concurrent.atomic.AtomicInteger();
+        var stopRequested = new java.util.concurrent.atomic.AtomicBoolean();
+        var uploading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var queue = open((platform, request) -> {
+            DeliveryAttempt.imageChat();
+            DeliveryAttempt.upload();
+            DeliveryAttempt.receipt();
+            uploading.countDown();
+            await(release);
+            return Map.of("success", true, "imageResumeStatus", "SENT", "message", "文字与图简均已送达");
+        });
+        ReflectionTestUtils.setField(queue, "deliveryClock", (java.util.function.LongSupplier) () -> {
+            if (stopRequested.get()) pollsAfterStop.incrementAndGet();
+            return clock.get();
+        });
+        try {
+            var run = queue.startBatch("job51", List.of(item(1), item(2)), "safe_exit_" + receiptDelaySeconds);
+            await(uploading);
+            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, queue.desktopExit("safe-owner", "prepare"));
+            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, queue.desktopExit("safe-owner", "stop"));
+            stopRequested.set(true);
+
+            // 确保 deliverOne 已在停止态下完成至少一次超时轮询，再推进时钟至 5s / 10s / 30s
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                while (pollsAfterStop.get() < 1) Thread.sleep(10);
+            });
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(receiptDelaySeconds));
+            int beforeAdvance = pollsAfterStop.get();
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                while (pollsAfterStop.get() < beforeAdvance + 2) Thread.sleep(10);
+            });
+            assertEquals(ManualBatchDeliverService.ExitResult.BUSY, queue.desktopExit("safe-owner", "status"),
+                    "图简回执尚未超时前必须继续等待，不得在 4 秒处误标 UNCONFIRMED");
+
+            release.countDown();
+            done(queue);
+            assertEquals(ManualBatchDeliverService.ExitResult.READY, queue.desktopExit("safe-owner", "commit"));
+            var status = queue.getStatus("job51");
+            assertEquals("STOPPED", status.state());
+            assertEquals("SUCCESS", status.items().get(0).status());
+            assertEquals("SENT", status.items().get(0).imageResumeStatus());
+            assertEquals("SKIPPED", status.items().get(1).status());
+            assertEquals(1, calls.get(), "安全退出只停止后续投递，严禁重发");
+            assertEquals(0, queue.actionCount(), "图简回执送达后不应残留待核对项");
+            assertEquals("SENT", new JdbcTemplate(source).queryForObject(
+                    "SELECT image_status FROM manual_deliver_queue_record WHERE run_id=? AND job_id=1",
+                    String.class, run.runId()));
+        } finally {
+            release.countDown();
+            queue.shutdown();
+        }
+        var restarted = open((platform, request) -> fail("重启后不得自动重发"));
+        try {
+            assertEquals(0, restarted.actionCount(), "重启恢复后队列与数据库状态保持一致，无误报待核对");
+        } finally {
+            restarted.shutdown();
+        }
+    }
+
+    @Test
+    void genuineImageReceiptTimeoutStaysUnconfirmedAndLateConfirmedReceiptReconcilesExactItemOnly() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        var uploading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var outcome = new AtomicReference<>(Map.<String, Object>of("success", true, "imageResumeStatus", "SENT", "message", "迟到图简已送达"));
+        var queue = open((platform, request) -> {
+            DeliveryAttempt.imageChat();
+            DeliveryAttempt.upload();
+            DeliveryAttempt.receipt();
+            uploading.countDown();
+            await(release);
+            return outcome.get();
+        });
+        ReflectionTestUtils.setField(queue, "deliveryClock", (java.util.function.LongSupplier) clock::get);
+        try {
+            var jdbc = new JdbcTemplate(source);
+            jdbc.update("""
+                    INSERT INTO manual_deliver_queue_record(
+                        request_id,run_id,item_id,platform,job_id,job_key,position,status,image_status,
+                        result_code,acknowledged,job_closed,created_at,updated_at)
+                    VALUES('hist_unconfirmed','run_old','item_old','job51',1,'key-1',1,'SUCCESS','UNCONFIRMED',
+                        'SUCCESS',0,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')
+                    """);
+            var receipt = queue.enqueue("job51", "late_receipt_req", item(1));
+            await(uploading);
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(91));
+            done(queue);
+            assertEquals("UNCONFIRMED", jdbc.queryForObject(
+                    "SELECT image_status FROM manual_deliver_queue_record WHERE item_id=?",
+                    String.class, receipt.itemId()), "超过完整超时期限未收到回执时应如实记为待核对");
+            assertEquals(2, queue.actionCount());
+
+            // 放行同一次在途投递的迟到确认回执
+            release.countDown();
+            assertTimeoutPreemptively(Duration.ofSeconds(4), () -> {
+                while (!"SENT".equals(jdbc.queryForObject(
+                        "SELECT image_status FROM manual_deliver_queue_record WHERE item_id=?",
+                        String.class, receipt.itemId()))) {
+                    Thread.sleep(10);
+                }
+            });
+            assertEquals("UNCONFIRMED", jdbc.queryForObject(
+                    "SELECT image_status FROM manual_deliver_queue_record WHERE item_id='item_old'",
+                    String.class), "迟到回执仅按精确 item_id 纠正，绝不可误改同岗历史待核对记录");
+            assertEquals(1, queue.actionCount());
+            assertEquals(1, calls.get());
+        } finally {
+            release.countDown();
+            queue.shutdown();
+        }
+    }
+
+    @Test
+    void genuineNoReceiptReturnedAfterTimeoutRemainsUnconfirmed() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        var uploading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var queue = open((platform, request) -> {
+            DeliveryAttempt.imageChat();
+            DeliveryAttempt.upload();
+            DeliveryAttempt.receipt();
+            uploading.countDown();
+            await(release);
+            return Map.of("success", true, "imageResumeStatus", "UNCONFIRMED", "message", "图简未确认");
+        });
+        ReflectionTestUtils.setField(queue, "deliveryClock", (java.util.function.LongSupplier) clock::get);
+        try {
+            var receipt = queue.enqueue("job51", "real_unconfirmed_req", item(3));
+            await(uploading);
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(91));
+            done(queue);
+            release.countDown();
+            Thread.sleep(150);
+            assertEquals("UNCONFIRMED", new JdbcTemplate(source).queryForObject(
+                    "SELECT image_status FROM manual_deliver_queue_record WHERE item_id=?",
+                    String.class, receipt.itemId()));
+            assertEquals(1, queue.actionCount(), "真正未拿到送达回执的记录仍需保留待核对");
+            assertEquals(1, calls.get());
+        } finally {
+            release.countDown();
+            queue.shutdown();
+        }
+    }
+
+    @Test
+    void latePlainFailureAfterSubmitTimeoutMustNotClearDuplicateDeliveryProtection() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        var submitted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var finished = new CountDownLatch(1);
+        var queue = open((platform, request) -> {
+            DeliveryAttempt.receipt();
+            submitted.countDown();
+            await(release);
+            try {
+                return Map.of("success", false, "message", "网络异常未收到应答");
+            } finally {
+                finished.countDown();
+            }
+        });
+        ReflectionTestUtils.setField(queue, "deliveryClock", (java.util.function.LongSupplier) clock::get);
+        try {
+            var receipt = queue.enqueue("job51", "late_fail_req", item(42));
+            await(submitted);
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(91));
+            done(queue);
+            var jdbc = new JdbcTemplate(source);
+            assertEquals("UNCONFIRMED", jdbc.queryForObject(
+                    "SELECT status FROM manual_deliver_queue_record WHERE item_id=?",
+                    String.class, receipt.itemId()));
+            assertEquals(1, queue.actionCount());
+
+            release.countDown();
+            await(finished);
+            Thread.sleep(150);
+
+            assertEquals("UNCONFIRMED", jdbc.queryForObject(
+                    "SELECT status FROM manual_deliver_queue_record WHERE item_id=?",
+                    String.class, receipt.itemId()), "迟到的普通失败结果绝不可将 UNCONFIRMED 覆写为 FAILED");
+            assertEquals(1, queue.actionCount(), "待核对计数必须保持，不可解除防重投保护");
+            var journal = (DeliveryJournal) ReflectionTestUtils.getField(queue, "journal");
+            assertNotNull(journal);
+            assertTrue(journal.blocked("job51", "key-42", 42L), "迟到普通失败后防重投检查必须仍然返回 blocked=true");
+            var duplicate = assertThrows(IllegalStateException.class,
+                    () -> queue.enqueue("job51", "retry_same_job_42", item(42)));
+            assertTrue(duplicate.getMessage().contains("核对"), duplicate.getMessage());
+            assertEquals(1, calls.get());
+        } finally {
+            release.countDown();
+            queue.shutdown();
+        }
+    }
+
+    @Test
+    void lateImageFailureAfterUploadTimeoutMustNotDowngradeUnconfirmedToFailed() throws Exception {
+        var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        var uploading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var finished = new CountDownLatch(1);
+        var queue = open((platform, request) -> {
+            DeliveryAttempt.imageChat();
+            DeliveryAttempt.upload();
+            DeliveryAttempt.receipt();
+            uploading.countDown();
+            await(release);
+            try {
+                return Map.of("success", true, "imageResumeStatus", "FAILED", "message", "上传后网络断开");
+            } finally {
+                finished.countDown();
+            }
+        });
+        ReflectionTestUtils.setField(queue, "deliveryClock", (java.util.function.LongSupplier) clock::get);
+        try {
+            var receipt = queue.enqueue("job51", "late_img_fail_req", item(43));
+            await(uploading);
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(91));
+            done(queue);
+
+            release.countDown();
+            await(finished);
+            Thread.sleep(150);
+
+            assertEquals("UNCONFIRMED", new JdbcTemplate(source).queryForObject(
+                    "SELECT image_status FROM manual_deliver_queue_record WHERE item_id=?",
+                    String.class, receipt.itemId()), "上传超时后迟到的普通失败结果不可降级覆盖 UNCONFIRMED");
+            assertEquals(1, queue.actionCount());
+        } finally {
+            release.countDown();
+            queue.shutdown();
+        }
+    }
+
+    @Test
+    void boundaryRaceBetweenTimeoutAndImageReceiptNeverLeavesUnconfirmed() throws Exception {
+        for (int round = 0; round < 10; round++) {
+            var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+            var uploading = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var pollCount = new java.util.concurrent.atomic.AtomicInteger();
+            var queue = open((platform, request) -> {
+                DeliveryAttempt.imageChat();
+                DeliveryAttempt.upload();
+                DeliveryAttempt.receipt();
+                uploading.countDown();
+                await(release);
+                return Map.of("success", true, "imageResumeStatus", "SENT", "message", "临界点图简送达");
+            });
+            ReflectionTestUtils.setField(queue, "deliveryClock", (java.util.function.LongSupplier) () -> {
+                int step = pollCount.incrementAndGet();
+                if (step == 2 && uploading.getCount() == 0) {
+                    // 在判超时的同一临界时刻放行虚拟线程返回 SENT，制造原 expired 锁外竞态窗口
+                    release.countDown();
+                    return clock.get() + TimeUnit.SECONDS.toNanos(91);
+                }
+                return clock.get();
+            });
+            try {
+                int jobId = 100 + round;
+                var receipt = queue.enqueue("job51", "race_req_" + round, item(jobId));
+                await(uploading);
+                done(queue);
+                var jdbc = new JdbcTemplate(source);
+                assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                    while (!"SENT".equals(jdbc.queryForObject(
+                            "SELECT image_status FROM manual_deliver_queue_record WHERE item_id=?",
+                            String.class, receipt.itemId()))) {
+                        Thread.sleep(10);
+                    }
+                });
+                assertEquals("SUCCESS", jdbc.queryForObject(
+                        "SELECT status FROM manual_deliver_queue_record WHERE item_id=?",
+                        String.class, receipt.itemId()));
+                assertEquals(0, queue.actionCount(), "第 " + round + " 轮临界点送达不得残留待核对");
+            } finally {
+                release.countDown();
+                queue.shutdown();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {1005L, 1015L, 1060L})
+    void realClockBoundaryPlainFailurePastDeadlinePreservesDuplicateDeliveryProtection(long delayMs) throws Exception {
+        source.setUrl("jdbc:sqlite:" + temp.resolve("queue.db"));
+        var adapter = mock(PlatformJobAdapter.class);
+        when(adapter.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true).build());
+        when(adapter.platform()).thenReturn("job51");
+        when(adapter.getJobById(anyLong())).thenAnswer(call -> {
+            long id = call.getArgument(0);
+            return CanonicalJob.builder().id(id).platform("job51").jobKey("key-" + id).build();
+        });
+        PlatformDeliveryExecutor shortTimeoutPlugin = new PlatformDeliveryExecutor() {
+            public String platformKey() { return "job51"; }
+            public Integer configuredLimit() { return 10; }
+            public int timeoutSeconds() { return 1; }
+            public Map<String, Object> deliver(BatchDeliverItemRequest item, java.util.function.BooleanSupplier cancelled) {
+                calls.incrementAndGet();
+                DeliveryAttempt.submit("已点击发送");
+                DeliveryAttempt.receipt();
+                try { Thread.sleep(delayMs); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                return Map.of("success", false, "message", "临界超时普通失败");
+            }
+        };
+        var queue = new ManualBatchDeliverService(
+                List.of(shortTimeoutPlugin), null, 0, 0,
+                new PlatformJobAdapterRegistry(List.of(adapter)), mock(ApplicationTrackerService.class));
+        ReflectionTestUtils.setField(queue, "dataSource", source);
+        ReflectionTestUtils.setField(queue, "coordinator", coordinator);
+        queue.recoverJournal();
+        try {
+            long jobId = 300 + delayMs;
+            var receipt = queue.enqueue("job51", "boundary_fail_" + delayMs, item((int) jobId));
+            done(queue);
+            Thread.sleep(200);
+            var jdbc = new JdbcTemplate(source);
+            assertEquals("UNCONFIRMED", jdbc.queryForObject(
+                    "SELECT status FROM manual_deliver_queue_record WHERE item_id=?",
+                    String.class, receipt.itemId()), "超过 1s 期限后返回的普通失败（" + delayMs + "ms）必须保持 UNCONFIRMED");
+            var journal = (DeliveryJournal) ReflectionTestUtils.getField(queue, "journal");
+            assertNotNull(journal);
+            assertTrue(journal.blocked("job51", "key-" + jobId, jobId));
+            assertThrows(IllegalStateException.class,
+                    () -> queue.enqueue("job51", "retry_boundary_" + delayMs, item((int) jobId)));
+        } finally {
+            queue.shutdown();
+        }
+    }
 }

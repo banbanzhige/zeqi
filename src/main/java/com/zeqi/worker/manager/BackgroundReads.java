@@ -222,6 +222,20 @@ public final class BackgroundReads {
                         read(() -> { page.waitForTimeout(10); return null; });
                     } while (System.nanoTime() < until);
                 }
+                if (navigation && matches != null && settleMillis > 0) {
+                    // 若固定首屏等待结束时匹配接口仍未到达或仍在途，在解绑监听前补等最多 1800ms，收到即提前结束。
+                    long graceUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1800);
+                    while (System.nanoTime() < graceUntil) {
+                        boolean satisfied = read(() -> {
+                            if (page.isClosed()) throw new IllegalStateException("后台采集页已关闭");
+                            if (!finished.isEmpty() && pending.isEmpty()) return true;
+                            page.waitForTimeout(15);
+                            return !finished.isEmpty() && pending.isEmpty();
+                        });
+                        if (satisfied) break;
+                        pause(page, 45);
+                    }
+                }
                 int count = read(() -> {
                     if (page.isClosed()) throw new IllegalStateException("后台采集页已关闭");
                     detach();

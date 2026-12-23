@@ -399,6 +399,102 @@ class Job51WorkbenchP5B3Test {
         assertEquals("140200", svc.normalizeOptionCode("jobArea", "140200"));
     }
 
+    @Test
+    void rescanSelfHealsLegacyPlaceholderDetailLinkWithoutTouchingUpdateTime() {
+        Job51Service svc = service();
+        String originalUpdateTime = "2026-12-20T10:00:00";
+        // 模拟历史入库的 /pc/jobdetail?jobId=... 异常兜底链接且无 JD 正文
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, last_detail_fetched_at, update_time)
+                VALUES (173710967, '运维工程师', '某科技', 'https://we.51job.com/pc/jobdetail?jobId=173710967', '2026-12-22T23:55:00', ?)
+                """, originalUpdateTime);
+
+        Job51Entity rescan = new Job51Entity();
+        rescan.setJobId(173710967L);
+        rescan.setJobTitle("运维工程师");
+        rescan.setJobSalaryText("1-1.5万");
+        rescan.setJobArea("成都-高新区");
+        rescan.setJobLink("https://jobs.51job.com/chengdu/173710967.html");
+
+        Job51Service.UpsertObservationResult res = svc.upsertObservedJob(rescan, "运维工程师", false);
+        assertNotNull(res);
+        assertFalse(res.isNew());
+        assertTrue(res.linkRepaired(), "历史 /pc/jobdetail 兜底链接被真实详情链接替换时应标记 linkRepaired");
+        Job51Entity after = svc.getJob51ById(173710967L);
+        assertEquals("https://jobs.51job.com/chengdu/173710967.html", after.getJobLink());
+        assertEquals("1-1.5万", after.getJobSalaryText());
+        assertEquals("成都-高新区", after.getJobArea());
+        assertEquals(originalUpdateTime, after.getUpdateTime(), "复扫自愈链接绝不可篡改 update_time");
+
+        // 即使尚在详情冷却期内，只要链接刚被修复且缺 JD，就应允许本轮立即重试补抓详情
+        assertTrue(com.zeqi.worker.job51.Job51.isEligibleForJob51Detail(
+                after, false, res.linkRepaired(), false,
+                LocalDateTime.of(2026, 12, 22, 0, 0), Set.of()));
+        assertFalse(com.zeqi.worker.job51.Job51.isEligibleForJob51Detail(
+                after, false, false, false,
+                LocalDateTime.of(2026, 12, 22, 0, 0), Set.of()),
+                "未修复链接且在冷却期内的老岗仍应遵守冷却保护");
+    }
+
+    @Test
+    void rescanAndCardHrefSelectionRejectCrossJobIdAndNonOfficialLinks() {
+        Job51Service svc = service();
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, update_time)
+                VALUES (123456789, '运维工程师', '甲公司', 'https://jobs.51job.com/all/123456789.html', '2026-12-20T10:00:00')
+                """);
+
+        // 1) 静态工具方法必须拒绝跨岗 ID 与非官方域名
+        assertFalse(com.zeqi.worker.job51.Job51.isBetterJobLink(
+                "https://jobs.51job.com/chengdu/987654321.html",
+                "https://jobs.51job.com/all/123456789.html"));
+        assertFalse(com.zeqi.worker.job51.Job51.isBetterJobLink(
+                "https://jobs.51job.com/chengdu/987654321.html",
+                "https://jobs.51job.com/all/123456789.html", 123456789L));
+        assertFalse(com.zeqi.worker.job51.Job51.isBetterJobLink(
+                "https://evil.example.com/chengdu/123456789.html",
+                "https://jobs.51job.com/all/123456789.html", 123456789L));
+        assertFalse(com.zeqi.worker.job51.Job51.isBetterJobLink(
+                "https://jobs.51job.com@evil.example.com/chengdu/123456789.html",
+                "https://jobs.51job.com/all/123456789.html", 123456789L));
+        assertTrue(com.zeqi.worker.job51.Job51.isBetterJobLink(
+                "https://jobs.51job.com/chengdu/123456789.html?s=sou&kw=运维",
+                "https://jobs.51job.com/all/123456789.html", 123456789L));
+
+        assertEquals("https://jobs.51job.com/all/123456789.html",
+                com.zeqi.worker.job51.Job51.selectVerifiedCardHref(
+                        List.of("https://evil.example.com/chengdu/123456789.html",
+                                "https://jobs.51job.com/chengdu/987654321.html"),
+                        123456789L));
+        assertEquals("https://jobs.51job.com/chengdu-slq/123456789.html?s=sou",
+                com.zeqi.worker.job51.Job51.selectVerifiedCardHref(
+                        List.of("https://evil.example.com/chengdu/123456789.html",
+                                "https://jobs.51job.com/chengdu-slq/123456789.html?s=sou"),
+                        123456789L));
+
+        // 2) 复扫入库必须阻止其他岗位地址与外部域名覆盖既有链接
+        Job51Entity wrongIdIncoming = new Job51Entity();
+        wrongIdIncoming.setJobId(123456789L);
+        wrongIdIncoming.setJobLink("https://jobs.51job.com/chengdu/987654321.html");
+        svc.upsertObservedJob(wrongIdIncoming, "运维", false);
+        assertEquals("https://jobs.51job.com/all/123456789.html",
+                svc.getJob51ById(123456789L).getJobLink());
+
+        Job51Entity evilHostIncoming = new Job51Entity();
+        evilHostIncoming.setJobId(123456789L);
+        evilHostIncoming.setJobLink("https://evil.example.com/chengdu/123456789.html");
+        svc.upsertObservedJob(evilHostIncoming, "运维", false);
+        assertEquals("https://jobs.51job.com/all/123456789.html",
+                svc.getJob51ById(123456789L).getJobLink());
+
+        Job51Entity validCityIncoming = new Job51Entity();
+        validCityIncoming.setJobId(123456789L);
+        validCityIncoming.setJobLink("https://jobs.51job.com/chengdu/123456789.html");
+        svc.upsertObservedJob(validCityIncoming, "运维", false);
+        assertEquals("https://jobs.51job.com/chengdu/123456789.html",
+                svc.getJob51ById(123456789L).getJobLink());
+    }
+
     private void migrate() {
         new ScoringSchemaInitializer(dataSource).ensureSchema();
     }

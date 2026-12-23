@@ -1288,6 +1288,7 @@ public class ScoringSchemaInitializer {
                     external_url TEXT,
                     claim_status TEXT NOT NULL DEFAULT 'PENDING',
                     raw_source TEXT,
+                    has_im_chat INTEGER NOT NULL DEFAULT 0,
                     card_type TEXT NOT NULL DEFAULT 'NONE',
                     followup_state TEXT NOT NULL DEFAULT 'NONE',
                     manual_followup_locked INTEGER NOT NULL DEFAULT 0,
@@ -1300,6 +1301,7 @@ public class ScoringSchemaInitializer {
         boolean addedInviteAcked = !commCols.contains("invite_acked");
         boolean addedInterviewEventKey = !commCols.contains("interview_event_key");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "delivery_event_id", "TEXT");
+        addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "has_im_chat", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "card_type", "TEXT NOT NULL DEFAULT 'NONE'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "followup_state", "TEXT NOT NULL DEFAULT 'NONE'");
         addColumnIfMissing(stmt, commCols, "platform_comm_snapshot", "manual_followup_locked", "INTEGER NOT NULL DEFAULT 0");

@@ -67,10 +67,10 @@ public class StaticResourceConfiguration implements WebMvcConfigurer {
 
         String[] locationArray = locations.toArray(String[]::new);
 
-        // 带内容哈希的 Next.js 构建产物长期强缓存，切换平台页面时 0 网络开销
+        // Next.js 构建产物走 no-cache（本地毫秒级 304 校验），避免开发重建或异常中断导致损坏分片被 immutable 长期锁死
         registry.addResourceHandler("/_next/static/**")
                 .addResourceLocations(toSubLocations(locations, "_next/static/"))
-                .setCacheControl(CacheControl.maxAge(365, TimeUnit.DAYS).cachePublic().immutable());
+                .setCacheControl(CacheControl.noCache());
 
         // 平台 Logo、品牌图标与插画资源启用浏览器缓存，避免扫描或切换平台时重复校验卡加载
         registry.addResourceHandler("/logos/**")

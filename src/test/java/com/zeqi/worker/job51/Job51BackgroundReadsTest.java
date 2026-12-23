@@ -192,7 +192,7 @@ class Job51BackgroundReadsTest {
                                 : "{\"data\":{\"items\":[]}}";
                         route.fulfill(new Route.FulfillOptions().setContentType("application/json").setBody(content));
                         return;
-                    } else if (url.endsWith("/pc/jobdetail?jobId=1001")) {
+                    } else if (url.endsWith("/all/1001.html") || url.endsWith("/pc/jobdetail?jobId=1001")) {
                         html = "<div class='job_msg'>独立详情</div>";
                     } else {
                         route.abort();
@@ -232,6 +232,77 @@ class Job51BackgroundReadsTest {
             verify(db).updateDetailFields(1001L, "独立详情", null, null, null);
             verify(db, never()).reserveDeliverAttempt(anyLong());
             assertEquals(1, manager.callOnPlaywright(() -> context.pages().size()));
+            assertFalse(manager.hasPendingBrowserEvents());
+        } finally {
+            try { manager.runOnPlaywright(driver::close); } finally { manager.destroy(); }
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
+    void realWorkerCapturesDelayed1300msSearchApiResponseBeforeDetach() throws Exception {
+        var manager = new PlaywrightManager();
+        var owner = manager.callOnPlaywright(Thread::currentThread);
+        var violation = new AtomicBoolean();
+        Playwright driver = manager.callOnPlaywright(() -> Playwright.create(new Playwright.CreateOptions()
+                .setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1"))));
+        try (var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
+            var context = manager.callOnPlaywright(() -> {
+                var ctx = driver.chromium().launch(new BrowserType.LaunchOptions()
+                        .setExecutablePath(Path.of(System.getenv("BOSS_TEST_CHROME"))).setHeadless(true)).newContext();
+                ctx.route("**/*", route -> {
+                    String url = route.request().url();
+                    if (url.contains("/pc/search")) {
+                        String html = """
+                                <div class="joblist-item"><a class="jname" id="card" sensorsdata='{"jobId":2001}'>慢接口运维岗</a></div>
+                                <button class="ss" onclick="setTimeout(() => fetch('/api/job/search-pc?requestId=delayed1300'), 1300)">排序</button>
+                                """;
+                        route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody(html));
+                    } else if (url.contains("/api/job/search-pc")) {
+                        String json = """
+                                {"status":"1","resultbody":{"job":{"items":[{
+                                  "jobId":"2001",
+                                  "jobName":"慢接口运维岗",
+                                  "jobHref":"//jobs.51job.com/chengdu/2001.html",
+                                  "provideSalaryString":"8-12K",
+                                  "jobAreaString":"成都-高新区",
+                                  "fullCompanyName":"慢响应科技",
+                                  "jobDescribe":"负责Linux服务器运维与自动化巡检"
+                                }]}}}
+                                """;
+                        route.fulfill(new Route.FulfillOptions().setContentType("application/json").setBody(json));
+                    } else {
+                        route.abort();
+                    }
+                });
+                return ctx;
+            });
+            var page = manager.callOnPlaywright(() -> owned(Page.class, context.newPage(), owner, violation));
+            var db = mock(Job51Service.class);
+            var captured = new ArrayList<Job51Entity>();
+            when(db.upsertObservedJob(any(), anyString(), anyBoolean())).thenAnswer(inv -> {
+                Job51Entity job = inv.getArgument(0);
+                captured.add(job);
+                return new Job51Service.UpsertObservationResult(job, true, false);
+            });
+            var config = new Job51Config();
+            config.setKeywords(List.of("ops"));
+            config.setMonitorMaxScan(1);
+            config.setMonitorDetailClickLimit(0);
+            var worker = new Job51(db);
+            worker.setPage(page);
+            worker.setConfig(config);
+            worker.prepare();
+            tasks.submit(() -> manager.callReadOnlyMonitor("51job", () -> false,
+                    () -> worker.execute(Job51.ExecutionMode.MONITOR_SCAN, false), ignored -> false)).get(30, TimeUnit.SECONDS);
+
+            assertFalse(violation.get());
+            assertEquals(1, captured.size());
+            Job51Entity job = captured.getFirst();
+            assertEquals(2001L, job.getJobId());
+            assertEquals("8-12K", job.getJobSalaryText(), "1300ms 迟到的搜索接口响应必须在解绑监听前被捕获");
+            assertEquals("负责Linux服务器运维与自动化巡检", job.getJobDescription());
+            assertEquals("https://jobs.51job.com/chengdu/2001.html", job.getJobLink());
             assertFalse(manager.hasPendingBrowserEvents());
         } finally {
             try { manager.runOnPlaywright(driver::close); } finally { manager.destroy(); }

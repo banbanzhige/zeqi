@@ -54,6 +54,7 @@ export type Activity = {
     pausedByRisk?: boolean
     pausedByWaterline?: boolean
     accountMismatchWarning?: boolean
+    exclusiveReadReason?: string
     recentRuns?: History[]
   }
 }
@@ -84,8 +85,19 @@ export type QueueSnapshot = {
   zoneId: string
   activities: Activity[]
   plans: Partial<Record<PlatformId, Plan>>
-  coordinator: { browserCapacity: number; browserUsed: number; activePlatform?: PlatformId; waiting?: number
-    capacityMode?: 'AUTO' | 'ALL' | 'CUSTOM'; configuredCapacity?: number }
+  coordinator: {
+    browserCapacity: number
+    browserUsed: number
+    activePlatform?: PlatformId
+    activePlatformLabel?: string
+    activePlatformLabels?: string[]
+    hasExclusiveRun?: boolean
+    exclusivePlatformLabel?: string
+    activities?: Array<{ platform: string; runId: number; operation: string; usingBrowser: boolean }>
+    waiting?: number
+    capacityMode?: 'AUTO' | 'ALL' | 'CUSTOM'
+    configuredCapacity?: number
+  }
   deliveries: Array<{ platform: PlatformId; snapshot: BatchDeliverSnapshot }>
   latestDeliveries: DeliveryRecord[]
   issues: DeliveryRecord[]

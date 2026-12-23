@@ -65,6 +65,17 @@ pub(crate) fn append_fallback_launcher_log(line: &str) {
     append_launcher_log(&log_file, line);
 }
 
+pub(crate) fn log_launcher_event(app: &AppHandle, line: &str) {
+    let state = app.state::<AppState>();
+    let dir = state
+        .layout
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|l| l.logs_dir.clone()))
+        .unwrap_or_else(fallback_logs_dir);
+    append_launcher_log(&dir.join("launcher.log"), line);
+}
+
 fn append_launcher_log(log_path: &Path, line: &str) {
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);

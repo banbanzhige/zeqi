@@ -1080,6 +1080,7 @@ public class PlatformCommSyncService {
         String mergedClaim = claimStatusRank(legacy.getClaimStatus()) > claimStatusRank(primary.getClaimStatus())
                 ? legacy.getClaimStatus() : primary.getClaimStatus();
         String mergedSource = mergeSnapshotRawSource(primary.getRawSource(), legacy.getRawSource());
+        boolean mergedHasImChat = hasRealZhilianImChat(primary) || hasRealZhilianImChat(legacy);
         String mergedCard = pickHigherPriorityCardType(primary.getCardType(), legacy.getCardType());
         boolean primaryInvite = COMM_INTERVIEW_INVITED.equals(primary.getCommStatus());
         boolean legacyInvite = COMM_INTERVIEW_INVITED.equals(legacy.getCommStatus());
@@ -1176,6 +1177,7 @@ public class PlatformCommSyncService {
                 .set("unread_count", mergedUnread)
                 .set("claim_status", mergedClaim)
                 .set(!isBlank(mergedSource), "raw_source", clamp(mergedSource, 40))
+                .set(mergedHasImChat, "has_im_chat", 1)
                 .set("card_type", mergedCard)
                 .set("invite_acked", mergedInviteAcked)
                 .set("interview_evidence", mergedInterviewEvidence)
@@ -2928,6 +2930,8 @@ public class PlatformCommSyncService {
             entity.setExternalUrl(extUrl);
             entity.setClaimStatus(claimStatus);
             entity.setRawSource(clamp(item.rawSource(), 40));
+            entity.setHasImChat((item.hasImChat() || isZhilianImSource(item.rawSource())
+                    || (extUrl != null && extUrl.contains("/im"))) ? 1 : 0);
             entity.setDeliveryEventId(item.deliveryEventId());
             entity.setCardType(incomingCard);
             entity.setInviteAcked(INVITE_ACK_INITIAL);
@@ -3060,6 +3064,8 @@ public class PlatformCommSyncService {
                 .set("external_url", extUrl)
                 .set("claim_status", claimStatus)
                 .set(!isBlank(source), "raw_source", clamp(source, 40))
+                .set(hasRealZhilianImChat(existing) || item.hasImChat() || isZhilianImSource(item.rawSource())
+                        || (extUrl != null && extUrl.contains("/im")), "has_im_chat", 1)
                 .set(!isBlank(item.deliveryEventId()), "delivery_event_id", item.deliveryEventId())
                 .set("card_type", mergedCard)
                 .set("invite_acked", nextInviteAcked)
@@ -3411,13 +3417,27 @@ public class PlatformCommSyncService {
         };
     }
 
+    public static boolean isZhilianImSource(String rawSource) {
+        if (rawSource == null) return false;
+        String norm = rawSource.trim();
+        return "ZHILIAN_IM".equalsIgnoreCase(norm) || "ZHILIAN_IM_DELIVERED".equalsIgnoreCase(norm);
+    }
+
+    /** 智联记录是否已核实存在真实聊天会话（独立保留 hasImChat，避免被投递凭证来源覆盖）。 */
+    public static boolean hasRealZhilianImChat(PlatformCommSnapshotEntity e) {
+        if (e == null) return false;
+        if (Integer.valueOf(1).equals(e.getHasImChat())) return true;
+        if (isZhilianImSource(e.getRawSource())) return true;
+        return !isBlank(e.getExternalUrl()) && e.getExternalUrl().contains("/im");
+    }
+
     public static String resolveChatUrl(PlatformCommSnapshotEntity e) {
         if (e == null) return "";
-        if ("ZHILIAN_IM".equals(e.getRawSource())) {
+        String platform = ScoringModels.normalizePlatform(e.getPlatform());
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && hasRealZhilianImChat(e)) {
             return "https://i.zhaopin.com/im";
         }
         String url = !isBlank(e.getExternalUrl()) ? e.getExternalUrl().trim() : "";
-        String platform = ScoringModels.normalizePlatform(e.getPlatform());
         if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
             return switch (Objects.toString(e.getRawSource(), "")) {
                 case "WPIN_INTERVIEW" -> "https://www.wpinjobs.com/personal/jobs_interview.htm";

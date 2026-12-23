@@ -109,7 +109,7 @@ public class ZhilianMonitorScheduler {
         boolean readOnly = !Boolean.TRUE.equals(config.getAutoDeliver());
         if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)
                 && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(PLATFORM))) {
-            lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
+            lastMessage = monitorCoordinator.describeMonitorWaitMessage(PLATFORM, readOnly ? null : "开启了自动投递");
             return;
         }
 
@@ -241,7 +241,7 @@ public class ZhilianMonitorScheduler {
         if (monitorCoordinator.isAnotherPlatformRunning(PLATFORM)
                 && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(PLATFORM))) {
             resp.put("success", false);
-            resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+            resp.put("message", monitorCoordinator.describeBusyMessage(PLATFORM, readOnly ? null : "开启了自动投递"));
             return resp;
         }
         if (!scanClaimed.compareAndSet(false, true)) {

@@ -375,11 +375,9 @@ public class PlaywrightManager {
      */
     public String getBrowserBusyReason() {
         if (monitorCoordinator != null) {
-            String activePlatform = monitorCoordinator.getActiveBrowserPlatform();
-            if (activePlatform != null && !activePlatform.isBlank()) {
-                return "当前正在执行「" + com.zeqi.application.scoring.dto.ScoringModels.platformLabel(activePlatform) + "」采集或同步任务";
+            if (monitorCoordinator.isBrowserInUse()) {
+                return "当前正在执行「" + monitorCoordinator.formatActiveBrowserPlatforms() + "」采集或同步任务";
             }
-            if (monitorCoordinator.isBrowserInUse()) return "当前有多个平台正在采集或同步";
             if (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.isBrowserMaintenanceLocked()) {
                 return "当前正在执行系统维护或浏览器重启";
             }
@@ -985,9 +983,95 @@ public class PlaywrightManager {
         }
     }
 
+    private final java.util.concurrent.atomic.AtomicLong lastOsFocusRequestNs = new java.util.concurrent.atomic.AtomicLong(0L);
+
     private void bringPageToFront(Page page) {
         if (page == null) return;
         page.bringToFront();
+        restoreAndFocusBrowserWindow(page);
+    }
+
+    /** 仅用于用户主动发起的登录/扫码前台页：先经 CDP 取消最小化，再在 Windows 尝试置前或闪烁任务栏提醒。 */
+    private void restoreAndFocusBrowserWindow(Page page) {
+        if (page == null || context == null || browserClosed) return;
+        CDPSession cdp = null;
+        try {
+            cdp = context.newCDPSession(page);
+            if (cdp != null) {
+                com.google.gson.JsonObject winResp = cdp.send("Browser.getWindowForTarget");
+                if (winResp != null && winResp.has("windowId")) {
+                    int windowId = winResp.get("windowId").getAsInt();
+                    String state = winResp.has("bounds") && winResp.getAsJsonObject("bounds").has("windowState")
+                            ? winResp.getAsJsonObject("bounds").get("windowState").getAsString()
+                            : "";
+                    if ("minimized".equalsIgnoreCase(state)) {
+                        com.google.gson.JsonObject bounds = new com.google.gson.JsonObject();
+                        bounds.addProperty("windowState", "normal");
+                        com.google.gson.JsonObject params = new com.google.gson.JsonObject();
+                        params.addProperty("windowId", windowId);
+                        params.add("bounds", bounds);
+                        cdp.send("Browser.setWindowBounds", params);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cdp != null) {
+                try { cdp.detach(); } catch (Exception ignored) {}
+            }
+        }
+        ActiveBrowserSession session = activeBrowserSession;
+        if (session == null || !System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win")) {
+            return;
+        }
+        long now = System.nanoTime();
+        long prev = lastOsFocusRequestNs.get();
+        if (now - prev < TimeUnit.MILLISECONDS.toNanos(1500) || !lastOsFocusRequestNs.compareAndSet(prev, now)) {
+            return;
+        }
+        String targetExe = session.browser().executablePath().toString();
+        Thread.startVirtualThread(() -> focusControlledBrowserWindowOnWindows(targetExe));
+    }
+
+    private void focusControlledBrowserWindowOnWindows(String targetExecutablePath) {
+        try {
+            List<Long> pids = ProcessHandle.current().descendants()
+                    .filter(ProcessHandle::isAlive)
+                    .filter(ph -> ph.info().command()
+                            .map(cmd -> cmd.equalsIgnoreCase(targetExecutablePath))
+                            .orElse(false))
+                    .map(ProcessHandle::pid)
+                    .limit(16)
+                    .toList();
+            if (pids.isEmpty()) return;
+            String pidList = pids.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(","));
+            String script = """
+                    Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ZqWinFocus { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h); [StructLayout(LayoutKind.Sequential)] public struct FLASHWINFO { public uint cbSize; public IntPtr hwnd; public uint dwFlags; public uint uCount; public uint dwTimeout; } [DllImport("user32.dll")] public static extern bool FlashWindowEx(ref FLASHWINFO f); }'
+                    foreach ($id in @(%s)) {
+                      $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+                      if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {
+                        $h = $p.MainWindowHandle
+                        if ([ZqWinFocus]::IsIconic($h)) { [void][ZqWinFocus]::ShowWindow($h, 9) }
+                        if (-not [ZqWinFocus]::SetForegroundWindow($h)) {
+                          $f = New-Object ZqWinFocus+FLASHWINFO
+                          $f.cbSize = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($f)
+                          $f.hwnd = $h; $f.dwFlags = 3; $f.uCount = 4; $f.dwTimeout = 0
+                          [void][ZqWinFocus]::FlashWindowEx([ref]$f)
+                        }
+                        break
+                      }
+                    }
+                    """.formatted(pidList);
+            Process proc = new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            if (!proc.waitFor(4, TimeUnit.SECONDS)) {
+                proc.destroyForcibly();
+            }
+        } catch (Exception e) {
+            log.debug("置前或闪烁受控浏览器窗口失败（不影响扫码）: {}", e.getMessage());
+        }
     }
 
     public boolean isPlatformReady(String platform) {
@@ -3824,7 +3908,7 @@ public class PlaywrightManager {
             clearLoginInteraction("wpin");
             runOnPlaywright(() -> {
                 if (wpinPage != null && !wpinPage.isClosed()) {
-                    wpinPage.bringToFront();
+                    bringPageToFront(wpinPage);
                 }
             });
             return;
@@ -3836,7 +3920,7 @@ public class PlaywrightManager {
                 wpinPage.setDefaultTimeout(DEFAULT_TIMEOUT);
                 attachDiagnosticResponseListener("wpin", wpinPage);
             }
-            wpinPage.bringToFront();
+            bringPageToFront(wpinPage);
             String currentUrl = "";
             try { currentUrl = wpinPage.url(); } catch (Exception ignored) {}
             if (freshLogin || !directToLogin || currentUrl == null || !currentUrl.toLowerCase(Locale.ROOT).contains("/members/login")) {
@@ -3844,7 +3928,7 @@ public class PlaywrightManager {
                         .setTimeout(35_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             }
-            wpinPage.bringToFront();
+            bringPageToFront(wpinPage);
         });
     }
 
@@ -4064,7 +4148,7 @@ public class PlaywrightManager {
             clearLoginInteraction("gxrc");
             runOnPlaywright(() -> {
                 if (gxrcPage != null && !gxrcPage.isClosed()) {
-                    gxrcPage.bringToFront();
+                    bringPageToFront(gxrcPage);
                 }
             });
             return;
@@ -4076,7 +4160,7 @@ public class PlaywrightManager {
                 gxrcPage.setDefaultTimeout(DEFAULT_TIMEOUT);
                 attachDiagnosticResponseListener("gxrc", gxrcPage);
             }
-            gxrcPage.bringToFront();
+            bringPageToFront(gxrcPage);
             String currentUrl = "";
             try { currentUrl = gxrcPage.url(); } catch (Exception ignored) {}
             if (freshLogin || !directToLogin || !com.zeqi.worker.gxrc.GxrcReadPage.isLoginUrl(currentUrl)) {
@@ -4084,7 +4168,7 @@ public class PlaywrightManager {
                         .setTimeout(35_000)
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             }
-            gxrcPage.bringToFront();
+            bringPageToFront(gxrcPage);
         });
     }
 

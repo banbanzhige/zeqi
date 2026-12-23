@@ -627,7 +627,7 @@ public class JobController {
             if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning(ScoringModels.PLATFORM_JOB51)
                     && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan(ScoringModels.PLATFORM_JOB51))) {
                 response.put("success", false);
-                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("message", monitorCoordinator.describeBusyMessage(ScoringModels.PLATFORM_JOB51, readOnly ? null : "开启了自动投递"));
                 response.put("status", "busy");
                 return ResponseEntity.badRequest().body(response);
             }

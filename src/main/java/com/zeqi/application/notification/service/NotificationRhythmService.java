@@ -18,6 +18,7 @@ import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.platform.ZhilianJobKey;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
 import com.zeqi.application.scoring.service.BossRecommendationService;
 import com.zeqi.application.scoring.service.JobChangeLogService;
@@ -639,6 +640,9 @@ public class NotificationRhythmService {
         Map<String, String> jobNameByPlatformRowId = new HashMap<>();
         Map<String, String> jobNameByPlatformKey = new HashMap<>();
         Map<String, String> uniqueJobNameByPlatformPrefix = new HashMap<>();
+        Map<String, String> jobUrlByPlatformRowId = new HashMap<>();
+        Map<String, String> jobUrlByPlatformKey = new HashMap<>();
+        Map<String, String> uniqueJobUrlByPlatformPrefix = new HashMap<>();
 
         List<PlatformJobAdapter> adapters = adapterRegistry != null ? adapterRegistry.listAllAdapters() : List.of();
         for (PlatformJobAdapter adapter : adapters) {
@@ -674,7 +678,33 @@ public class NotificationRhythmService {
                         int colon = jobKey.indexOf(':');
                         String prefixId = colon > 0 ? jobKey.substring(0, colon).trim() : jobKey;
                         if (!prefixId.isEmpty()) {
-                            registerUniqueTitle(uniqueJobNameByPlatformPrefix, normPlatform + ":" + prefixId, cleanTitle);
+                            registerUniqueValue(uniqueJobNameByPlatformPrefix, normPlatform + ":" + prefixId, cleanTitle);
+                        }
+                        if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
+                            String suffix = ZhilianJobKey.extractNumericSuffix(jobKey);
+                            if (notBlank(suffix)) {
+                                registerUniqueValue(uniqueJobNameByPlatformPrefix, normPlatform + ":" + suffix, cleanTitle);
+                            }
+                        }
+                    }
+                }
+                if (notBlank(cj.getJobUrl())) {
+                    String cleanUrl = cj.getJobUrl().trim();
+                    if (cj.getId() != null) {
+                        jobUrlByPlatformRowId.putIfAbsent(normPlatform + "#" + cj.getId(), cleanUrl);
+                    }
+                    if (notBlank(jobKey)) {
+                        jobUrlByPlatformKey.putIfAbsent(normPlatform + ":" + jobKey, cleanUrl);
+                        int colon = jobKey.indexOf(':');
+                        String prefixId = colon > 0 ? jobKey.substring(0, colon).trim() : jobKey;
+                        if (!prefixId.isEmpty()) {
+                            registerUniqueValue(uniqueJobUrlByPlatformPrefix, normPlatform + ":" + prefixId, cleanUrl);
+                        }
+                        if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
+                            String suffix = ZhilianJobKey.extractNumericSuffix(jobKey);
+                            if (notBlank(suffix)) {
+                                registerUniqueValue(uniqueJobUrlByPlatformPrefix, normPlatform + ":" + suffix, cleanUrl);
+                            }
                         }
                     }
                 }
@@ -733,10 +763,14 @@ public class NotificationRhythmService {
         int trackerStaleDays = Math.max(1, Math.min(30, policy.getDigestTrackerStaleDays()));
 
         List<DigestCommReminderRow> replyOverdueRows = policy.isDigestIncludeCommReminders()
-                ? queryReplyOverdueReminders(now, replyOverdueDays, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix)
+                ? queryReplyOverdueReminders(now, replyOverdueDays,
+                        jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix,
+                        jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix)
                 : List.of();
         List<DigestCommReminderRow> hrSilentRows = policy.isDigestIncludeCommReminders()
-                ? queryHrSilentReminders(now, hrSilentDays, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix)
+                ? queryHrSilentReminders(now, hrSilentDays,
+                        jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix,
+                        jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix)
                 : List.of();
         List<DigestTrackerStaleRow> trackerStaleRows = policy.isDigestIncludeTrackerStale()
                 ? queryTrackerStaleReminders(now, trackerStaleDays)
@@ -944,9 +978,13 @@ public class NotificationRhythmService {
             String companyName,
             String jobName,
             String externalUrl,
+            String chatUrl,
+            boolean fallbackListPage,
             long elapsedDays,
             LocalDateTime lastActivityAt
     ) {}
+
+    record ResolvedCommReminderLink(String url, String chatUrl, boolean fallbackListPage) {}
 
     private record DigestTrackerStaleRow(
             String platform,
@@ -958,14 +996,14 @@ public class NotificationRhythmService {
             LocalDateTime sortTime
     ) {}
 
-    private static final String AMBIGUOUS_JOB_TITLE_SENTINEL = "\0AMBIGUOUS";
+    private static final String AMBIGUOUS_JOB_VALUE_SENTINEL = "\0AMBIGUOUS";
 
-    private static void registerUniqueTitle(Map<String, String> sink, String key, String title) {
+    private static void registerUniqueValue(Map<String, String> sink, String key, String value) {
         String existing = sink.get(key);
         if (existing == null) {
-            sink.put(key, title);
-        } else if (!existing.equals(title)) {
-            sink.put(key, AMBIGUOUS_JOB_TITLE_SENTINEL);
+            sink.put(key, value);
+        } else if (!existing.equals(value)) {
+            sink.put(key, AMBIGUOUS_JOB_VALUE_SENTINEL);
         }
     }
 
@@ -974,7 +1012,10 @@ public class NotificationRhythmService {
             int replyOverdueDays,
             Map<String, String> jobNameByPlatformRowId,
             Map<String, String> jobNameByPlatformKey,
-            Map<String, String> uniqueJobNameByPlatformPrefix
+            Map<String, String> uniqueJobNameByPlatformPrefix,
+            Map<String, String> jobUrlByPlatformRowId,
+            Map<String, String> jobUrlByPlatformKey,
+            Map<String, String> uniqueJobUrlByPlatformPrefix
     ) {
         if (commSnapshotMapper == null) return List.of();
         LocalDateTime oldest = now.minusDays(30);
@@ -998,11 +1039,15 @@ public class NotificationRhythmService {
             if (PlatformCommSyncService.FOLLOWUP_DONE.equalsIgnoreCase(safe(row.getFollowupState()))) continue;
             long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
             String normPlatform = ScoringModels.normalizePlatform(row.getPlatform());
+            ResolvedCommReminderLink link = resolveCommReminderLink(
+                    row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix);
             out.add(new DigestCommReminderRow(
                     normPlatform,
                     notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
                     resolveCommReminderTitle(row, normPlatform, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix),
-                    PlatformCommSyncService.resolveChatUrl(row),
+                    link.url(),
+                    link.chatUrl(),
+                    link.fallbackListPage(),
                     days,
                     row.getLastActivityAt()
             ));
@@ -1016,7 +1061,10 @@ public class NotificationRhythmService {
             int hrSilentDays,
             Map<String, String> jobNameByPlatformRowId,
             Map<String, String> jobNameByPlatformKey,
-            Map<String, String> uniqueJobNameByPlatformPrefix
+            Map<String, String> uniqueJobNameByPlatformPrefix,
+            Map<String, String> jobUrlByPlatformRowId,
+            Map<String, String> jobUrlByPlatformKey,
+            Map<String, String> uniqueJobUrlByPlatformPrefix
     ) {
         if (commSnapshotMapper == null) return List.of();
         LocalDateTime oldest = now.minusDays(Math.max(45, hrSilentDays + 30));
@@ -1042,17 +1090,218 @@ public class NotificationRhythmService {
             if (PlatformCommSyncService.FOLLOWUP_DONE.equalsIgnoreCase(safe(row.getFollowupState()))) continue;
             long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
             String normPlatform = ScoringModels.normalizePlatform(row.getPlatform());
+            ResolvedCommReminderLink link = resolveCommReminderLink(
+                    row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix);
             out.add(new DigestCommReminderRow(
                     normPlatform,
                     notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
                     resolveCommReminderTitle(row, normPlatform, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix),
-                    PlatformCommSyncService.resolveChatUrl(row),
+                    link.url(),
+                    link.chatUrl(),
+                    link.fallbackListPage(),
                     days,
                     row.getLastActivityAt()
             ));
         }
         out.sort(Comparator.comparing(DigestCommReminderRow::lastActivityAt));
         return out;
+    }
+
+    /**
+     * 解析简报沟通提醒的目标链接：
+     * - 各平台优先解析到该条记录对应的具体原岗详情页（本地已关联岗位 job_link → 快照合法原岗链接 → 完整岗位编号构造官方原岗链接），
+     *   避免点击岗位名时只落到平台通用的聊天首页或求职进展列表页；
+     * - 对拥有独立聊天收件箱的会话（Boss / 猎聘 / 智联真实 IM），命中具体原岗链接时同时附带 chatUrl（聊天页入口），
+     *   既支持点岗位名直达具体岗位，也在岗位已关闭时保留一键进入聊天列表的退路；
+     * - 若无法解析出具体原岗链接：真实聊天入口（Boss / 猎聘 / 智联 IM）回落到平台聊天页；智联非 IM 投递反馈则显式标记
+     *   fallbackListPage=true 并输出「查看求职进展」兜底链接。
+     */
+    static ResolvedCommReminderLink resolveCommReminderLink(
+            PlatformCommSnapshotEntity row,
+            String normPlatform,
+            Map<String, String> jobUrlByPlatformRowId,
+            Map<String, String> jobUrlByPlatformKey,
+            Map<String, String> uniqueJobUrlByPlatformPrefix
+    ) {
+        if (row == null) return new ResolvedCommReminderLink("", null, false);
+        String rawUrl = notBlank(row.getExternalUrl()) ? row.getExternalUrl().trim() : "";
+        String localUrl = lookupLocalJobValue(
+                row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix);
+        String specificJobUrl = resolveSpecificCommJobDetailUrl(row, normPlatform, localUrl, rawUrl);
+
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
+            boolean isRealIm = PlatformCommSyncService.hasRealZhilianImChat(row);
+            if (isRealIm) {
+                String chatUrl = PlatformCommSyncService.resolveChatUrl(row);
+                if (notBlank(specificJobUrl)) {
+                    return new ResolvedCommReminderLink(specificJobUrl, chatUrl, false);
+                }
+                return new ResolvedCommReminderLink(chatUrl, null, false);
+            }
+            if (notBlank(specificJobUrl)) {
+                return new ResolvedCommReminderLink(specificJobUrl, null, false);
+            }
+            return new ResolvedCommReminderLink(PlatformCommSyncService.defaultPlatformCommUrl(normPlatform), null, true);
+        }
+
+        String chatUrl = PlatformCommSyncService.resolveChatUrl(row);
+        boolean hasSeparateChatInbox = ScoringModels.PLATFORM_BOSS.equals(normPlatform)
+                || ScoringModels.PLATFORM_LIEPIN.equals(normPlatform);
+        if (notBlank(specificJobUrl)) {
+            String secondaryChat = (hasSeparateChatInbox && notBlank(chatUrl) && !specificJobUrl.equalsIgnoreCase(chatUrl))
+                    ? chatUrl : null;
+            return new ResolvedCommReminderLink(specificJobUrl, secondaryChat, false);
+        }
+        return new ResolvedCommReminderLink(chatUrl, null, false);
+    }
+
+    private static String resolveSpecificCommJobDetailUrl(
+            PlatformCommSnapshotEntity row,
+            String normPlatform,
+            String localUrl,
+            String rawUrl
+    ) {
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
+            if (notBlank(localUrl) && ZhilianJobKey.extractDetailNumberFromUrl(localUrl) != null) {
+                return localUrl.trim();
+            }
+            if (ZhilianJobKey.extractDetailNumberFromUrl(rawUrl) != null) {
+                return rawUrl;
+            }
+            for (String keyCandidate : List.of(
+                    Objects.toString(row.getMatchedJobKey(), ""),
+                    Objects.toString(row.getExternalJobKey(), ""),
+                    Objects.toString(row.getExternalThreadKey(), ""))) {
+                String canonical = ZhilianJobKey.canonicalDetailUrl(keyCandidate);
+                if (notBlank(canonical)) return canonical;
+            }
+            return null;
+        }
+        if (ScoringModels.PLATFORM_BOSS.equals(normPlatform)) {
+            if (isOfficialBossDetailUrl(localUrl)) return localUrl.trim();
+            if (isOfficialBossDetailUrl(rawUrl)) return rawUrl;
+            for (String keyCandidate : List.of(
+                    Objects.toString(row.getMatchedJobKey(), ""),
+                    Objects.toString(row.getExternalJobKey(), ""))) {
+                String key = keyCandidate.trim();
+                if (!key.isEmpty() && !key.startsWith("boss:") && key.matches("[A-Za-z0-9_~-]{6,120}")) {
+                    return "https://www.zhipin.com/job_detail/" + key + ".html";
+                }
+            }
+            return null;
+        }
+        if (ScoringModels.PLATFORM_LIEPIN.equals(normPlatform)) {
+            if (isOfficialLiepinDetailUrl(localUrl)) return localUrl.trim();
+            if (isOfficialLiepinDetailUrl(rawUrl)) return rawUrl;
+            for (String keyCandidate : List.of(
+                    Objects.toString(row.getMatchedJobKey(), ""),
+                    Objects.toString(row.getExternalJobKey(), ""))) {
+                String key = keyCandidate.trim();
+                if (key.matches("[A-Za-z0-9_-]{5,80}")) {
+                    return "https://www.liepin.com/job/" + key + ".shtml";
+                }
+            }
+            return null;
+        }
+        if (ScoringModels.PLATFORM_JOB51.equals(normPlatform)) {
+            Long expectedJobId = parseJob51ExpectedId(row);
+            if (com.zeqi.worker.job51.Job51.isOfficialDetailUrl(localUrl, expectedJobId)
+                    && !com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(localUrl)) {
+                return localUrl.trim();
+            }
+            if (com.zeqi.worker.job51.Job51.isOfficialDetailUrl(rawUrl, expectedJobId)
+                    && !com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(rawUrl)) {
+                return rawUrl;
+            }
+            if (expectedJobId != null && expectedJobId > 0) {
+                return "https://jobs.51job.com/all/" + expectedJobId + ".html";
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private static Long parseJob51ExpectedId(PlatformCommSnapshotEntity row) {
+        if (row == null) return null;
+        if (row.getMatchedSourceRowId() != null && row.getMatchedSourceRowId() > 0) {
+            return row.getMatchedSourceRowId();
+        }
+        for (String keyCandidate : List.of(
+                Objects.toString(row.getMatchedJobKey(), ""),
+                Objects.toString(row.getExternalJobKey(), ""),
+                Objects.toString(row.getExternalThreadKey(), ""))) {
+            String key = keyCandidate.trim();
+            if (key.matches("\\d{5,20}")) {
+                try {
+                    return Long.parseLong(key);
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static boolean isOfficialBossDetailUrl(String raw) {
+        if (!notBlank(raw)) return false;
+        try {
+            URI uri = URI.create(raw.trim());
+            String host = uri.getHost();
+            String path = uri.getPath();
+            return uri.getRawUserInfo() == null
+                    && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    && host != null && (host.equalsIgnoreCase("zhipin.com") || host.toLowerCase(Locale.ROOT).endsWith(".zhipin.com"))
+                    && path != null && path.contains("/job_detail/") && path.endsWith(".html");
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isOfficialLiepinDetailUrl(String raw) {
+        if (!notBlank(raw)) return false;
+        try {
+            URI uri = URI.create(raw.trim());
+            String host = uri.getHost();
+            String path = uri.getPath();
+            return uri.getRawUserInfo() == null
+                    && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    && host != null && (host.equalsIgnoreCase("liepin.com") || host.toLowerCase(Locale.ROOT).endsWith(".liepin.com"))
+                    && path != null && (path.startsWith("/job/") || path.startsWith("/a/"));
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private static String lookupLocalJobValue(
+            PlatformCommSnapshotEntity row,
+            String normPlatform,
+            Map<String, String> byRowId,
+            Map<String, String> byKey,
+            Map<String, String> uniqueByPrefix
+    ) {
+        if (byRowId != null && row.getMatchedSourceRowId() != null) {
+            String byId = byRowId.get(normPlatform + "#" + row.getMatchedSourceRowId());
+            if (notBlank(byId)) return byId.trim();
+        }
+        if (byKey != null) {
+            if (notBlank(row.getMatchedJobKey())) {
+                String byMatched = byKey.get(normPlatform + ":" + row.getMatchedJobKey().trim());
+                if (notBlank(byMatched)) return byMatched.trim();
+            }
+            if (notBlank(row.getExternalThreadKey())) {
+                String byThread = byKey.get(normPlatform + ":" + row.getExternalThreadKey().trim());
+                if (notBlank(byThread)) return byThread.trim();
+            }
+            if (notBlank(row.getExternalJobKey())) {
+                String byExternal = byKey.get(normPlatform + ":" + row.getExternalJobKey().trim());
+                if (notBlank(byExternal)) return byExternal.trim();
+            }
+        }
+        if (uniqueByPrefix != null && notBlank(row.getExternalJobKey())) {
+            String byPrefix = uniqueByPrefix.get(normPlatform + ":" + row.getExternalJobKey().trim());
+            if (notBlank(byPrefix) && !AMBIGUOUS_JOB_VALUE_SENTINEL.equals(byPrefix)) {
+                return byPrefix.trim();
+            }
+        }
+        return null;
     }
 
     static String resolveCommReminderTitle(
@@ -1066,31 +1315,10 @@ public class NotificationRhythmService {
         if (notBlank(row.getJobName())) {
             return row.getJobName().trim();
         }
-        if (jobNameByPlatformRowId != null && row.getMatchedSourceRowId() != null) {
-            String byId = jobNameByPlatformRowId.get(normPlatform + "#" + row.getMatchedSourceRowId());
-            if (notBlank(byId)) return byId.trim();
-        }
-        if (jobNameByPlatformKey != null) {
-            if (notBlank(row.getMatchedJobKey())) {
-                String byMatched = jobNameByPlatformKey.get(normPlatform + ":" + row.getMatchedJobKey().trim());
-                if (notBlank(byMatched)) return byMatched.trim();
-            }
-            // Boss 真实岗位键为 encryptJobId:encryptBossId，与快照 externalThreadKey 精确对齐
-            if (notBlank(row.getExternalThreadKey())) {
-                String byThread = jobNameByPlatformKey.get(normPlatform + ":" + row.getExternalThreadKey().trim());
-                if (notBlank(byThread)) return byThread.trim();
-            }
-            if (notBlank(row.getExternalJobKey())) {
-                String byExternal = jobNameByPlatformKey.get(normPlatform + ":" + row.getExternalJobKey().trim());
-                if (notBlank(byExternal)) return byExternal.trim();
-            }
-        }
-        // 兜底：若按岗位 ID 前缀在本地仅命中唯一标题（无跨岗歧义），安全补全岗位名
-        if (uniqueJobNameByPlatformPrefix != null && notBlank(row.getExternalJobKey())) {
-            String byPrefix = uniqueJobNameByPlatformPrefix.get(normPlatform + ":" + row.getExternalJobKey().trim());
-            if (notBlank(byPrefix) && !AMBIGUOUS_JOB_TITLE_SENTINEL.equals(byPrefix)) {
-                return byPrefix.trim();
-            }
+        String localTitle = lookupLocalJobValue(
+                row, normPlatform, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix);
+        if (notBlank(localTitle)) {
+            return localTitle;
         }
         String hrName = notBlank(row.getHrName()) ? row.getHrName().trim() : "";
         String hrTitle = notBlank(row.getHrTitle()) ? row.getHrTitle().trim() : "";
@@ -1158,8 +1386,18 @@ public class NotificationRhythmService {
 
     private static void appendCommReminderLine(StringBuilder md, DigestCommReminderRow item, String statusNote) {
         String pLabel = ScoringModels.platformLabel(item.platform());
+        if (item.fallbackListPage()) {
+            md.append("- **[").append(pLabel).append("]** ").append(safeMarkdownText(item.jobName()))
+                    .append("（").append(safeMarkdownText(item.companyName())).append("）· ").append(statusNote)
+                    .append(" · ").append(formatMarkdownLink("查看求职进展", item.externalUrl())).append("\n");
+            return;
+        }
         md.append("- **[").append(pLabel).append("]** ").append(formatMarkdownLink(item.jobName(), item.externalUrl()))
-                .append("（").append(safeMarkdownText(item.companyName())).append("）· ").append(statusNote).append("\n");
+                .append("（").append(safeMarkdownText(item.companyName())).append("）· ").append(statusNote);
+        if (notBlank(item.chatUrl())) {
+            md.append(" · ").append(formatMarkdownLink("聊天页", item.chatUrl()));
+        }
+        md.append("\n");
     }
 
     private NotificationMessage buildInstantBatchMessage(

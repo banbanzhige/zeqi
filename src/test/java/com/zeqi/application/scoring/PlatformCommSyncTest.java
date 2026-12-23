@@ -831,7 +831,7 @@ class PlatformCommSyncTest {
     void detailUrlsRequireExpectedJobAndActualDescription() {
         assertEquals("https://www.zhaopin.com/jobdetail/CC123.htm",
                 PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("zhilian", "https://i.zhaopin.com/interview", "CC123"));
-        assertEquals("https://we.51job.com/pc/jobdetail?jobId=123",
+        assertEquals("https://jobs.51job.com/all/123.html",
                 PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("job51", "/pc/jobdetail?jobId=123", "123"));
         assertNull(PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("job51", "https://i.51job.com/userset/my_apply.php", null));
         var redirected = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom("zhilian",
@@ -4116,6 +4116,53 @@ class PlatformCommSyncTest {
             assertEquals(0, h.syncService.getBadgeSummary().getInterviewInviteCount(),
                     "已确认官方面试列表后，同一场聊天结构化卡片回显不应重复提醒");
         }
+    }
+
+    @Test
+    void zhilianFeedbackAndImMergePersistsHasImChatAcrossSyncs(@TempDir Path tempDir) throws Exception {
+        TestHarness h = createHarness(tempDir);
+        var snapshotMapper = (PlatformCommSnapshotMapper) ReflectionTestUtils.getField(h.syncService, "snapshotMapper");
+        assertNotNull(snapshotMapper);
+        String jobNum = "CC100000188J00000001888";
+        BossJobDataEntity job = sampleJob(988L, "zhilian", jobNum, "示例多源戊司", "系统运维", "12-16K");
+        h.registerPlatformJobs("zhilian", job);
+        LocalDateTime t1 = LocalDateTime.of(2026, 12, 22, 10, 0);
+
+        // 先入库纯投递反馈 -> has_im_chat 应为 0
+        h.syncService.ingestPlatformBatch("zhilian",
+                new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "fb", 0,
+                        List.of(new FetchedCommItem("zhilian", jobNum, jobNum, "示例多源戊司", "系统运维", "12-16K",
+                                "林HR", "HR", PlatformCommSyncService.COMM_VIEWED, "已查看", 0, "已查看", false,
+                                t1, "10:00", "https://www.zhaopin.com/jobdetail/" + jobNum + ".htm", "ZHILIAN_FEEDBACK")),
+                        false), t1);
+        PlatformCommSnapshotEntity afterFb = snapshotMapper.selectList(null).getFirst();
+        assertEquals("ZHILIAN_FEEDBACK", afterFb.getRawSource());
+        assertEquals(0, afterFb.getHasImChat());
+        assertFalse(PlatformCommSyncService.hasRealZhilianImChat(afterFb));
+
+        // 再同步同岗位真实 IM 会话 -> rawSource 保持 ZHILIAN_FEEDBACK，但 has_im_chat 升为 1 且 resolveChatUrl 返回 /im
+        h.syncService.ingestPlatformBatch("zhilian",
+                new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "im", 1,
+                        List.of(new FetchedCommItem("zhilian", jobNum, jobNum, "示例多源戊司", "系统运维", "12-16K",
+                                "林HR", "HR", PlatformCommSyncService.COMM_REPLIED, "已回复", 1, "方便聊一下吗", true,
+                                t1.plusMinutes(5), "10:05", "https://www.zhaopin.com/jobdetail/" + jobNum + ".htm", "ZHILIAN_IM")),
+                        false), t1.plusMinutes(6));
+        PlatformCommSnapshotEntity afterIm = snapshotMapper.selectList(null).getFirst();
+        assertEquals("ZHILIAN_FEEDBACK", afterIm.getRawSource());
+        assertEquals(1, afterIm.getHasImChat());
+        assertTrue(PlatformCommSyncService.hasRealZhilianImChat(afterIm));
+        assertEquals("https://i.zhaopin.com/im", PlatformCommSyncService.resolveChatUrl(afterIm));
+
+        // 后续再次同步仅含 ZHILIAN_FEEDBACK 时，has_im_chat 仍必须保留为 1
+        h.syncService.ingestPlatformBatch("zhilian",
+                new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "fb2", 0,
+                        List.of(new FetchedCommItem("zhilian", jobNum, jobNum, "示例多源戊司", "系统运维", "12-16K",
+                                "林HR", "HR", PlatformCommSyncService.COMM_VIEWED, "已查看", 0, "已查看", false,
+                                t1.plusMinutes(1), "10:01", "https://www.zhaopin.com/jobdetail/" + jobNum + ".htm", "ZHILIAN_FEEDBACK")),
+                        false), t1.plusMinutes(10));
+        PlatformCommSnapshotEntity afterSecondFb = snapshotMapper.selectList(null).getFirst();
+        assertEquals(1, afterSecondFb.getHasImChat());
+        assertEquals("https://i.zhaopin.com/im", PlatformCommSyncService.resolveChatUrl(afterSecondFb));
     }
 
     private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {

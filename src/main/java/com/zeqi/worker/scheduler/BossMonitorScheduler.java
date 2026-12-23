@@ -151,9 +151,11 @@ public class BossMonitorScheduler {
         if (bossJobService.isRunning() || (monitorCoordinator != null && monitorCoordinator.isAccountBusy("boss"))) {
             return;
         }
+        refreshCachedExclusiveReason(config);
         if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")
                 && (!monitorCoordinator.canJoinReadOnlyScan("boss") || !BossJobService.supportsReadSteps(config))) {
-            lastMessage = "等待其他平台抓取任务完成（当前占用：" + monitorCoordinator.getActiveBrowserPlatform() + "）";
+            String exclusiveReason = Boss.describeExclusiveReadReason(config, Boss.ExecutionMode.MONITOR_SCAN, false);
+            lastMessage = monitorCoordinator.describeMonitorWaitMessage("boss", exclusiveReason);
             return;
         }
 
@@ -257,11 +259,14 @@ public class BossMonitorScheduler {
             resp.put("message", "Boss任务正在运行中，请稍候或先停止当前任务");
             return resp;
         }
+        BossConfig bossConfig = configService != null ? configService.getBossConfig() : null;
+        refreshCachedExclusiveReason(bossConfig);
         if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")
-                && (!monitorCoordinator.canJoinReadOnlyScan("boss") || configService == null
-                || !Boss.supportsReadOnlyKeywords(configService.getBossConfig(), Boss.ExecutionMode.MONITOR_SCAN, forcePureCollect))) {
+                && (!monitorCoordinator.canJoinReadOnlyScan("boss") || bossConfig == null
+                || !Boss.supportsReadOnlyKeywords(bossConfig, Boss.ExecutionMode.MONITOR_SCAN, forcePureCollect))) {
+            String exclusiveReason = Boss.describeExclusiveReadReason(bossConfig, Boss.ExecutionMode.MONITOR_SCAN, forcePureCollect);
             resp.put("success", false);
-            resp.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+            resp.put("message", monitorCoordinator.describeBusyMessage("boss", exclusiveReason));
             return resp;
         }
         if (!scanClaimed.compareAndSet(false, true)) {
@@ -305,6 +310,7 @@ public class BossMonitorScheduler {
     public void onConfigUpdated(boolean resetRiskPause) {
         try {
             BossConfig config = configService.getBossConfig();
+            refreshCachedExclusiveReason(config);
             if (!Boolean.TRUE.equals(config.getMonitorEnabled())) {
                 nextScanAt = null;
                 if (resetRiskPause) {
@@ -466,6 +472,26 @@ public class BossMonitorScheduler {
 
     public boolean stopScan(String runId) { return bossJobService.stopScan(runId); }
 
+    private volatile String cachedExclusiveReadReason;
+    private volatile long exclusiveReasonUpdatedAtNs;
+
+    private void refreshCachedExclusiveReason(BossConfig config) {
+        cachedExclusiveReadReason = Boss.describeExclusiveReadReason(config, Boss.ExecutionMode.MONITOR_SCAN, false);
+        exclusiveReasonUpdatedAtNs = System.nanoTime();
+    }
+
+    private String resolveCachedExclusiveReason() {
+        long now = System.nanoTime();
+        if (exclusiveReasonUpdatedAtNs == 0L || now - exclusiveReasonUpdatedAtNs > java.util.concurrent.TimeUnit.SECONDS.toNanos(15)) {
+            if (configService != null) {
+                try {
+                    refreshCachedExclusiveReason(configService.getBossConfig());
+                } catch (Exception ignored) {}
+            }
+        }
+        return cachedExclusiveReadReason;
+    }
+
     public Map<String, Object> queueStatus() {
         var status = getCachedStatus();
         String id = bossJobService.currentScanId();
@@ -480,6 +506,10 @@ public class BossMonitorScheduler {
         status.put("recentRuns", bossJobService.getRecentRuns());
         LocalDateTime next = nextScanAt;
         status.put("nextScanAt", pausedByRisk || next == null ? null : next.format(DT_FMT));
+        String exclusiveReason = resolveCachedExclusiveReason();
+        if (exclusiveReason != null && !exclusiveReason.isBlank()) {
+            status.put("exclusiveReadReason", exclusiveReason);
+        }
         return status;
     }
 

@@ -1611,4 +1611,55 @@ class Job51ApplyReceiptTest {
         verify(btnHandle, never()).click(any());
         verify(svc, never()).markDelivered(anyLong());
     }
+
+    @Test
+    void normalizeAndCardHrefPreferVerifiedJobs51DetailAndFallbackExtractsDomMeta() {
+        assertEquals("https://jobs.51job.com/all/173710967.html", Job51.normalizeJobLink(null, 173710967L));
+        assertEquals("https://jobs.51job.com/all/173710967.html",
+                Job51.normalizeJobLink("https://we.51job.com/pc/jobdetail?jobId=173710967", 173710967L));
+        assertEquals("https://jobs.51job.com/chengdu/173710967.html",
+                Job51.normalizeJobLink("https://jobs.51job.com/chengdu/173710967.html", 173710967L));
+
+        // 卡片上混有其他岗位链接和兜底链接时，仅采纳匹配当前 jobId 的链接，且优先保留城市 jobs.51job.com 详情页
+        String picked = Job51.selectVerifiedCardHref(java.util.List.of(
+                "https://jobs.51job.com/beijing/999999999.html",
+                "/pc/jobdetail?jobId=173710967",
+                "https://jobs.51job.com/chengdu/173710967.html"
+        ), 173710967L);
+        assertEquals("https://jobs.51job.com/chengdu/173710967.html", picked);
+        assertTrue(Job51.isBetterJobLink("https://jobs.51job.com/chengdu/173710967.html",
+                "https://jobs.51job.com/all/173710967.html"));
+        assertFalse(Job51.isBetterJobLink("https://jobs.51job.com/all/173710967.html",
+                "https://jobs.51job.com/chengdu/173710967.html"));
+
+        // 详情失败诊断必须严守 isDetailedEnabled() 边界（基础诊断不写、详细诊断才写脱敏分类）
+        var basicDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService();
+        Job51 workerBasic = new Job51(mock(Job51Service.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(workerBasic, "diagnosticsService", basicDiag);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                workerBasic, "record51jobDetailDiag", (Page) null, "SELECTOR_EMPTY",
+                "https://jobs.51job.com/all/173710967.html?token=secret");
+        assertTrue(basicDiag.getRecentEvents(10).stream()
+                        .noneMatch(ev -> "JOB51_DETAIL_FAIL".equals(ev.code())),
+                "基础诊断模式下不得记录 JOB51_DETAIL_FAIL 详细诊断");
+
+        var detailedDiag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService();
+        try {
+            detailedDiag.setMode(com.zeqi.application.diagnostics.DiagnosticMode.DETAILED);
+        } catch (java.io.IOException e) {
+            fail(e);
+        }
+        Job51 workerDetailed = new Job51(mock(Job51Service.class));
+        org.springframework.test.util.ReflectionTestUtils.setField(workerDetailed, "diagnosticsService", detailedDiag);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                workerDetailed, "record51jobDetailDiag", (Page) null, "SELECTOR_EMPTY",
+                "https://jobs.51job.com/all/173710967.html?token=secret");
+        var events = detailedDiag.getRecentEvents(10).stream()
+                .filter(ev -> "JOB51_DETAIL_FAIL".equals(ev.code()))
+                .toList();
+        assertEquals(1, events.size());
+        assertEquals("JOB51_DETAIL_FAIL", events.get(0).code());
+        assertEquals("SELECTOR_EMPTY", events.get(0).meta().get("category"));
+        assertEquals("https://jobs.51job.com/all/173710967.html", events.get(0).meta().get("requestedPath"));
+    }
 }

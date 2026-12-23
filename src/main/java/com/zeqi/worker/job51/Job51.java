@@ -316,6 +316,7 @@ public class Job51 {
     private final Set<String> processedRequestIds = ConcurrentHashMap.newKeySet();
     private final List<Job51Entity> lastPageApiEntities = new CopyOnWriteArrayList<>();
     private final Map<Long, Job51Entity> interceptedJobsById = new ConcurrentHashMap<>();
+    private volatile boolean searchApiRespondedOnPage = false;
     private Set<String> cachedStarredWatchKeys = null;
     private boolean starredWatchKeysLoaded = false;
 
@@ -337,6 +338,7 @@ public class Job51 {
         processedRequestIds.clear();
         lastPageApiEntities.clear();
         interceptedJobsById.clear();
+        searchApiRespondedOnPage = false;
         cachedStarredWatchKeys = null;
         starredWatchKeysLoaded = false;
         activeSourceExpectId = null;
@@ -1720,6 +1722,7 @@ public class Job51 {
     private void acceptSearchText(String url, String text, String ct) {
         String requestId = extractQueryParam(url, "requestId");
         if (!isBlank(requestId) && !processedRequestIds.add(requestId)) return;
+        searchApiRespondedOnPage = true;
         if (text == null || text.isBlank() || text.trim().startsWith("<")) {
             record51jobSearchDiag("JOB51_SEARCH_HTML_BODY", 200, ct, "startsWithHtml");
             return;
@@ -1767,6 +1770,23 @@ public class Job51 {
             return "status=" + status + ",code=" + code + ",resultType=" + rb.getNodeType();
         } catch (Exception e) {
             return "parse-error";
+        }
+    }
+
+    private void record51jobDetailDiag(Page targetPage, String category, String requestedLink) {
+        if (diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) return;
+        try {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("category", category);
+            if (!isBlank(requestedLink)) {
+                meta.put("requestedPath", DiagnosticLogSanitizer.stripUrlQuery(requestedLink));
+            }
+            if (targetPage != null) {
+                meta.put("landedPath", DiagnosticLogSanitizer.stripUrlQuery(safeUrl(targetPage)));
+            }
+            diagnosticsService.record("51job", BrowserDiagnosticsService.CAT_COLLECT_DIAG, "WARN",
+                    "JOB51_DETAIL_FAIL", "51job 详情补抓未取得正文（" + category + "）", meta);
+        } catch (Exception ignored) {
         }
     }
 
@@ -1972,6 +1992,7 @@ public class Job51 {
     private void resetSearchResults() {
         lastPageApiEntities.clear();
         interceptedJobsById.clear();
+        searchApiRespondedOnPage = false;
     }
 
     private void collectByKeyword(String keyword, ExecutionMode mode, boolean effectiveAutoDeliver) {
@@ -2005,7 +2026,10 @@ public class Job51 {
         int scannedForKeyword = 0;
 
         try {
-            if (!loaded) lastPageApiEntities.clear();
+            if (!loaded) {
+                lastPageApiEntities.clear();
+                searchApiRespondedOnPage = false;
+            }
             String searchUrl = buildSearchUrl(cleanKeyword);
             log.info("开始采集 51job 关键词: {} (mode={}, maxScan={}, autoDeliver={})",
                     cleanKeyword, mode, maxScanForKeyword, effectiveAutoDeliver);
@@ -2024,7 +2048,7 @@ public class Job51 {
             try {
                 if (loaded) {
                     Runnable guard = BackgroundReads.guard();
-                    boolean sorted = captureSearchAction(() -> clickSortOption(guard), 1000);
+                    boolean sorted = captureSearchAction(() -> clickSortOption(guard), 3000);
                     if (sorted) BackgroundReads.pause(page, 1000);
                 } else if (clickSortOption(BackgroundReads.guard())) {
                     PlaywrightUtil.sleep(1);
@@ -2122,11 +2146,16 @@ public class Job51 {
                       const sensors = [card, ...card.querySelectorAll('[sensorsdata]')];
                       const links = [...card.querySelectorAll("a[href*='/pc/jobdetail'],a[href*='jobs.51job.com/'],a.jname[href],a[href*='jobId=']")];
                       if (nested.length > 200 || sensors.length > 201 || links.length > 200) return {};
+                      const meta = [...card.querySelectorAll(".d span, .tags span, [class*='tag'], [class*='info'] span")]
+                        .map(el => el.textContent?.trim()).filter(Boolean).slice(0, 8);
                       return { ids: [...ids(card), ...nested.flatMap(ids)],
                         sensors: sensors.map(el => el.getAttribute('sensorsdata')).filter(Boolean),
                         links: links.map(el => el.getAttribute('href')).filter(Boolean),
                         title: card.querySelector("[class*='jname'],a.jname")?.textContent?.trim() || '',
-                        company: card.querySelector("[class*='cname'],a.cname")?.textContent?.trim() || '' };
+                        company: card.querySelector("[class*='cname'],a.cname")?.textContent?.trim() || '',
+                        salary: card.querySelector("[class*='sal'],.sal")?.textContent?.trim() || '',
+                        area: card.querySelector("[class*='area'],.area,.d.at")?.textContent?.trim() || '',
+                        meta };
                     })
                     """, limit));
             if (!(result instanceof List<?> rows) || rows.isEmpty()) continue;
@@ -2139,10 +2168,13 @@ public class Job51 {
                     collectIds(ids, fields.get("links"), Job51::parseJobIdFromHref);
                     collectIds(ids, fields.get("sensors"), Job51::parseJobIdFromSensorsData);
                     if (ids.size() == 1) {
-                        entity.setJobId(ids.iterator().next());
-                        entity.setJobLink(normalizeJobLink(null, entity.getJobId()));
-                        entity.setJobTitle((String) fields.get("title"));
-                        entity.setCompName((String) fields.get("company"));
+                        Long resolvedId = ids.iterator().next();
+                        entity.setJobId(resolvedId);
+                        entity.setJobLink(selectVerifiedCardHref(asStringList(fields.get("links")), resolvedId));
+                        entity.setJobTitle(trimToNull(fields.get("title")));
+                        entity.setCompName(trimToNull(fields.get("company")));
+                        applyDomFallbackMeta(entity, trimToNull(fields.get("salary")),
+                                trimToNull(fields.get("area")), asStringList(fields.get("meta")));
                     }
                 }
                 cards.add(entity);
@@ -2151,6 +2183,61 @@ public class Job51 {
             if (firstVisible.isEmpty()) firstVisible = cards;
         }
         return firstVisible;
+    }
+
+    private static List<String> asStringList(Object raw) {
+        if (!(raw instanceof List<?> list) || list.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item instanceof String text && !text.isBlank()) out.add(text.trim());
+        }
+        return out;
+    }
+
+    private static String trimToNull(Object raw) {
+        if (!(raw instanceof String text)) return null;
+        String trimmed = text.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static void applyDomFallbackMeta(Job51Entity entity, String salary, String area, List<String> meta) {
+        if (entity == null) return;
+        if (!isBlank(salary)) entity.setJobSalaryText(salary.trim());
+        if (!isBlank(area)) {
+            String cleanArea = area.trim();
+            String[] parts = cleanArea.split("\\|");
+            String firstArea = parts[0].trim();
+            if (!firstArea.isEmpty()) {
+                entity.setJobArea(firstArea);
+                entity.setBusinessDistrict(extractDistrictFromArea(firstArea));
+            }
+            for (int i = 1; i < parts.length; i++) {
+                classifyDomTag(entity, parts[i].trim());
+            }
+        }
+        if (meta != null) {
+            for (String tag : meta) {
+                classifyDomTag(entity, tag);
+            }
+        }
+    }
+
+    private static void classifyDomTag(Job51Entity entity, String tag) {
+        if (isBlank(tag)) return;
+        String t = tag.trim();
+        if (t.length() > 24) return;
+        if (isBlank(entity.getJobEduReq())
+                && (t.contains("博士") || t.contains("硕士") || t.contains("本科") || t.contains("大专")
+                || t.contains("中专") || t.contains("高中") || t.contains("学历不限"))) {
+            entity.setJobEduReq(t);
+            return;
+        }
+        if (isBlank(entity.getJobExpReq())
+                && (t.contains("年经验") || t.contains("年以上") || t.contains("经验不限")
+                || t.contains("无需经验") || t.contains("在校") || t.contains("应届")
+                || t.matches("^[0-9]+[-~～至][0-9]+年$"))) {
+            entity.setJobExpReq(t);
+        }
     }
 
     private static void collectIds(Set<Long> ids, Object raw, java.util.function.Function<String, Long> parse) {
@@ -2283,7 +2370,7 @@ public class Job51 {
                         if (res.changed()) changeDetectedCount++;
                     }
 
-                    if (isEligibleForJob51Detail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
+                    if (isEligibleForJob51Detail(saved, res.isNew(), res.linkRepaired(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
 
@@ -2324,7 +2411,7 @@ public class Job51 {
                         listRefreshedCount++;
                         if (res.changed()) changeDetectedCount++;
                     }
-                    if (isEligibleForJob51Detail(saved, res.isNew(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
+                    if (isEligibleForJob51Detail(saved, res.isNew(), res.linkRepaired(), ignoredOrClosed, cooldownCutoff, starredWatchKeys)) {
                         detailCandidates.add(saved);
                     }
                 }
@@ -2765,6 +2852,7 @@ public class Job51 {
 
             detailClickedCount++;
             boolean updated = false;
+            String failCategory = null;
             Page detailPage = null;
             try {
                 detailPage = BackgroundReads.read(this::openWorkPage);
@@ -2780,10 +2868,12 @@ public class Job51 {
                 }
 
                 if (checkAndRecordBlock(detailPage)) {
+                    failCategory = hitLoginExpired ? "LOGIN_EXPIRED" : "SECURITY_VERIFY";
                     log.warn("51job 详情页触发{}，停止本轮详情补抓与自动投递", hitLoginExpired ? "登录失效" : "访问验证");
                     break;
                 }
                 if (!BackgroundReads.read(() -> verifyDetailPageMatchesJob(owned, job.getJobId()))) {
+                    failCategory = "PAGE_MISMATCH";
                     log.warn("51job 详情页已跳转至其他岗位（目标 jobId={}，当前 URL={}），跳过写入 JD 防止串岗",
                             job.getJobId(), safeUrl(detailPage));
                     continue;
@@ -2798,11 +2888,18 @@ public class Job51 {
                     continue;
                 }
                 updated = enrichDetailFromCurrentPage(owned, job.getJobId());
+                if (!updated) {
+                    failCategory = "SELECTOR_EMPTY";
+                }
             } catch (CancellationException cancelled) {
                 throw cancelled;
             } catch (Exception e) {
+                failCategory = "NAV_OR_READ_ERROR";
                 log.debug("补抓 51job 岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
             } finally {
+                if (failCategory != null) {
+                    record51jobDetailDiag(detailPage, failCategory, link);
+                }
                 if (detailPage != null) {
                     try { BackgroundReads.close(detailPage); } catch (Exception ignored) {}
                 }
@@ -2826,6 +2923,17 @@ public class Job51 {
                 "[class*='job-detail-desc']",
                 "[class*='job-desc']",
                 ".job-description");
+        if (isBlank(jd) && !shouldStop()) {
+            // 详情页 domcontentloaded 瞬间可能短暂未水合，短等一次再读取正文
+            if (BackgroundReads.active()) BackgroundReads.pause(detailPage, 800);
+            else PlaywrightUtil.sleepMs(800);
+            jd = extractFirstText(detailPage,
+                    ".bmsg.job_msg.inbox",
+                    ".job_msg",
+                    "[class*='job-detail-desc']",
+                    "[class*='job-desc']",
+                    ".job-description");
+        }
         String address = extractFirstText(detailPage,
                 ".bmsg.inbox p.fp",
                 "[class*='work-address']",
@@ -2848,7 +2956,7 @@ public class Job51 {
         if (jobId != null && job51Service != null) {
             job51Service.updateDetailFields(jobId, jd, address, introduce, null);
         }
-        return true;
+        return !isBlank(jd);
     }
 
     private String extractFirstText(Page targetPage, String... selectors) {
@@ -2874,13 +2982,32 @@ public class Job51 {
     private Job51Entity extractFallbackCardEntity(Locator card, Long jobId) {
         Job51Entity e = new Job51Entity();
         e.setJobId(jobId);
-        e.setJobLink(normalizeJobLink(null, jobId));
+        List<String> hrefs = new ArrayList<>();
         try {
+            Locator anchors = card.locator("a[href*='jobs.51job.com/'], a[href*='/pc/jobdetail'], a.jname[href], a[href*='jobId=']");
+            int anchorCount = Math.min(anchors.count(), 20);
+            for (int i = 0; i < anchorCount; i++) {
+                String href = anchors.nth(i).getAttribute("href");
+                if (!isBlank(href)) hrefs.add(href.trim());
+            }
             Locator titleEl = card.locator("[class*='jname'], a.jname").first();
-            if (titleEl.count() > 0) e.setJobTitle(safeStr(titleEl.textContent()).trim());
+            if (titleEl.count() > 0) e.setJobTitle(trimToNull(titleEl.textContent()));
             Locator compEl = card.locator("[class*='cname'], a.cname").first();
-            if (compEl.count() > 0) e.setCompName(safeStr(compEl.textContent()).trim());
+            if (compEl.count() > 0) e.setCompName(trimToNull(compEl.textContent()));
+            Locator salEl = card.locator("[class*='sal'], .sal").first();
+            String salary = salEl.count() > 0 ? trimToNull(salEl.textContent()) : null;
+            Locator areaEl = card.locator("[class*='area'], .area, .d.at").first();
+            String area = areaEl.count() > 0 ? trimToNull(areaEl.textContent()) : null;
+            List<String> meta = new ArrayList<>();
+            Locator tags = card.locator(".d span, .tags span, [class*='tag'], [class*='info'] span");
+            int tagCount = Math.min(tags.count(), 8);
+            for (int i = 0; i < tagCount; i++) {
+                String txt = trimToNull(tags.nth(i).textContent());
+                if (txt != null) meta.add(txt);
+            }
+            applyDomFallbackMeta(e, salary, area, meta);
         } catch (Exception ignored) {}
+        e.setJobLink(selectVerifiedCardHref(hrefs, jobId));
         return e;
     }
 
@@ -3561,14 +3688,125 @@ public class Job51 {
         return parseHrefJobIdChecked(href).jobId();
     }
 
+    public static boolean isLegacyPlaceholderDetailUrl(String raw) {
+        if (isBlank(raw)) return true;
+        String t = raw.trim().toLowerCase(Locale.ROOT);
+        return t.contains("/pc/jobdetail");
+    }
+
+    private static final Pattern OFFICIAL_JOB51_DETAIL_PATH_PATTERN =
+            Pattern.compile("^/[a-zA-Z0-9_-]+/(\\d+)\\.html$");
+
+    private static String canonicalizeRelative51jobUrl(String raw) {
+        if (isBlank(raw)) return "";
+        String t = raw.trim();
+        if (t.startsWith("//")) return "https:" + t;
+        if (t.startsWith("/")) return "https://we.51job.com" + t;
+        return t;
+    }
+
+    /**
+     * 严格校验 51job 官方岗位详情链接：
+     * 仅接受 http/https、无 userInfo、官方域名（jobs.51job.com 详情路径或 we.51job.com/pc/jobdetail），
+     * 且解析出的岗位 ID 无冲突并与 expectedJobId（若提供）一致。
+     */
+    public static boolean isOfficialDetailUrl(String raw, Long expectedJobId) {
+        if (isBlank(raw)) return false;
+        String t = canonicalizeRelative51jobUrl(raw);
+        ParsedHrefJobId parsed = parseHrefJobIdChecked(t);
+        if (parsed.conflicting() || parsed.jobId() == null) return false;
+        if (expectedJobId != null && !expectedJobId.equals(parsed.jobId())) return false;
+        try {
+            URI uri = URI.create(stripQueryAndFragment(t));
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || uri.getUserInfo() != null) return false;
+            if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) return false;
+            String lowerHost = host.toLowerCase(Locale.ROOT);
+            String path = uri.getPath();
+            if (path == null || path.isBlank()) return false;
+            if ("jobs.51job.com".equals(lowerHost)) {
+                Matcher m = OFFICIAL_JOB51_DETAIL_PATH_PATTERN.matcher(path);
+                if (!m.matches()) return false;
+                long pathId = Long.parseLong(m.group(1));
+                return pathId == parsed.jobId();
+            }
+            if ("we.51job.com".equals(lowerHost)) {
+                String lowerPath = path.toLowerCase(Locale.ROOT);
+                return "/pc/jobdetail".equals(lowerPath) || lowerPath.startsWith("/pc/jobdetail/");
+            }
+            return false;
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isJobs51AllPath(String raw) {
+        if (isBlank(raw)) return false;
+        try {
+            URI uri = URI.create(stripQueryAndFragment(canonicalizeRelative51jobUrl(raw)));
+            String host = uri.getHost();
+            String path = uri.getPath();
+            return host != null && "jobs.51job.com".equalsIgnoreCase(host)
+                    && path != null && path.toLowerCase(Locale.ROOT).startsWith("/all/");
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    /** 仅当 incoming 是更可靠且归属同一岗位的官方 51job 详情页地址时才覆盖已有链接。 */
+    public static boolean isBetterJobLink(String incoming, String existing) {
+        return isBetterJobLink(incoming, existing, parseJobIdFromHref(existing));
+    }
+
+    /** 仅当 incoming 通过官方域名、详情路径与 expectedJobId 一致性校验且优于已有链接时才允许升级。 */
+    public static boolean isBetterJobLink(String incoming, String existing, Long expectedJobId) {
+        if (isBlank(incoming)) return false;
+        String normIn = canonicalizeRelative51jobUrl(incoming);
+        Long requiredId = expectedJobId != null ? expectedJobId : parseJobIdFromHref(existing);
+        if (!isOfficialDetailUrl(normIn, requiredId)) return false;
+        if (isBlank(existing)) return true;
+        String normEx = canonicalizeRelative51jobUrl(existing);
+        if (normIn.equalsIgnoreCase(normEx)) return false;
+        if (!isOfficialDetailUrl(normEx, requiredId) || isLegacyPlaceholderDetailUrl(normEx)) {
+            return !isLegacyPlaceholderDetailUrl(normIn);
+        }
+        return isJobs51AllPath(normEx)
+                && !isLegacyPlaceholderDetailUrl(normIn)
+                && !isJobs51AllPath(normIn);
+    }
+
+    /** 从卡片读取的链接列表中挑选经官方域名与 jobId 双重核验的真实详情链接，优先保留 jobs.51job.com 城市详情页。 */
+    public static String selectVerifiedCardHref(Collection<String> rawLinks, Long expectedJobId) {
+        String best = null;
+        if (rawLinks != null && expectedJobId != null) {
+            for (String raw : rawLinks) {
+                if (isBlank(raw)) continue;
+                String normalizedRaw = canonicalizeRelative51jobUrl(raw);
+                if (!isOfficialDetailUrl(normalizedRaw, expectedJobId)) continue;
+                String candidate = normalizeJobLink(normalizedRaw, expectedJobId);
+                if (isBetterJobLink(candidate, best, expectedJobId)) {
+                    best = candidate;
+                }
+            }
+        }
+        return best != null ? best : normalizeJobLink(null, expectedJobId);
+    }
+
     public static String normalizeJobLink(String raw, Long jobId) {
         if (!isBlank(raw)) {
-            String t = raw.trim();
-            if (t.startsWith("//")) return "https:" + t;
-            if (t.startsWith("/")) return "https://we.51job.com" + t;
-            return t;
+            String t = canonicalizeRelative51jobUrl(raw);
+            if (isOfficialDetailUrl(t, jobId)) {
+                if (isLegacyPlaceholderDetailUrl(t)) {
+                    Long effectiveId = jobId != null ? jobId : parseJobIdFromHref(t);
+                    if (effectiveId != null && effectiveId > 0) {
+                        return "https://jobs.51job.com/all/" + effectiveId + ".html";
+                    }
+                }
+                return t;
+            }
         }
-        return jobId != null ? "https://we.51job.com/pc/jobdetail?jobId=" + jobId : null;
+        return jobId != null ? "https://jobs.51job.com/all/" + jobId + ".html" : null;
     }
 
     public static String extractDistrictFromArea(String area) {
@@ -3714,12 +3952,23 @@ public class Job51 {
             LocalDateTime cooldownCutoff,
             Set<String> starredWatchKeys
     ) {
+        return isEligibleForJob51Detail(saved, isNew, false, ignoredOrClosed, cooldownCutoff, starredWatchKeys);
+    }
+
+    public static boolean isEligibleForJob51Detail(
+            Job51Entity saved,
+            boolean isNew,
+            boolean linkRepaired,
+            boolean ignoredOrClosed,
+            LocalDateTime cooldownCutoff,
+            Set<String> starredWatchKeys
+    ) {
         if (saved == null || ignoredOrClosed || isBlank(saved.getJobLink())) return false;
         boolean cooldownReady = saved.getLastDetailFetchedAt() == null
                 || (cooldownCutoff != null && saved.getLastDetailFetchedAt().isBefore(cooldownCutoff));
         boolean missingJd = isBlank(saved.getJobDescription());
         if (missingJd) {
-            return isNew || cooldownReady;
+            return isNew || linkRepaired || cooldownReady;
         }
         boolean delivered = Integer.valueOf(1).equals(saved.getDelivered()) || "已投递".equals(saved.getDeliveryStatus());
         if (isNew || delivered || !cooldownReady) {

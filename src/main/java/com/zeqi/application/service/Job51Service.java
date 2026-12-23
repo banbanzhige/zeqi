@@ -52,8 +52,13 @@ public class Job51Service {
     public record UpsertObservationResult(
             Job51Entity entity,
             boolean isNew,
-            boolean changed
-    ) {}
+            boolean changed,
+            boolean linkRepaired
+    ) {
+        public UpsertObservationResult(Job51Entity entity, boolean isNew, boolean changed) {
+            this(entity, isNew, changed, false);
+        }
+    }
 
     // ==================== 配置读写 ====================
 
@@ -575,10 +580,11 @@ public class Job51Service {
             if (incoming.getCreateTime() == null || incoming.getCreateTime().isBlank()) {
                 incoming.setCreateTime(nowIso);
             }
+            incoming.setJobLink(com.zeqi.worker.job51.Job51.normalizeJobLink(incoming.getJobLink(), originalJobId));
             incoming.setUpdateTime(nowIso);
             job51Mapper.insert(incoming);
             incoming.setJobId(originalJobId);
-            return new UpsertObservationResult(incoming, true, false);
+            return new UpsertObservationResult(incoming, true, false, false);
         }
 
         Job51Entity update = new Job51Entity();
@@ -617,7 +623,13 @@ public class Job51Service {
         }
 
         if (nonBlank(incoming.getJobTitle())) update.setJobTitle(incoming.getJobTitle().trim());
-        if (nonBlank(incoming.getJobLink()) && !nonBlank(existing.getJobLink())) update.setJobLink(incoming.getJobLink().trim());
+        boolean linkRepaired = false;
+        String normalizedIncomingLink = com.zeqi.worker.job51.Job51.normalizeJobLink(incoming.getJobLink(), existing.getJobId());
+        if (nonBlank(normalizedIncomingLink)
+                && com.zeqi.worker.job51.Job51.isBetterJobLink(normalizedIncomingLink, existing.getJobLink(), existing.getJobId())) {
+            update.setJobLink(normalizedIncomingLink);
+            linkRepaired = com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(existing.getJobLink());
+        }
         if (nonBlank(incoming.getJobSalaryText())) update.setJobSalaryText(incoming.getJobSalaryText().trim());
         if (nonBlank(incoming.getJobArea())) update.setJobArea(incoming.getJobArea().trim());
         if (nonBlank(incoming.getJobEduReq())) update.setJobEduReq(incoming.getJobEduReq().trim());
@@ -678,7 +690,7 @@ public class Job51Service {
                 log.debug("记录 51job 复扫异动失败: {}", ex.getMessage());
             }
         }
-        return new UpsertObservationResult(effectiveAfter, false, anyChanged);
+        return new UpsertObservationResult(effectiveAfter, false, anyChanged, linkRepaired);
     }
 
     public void updateDetailFields(

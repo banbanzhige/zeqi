@@ -397,7 +397,13 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
         String url = supplied != null ? supplied.toString() : null;
         String suppliedKey = detailJobKey(platform, url);
-        if (suppliedKey != null && (key.isEmpty() || isMatchingPlatformDetailKey(platform, key, suppliedKey))) return url;
+        if (suppliedKey != null && (key.isEmpty() || isMatchingPlatformDetailKey(platform, key, suppliedKey))) {
+            if (ScoringModels.PLATFORM_JOB51.equals(platform)
+                    && com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(url)) {
+                return "https://jobs.51job.com/all/" + suppliedKey + ".html";
+            }
+            return url;
+        }
         if (ScoringModels.PLATFORM_GXRC.equals(platform)) {
             return com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(key);
         }
@@ -832,7 +838,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 const st = getComputedStyle(el);
                 return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
               };
-              const descText = txt('.bmsg.job_msg.inbox, .job_msg');
+              const descText = txt('.bmsg.job_msg.inbox, .job_msg, [class*="job-detail-desc"], [class*="job-desc"], .job-description');
               const titleText = txt('.cn h1, h1');
               const bodyHead = (document.body?.innerText || '').slice(0, 600);
               const notFound = !descText && !titleText && /页面不存在|404\\s*Not\\s*Found|访问的页面走丢了/i.test(bodyHead);
@@ -2538,6 +2544,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 mergedEventAt = preferIncoming ? incAt : prevAt;
             }
         }
+        boolean mergedHasImChat = prev.hasImChat() || incoming.hasImChat()
+                || PlatformCommSyncService.isZhilianImSource(prev.rawSource())
+                || PlatformCommSyncService.isZhilianImSource(incoming.rawSource());
         sink.put(key, new FetchedCommItem(
                 prev.platform(),
                 key,
@@ -2561,7 +2570,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 incoming.numericReconcileOrigin() != null ? incoming.numericReconcileOrigin() : prev.numericReconcileOrigin(),
                 mergedEvidence,
                 mergedEventKey,
-                mergedEventAt
+                mergedEventAt,
+                mergedHasImChat
         ));
     }
 

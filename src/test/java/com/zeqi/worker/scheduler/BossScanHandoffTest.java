@@ -185,18 +185,38 @@ class BossScanHandoffTest {
     }
 
     @Test
-    void sortedMonitorAndExpectationFeedUseExclusiveCompatibility() {
+    void sortedMonitorAndExpectationFeedRunInSharedReadOnlySlotWhileAutoGreetStaysExclusive() {
+        var cap3 = new PlatformMonitorCoordinator(3);
+        ReflectionTestUtils.setField(service, "monitorCoordinator", cap3);
         settings.setKeywords(List.of("测试"));
         settings.setMonitorPreferLatestSort(true);
-        assertFalse(BossJobService.supportsReadSteps(settings));
-        assertTrue(Boss.supportsReadOnlyKeywords(settings, Boss.ExecutionMode.FULL_DELIVERY, false));
-        assertEquals(result, service.executeMonitorScan(null, "MANUAL"));
         settings.setEnableExpectFeed(true);
-        assertFalse(Boss.supportsReadOnlyKeywords(settings, Boss.ExecutionMode.FULL_DELIVERY, true));
-        service.executeDelivery(null, null, true, null);
-        verify(worker, never()).executeReadOnlyMonitor(any(), any());
-        verify(browser, times(2)).callTrackingLoginExpiry(eq("boss"), any(), any());
-        verify(scoring, times(2)).rescoreAfterScan(eq("boss"), any(), isNull());
+        settings.setAutoGreet(false);
+        assertTrue(BossJobService.supportsReadSteps(settings));
+        assertTrue(Boss.supportsReadOnlyKeywords(settings, Boss.ExecutionMode.MONITOR_SCAN, false));
+        assertTrue(Boss.supportsReadOnlyKeywords(settings, Boss.ExecutionMode.FULL_DELIVERY, true));
+
+        // 智联与 51job 已占用 2/3 只读并行位时，Boss 开启期望推荐 + 优先最新排序仍可加入第 3 路并行
+        when(worker.executeReadOnlyMonitor(any(), any())).thenReturn(result);
+        try (var z = cap3.tryAcquire("zhilian", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
+             var j = cap3.tryAcquire("job51", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+            assertNotNull(z);
+            assertNotNull(j);
+            assertEquals(result, service.executeMonitorScan(null, "MANUAL"));
+            assertTrue(z.ownsBrowser());
+            assertTrue(j.ownsBrowser());
+        }
+        verify(worker, times(1)).executeReadOnlyMonitor(any(), any());
+
+        // 开启自动打招呼（非 forcePureCollect）时仍必须走独占通道，绝不走共享只读路径
+        settings.setAutoGreet(true);
+        assertFalse(BossJobService.supportsReadSteps(settings));
+        assertEquals("开启了自动打招呼", Boss.describeExclusiveReadReason(settings, Boss.ExecutionMode.MONITOR_SCAN, false));
+        assertEquals(result, service.executeMonitorScan(null, "MANUAL"));
+        verify(worker, times(1)).executeReadOnlyMonitor(any(), any());
+        verify(browser, times(1)).callTrackingLoginExpiry(eq("boss"), any(), any());
+        verify(scoring, times(1)).rescoreAfterScan(eq("boss"), any(), isNull());
+        verify(scoring, times(1)).rescoreAllBossJobs(any());
     }
 
     @Test

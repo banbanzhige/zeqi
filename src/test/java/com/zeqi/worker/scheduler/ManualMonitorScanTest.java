@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -110,7 +111,9 @@ class ManualMonitorScanTest {
         };
 
         assertEquals(false, result.get("success"));
-        assertTrue(result.get("message").toString().contains(localBusy ? "任务正在运行" : "另一平台正在使用抓取浏览器"));
+        String msg = result.get("message").toString();
+        assertFalse(msg.contains("null"), msg);
+        assertTrue(localBusy ? msg.contains("任务正在运行") : (msg.contains("独占浏览器") || msg.contains("正在采集") || msg.contains("正在使用抓取浏览器")), msg);
         verifyNoInteractions(playwright);
     }
 
@@ -184,7 +187,15 @@ class ManualMonitorScanTest {
             };
 
             assertEquals(false, manualResp.get("success"));
-            assertTrue(manualResp.get("message").toString().contains("另一平台正在使用抓取浏览器"));
+            String msg = manualResp.get("message").toString();
+            assertFalse(msg.contains("null"), "繁忙提示绝不能暴露 null: " + msg);
+            assertFalse(msg.contains("(boss)") || msg.contains("（boss）") || msg.contains("（liepin）"),
+                    "繁忙提示应使用中文平台名而非内部英文码: " + msg);
+            if (activeOp == PlatformMonitorCoordinator.Operation.DELIVERY) {
+                assertTrue(msg.contains("投递任务"), msg);
+            } else {
+                assertTrue(msg.contains("并行上限（1/1）"), msg);
+            }
             verifyNoInteractions(playwright);
         }
     }
@@ -243,6 +254,61 @@ class ManualMonitorScanTest {
             assertEquals(false, coordinator.canJoinReadOnlyScan("liepin"));
             assertEquals(null, coordinator.tryAcquire("liepin", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP));
             assertEquals(false, bossDeliveryWait.ready());
+        }
+    }
+
+    @Test
+    void busyMessagesUseChinesePlatformNamesAndExplainBossExclusiveReasons() {
+        // 1) 2/2 满额时不暴露 null，给出双平台中文名与上限
+        var cap2 = new PlatformMonitorCoordinator(2);
+        try (var z = cap2.tryAcquire("zhilian", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
+             var j = cap2.tryAcquire("job51", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+            assertTrue(z != null && j != null);
+            String msg = cap2.describeBusyMessage("liepin", null);
+            assertEquals("智联招聘、51job正在采集，已达到并行上限（2/2），请稍候再试", msg);
+            assertFalse(msg.contains("null"));
+        }
+
+        // 2) 2/3 容量下 Boss 开启期望推荐与优先最新排序（纯采集）可直接加入第 3 路并行；开启自动打招呼则明确提示独占原因
+        var cap3 = new PlatformMonitorCoordinator(3);
+        try (var z = cap3.tryAcquire("zhilian", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
+             var j = cap3.tryAcquire("job51", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP)) {
+            assertTrue(z != null && j != null);
+            var readOnlyCfg = new BossConfig();
+            readOnlyCfg.setAutoGreet(false);
+            readOnlyCfg.setEnableKeywordSearch(true);
+            readOnlyCfg.setEnableExpectFeed(true);
+            readOnlyCfg.setMonitorPreferLatestSort(true);
+            assertTrue(com.zeqi.worker.boss.Boss.supportsReadOnlyKeywords(
+                    readOnlyCfg, com.zeqi.worker.boss.Boss.ExecutionMode.MONITOR_SCAN, false));
+            assertEquals(null, com.zeqi.worker.boss.Boss.describeExclusiveReadReason(
+                    readOnlyCfg, com.zeqi.worker.boss.Boss.ExecutionMode.MONITOR_SCAN, false));
+            assertTrue(cap3.canJoinReadOnlyScan("boss"));
+
+            var autoGreetCfg = new BossConfig();
+            autoGreetCfg.setAutoGreet(true);
+            String reason = com.zeqi.worker.boss.Boss.describeExclusiveReadReason(
+                    autoGreetCfg, com.zeqi.worker.boss.Boss.ExecutionMode.MONITOR_SCAN, false);
+            assertEquals("开启了自动打招呼", reason);
+            String msg = cap3.describeBusyMessage("boss", reason);
+            assertEquals("Boss直聘本轮开启了自动打招呼，需要独占浏览器，请等待智联招聘、51job采集结束", msg);
+        }
+
+        // 3) Boss 正在独占采集时，2 路容量下智联被拦给出清晰中文说明，不再出现（boss）
+        try (var b = cap2.tryAcquire("boss", PlatformMonitorCoordinator.Operation.EXCLUSIVE_READ)) {
+            assertTrue(b != null);
+            String msg = cap2.describeBusyMessage("zhilian", null);
+            assertEquals("Boss直聘正在独占浏览器采集，请等待其结束后再试", msg);
+            var snap = cap2.getCoordinatorSnapshot();
+            assertEquals(true, snap.get("hasExclusiveRun"));
+            assertEquals("Boss直聘", snap.get("exclusivePlatformLabel"));
+        }
+
+        // 4) 投递占用时优先提示正在处理投递
+        try (var d = cap2.tryAcquire("boss", PlatformMonitorCoordinator.Operation.DELIVERY)) {
+            assertTrue(d != null);
+            String msg = cap2.describeBusyMessage("zhilian", null);
+            assertEquals("正在处理Boss直聘投递任务，请等待平台返回结果后再试", msg);
         }
     }
 

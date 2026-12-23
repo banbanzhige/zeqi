@@ -209,7 +209,7 @@ public class QueueCenterController {
             "currentTriggerSource", "currentProgressMessage", "currentProgressCurrent", "currentProgressTotal",
             "pausedByRisk", "accountMismatchWarning", "pausedByWaterline", "lastScanAt", "lastMessage", "nextScanAt",
             "currentActiveTrackId", "currentActiveTrackName", "currentActiveTrackIndex", "currentTotalActiveTracks",
-            "recentRuns");
+            "recentRuns", "exclusiveReadReason");
 
     @PutMapping("/plans/{platform}")
     public Map<String, Object> updatePlan(@PathVariable String platform, @RequestBody MonitorPlanService.Patch patch) {

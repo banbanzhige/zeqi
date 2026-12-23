@@ -217,6 +217,7 @@ public class ManualBatchDeliverService {
         final String platform;
         final List<MutableItem> items = new ArrayList<>();
         final AtomicBoolean stopRequested = new AtomicBoolean(false);
+        final AtomicBoolean drainingForExit = new AtomicBoolean(false);
         final String startedAt;
         String state = "RUNNING";
         Long currentJobId;
@@ -379,6 +380,7 @@ public class ManualBatchDeliverService {
                     busy = true;
                     if ("stop".equals(action)) {
                         lane.current.items.forEach(MutableItem::withdraw);
+                        lane.current.drainingForExit.set(true);
                         lane.current.stopRequested.set(true);
                         lane.changed.signalAll();
                     }
@@ -621,6 +623,7 @@ public class ManualBatchDeliverService {
     }
 
     private java.util.function.LongSupplier waitClock = System::nanoTime;
+    private java.util.function.LongSupplier deliveryClock = System::nanoTime;
 
     private boolean busy(String platform) {
         return coordinator != null && coordinator.deliveryBusy(platform);
@@ -1049,9 +1052,14 @@ public class ManualBatchDeliverService {
                 int index = record.position() - 1;
                 long start = System.nanoTime();
                 recordItemProgress(run, index, "BATCH_ITEM_START", 0);
-                var result = deliverOne(lane, run, item, request, slot);
+                var lateCompleted = new java.util.concurrent.atomic.AtomicReference<Map<String, Object>>();
+                var result = deliverOne(lane, run, item, request, slot, lateCompleted);
                 lane.lock.lock();
                 try {
+                    Map<String, Object> late = lateCompleted.get();
+                    if (late != null && late != result && canResolveLateResult(item, result, late)) {
+                        result = late;
+                    }
                     applyResult(item, result);
                     String status = item.record.status();
                     failures = "FAILED".equals(status) ? failures + 1 : 0;
@@ -1088,7 +1096,9 @@ public class ManualBatchDeliverService {
         }
     }
 
-    private void applyResult(MutableItem item, Map<String, Object> result) {
+    private record ResolvedOutcome(String status, String code, String image, boolean closed, String message, boolean definite) {}
+
+    private ResolvedOutcome resolveOutcome(MutableItem item, Map<String, Object> result) {
         boolean unknown = result == null || flag(result, "unconfirmed");
         boolean login = flag(result, "loginExpired");
         boolean risk = flag(result, "riskPaused");
@@ -1102,12 +1112,76 @@ public class ManualBatchDeliverService {
         if (message == null || message.isBlank()) {
             message = login ? "请先登录" : risk ? "平台要求安全验证" : item.record.changed(status, code, image, closed).description();
         }
-        transition(item, status, code, image, closed, message);
+        return new ResolvedOutcome(status, code, image, closed, message, !unknown);
+    }
+
+    private void applyResult(MutableItem item, Map<String, Object> result) {
+        ResolvedOutcome resolved = resolveOutcome(item, result);
+        transition(item, resolved.status(), resolved.code(), resolved.image(), resolved.closed(), resolved.message());
+    }
+
+    private boolean canResolveLateResult(MutableItem item, Map<String, Object> currentResult, Map<String, Object> lateResult) {
+        if (lateResult == null) return false;
+        ResolvedOutcome current = resolveOutcome(item, currentResult);
+        ResolvedOutcome next = resolveOutcome(item, lateResult);
+        if (!next.definite()) return false;
+        if ("UNCONFIRMED".equals(current.status())) {
+            return isSafeResolutionForUnconfirmed(lateResult, next);
+        }
+        if ("SUCCESS".equals(current.status()) && "UNCONFIRMED".equals(current.image())) {
+            return "SUCCESS".equals(next.status()) && "SENT".equals(next.image());
+        }
+        return false;
+    }
+
+    /**
+     * 已提交等待回执超时的 UNCONFIRMED 仅允许被明确送达或明确未提交/已关闭/已投递的强证据覆盖；
+     * 普通失败、网络异常或风控/登录失效均不得解除防重投保护。
+     */
+    private boolean isSafeResolutionForUnconfirmed(Map<String, Object> completedResult, ResolvedOutcome nextOutcome) {
+        if (nextOutcome == null || !nextOutcome.definite()) return false;
+        if ("SUCCESS".equals(nextOutcome.status())) return true;
+        return "SKIPPED".equals(nextOutcome.status())
+                && (nextOutcome.closed() || flag(completedResult, "alreadyApplied"));
+    }
+
+    private void reconcileLateReceiptLocked(MutableItem item, Map<String, Object> completedResult) {
+        if (completedResult == null) return;
+        ResolvedOutcome nextOutcome = resolveOutcome(item, completedResult);
+        if (!nextOutcome.definite()) return;
+        DeliveryRecord before = item.record;
+        String expectedStatus;
+        String expectedImage = null;
+        if ("UNCONFIRMED".equals(before.status())) {
+            if (!isSafeResolutionForUnconfirmed(completedResult, nextOutcome)) return;
+            expectedStatus = "UNCONFIRMED";
+        } else if ("SUCCESS".equals(before.status())
+                && "UNCONFIRMED".equals(before.imageResumeStatus())
+                && "SUCCESS".equals(nextOutcome.status())
+                && "SENT".equals(nextOutcome.image())) {
+            expectedStatus = "SUCCESS";
+            expectedImage = "UNCONFIRMED";
+        } else {
+            return;
+        }
+        DeliveryRecord updated = before.changed(nextOutcome.status(), nextOutcome.code(), nextOutcome.image(), nextOutcome.closed());
+        try {
+            boolean persisted = journal == null
+                    || journal.reconcileLateReceipt(updated, expectedStatus, expectedImage);
+            if (!persisted) return;
+            if (journal == null) localRecords.put(updated.requestId(), updated);
+            item.record = updated;
+            item.message = nextOutcome.message();
+            changes.incrementAndGet();
+        } catch (RuntimeException failure) {
+            log.warn("迟到投递回执写回失败，平台 {}，itemId={}: {}", before.platform(), before.itemId(), failure.getMessage());
+        }
     }
 
     /** 超时仅停止等待。底层操作真正结束前，同一账号和更新保护均不可释放。 */
     private Map<String, Object> deliverOne(Lane lane, ActiveRun run, MutableItem item, BatchDeliverItemRequest request,
-                                           PlatformMonitorCoordinator.Run slot) {
+                                           PlatformMonitorCoordinator.Run slot,
+                                           java.util.concurrent.atomic.AtomicReference<Map<String, Object>> lateCompleted) {
         var expired = new AtomicBoolean();
         String itemId = item.record.itemId();
         BooleanSupplier cancelled = () -> expired.get() || closing.get() || run.stopRequested.get()
@@ -1117,10 +1191,16 @@ public class ManualBatchDeliverService {
         });
         PlatformDeliveryExecutor plugin = deliveries.get(run.platform);
         long seconds = plugin.timeoutSeconds();
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        long lastNow = deliveryClock.getAsLong();
+        long deadline = lastNow + TimeUnit.SECONDS.toNanos(seconds);
+        var completedAtNanos = new java.util.concurrent.atomic.AtomicLong(Long.MIN_VALUE);
         var task = CompletableFuture.supplyAsync(() -> {
+            Map<String, Object> completedResult = null;
             try {
-                if (cancelled.getAsBoolean()) return Map.<String, Object>of("skipped", true, "message", "已停止，未发送");
+                if (cancelled.getAsBoolean()) {
+                    completedResult = Map.of("skipped", true, "message", "已停止，未发送");
+                    return completedResult;
+                }
                 java.util.function.Supplier<Map<String, Object>> action =
                         () -> attempt.execute(() -> {
                             DeliveryAttempt.opening();
@@ -1128,11 +1208,19 @@ public class ManualBatchDeliverService {
                         });
                 var result = slot == null ? action.get() : coordinator.withDeliverySlot(slot, action);
                 // 旧适配器可能捕获了提交前的取消异常。此处仍持有在途编号，能准确区分点击前后。
-                return attempt.cancelledBeforeClick() ? attempt.expire() : result;
+                completedResult = attempt.cancelledBeforeClick() ? attempt.expire() : result;
+                return completedResult;
             } finally {
                 if (slot != null) slot.close();
+                completedAtNanos.set(deliveryClock.getAsLong());
                 lane.lock.lock();
                 try {
+                    if (completedResult != null) {
+                        lateCompleted.set(completedResult);
+                        if (!"SENDING".equals(item.record.status())) {
+                            reconcileLateReceiptLocked(item, completedResult);
+                        }
+                    }
                     if (itemId.equals(lane.inFlight)) {
                         lane.inFlight = null;
                         if (!run.running() && coordinator != null) coordinator.endDeliveryBatch();
@@ -1143,24 +1231,65 @@ public class ManualBatchDeliverService {
         }, Thread::startVirtualThread);
         try {
             while (true) {
+                long remainingNanos = deadline - lastNow;
+                long waitMs = Math.max(1L, Math.min(100L, (remainingNanos + 999_999L) / 1_000_000L));
                 try {
-                    return task.get(100, TimeUnit.MILLISECONDS);
+                    Map<String, Object> doneResult = task.get(waitMs, TimeUnit.MILLISECONDS);
+                    long finishedAt = completedAtNanos.get();
+                    if (finishedAt == Long.MIN_VALUE) {
+                        finishedAt = deliveryClock.getAsLong();
+                    }
+                    if (finishedAt - deadline >= 0) {
+                        lane.lock.lock();
+                        try {
+                            expired.set(true);
+                            Map<String, Object> fallback = attempt.expire();
+                            return canResolveLateResult(item, fallback, doneResult) ? doneResult : fallback;
+                        } finally { lane.lock.unlock(); }
+                    }
+                    return doneResult;
                 } catch (TimeoutException waiting) {
-                    long now = System.nanoTime();
-                    if (run.stopRequested.get()) deadline = Math.min(deadline, now + TimeUnit.SECONDS.toNanos(4));
+                    long now = deliveryClock.getAsLong();
+                    lastNow = now;
+                    // 图片上传等待回执期间，以及安全退出收尾阶段已提交等待回执期间，均保留原回执期限，避免 4 秒截短误标 UNCONFIRMED。
+                    boolean preserveReceiptWindow = attempt.isUploading()
+                            || (run.drainingForExit.get() && attempt.isAwaitingReceipt());
+                    if (run.stopRequested.get() && !preserveReceiptWindow) {
+                        deadline = Math.min(deadline, now + TimeUnit.SECONDS.toNanos(4));
+                    }
                     if (now - deadline >= 0) {
-                        expired.set(true);
-                        return attempt.expire();
+                        lane.lock.lock();
+                        try {
+                            expired.set(true);
+                            Map<String, Object> fallback = attempt.expire();
+                            Map<String, Object> finished = lateCompleted.get();
+                            if (finished != null) {
+                                long finishedAt = completedAtNanos.get();
+                                if (finishedAt != Long.MIN_VALUE && finishedAt - deadline < 0) {
+                                    return finished;
+                                }
+                                if (canResolveLateResult(item, fallback, finished)) {
+                                    return finished;
+                                }
+                            }
+                            return fallback;
+                        } finally { lane.lock.unlock(); }
                     }
                 }
             }
         } catch (InterruptedException interrupted) {
-            expired.set(true);
             Thread.currentThread().interrupt();
         } catch (ExecutionException failure) {
             log.warn("平台操作未返回有效回执，平台 {}", run.platform);
         }
-        return attempt.expire();
+        lane.lock.lock();
+        try {
+            expired.set(true);
+            Map<String, Object> fallback = attempt.expire();
+            Map<String, Object> finished = lateCompleted.get();
+            return (finished != null && canResolveLateResult(item, fallback, finished))
+                    ? finished : fallback;
+        } finally { lane.lock.unlock(); }
     }
 
     private void recordItemProgress(ActiveRun run, int index, String code, long elapsedMs) {

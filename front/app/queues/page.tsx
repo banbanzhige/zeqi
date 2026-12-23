@@ -102,10 +102,19 @@ function PlanRow({ plan, activity, act, busy }: {
           <span className={plan.enabled ? 'text-primary' : 'text-muted-foreground'}>{plan.enabled ? '已开启' : '已暂停'}</span>
           <span>每 {plan.intervalMinutes} 分钟</span>
           <span className="text-muted-foreground">{plan.activeHours}</span>
+          {status.exclusiveReadReason && (
+            <span
+              title={`当前${status.exclusiveReadReason}，采集时将自动独占浏览器，等待其他平台完成后再开始`}
+              className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300"
+            >
+              独占采集
+            </span>
+          )}
         </div>
         <p className="mt-1 text-xs text-muted-foreground">
           {risk ? '请先到平台完成验证' : plan.enabled ? '下次 ' + timeLabel(status.nextScanAt) : '暂停期间不会自动采集'}
           {status.lastScanAt ? ' · 上次 ' + timeLabel(status.lastScanAt) : ''}
+          {status.exclusiveReadReason ? ' · ' + status.exclusiveReadReason + '（需独占浏览器）' : ''}
         </p>
       </div>
       <div className="flex flex-wrap gap-2">
@@ -467,12 +476,32 @@ export default function QueuesPage() {
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-t px-5 py-3 text-xs text-muted-foreground">
           <span>采集 {active.length}</span><span>投递 {running.length} 批</span><span>研判 {aiCount}</span>
           <span>浏览器占用 {resource?.browserUsed} / {resource?.browserCapacity}</span>
+          {resource?.hasExclusiveRun && resource.exclusivePlatformLabel && (
+            <span className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+              {resource.exclusivePlatformLabel}独占中
+            </span>
+          )}
           {!!resource?.waiting && <span>等待浏览器 {resource.waiting} 项</span>}
         </div>
       </section>
       {active.length > 0 && <Section title="正在采集">
-        {active.map(({ platform, snapshot: a }) => <div key={platform} className="flex flex-wrap items-center gap-4 py-4">
-          <PlatformName platform={platform} />
+        {active.map(({ platform, snapshot: a }) => {
+          const coordAct = resource?.activities?.find(
+            item => (item.platform === '51job' ? 'job51' : item.platform) === platform && item.usingBrowser
+          )
+          const isExclusive = coordAct ? coordAct.operation !== 'READ_ONLY_STEP' : false
+          return <div key={platform} className="flex flex-wrap items-center gap-4 py-4">
+          <div className="flex items-center gap-2">
+            <PlatformName platform={platform} />
+            {isExclusive && (
+              <span
+                title={a.exclusiveReadReason ? `独占原因：${a.exclusiveReadReason}` : '当前任务需要独占抓取浏览器'}
+                className="rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300"
+              >
+                独占
+              </span>
+            )}
+          </div>
           <div className="min-w-36 flex-1 space-y-1">
             <ActiveScanTrack status={a} />
             <p className="privacy-mask break-words text-sm text-muted-foreground">{a.currentProgressMessage || '正在准备采集'}</p>
@@ -480,7 +509,7 @@ export default function QueuesPage() {
           {a.currentProgressCurrent != null && <span className="text-xs tabular-nums">{a.currentProgressCurrent}{a.currentProgressTotal ? ' / ' + a.currentProgressTotal : ''}</span>}
           {a.runId && <button className={button} disabled={!!busy || a.stopping} onClick={() => void stop(platform, a.runId!)}>
             {a.stopping ? '正在停止…' : '停止本轮'}</button>}
-        </div>)}
+        </div>})}
       </Section>}
       {running.length > 0 && <Section title="已确认的投递">
         {running.map(d => <div className="py-3" key={d.snapshot.runId}><DeliveryList platform={d.platform} run={d.snapshot} /></div>)}

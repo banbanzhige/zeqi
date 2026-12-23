@@ -689,8 +689,7 @@ export default function EnvConfig() {
     : legacyWebSearchName ? `${legacyWebSearchName} · ${searchConfigured ? '已启用' : '缺少搜索 Key'}`
     : nativeWebSearchEnabled ? `模型原生 · ${searchConfigured ? '已启用' : '待配置模型'}`
     : '已关闭网页搜索'
-  const isInstantSaveTab =
-    activeTab === 'rules' || activeTab === 'appearance' || activeTab === 'about'
+  const showGlobalSaveButton = hasChanges || activeTab === 'ai' || activeTab === 'ai-policy'
 
   return (
     <div className="space-y-4">
@@ -803,20 +802,7 @@ export default function EnvConfig() {
           </FloatingTabBar>
         }
         right={
-          activeTab === 'collection' && !hasChanges ? (
-            <Tooltip content="「多平台同时采集」与「外站采集与投递安全上限」即改即存；「采集浏览器与网络」修改后需点击该卡片底部「保存浏览器与代理设置」。">
-              <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-300/70 dark:border-white/15 bg-slate-100/80 dark:bg-white/[0.05] px-3 text-[11.5px] font-medium text-muted-foreground whitespace-nowrap">
-                并发与安全上限即改即存 · 浏览器与代理需单独保存
-              </span>
-            </Tooltip>
-          ) : isInstantSaveTab && !hasChanges ? (
-            activeTab === 'about' ? null : (
-              <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/[0.08] px-3 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                <BiCheck className="text-sm shrink-0" />
-                本页即改即存
-              </span>
-            )
-          ) : (
+          showGlobalSaveButton ? (
             <Tooltip content="保存「模型与服务」中的大模型/高德 Key 及「AI 策略」中的打招呼模板修改（行业词库、入池策略与外观切换均即改即存）">
               <Button
                 onClick={() => void handleSave()}
@@ -827,6 +813,8 @@ export default function EnvConfig() {
                 <BiSave className="mr-1.5 text-sm" /> {saving ? '保存中...' : '保存全部配置'}
               </Button>
             </Tooltip>
+          ) : (
+            <span className="hidden lg:block h-9 w-[124px]" aria-hidden="true" />
           )
         }
       />

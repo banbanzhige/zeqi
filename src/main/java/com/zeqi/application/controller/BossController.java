@@ -127,12 +127,15 @@ public class BossController {
             if (!forcePureCollect && expectedAutoGreet != null && !bossJobService.autoGreetingModeMatches(expectedAutoGreet)) {
                 return ResponseEntity.badRequest().body(Map.of("success", false, "message", BossJobService.AUTO_GREETING_CHANGED));
             }
-            boolean readOnly = configService != null && com.zeqi.worker.boss.Boss.supportsReadOnlyKeywords(
-                    configService.getBossConfig(), com.zeqi.worker.boss.Boss.ExecutionMode.FULL_DELIVERY, forcePureCollect);
+            var bossConfig = configService != null ? configService.getBossConfig() : null;
+            boolean readOnly = com.zeqi.worker.boss.Boss.supportsReadOnlyKeywords(
+                    bossConfig, com.zeqi.worker.boss.Boss.ExecutionMode.FULL_DELIVERY, forcePureCollect);
             if (monitorCoordinator != null && monitorCoordinator.isAnotherPlatformRunning("boss")
                     && (!readOnly || !monitorCoordinator.canJoinReadOnlyScan("boss"))) {
+                String exclusiveReason = com.zeqi.worker.boss.Boss.describeExclusiveReadReason(
+                        bossConfig, com.zeqi.worker.boss.Boss.ExecutionMode.FULL_DELIVERY, forcePureCollect);
                 response.put("success", false);
-                response.put("message", "另一平台正在使用抓取浏览器（" + monitorCoordinator.getActiveBrowserPlatform() + "），请稍候再试");
+                response.put("message", monitorCoordinator.describeBusyMessage("boss", exclusiveReason));
                 response.put("status", "busy");
                 return ResponseEntity.badRequest().body(response);
             }
