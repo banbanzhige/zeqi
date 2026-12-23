@@ -241,8 +241,10 @@ class SkillCatalogServiceTest {
                 "「资产管理」重复别名应从 fin_risk 移除");
 
         List<String> shortAscii = CrossIndustrySkillCatalog.builtinByKey().entrySet().stream()
-                .filter(e -> e.getKey().startsWith("builtin:eng_") || e.getKey().startsWith("builtin:trd_")
-                        || e.getKey().startsWith("builtin:fin_"))
+                .filter(e -> e.getKey().startsWith("builtin:eng_")
+                        || e.getKey().startsWith("builtin:trd_")
+                        || e.getKey().startsWith("builtin:fin_")
+                        || e.getKey().startsWith("builtin:edu_"))
                 .flatMap(e -> e.getValue().aliases().stream()
                         .filter(a -> a.chars().allMatch(c -> c < 128) && a.length() <= 3 && a.length() >= 2)
                         .map(a -> e.getKey() + "=" + a))
@@ -311,6 +313,87 @@ class SkillCatalogServiceTest {
                 "非财务语境的 demand forecasting 不应标成财务分析/预算");
         assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill(broadEnglishNoise, "物流网络规划"),
                 "自动驾驶/路径规划语境的 route planning 不应标成物流网络规划");
+    }
+
+    @Test
+    void educationAndPublishingPhrasesMatchTheirOwnEntries() {
+        String chineseEducationJd = (
+                "负责教研和学习管理系统建设，"
+                + "按照数字学习标准制作交互课件，"
+                + "参与国际课程和双语教学，"
+                + "负责学业测评与形成性评价，"
+                + "开展融合教育和个别化教育计划，"
+                + "进行学情分析与教育数据分析，"
+                + "参与职业教育、产教融合和职业院校实训课程，"
+                + "负责在线教育和微课制作，"
+                + "并参与图书编辑与文字校对。"
+        ).toLowerCase(Locale.ROOT);
+
+        String englishEducationJd = (
+                "Responsible for instructional design and LMS implementation, "
+                + "SCORM/xAPI interactive course development, "
+                + "IB curriculum and bilingual teaching, "
+                + "formative assessment, inclusive education, "
+                + "student performance analytics, "
+                + "vocational education and work-based learning, "
+                + "MOOC and online course development, "
+                + "digital publishing and copy editing."
+        ).toLowerCase(Locale.ROOT);
+
+        List<String> expectedEducationSkills = List.of(
+                "教研开发/课程设计",
+                "学习管理系统/LMS",
+                "数字学习标准/SCORM/xAPI",
+                "国际课程体系/IB/AP/A-Level",
+                "教育测评/学习成果评估",
+                "特殊教育/融合教育",
+                "学习分析/教育数据分析",
+                "职业教育/产教融合",
+                "在线教育/慕课开发",
+                "编辑出版/审校排版"
+        );
+
+        for (String canonical : expectedEducationSkills) {
+            assertTrue(
+                    CrossIndustrySkillCatalog.matchesProfileSkill(
+                            chineseEducationJd, canonical),
+                    canonical + " should match the Chinese education JD"
+            );
+
+            assertTrue(
+                    CrossIndustrySkillCatalog.matchesProfileSkill(
+                            englishEducationJd, canonical),
+                    canonical + " should match the English education JD"
+            );
+        }
+    }
+
+    @Test
+    void genericCorporateTrainingAndDocumentReviewMustNotClaimEducationEntries() {
+        List<String> genericJds = List.of(
+                "internal training, content review, document editing, learning new tools",
+                "具备较强的学习分析能力，负责高校校企合作招聘、员工技能培训与人才测评体系"
+        );
+
+        List<CrossIndustrySkillCatalog.SkillDefinition> educationSkills =
+                CrossIndustrySkillCatalog.builtinSkills().stream()
+                        .filter(skill -> "EDUCATION_CONTENT".equals(skill.category()))
+                        .toList();
+
+        assertFalse(educationSkills.isEmpty(), "Education catalog should not be empty");
+
+        for (String genericJd : genericJds) {
+            String normalizedJd = genericJd.toLowerCase(Locale.ROOT);
+
+            for (CrossIndustrySkillCatalog.SkillDefinition skill : educationSkills) {
+                assertFalse(
+                        CrossIndustrySkillCatalog.matchesProfileSkill(
+                                normalizedJd, skill.canonical()),
+                        "Generic JD must not match education skill: "
+                                + skill.canonical() + " | JD: " + genericJd
+                );
+            }
+        }
     }
 
     @Test
