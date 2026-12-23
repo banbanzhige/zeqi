@@ -510,6 +510,126 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
                 "严禁在临时文件替换失败后直接覆写原配置文件，必须原样保留原文件");
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void deliveryBackgroundPageClosesJobDetailsWithoutLeakingTabsWhileProtectingUserInteraction() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        try {
+            initializeBrowser(mgr);
+            var deliveryWorkPages = (java.util.Set<Page>) ReflectionTestUtils.getField(mgr, "deliveryWorkPages");
+            assertNotNull(deliveryWorkPages);
+
+            // 1. 智联 / 猎聘 / 51job / Boss 单岗与批量投递结束后停留在目标详情页：必须自动关闭且清理登记，绝不堆积标签页
+            Map<String, String> deliveryDetailUrls = Map.of(
+                    "zhilian", "https://www.zhaopin.com/jobdetail/CC857441410J40881110501.htm",
+                    "liepin", "https://www.liepin.com/job/1968888888.shtml",
+                    "51job", "https://we.51job.com/pc/jobdetail?jobid=123456789",
+                    "boss", "https://www.zhipin.com/job_detail/abc123def456.html"
+            );
+            for (var entry : deliveryDetailUrls.entrySet()) {
+                Page detailTab = mock(Page.class);
+                when(detailTab.isClosed()).thenReturn(false);
+                when(detailTab.url()).thenReturn(entry.getValue());
+                when(detailTab.evaluate(anyString())).thenReturn(false);
+                mgr.getScanPages().put(detailTab, entry.getKey());
+                deliveryWorkPages.add(detailTab);
+
+                mgr.releaseDeliveryBackgroundPage(entry.getKey(), detailTab, false);
+
+                verify(detailTab, times(1)).close();
+                assertFalse(mgr.getScanPages().containsKey(detailTab),
+                        entry.getKey() + " 投递临时页关闭后应清理 scanPages 引用");
+                assertFalse(deliveryWorkPages.contains(detailTab),
+                        entry.getKey() + " 投递临时页关闭后应清理 deliveryWorkPages 标记");
+            }
+
+            // 2. 投递触发安全验证或待核对（keepOpenForUserAction=true）：真实业务页保留供用户核对，外层 about:blank 空白页直接关闭不留空标签
+            Page unconfirmedTab = mock(Page.class);
+            when(unconfirmedTab.isClosed()).thenReturn(false);
+            when(unconfirmedTab.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC857441410J40881110501.htm");
+            mgr.getScanPages().put(unconfirmedTab, "zhilian");
+            deliveryWorkPages.add(unconfirmedTab);
+            mgr.releaseDeliveryBackgroundPage("zhilian", unconfirmedTab, true);
+            verify(unconfirmedTab, never()).close();
+            assertFalse(mgr.getScanPages().containsKey(unconfirmedTab));
+            assertFalse(deliveryWorkPages.contains(unconfirmedTab));
+
+            Page blankBossOuterTab = mock(Page.class);
+            when(blankBossOuterTab.isClosed()).thenReturn(false);
+            when(blankBossOuterTab.url()).thenReturn("about:blank");
+            mgr.getScanPages().put(blankBossOuterTab, "boss");
+            deliveryWorkPages.add(blankBossOuterTab);
+            mgr.releaseDeliveryBackgroundPage("boss", blankBossOuterTab, true);
+            verify(blankBossOuterTab, times(1)).close();
+            assertFalse(mgr.getScanPages().containsKey(blankBossOuterTab));
+            assertFalse(deliveryWorkPages.contains(blankBossOuterTab));
+
+            // 3. 投递临时页被用户切往非详情交互页（使用项目真实聊天/验证路径，含查询串夹带 /jobdetail/ 混淆）或存在活跃草稿：必须保留且清理托管登记
+            Map<String, String> interactiveNonDetailUrls = Map.of(
+                    "zhilian", "https://i.zhaopin.com/schedule?from=/jobdetail/CC857441410J40881110501.htm",
+                    "liepin", "https://c.liepin.com/im/?ref=/job/1968888888.shtml",
+                    "51job", "https://we.51job.com/pc/my/myapply?back=/jobdetail",
+                    "boss", "https://www.zhipin.com/web/user/safe/verify-slider?callback=/job_detail/abc.html"
+            );
+            for (var entry : interactiveNonDetailUrls.entrySet()) {
+                Page userPage = mock(Page.class);
+                when(userPage.isClosed()).thenReturn(false);
+                when(userPage.url()).thenReturn(entry.getValue());
+                when(userPage.evaluate(anyString())).thenReturn(false);
+                mgr.getScanPages().put(userPage, entry.getKey());
+                deliveryWorkPages.add(userPage);
+
+                mgr.releaseDeliveryBackgroundPage(entry.getKey(), userPage, false);
+
+                verify(userPage, never()).close();
+                assertFalse(mgr.getScanPages().containsKey(userPage),
+                        entry.getKey() + " 保留用户交互页后必须同步移出 scanPages");
+                assertFalse(deliveryWorkPages.contains(userPage));
+            }
+
+            // 补充验证猎聘真实聊天主页与安全验证域同样受保护
+            assertTrue(PlaywrightManager.isInteractiveNonDetailUserPageUrl("liepin", "https://c.liepin.com/im/"));
+            assertTrue(PlaywrightManager.isInteractiveNonDetailUserPageUrl("liepin", "https://sec.liepin.com/verify"));
+            assertFalse(PlaywrightManager.isInteractiveNonDetailUserPageUrl("liepin", "https://www.liepin.com/job/1968888888.shtml"));
+
+            Page draftDetailTab = mock(Page.class);
+            when(draftDetailTab.isClosed()).thenReturn(false);
+            when(draftDetailTab.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC857441410J40881110501.htm");
+            when(draftDetailTab.evaluate(anyString())).thenReturn(true);
+            mgr.getScanPages().put(draftDetailTab, "zhilian");
+            deliveryWorkPages.add(draftDetailTab);
+            mgr.releaseDeliveryBackgroundPage("zhilian", draftDetailTab, false);
+            verify(draftDetailTab, never()).close();
+            assertFalse(mgr.getScanPages().containsKey(draftDetailTab));
+            assertFalse(deliveryWorkPages.contains(draftDetailTab));
+
+            // 4. 定时巡检临时页（非投递）若被用户手动切到详情页：仍按交互页保留不关，且解除 scanPages 托管
+            Page scheduledUserDetailTab = mock(Page.class);
+            when(scheduledUserDetailTab.isClosed()).thenReturn(false);
+            when(scheduledUserDetailTab.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC857441410J40881110501.htm");
+            when(scheduledUserDetailTab.evaluate(anyString())).thenReturn(false);
+            mgr.getScanPages().put(scheduledUserDetailTab, "zhilian");
+            mgr.releaseScheduledBackgroundScanPage("zhilian", scheduledUserDetailTab, false);
+            verify(scheduledUserDetailTab, never()).close();
+            assertFalse(mgr.getScanPages().containsKey(scheduledUserDetailTab),
+                    "定时巡检临时页保留给用户后必须移出 scanPages");
+
+            // 5. 平台主标签页即使误传入投递释放方法也绝不可关闭
+            Page primaryZhilianTab = mock(Page.class);
+            when(primaryZhilianTab.isClosed()).thenReturn(false);
+            when(primaryZhilianTab.url()).thenReturn("https://www.zhaopin.com/jobdetail/CC857441410J40881110501.htm");
+            ReflectionTestUtils.setField(mgr, "zhilianPage", primaryZhilianTab);
+            mgr.getScanPages().put(primaryZhilianTab, "zhilian");
+            deliveryWorkPages.add(primaryZhilianTab);
+            mgr.releaseDeliveryBackgroundPage("zhilian", primaryZhilianTab, false);
+            verify(primaryZhilianTab, never()).close();
+            assertFalse(mgr.getScanPages().containsKey(primaryZhilianTab));
+            assertFalse(deliveryWorkPages.contains(primaryZhilianTab));
+        } finally {
+            mgr.destroy();
+        }
+    }
+
     private static BrowserContext initializeBrowser(PlaywrightManager manager) {
         BrowserContext context = mock(BrowserContext.class);
         ReflectionTestUtils.setField(manager, "playwright", mock(Playwright.class));

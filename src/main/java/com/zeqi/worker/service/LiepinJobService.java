@@ -623,7 +623,7 @@ public class LiepinJobService implements JobPlatformService {
             currentTaskMode = "SINGLE_DELIVER";
 
             playwrightManager.ensurePlatformReady(PLATFORM);
-            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLATFORM);
+            Page page = playwrightManager.acquireDeliveryBackgroundPage(PLATFORM);
             deliveryPage = page;
             if (page == null) {
                 result.put("success", false);
@@ -697,7 +697,7 @@ public class LiepinJobService implements JobPlatformService {
             return result;
         } finally {
             if (deliveryPage != null) {
-                playwrightManager.releaseScheduledBackgroundScanPage(PLATFORM, deliveryPage,
+                playwrightManager.releaseDeliveryBackgroundPage(PLATFORM, deliveryPage,
                         Boolean.TRUE.equals(result.get("riskPaused")) || Boolean.TRUE.equals(result.get("unconfirmed")));
             }
             runningSince = 0L;

@@ -645,7 +645,7 @@ public class Job51JobService implements JobPlatformService {
             currentTaskMode = "SINGLE_DELIVER";
 
             playwrightManager.ensurePlatformReady(PLAYWRIGHT_PLATFORM);
-            Page page = playwrightManager.preservePlatformPageIfUserBrowsing(PLAYWRIGHT_PLATFORM);
+            Page page = playwrightManager.acquireDeliveryBackgroundPage(PLAYWRIGHT_PLATFORM);
             deliveryPage = page;
             if (page == null) {
                 result.put("success", false);
@@ -728,7 +728,7 @@ public class Job51JobService implements JobPlatformService {
             return result;
         } finally {
             if (deliveryPage != null) {
-                playwrightManager.releaseScheduledBackgroundScanPage(PLAYWRIGHT_PLATFORM, deliveryPage,
+                playwrightManager.releaseDeliveryBackgroundPage(PLAYWRIGHT_PLATFORM, deliveryPage,
                         Boolean.TRUE.equals(result.get("riskPaused")) || Boolean.TRUE.equals(result.get("unconfirmed")));
             }
             runningSince = 0L;

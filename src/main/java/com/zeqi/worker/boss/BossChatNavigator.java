@@ -6,7 +6,10 @@ import com.microsoft.playwright.PlaywrightException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -27,6 +30,7 @@ final class BossChatNavigator implements AutoCloseable {
     private final Page origin;
     private final List<Page> trackedOrigins = new ArrayList<>();
     private final List<Page> popups = new ArrayList<>();
+    private final Set<Page> preservedPages = Collections.newSetFromMap(new IdentityHashMap<>());
     private Consumer<Page> popupCreatedObserver;
     private final Consumer<Page> popupListener = popup -> {
         popups.add(popup);
@@ -151,6 +155,13 @@ final class BossChatNavigator implements AutoCloseable {
         return List.copyOf(popups);
     }
 
+    /** 触发安全验证或投递待核对时标记保留实际触发页面，避免 close() 将用户需要操作的页面关掉。 */
+    void preservePage(Page page) {
+        if (page != null) {
+            preservedPages.add(page);
+        }
+    }
+
     @Override
     public void close() {
         for (Page tracked : trackedOrigins) {
@@ -159,9 +170,11 @@ final class BossChatNavigator implements AutoCloseable {
             } catch (PlaywrightException ignored) {
             }
         }
-        // 只清理由当前岗位点击产生的新窗口，不影响其他招聘平台标签页。
-        for (Page popup : popups) closePage(popup);
-        closePage(origin);
+        // 只清理由当前岗位点击产生的新窗口，不影响其他招聘平台标签页；明确标记保留供用户核对/验证的页不关闭。
+        for (Page popup : popups) {
+            if (!preservedPages.contains(popup)) closePage(popup);
+        }
+        if (!preservedPages.contains(origin)) closePage(origin);
     }
 
     private void closePage(Page page) {

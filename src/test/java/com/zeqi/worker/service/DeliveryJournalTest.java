@@ -685,4 +685,189 @@ class DeliveryJournalTest {
             queue.shutdown();
         }
     }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lateConfirmedReceiptClearsStaleBatchWarningForSingleAndStopsWithoutResumingForMulti(boolean imageStage) throws Exception {
+        source.setUrl("jdbc:sqlite:" + temp.resolve("late-batch-" + imageStage + ".db"));
+        var adapter = mock(PlatformJobAdapter.class);
+        when(adapter.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true).build());
+        when(adapter.platform()).thenReturn("job51");
+        when(adapter.getJobById(anyLong())).thenAnswer(call -> {
+            long id = call.getArgument(0);
+            return CanonicalJob.builder().id(id).platform("job51").jobKey("key-" + id).build();
+        });
+        var singleRelease = new CountDownLatch(1);
+        var multiRelease = new CountDownLatch(1);
+        var currentRelease = new java.util.concurrent.atomic.AtomicReference<>(singleRelease);
+        PlatformDeliveryExecutor plugin = new PlatformDeliveryExecutor() {
+            public String platformKey() { return "job51"; }
+            public Integer configuredLimit() { return 10; }
+            public int timeoutSeconds() { return 1; }
+            public Map<String, Object> deliver(BatchDeliverItemRequest item, java.util.function.BooleanSupplier cancelled) {
+                calls.incrementAndGet();
+                DeliveryAttempt.submit("已点击发送");
+                if (imageStage) {
+                    DeliveryAttempt.imageChat();
+                    DeliveryAttempt.upload();
+                }
+                DeliveryAttempt.receipt();
+                await(currentRelease.get());
+                return imageStage
+                        ? Map.of("success", true, "imageResumeStatus", "SENT", "message", "文字与图简均已送达")
+                        : Map.of("success", true, "message", "文字已送达");
+            }
+        };
+        var queue = new ManualBatchDeliverService(
+                List.of(plugin), null, 0, 0,
+                new PlatformJobAdapterRegistry(List.of(adapter)), mock(ApplicationTrackerService.class));
+        ReflectionTestUtils.setField(queue, "dataSource", source);
+        ReflectionTestUtils.setField(queue, "coordinator", coordinator);
+        queue.recoverJournal();
+        try {
+            // 场景 1：单条投递超时后进入 CIRCUIT_BROKEN，迟到确认成功后应同步更新批次为 COMPLETED 且清除旧待核对提示
+            var single = queue.enqueue("job51", "late_single_" + imageStage, item(701));
+            done(queue);
+            var pausedSingle = queue.getStatus("job51");
+            assertEquals("CIRCUIT_BROKEN", pausedSingle.state());
+            assertNotNull(pausedSingle.circuitBreakReason());
+
+            singleRelease.countDown();
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                while (!"COMPLETED".equals(queue.getStatus("job51").state())) {
+                    Thread.sleep(15);
+                }
+            });
+            var resolvedSingle = queue.getStatus("job51");
+            assertEquals("COMPLETED", resolvedSingle.state());
+            assertNull(resolvedSingle.circuitBreakReason(), "单条迟到确认成功后必须清除旧的待核对批次提示");
+            assertEquals(0, queue.actionCount());
+            assertEquals(1, resolvedSingle.successCount());
+            assertEquals(0, resolvedSingle.failedCount());
+            assertEquals(0, resolvedSingle.imageUnconfirmedCount());
+            if (imageStage) {
+                assertEquals(1, resolvedSingle.imageSentCount());
+            }
+            assertEquals("SUCCESS", new JdbcTemplate(source).queryForObject(
+                    "SELECT status FROM manual_deliver_queue_record WHERE item_id=?",
+                    String.class, single.itemId()));
+
+            // 场景 2：多条批次首条超时导致后续条目已停止；迟到确认成功后应转为 STOPPED、清除旧待核对提示，且绝不自动续发第 2 条
+            calls.set(0);
+            currentRelease.set(multiRelease);
+            queue.enqueue("job51", "late_multi_1_" + imageStage, item(702));
+            queue.enqueue("job51", "late_multi_2_" + imageStage, item(703));
+            done(queue);
+            var pausedMulti = queue.getStatus("job51");
+            assertEquals("CIRCUIT_BROKEN", pausedMulti.state());
+            assertEquals(1, pausedMulti.skippedCount());
+
+            multiRelease.countDown();
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                while (!"STOPPED".equals(queue.getStatus("job51").state())) {
+                    Thread.sleep(15);
+                }
+            });
+            Thread.sleep(150);
+            var resolvedMulti = queue.getStatus("job51");
+            assertEquals("STOPPED", resolvedMulti.state());
+            assertNotNull(resolvedMulti.circuitBreakReason());
+            assertFalse(resolvedMulti.circuitBreakReason().contains("核对"), resolvedMulti.circuitBreakReason());
+            assertFalse(resolvedMulti.circuitBreakReason().contains("图简"), resolvedMulti.circuitBreakReason());
+            assertTrue(resolvedMulti.circuitBreakReason().contains("未发送"), resolvedMulti.circuitBreakReason());
+            assertEquals(0, queue.actionCount());
+            assertEquals(1, calls.get(), "迟到确认成功后严禁自动恢复发送已停止的后续岗位");
+            assertEquals(1, resolvedMulti.successCount());
+            assertEquals(1, resolvedMulti.skippedCount());
+            assertEquals("SKIPPED", resolvedMulti.items().get(1).status());
+            assertEquals("STOPPED", resolvedMulti.items().get(1).resultCode());
+        } finally {
+            singleRelease.countDown();
+            multiRelease.countDown();
+            queue.shutdown();
+        }
+    }
+
+    @Test
+    void lateConfirmedReceiptClearsCircuitBreakEvenWhenEarlierSuccessHasUnconfirmedImage() throws Exception {
+        source.setUrl("jdbc:sqlite:" + temp.resolve("late-batch-earlier-image-unconfirmed.db"));
+        var adapter = mock(PlatformJobAdapter.class);
+        when(adapter.capabilities()).thenReturn(PlatformCapabilities.builder().supportsSingleDeliver(true).build());
+        when(adapter.platform()).thenReturn("boss");
+        when(adapter.getJobById(anyLong())).thenAnswer(call -> {
+            long id = call.getArgument(0);
+            return CanonicalJob.builder().id(id).platform("boss").jobKey("key-" + id).build();
+        });
+        var releaseB = new CountDownLatch(1);
+        PlatformDeliveryExecutor plugin = new PlatformDeliveryExecutor() {
+            public String platformKey() { return "boss"; }
+            public Integer configuredLimit() { return 10; }
+            public int timeoutSeconds() { return 1; }
+            public Map<String, Object> deliver(BatchDeliverItemRequest item, java.util.function.BooleanSupplier cancelled) {
+                calls.incrementAndGet();
+                if (item.jobId() == 801L) {
+                    return Map.of(
+                            "success", true,
+                            "imageResumeStatus", "UNCONFIRMED",
+                            "imageResumeWarning", true,
+                            "message", "招呼语已发，图片简历待核对"
+                    );
+                }
+                DeliveryAttempt.submit("已点击发送");
+                DeliveryAttempt.receipt();
+                await(releaseB);
+                return Map.of("success", true, "message", "已发送");
+            }
+        };
+        var queue = new ManualBatchDeliverService(
+                List.of(plugin), null, 0, 0,
+                new PlatformJobAdapterRegistry(List.of(adapter)), mock(ApplicationTrackerService.class));
+        ReflectionTestUtils.setField(queue, "dataSource", source);
+        ReflectionTestUtils.setField(queue, "coordinator", coordinator);
+        queue.recoverJournal();
+        try {
+            var itemA = queue.enqueue("boss", "mix_img_item_a", item(801));
+            queue.enqueue("boss", "mix_img_item_b", item(802));
+            queue.enqueue("boss", "mix_img_item_c", item(803));
+            assertTimeoutPreemptively(Duration.ofSeconds(6), () -> {
+                while ("RUNNING".equals(queue.getStatus("boss").state())) Thread.sleep(10);
+            });
+
+            var paused = queue.getStatus("boss");
+            assertEquals("CIRCUIT_BROKEN", paused.state());
+            assertEquals("SUCCESS", paused.items().get(0).status());
+            assertEquals("UNCONFIRMED", paused.items().get(0).imageResumeStatus());
+            assertEquals("UNCONFIRMED", paused.items().get(1).status());
+            assertEquals("SKIPPED", paused.items().get(2).status());
+
+            // 用户对 A 的图简待核对点了「知道了」
+            queue.review("boss", itemA.itemId(), "READ");
+
+            // B 迟到回执确认成功：批次必须解除旧熔断转为 STOPPED，A 的图简状态独立保留，C 绝不续发
+            releaseB.countDown();
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                while (!"STOPPED".equals(queue.getStatus("boss").state())) {
+                    Thread.sleep(15);
+                }
+            });
+            Thread.sleep(150);
+
+            var resolved = queue.getStatus("boss");
+            assertEquals("STOPPED", resolved.state());
+            assertNotNull(resolved.circuitBreakReason());
+            assertFalse(resolved.circuitBreakReason().contains("核对"), resolved.circuitBreakReason());
+            assertTrue(resolved.circuitBreakReason().contains("未发送"), resolved.circuitBreakReason());
+            assertEquals(0, queue.actionCount());
+            assertEquals(2, resolved.successCount());
+            assertEquals(1, resolved.imageUnconfirmedCount());
+            assertEquals("UNCONFIRMED", resolved.items().get(0).imageResumeStatus());
+            assertEquals("SUCCESS", resolved.items().get(1).status());
+            assertEquals("SKIPPED", resolved.items().get(2).status());
+            assertEquals("STOPPED", resolved.items().get(2).resultCode());
+            assertEquals(2, calls.get(), "迟到确认成功后严禁自动恢复发送第 3 岗 C");
+        } finally {
+            releaseB.countDown();
+            queue.shutdown();
+        }
+    }
 }

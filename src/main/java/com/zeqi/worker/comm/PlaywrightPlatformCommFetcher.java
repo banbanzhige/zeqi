@@ -1505,7 +1505,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     feedback.hrName(), feedback.hrTitle(), feedback.commStatus(), feedback.commStatusLabel(),
                     feedback.unreadCount(), feedback.lastMessagePreview(), feedback.lastMessageFromHr(),
                     feedback.lastActivityAt(), feedback.lastActivityLabel(),
-                    fullUrl, feedback.rawSource(), feedback.cardType()));
+                    fullUrl, feedback.rawSource(), feedback.cardType(),
+                    feedback.deliveryEventId(), feedback.numericReconcileOrigin(),
+                    feedback.interviewEvidence(), feedback.interviewEventKey(), feedback.interviewEventAt(),
+                    feedback.hasImChat()));
         }
     }
 
@@ -1542,7 +1545,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     feedback.hrName(), feedback.hrTitle(), feedback.commStatus(), feedback.commStatusLabel(),
                     feedback.unreadCount(), feedback.lastMessagePreview(), feedback.lastMessageFromHr(),
                     feedback.lastActivityAt(), feedback.lastActivityLabel(),
-                    detailUrl, feedback.rawSource(), feedback.cardType()));
+                    detailUrl, feedback.rawSource(), feedback.cardType(),
+                    feedback.deliveryEventId(), feedback.numericReconcileOrigin(),
+                    feedback.interviewEvidence(), feedback.interviewEventKey(), feedback.interviewEventAt(),
+                    feedback.hasImChat()));
             FetchedCommItem mergedItem = items.get(key);
             if (mergedItem != null) {
                 items.put(key, mergedItem.withNumericReconcileOrigin(

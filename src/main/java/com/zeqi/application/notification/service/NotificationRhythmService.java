@@ -2,6 +2,7 @@ package com.zeqi.application.notification.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.gxrc.GxrcJobKey;
 import com.zeqi.application.notification.channel.EmailSmtpChannelSender;
 import com.zeqi.application.notification.dto.NotificationModels;
 import com.zeqi.application.notification.dto.NotificationModels.*;
@@ -979,12 +980,17 @@ public class NotificationRhythmService {
             String jobName,
             String externalUrl,
             String chatUrl,
+            String secondaryLinkLabel,
             boolean fallbackListPage,
             long elapsedDays,
             LocalDateTime lastActivityAt
     ) {}
 
-    record ResolvedCommReminderLink(String url, String chatUrl, boolean fallbackListPage) {}
+    record ResolvedCommReminderLink(String url, String chatUrl, String secondaryLinkLabel, boolean fallbackListPage) {
+        ResolvedCommReminderLink(String url, String chatUrl, boolean fallbackListPage) {
+            this(url, chatUrl, chatUrl != null ? "聊天页" : null, fallbackListPage);
+        }
+    }
 
     private record DigestTrackerStaleRow(
             String platform,
@@ -1047,6 +1053,7 @@ public class NotificationRhythmService {
                     resolveCommReminderTitle(row, normPlatform, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix),
                     link.url(),
                     link.chatUrl(),
+                    link.secondaryLinkLabel(),
                     link.fallbackListPage(),
                     days,
                     row.getLastActivityAt()
@@ -1098,6 +1105,7 @@ public class NotificationRhythmService {
                     resolveCommReminderTitle(row, normPlatform, jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix),
                     link.url(),
                     link.chatUrl(),
+                    link.secondaryLinkLabel(),
                     link.fallbackListPage(),
                     days,
                     row.getLastActivityAt()
@@ -1145,9 +1153,14 @@ public class NotificationRhythmService {
         }
 
         String chatUrl = PlatformCommSyncService.resolveChatUrl(row);
+        boolean isWpinInterview = ScoringModels.PLATFORM_WPIN.equals(normPlatform)
+                && "WPIN_INTERVIEW".equalsIgnoreCase(safe(row.getRawSource()));
         boolean hasSeparateChatInbox = ScoringModels.PLATFORM_BOSS.equals(normPlatform)
                 || ScoringModels.PLATFORM_LIEPIN.equals(normPlatform);
         if (notBlank(specificJobUrl)) {
+            if (isWpinInterview && notBlank(chatUrl) && !specificJobUrl.equalsIgnoreCase(chatUrl)) {
+                return new ResolvedCommReminderLink(specificJobUrl, chatUrl, "查看面试邀请", false);
+            }
             String secondaryChat = (hasSeparateChatInbox && notBlank(chatUrl) && !specificJobUrl.equalsIgnoreCase(chatUrl))
                     ? chatUrl : null;
             return new ResolvedCommReminderLink(specificJobUrl, secondaryChat, false);
@@ -1170,8 +1183,7 @@ public class NotificationRhythmService {
             }
             for (String keyCandidate : List.of(
                     Objects.toString(row.getMatchedJobKey(), ""),
-                    Objects.toString(row.getExternalJobKey(), ""),
-                    Objects.toString(row.getExternalThreadKey(), ""))) {
+                    Objects.toString(row.getExternalJobKey(), ""))) {
                 String canonical = ZhilianJobKey.canonicalDetailUrl(keyCandidate);
                 if (notBlank(canonical)) return canonical;
             }
@@ -1183,8 +1195,8 @@ public class NotificationRhythmService {
             for (String keyCandidate : List.of(
                     Objects.toString(row.getMatchedJobKey(), ""),
                     Objects.toString(row.getExternalJobKey(), ""))) {
-                String key = keyCandidate.trim();
-                if (!key.isEmpty() && !key.startsWith("boss:") && key.matches("[A-Za-z0-9_~-]{6,120}")) {
+                String key = extractBossEncryptJobId(keyCandidate);
+                if (key != null) {
                     return "https://www.zhipin.com/job_detail/" + key + ".html";
                 }
             }
@@ -1218,7 +1230,42 @@ public class NotificationRhythmService {
             }
             return null;
         }
+        if (ScoringModels.PLATFORM_WPIN.equals(normPlatform)) {
+            if (isOfficialWpinDetailUrl(localUrl)) return localUrl.trim();
+            if (isOfficialWpinDetailUrl(rawUrl)) return rawUrl;
+            for (String keyCandidate : List.of(
+                    Objects.toString(row.getMatchedJobKey(), ""),
+                    Objects.toString(row.getExternalJobKey(), ""))) {
+                String cleanKey = PlatformCommSyncService.wpinExternalJobId(keyCandidate);
+                if (notBlank(cleanKey)) {
+                    return "https://www.wpinjobs.com/jobs/jobs-show-" + cleanKey + "-.htm";
+                }
+            }
+            return null;
+        }
+        if (ScoringModels.PLATFORM_GXRC.equals(normPlatform)) {
+            String localGuid = GxrcJobKey.extractGuidFromDetailUrl(localUrl);
+            if (localGuid != null) return GxrcJobKey.canonicalDetailUrl(localGuid);
+            String rawGuid = GxrcJobKey.extractGuidFromDetailUrl(rawUrl);
+            if (rawGuid != null) return GxrcJobKey.canonicalDetailUrl(rawGuid);
+            for (String keyCandidate : List.of(
+                    Objects.toString(row.getMatchedJobKey(), ""),
+                    Objects.toString(row.getExternalJobKey(), ""))) {
+                String canonical = GxrcJobKey.canonicalDetailUrl(keyCandidate);
+                if (notBlank(canonical)) return canonical;
+            }
+            return null;
+        }
         return null;
+    }
+
+    private static String extractBossEncryptJobId(String raw) {
+        if (!notBlank(raw)) return null;
+        String trimmed = raw.trim();
+        if (trimmed.regionMatches(true, 0, "boss:", 0, 5)) return null;
+        int colon = trimmed.indexOf(':');
+        String candidate = colon > 0 ? trimmed.substring(0, colon).trim() : trimmed;
+        return candidate.matches("[A-Za-z0-9_~-]{6,120}") ? candidate : null;
     }
 
     private static Long parseJob51ExpectedId(PlatformCommSnapshotEntity row) {
@@ -1265,6 +1312,21 @@ public class NotificationRhythmService {
                     && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
                     && host != null && (host.equalsIgnoreCase("liepin.com") || host.toLowerCase(Locale.ROOT).endsWith(".liepin.com"))
                     && path != null && (path.startsWith("/job/") || path.startsWith("/a/"));
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isOfficialWpinDetailUrl(String raw) {
+        if (!notBlank(raw)) return false;
+        try {
+            URI uri = URI.create(raw.trim());
+            String host = uri.getHost();
+            String path = uri.getPath();
+            return uri.getRawUserInfo() == null
+                    && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    && host != null && (host.equalsIgnoreCase("wpinjobs.com") || host.toLowerCase(Locale.ROOT).endsWith(".wpinjobs.com"))
+                    && path != null && path.matches("/jobs/jobs-show-[0-9]{1,18}-\\.htm");
         } catch (IllegalArgumentException ignored) {
             return false;
         }
@@ -1395,7 +1457,8 @@ public class NotificationRhythmService {
         md.append("- **[").append(pLabel).append("]** ").append(formatMarkdownLink(item.jobName(), item.externalUrl()))
                 .append("（").append(safeMarkdownText(item.companyName())).append("）· ").append(statusNote);
         if (notBlank(item.chatUrl())) {
-            md.append(" · ").append(formatMarkdownLink("聊天页", item.chatUrl()));
+            String secondaryLabel = notBlank(item.secondaryLinkLabel()) ? item.secondaryLinkLabel() : "聊天页";
+            md.append(" · ").append(formatMarkdownLink(secondaryLabel, item.chatUrl()));
         }
         md.append("\n");
     }

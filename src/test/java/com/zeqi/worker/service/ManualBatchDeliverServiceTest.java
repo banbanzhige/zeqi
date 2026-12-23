@@ -194,7 +194,7 @@ class ManualBatchDeliverServiceTest {
         var job = new BossJobDataEntity();
         job.setId(42L);
         when(data.getBossJobById(42L)).thenReturn(job);
-        when(browser.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(Page.class));
+        when(browser.acquireDeliveryBackgroundPage("boss")).thenReturn(mock(Page.class));
         when(browser.isLoggedIn("boss")).thenReturn(true);
         var cancelled = new AtomicBoolean();
         var calls = new AtomicInteger();

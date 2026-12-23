@@ -3581,7 +3581,7 @@ public class Boss {
             detailPage.navigate(detailUrl);
             PlaywrightUtil.sleep(1);
             DeliveryBlock block = detectDeliveryBlock(detailPage);
-            if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+            if (block != DeliveryBlock.NONE) return blockedDelivery(block, false, navigator, detailPage);
             if (detailJsonClosed.get() || detectClosedJob(detailPage)) {
                 return markJobClosedAndSkip(jobId, detailPage, job);
             }
@@ -3631,7 +3631,7 @@ public class Boss {
             }
             if (!foundChatBtn) {
                 block = detectDeliveryBlock(detailPage);
-                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false, navigator, detailPage);
                 if (detailJsonClosed.get() || detectClosedJob(detailPage)) {
                     return markJobClosedAndSkip(jobId, detailPage, job);
                 }
@@ -3711,10 +3711,10 @@ public class Boss {
                     20_000);
             if (chat == null) {
                 block = detectDeliveryBlock(detailPage);
-                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false, navigator, detailPage);
                 for (Page popup : navigator.openedPopups()) {
                     block = detectDeliveryBlock(popup);
-                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, false, navigator, popup);
                 }
                 if (closedDetectedDuringOpen.get() || detailJsonClosed.get() || detectClosedJob(detailPage)) {
                     return markJobClosedAndSkip(jobId, detailPage, job);
@@ -3730,7 +3730,7 @@ public class Boss {
             deliverStage = "send_greeting";
             detailPage = chat.page();
             block = detectDeliveryBlock(detailPage);
-            if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+            if (block != DeliveryBlock.NONE) return blockedDelivery(block, false, navigator, detailPage);
             repeatChat = chat.repeat();
             if (repeatChat && trimmedCustomGreeting == null && repeatMessage == null) {
                 repeatMessage = config.randomRepeatChatMessage();
@@ -3785,7 +3785,7 @@ public class Boss {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) return NOT_SENT;
             if (sendText.count() > 0) {
                 block = detectDeliveryBlock(detailPage);
-                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, false, navigator, detailPage);
                 if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
                 var baseline = ownTextReceipt(detailPage, message);
                 if (baseline == null) {
@@ -3818,15 +3818,16 @@ public class Boss {
                     detailPage.waitForTimeout(1_000);
                 } catch (PlaywrightException error) {
                     block = detectDeliveryBlock(detailPage);
-                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
+                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
+                    preservePageForUserAction(navigator, detailPage);
                     return new SingleDeliverResult(false, true, DeliveryBlock.NONE, "发送后页面未能完成检查，请到 Boss 原页核对");
                 }
                 block = detectDeliveryBlock(detailPage);
-                if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
+                if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
                 if (!awaitTextReceipt(detailPage, message, baseline)) {
                     block = detectDeliveryBlock(detailPage);
-                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true);
-                    try { detailPage.close(); } catch (Exception ignored) {}
+                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
+                    preservePageForUserAction(navigator, detailPage);
                     return new SingleDeliverResult(false, true, DeliveryBlock.NONE,
                             "未取得本次招呼语的送达回执，请在原会话核对，未继续发送图简");
                 }
@@ -4095,6 +4096,29 @@ public class Boss {
             log.debug("检查 Boss 投递页面状态失败：{}", error.getMessage());
         }
         return DeliveryBlock.NONE;
+    }
+
+    private void preservePageForUserAction(BossChatNavigator navigator, Page targetPage) {
+        if (targetPage == null) return;
+        if (navigator != null) {
+            navigator.preservePage(targetPage);
+        }
+        if (workPageManager != null) {
+            workPageManager.detachReadOnlySubTab(targetPage);
+        }
+    }
+
+    private SingleDeliverResult blockedDelivery(
+            DeliveryBlock block,
+            boolean attemptedSend,
+            BossChatNavigator navigator,
+            Page targetPage
+    ) {
+        SingleDeliverResult res = blockedDelivery(block, attemptedSend);
+        if (res.block().riskPaused() || res.unconfirmed()) {
+            preservePageForUserAction(navigator, targetPage);
+        }
+        return res;
     }
 
     private static SingleDeliverResult blockedDelivery(DeliveryBlock block, boolean attemptedSend) {

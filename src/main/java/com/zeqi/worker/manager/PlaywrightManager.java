@@ -118,6 +118,8 @@ public class PlaywrightManager {
     @Getter(lombok.AccessLevel.PACKAGE)
     private final Map<Page, String> scanPages = new IdentityHashMap<>();
     @Getter(lombok.AccessLevel.NONE)
+    private final Set<Page> deliveryWorkPages = Collections.newSetFromMap(new IdentityHashMap<>());
+    @Getter(lombok.AccessLevel.NONE)
     private final Set<Page> temporaryReads = Collections.newSetFromMap(new IdentityHashMap<>());
     private static final List<String> LOGIN_PLATFORMS = List.of("liepin", "boss", "51job", "zhilian", "wpin", "gxrc");
     @Getter(lombok.AccessLevel.NONE)
@@ -1282,6 +1284,7 @@ public class PlaywrightManager {
             initializingPlatforms.clear();
             startupBlankPages.clear();
             scanPages.clear();
+            deliveryWorkPages.clear();
             temporaryReads.clear();
             pendingLoginChecks.clear();
             lastLoginChecks.clear();
@@ -1469,6 +1472,7 @@ public class PlaywrightManager {
         startupBlankPages.clear();
         controlledGuidePage = null;
         scanPages.clear();
+        deliveryWorkPages.clear();
         temporaryReads.clear();
         pendingLoginChecks.clear();
         lastLoginChecks.clear();
@@ -4929,6 +4933,7 @@ public class PlaywrightManager {
                 initializedPlatforms.clear();
                 initializingPlatforms.clear();
                 scanPages.clear();
+                deliveryWorkPages.clear();
                 temporaryReads.clear();
                 pendingLoginChecks.clear();
                 lastLoginChecks.clear();
@@ -5156,26 +5161,57 @@ public class PlaywrightManager {
      */
     public Page preservePlatformPageIfUserBrowsing(String platform) {
         String key = normalizePlatform(platform);
-        return callOnPlaywright(() -> isPlatformReady(key) ? preservePlatformPageOnPlaywrightThread(key) : null);
+        return callOnPlaywright(() -> isPlatformReady(key) ? preservePlatformPageOnPlaywrightThread(key, false) : null);
+    }
+
+    /**
+     * 单岗/批量投递开始前分配独立的临时后台工作页，彻底不触碰用户当前正在使用的任何平台标签页；
+     * 投递结束后由调用方通过 {@link #releaseDeliveryBackgroundPage} 在 finally 中关闭
+     * （触发安全验证或结果待核对时保留供用户处理，正常停留在目标岗位详情页时直接回收，避免批量投递标签页堆积）。
+     */
+    public Page acquireDeliveryBackgroundPage(String platform) {
+        String key = normalizePlatform(platform);
+        return callOnPlaywright(() -> isPlatformReady(key) ? preservePlatformPageOnPlaywrightThread(key, true) : null);
     }
 
     private Page preservePlatformPageOnPlaywrightThread(String key) {
+        return preservePlatformPageOnPlaywrightThread(key, false);
+    }
+
+    private Page preservePlatformPageOnPlaywrightThread(String key, boolean forDelivery) {
         Page current = getPlatformPage(key);
         if (current == null || current.isClosed() || context == null || browserClosed) {
             return null;
         }
         String currentUrl = safePageUrl(current);
-        Page ephemeralScanPage = createBackgroundTab(key + "定时监控临时后台页", false);
+        String pageLabel = key + (forDelivery ? "单岗投递临时后台页" : "定时监控临时后台页");
+        Page ephemeralScanPage = createBackgroundTab(pageLabel, false);
         if (ephemeralScanPage == null) {
-            log.warn("未能创建不抢焦点的 {} 临时后台扫描页，已保留当前标签页（{}）并放弃本轮定时巡检以避免打断浏览",
-                    key, stripUrlQuery(currentUrl));
+            if (forDelivery) {
+                log.warn("未能创建不抢焦点的 {} 临时后台投递页，已保留当前标签页（{}）并放弃本次后台投递以避免打断浏览",
+                        key, stripUrlQuery(currentUrl));
+            } else {
+                log.warn("未能创建不抢焦点的 {} 临时后台扫描页，已保留当前标签页（{}）并放弃本轮定时巡检以避免打断浏览",
+                        key, stripUrlQuery(currentUrl));
+            }
             return null;
         }
         ephemeralScanPage.setDefaultTimeout(DEFAULT_TIMEOUT);
         scanPages.put(ephemeralScanPage, key);
-        ephemeralScanPage.onClose(scanPages::remove);
-        log.info("已保留用户当前 {} 标签页（{}），并启用独立临时后台页执行本轮定时巡检",
-                key, stripUrlQuery(currentUrl));
+        if (forDelivery) {
+            deliveryWorkPages.add(ephemeralScanPage);
+        }
+        ephemeralScanPage.onClose(closed -> {
+            scanPages.remove(closed);
+            deliveryWorkPages.remove(closed);
+        });
+        if (forDelivery) {
+            log.info("已保留用户当前 {} 标签页（{}），并启用独立临时后台页执行单岗投递",
+                    key, stripUrlQuery(currentUrl));
+        } else {
+            log.info("已保留用户当前 {} 标签页（{}），并启用独立临时后台页执行本轮定时巡检",
+                    key, stripUrlQuery(currentUrl));
+        }
         return ephemeralScanPage;
     }
 
@@ -5185,29 +5221,57 @@ public class PlaywrightManager {
      * - 否则关闭临时后台页（双保险：绝不关闭当前平台主标签页，也绝不关闭已被用户切往聊天/详情/简历的页面）。
      */
     public void releaseScheduledBackgroundScanPage(String platform, Page scanPage, boolean keepOpenForUserAction) {
-        if (scanPage == null) return;
+        releaseBackgroundWorkPage(platform, scanPage, keepOpenForUserAction, false);
+    }
+
+    /**
+     * 单岗/批量投递结束后的后台临时页清理：
+     * - 若触发安全验证或投递结果待核对（keepOpenForUserAction=true）则保留该页供用户手动核对处理；
+     * - 否则自动回收临时工作页：投递本身就会导航到目标岗位详情页，不因停留在详情页 URL 而误判保留，
+     *   但仍对引导页、主平台页、非详情用户交互页（聊天/简历/账号/安全验证）与活跃聊天草稿保持保护。
+     */
+    public void releaseDeliveryBackgroundPage(String platform, Page deliveryPage, boolean keepOpenForUserAction) {
+        releaseBackgroundWorkPage(platform, deliveryPage, keepOpenForUserAction, true);
+    }
+
+    private void releaseBackgroundWorkPage(String platform, Page workPage, boolean keepOpenForUserAction, boolean forDelivery) {
+        if (workPage == null) return;
         String key = normalizePlatform(platform);
         try {
             callOnPlaywright(() -> {
+                boolean isDelivery = forDelivery || deliveryWorkPages.contains(workPage);
                 if (keepOpenForUserAction) {
-                    scanPages.remove(scanPage, key);
-                    log.info("定时巡检触发安全验证，已保留 {} 后台扫描页供用户手动核对处理", key);
+                    if (isBlankWorkPageUrl(safePageUrl(workPage))
+                            && key.equals(scanPages.get(workPage))
+                            && !isControlledGuidePage(workPage)
+                            && workPage != getPlatformPage(key)) {
+                        // 例如 Boss 内部实际使用子详情页触发安全验证并已保留真页，外层仍停在 about:blank 的空工作页直接回收，避免留白页干扰用户。
+                        deliveryWorkPages.remove(workPage);
+                        closeQuietly(workPage, key + (isDelivery ? "单岗投递空白临时页" : "定时监控空白临时页"));
+                        scanPages.remove(workPage, key);
+                        return null;
+                    }
+                    scanPages.remove(workPage, key);
+                    deliveryWorkPages.remove(workPage);
+                    if (isDelivery) {
+                        log.info("单岗投递触发安全验证或结果待核对，已保留 {} 临时后台页供用户手动核对处理", key);
+                    } else {
+                        log.info("定时巡检触发安全验证，已保留 {} 后台扫描页供用户手动核对处理", key);
+                    }
                     return null;
                 }
-                releaseScheduledBackgroundScanPageOnPlaywrightThread(key, scanPage);
+                releaseBackgroundWorkPageOnPlaywrightThread(key, workPage, isDelivery);
                 return null;
             });
         } catch (Exception e) {
-            log.debug("清理 {} 定时监控临时后台页异常（忽略）: {}", key, e.getMessage());
+            log.debug("清理 {} {}异常（忽略）: {}", key, forDelivery ? "单岗投递临时后台页" : "定时监控临时后台页", e.getMessage());
         }
     }
 
     /** 详情本来就是只读子页的目标。用户改开提醒页、进入聊天/账号或留下草稿后，任务不再持有该页。 */
     boolean protectedReadPage(String platform, Page page) {
         if (isControlledGuidePage(page)) return true;
-        String url = safePageUrl(page).toLowerCase(Locale.ROOT);
-        return isInteractiveUserPageUrl(normalizePlatform(platform), url)
-                && !url.contains("/jobdetail") && !url.contains("/job/") && !url.contains("/job_detail/");
+        return isInteractiveNonDetailUserPageUrl(normalizePlatform(platform), safePageUrl(page));
     }
 
     void closeReadPage(String platform, Page page) {
@@ -5221,14 +5285,33 @@ public class PlaywrightManager {
     }
 
     private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
-        if (scanPage == null || !key.equals(scanPages.get(scanPage))
-                || isControlledGuidePage(scanPage) || scanPage.isClosed()) return;
-        if (scanPage == getPlatformPage(key)) return;
-        if (isInteractiveUserPageUrl(key, safePageUrl(scanPage)) || hasActiveChatDraftOnPage(scanPage)) {
+        releaseBackgroundWorkPageOnPlaywrightThread(key, scanPage, deliveryWorkPages.contains(scanPage));
+    }
+
+    private void releaseBackgroundWorkPageOnPlaywrightThread(String key, Page scanPage, boolean forDelivery) {
+        if (scanPage == null || !key.equals(scanPages.get(scanPage)) || scanPage.isClosed()) {
+            deliveryWorkPages.remove(scanPage);
+            return;
+        }
+        if (isControlledGuidePage(scanPage) || scanPage == getPlatformPage(key)) {
+            scanPages.remove(scanPage, key);
+            deliveryWorkPages.remove(scanPage);
+            return;
+        }
+        boolean isDelivery = forDelivery || deliveryWorkPages.contains(scanPage);
+        String currentUrl = safePageUrl(scanPage);
+        boolean keepForUser = isDelivery
+                ? (isInteractiveNonDetailUserPageUrl(key, currentUrl) || hasActiveChatDraftOnPage(scanPage))
+                : (isInteractiveUserPageUrl(key, currentUrl) || hasActiveChatDraftOnPage(scanPage));
+        if (keepForUser) {
+            scanPages.remove(scanPage, key);
+            deliveryWorkPages.remove(scanPage);
             log.info("检测到 {} 临时后台页正处于用户交互页面或聊天编辑状态，保留该页不自动关闭", key);
             return;
         }
-        closeQuietly(scanPage, key + "定时监控临时后台页");
+        deliveryWorkPages.remove(scanPage);
+        closeQuietly(scanPage, key + (isDelivery ? "单岗投递临时后台页" : "定时监控临时后台页"));
+        scanPages.remove(scanPage, key);
     }
 
     /**
@@ -5256,11 +5339,53 @@ public class PlaywrightManager {
         }
     }
 
+    private static boolean isBlankWorkPageUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return true;
+        String clean = stripQueryAndFragment(rawUrl).toLowerCase(Locale.ROOT);
+        return clean.isEmpty() || "about:blank".equals(clean);
+    }
+
+    static boolean isInteractiveNonDetailUserPageUrl(String platform, String rawUrl) {
+        if (platform == null || rawUrl == null || rawUrl.isBlank()) {
+            return false;
+        }
+        String cleanUrl = stripQueryAndFragment(rawUrl).toLowerCase(Locale.ROOT);
+        return isInteractiveUserPageUrl(platform, cleanUrl) && !isPlatformJobDetailUrl(platform, cleanUrl);
+    }
+
+    private static String stripQueryAndFragment(String rawUrl) {
+        String s = rawUrl.trim();
+        int q = s.indexOf('?');
+        int h = s.indexOf('#');
+        int cut = -1;
+        if (q >= 0 && h >= 0) {
+            cut = Math.min(q, h);
+        } else if (q >= 0) {
+            cut = q;
+        } else if (h >= 0) {
+            cut = h;
+        }
+        return cut >= 0 ? s.substring(0, cut) : s;
+    }
+
+    private static boolean isPlatformJobDetailUrl(String platform, String cleanLowerUrl) {
+        if (platform == null || cleanLowerUrl == null || cleanLowerUrl.isBlank()) {
+            return false;
+        }
+        return switch (platform) {
+            case "boss" -> cleanLowerUrl.contains("/job_detail/");
+            case "zhilian" -> cleanLowerUrl.contains("/jobdetail/");
+            case "liepin" -> cleanLowerUrl.contains("/job/");
+            case "51job" -> cleanLowerUrl.contains("/jobdetail");
+            default -> false;
+        };
+    }
+
     static boolean isInteractiveUserPageUrl(String platform, String rawUrl) {
         if (platform == null || rawUrl == null || rawUrl.isBlank()) {
             return false;
         }
-        String url = rawUrl.toLowerCase(Locale.ROOT);
+        String url = stripQueryAndFragment(rawUrl).toLowerCase(Locale.ROOT);
         return switch (platform) {
             case "boss" -> url.contains("/web/geek/chat")
                     || url.contains("/web/user/safe/verify-slider") || url.contains("/web/passport/zp/verify")
@@ -5272,7 +5397,10 @@ public class PlaywrightManager {
                     || url.contains("i.zhaopin.com/schedule")
                     || url.contains("i.zhaopin.com/resume")
                     || url.contains("/jobdetail/");
-            case "liepin" -> url.contains("/chat")
+            case "liepin" -> url.contains("c.liepin.com/im")
+                    || url.contains("/im/")
+                    || url.contains("sec.liepin.com")
+                    || url.contains("/chat")
                     || url.contains("/job/")
                     || url.contains("/resume");
             case "51job" -> url.contains("/pc/my/")
@@ -5358,6 +5486,12 @@ public class PlaywrightManager {
             attachDiagnosticResponseListener(key, page);
         }
         return page;
+    }
+
+    /** 将触发安全验证或需用户人工核对的后台子页解除托管，避免后续被只读页清理误关。 */
+    public void detachReadOnlySubTab(Page page) {
+        if (page == null) return;
+        temporaryReads.remove(page);
     }
 
     private Page createBackgroundTab(String label, boolean allowForegroundFallback) {

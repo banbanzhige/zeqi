@@ -630,6 +630,234 @@ class NotificationRhythmServiceTest {
         assertFalse(md.contains("987654321.html"), md);
     }
 
+    @Test
+    void zhilianSessionThreadKeyNeverBecomesJobDetailAndDomBackfillPreservesImChat() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 23, 14, 0);
+
+        // 1) 智联 IM（普通 IM + 已投递 IM）缺少岗位编号、仅有会话编号 sessionid 时，严禁拼接 /jobdetail/<sessionid>.htm
+        String talkJson = """
+            {
+              "code": 200,
+              "data": {
+                "list": [
+                  {
+                    "sessionid": "talk_session_ab12",
+                    "companyName": "会话甲科技",
+                    "jobName": "Linux运维",
+                    "hrName": "张女士",
+                    "lastMsg": "你好方便发份简历吗",
+                    "lastSenderRole": "HR",
+                    "unreadCount": 1,
+                    "jobResumeId": 0,
+                    "lastMsgTime": "2026-12-21 10:00:00"
+                  },
+                  {
+                    "sessionid": "talk_session_cd34",
+                    "companyName": "会话乙科技",
+                    "jobName": "系统运维",
+                    "hrName": "李先生",
+                    "lastMsg": "简历已收到，聊一下",
+                    "lastSenderRole": "HR",
+                    "unreadCount": 1,
+                    "jobResumeId": 987654,
+                    "lastMsgTime": "2026-12-21 11:00:00"
+                  }
+                ]
+              }
+            }
+            """;
+        var parsedTalks = com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(talkJson);
+        assertEquals(2, parsedTalks.size());
+
+        PlatformCommSnapshotEntity sessionIm = comm("zhilian", parsedTalks.get(0).companyName(),
+                parsedTalks.get(0).jobName(), parsedTalks.get(0).hrName(),
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), parsedTalks.get(0).externalUrl());
+        sessionIm.setExternalThreadKey(parsedTalks.get(0).externalThreadKey());
+        sessionIm.setExternalJobKey(parsedTalks.get(0).externalJobKey());
+        sessionIm.setRawSource(parsedTalks.get(0).rawSource());
+        sessionIm.setHasImChat(parsedTalks.get(0).hasImChat() ? 1 : 0);
+
+        PlatformCommSnapshotEntity sessionImDelivered = comm("zhilian", parsedTalks.get(1).companyName(),
+                parsedTalks.get(1).jobName(), parsedTalks.get(1).hrName(),
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), parsedTalks.get(1).externalUrl());
+        sessionImDelivered.setExternalThreadKey(parsedTalks.get(1).externalThreadKey());
+        sessionImDelivered.setExternalJobKey(parsedTalks.get(1).externalJobKey());
+        sessionImDelivered.setRawSource(parsedTalks.get(1).rawSource());
+        sessionImDelivered.setHasImChat(parsedTalks.get(1).hasImChat() ? 1 : 0);
+
+        // 2) 智联 投递反馈 + 普通 IM / 已投递 IM 合并后，通过页面 DOM 补全完整岗位编号时必须保留 hasImChat 与元数据
+        var items = new java.util.LinkedHashMap<String, com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem>();
+        String numA = "40899583414";
+        String fullA = "CCL1289950590J40899583414";
+        var fbNumA = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
+                "zhilian", numA, numA, "甲智联", "运维A", "10-15K", "王HR", "HR",
+                PlatformCommSyncService.COMM_VIEWED, "已查看", 0, "已查看", false,
+                now.minusDays(4), "4天前", "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK",
+                "NONE", "ev_num_a");
+        var imNumA = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
+                "zhilian", numA, numA, "甲智联", "运维A", "10-15K", "王HR", "HR",
+                PlatformCommSyncService.COMM_REPLIED, "已回复", 1, "方便聊聊吗", true,
+                now.minusDays(2), "2天前", "https://i.zhaopin.com/im", "ZHILIAN_IM");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "mergeItem", items, fbNumA);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "mergeItem", items, imNumA);
+
+        String numB = "40899583499";
+        String fullB = "CCL1289950590J40899583499";
+        var fbNumB = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
+                "zhilian", numB, numB, "乙智联", "运维B", "12-18K", "赵HR", "HR",
+                PlatformCommSyncService.COMM_VIEWED, "已查看", 0, "已查看", false,
+                now.minusDays(4), "4天前", "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK",
+                "NONE", "ev_num_b");
+        var imDeliveredNumB = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
+                "zhilian", numB, numB, "乙智联", "运维B", "12-18K", "赵HR", "HR",
+                PlatformCommSyncService.COMM_REPLIED, "已回复", 1, "简历已收到", true,
+                now.minusDays(2), "2天前", "https://i.zhaopin.com/im", "ZHILIAN_IM_DELIVERED");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "mergeItem", items, fbNumB);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "mergeItem", items, imDeliveredNumB);
+
+        com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.reconcileZhilianFeedbackWithDomHints(
+                items,
+                List.of(
+                        new com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.ZhilianFeedbackDomHint(
+                                fullA, "运维A", "甲智联", "https://www.zhaopin.com/jobdetail/" + fullA + ".htm"),
+                        new com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.ZhilianFeedbackDomHint(
+                                fullB, "运维B", "乙智联", "https://www.zhaopin.com/jobdetail/" + fullB + ".htm")
+                )
+        );
+        var upgradedA = items.get(fullA);
+        var upgradedB = items.get(fullB);
+        assertNotNull(upgradedA);
+        assertNotNull(upgradedB);
+        assertTrue(upgradedA.hasImChat(), "DOM 补全编号后必须保留普通 IM 的 hasImChat 标记");
+        assertTrue(upgradedB.hasImChat(), "DOM 补全编号后必须保留已投递 IM 的 hasImChat 标记");
+        assertEquals("ev_num_a", upgradedA.deliveryEventId());
+        assertEquals("ev_num_b", upgradedB.deliveryEventId());
+
+        // 3) 同样验证 reconcileZhilianFeedback 在纯数字已合并 IM 记录与完整编号记录合并时保留 hasImChat 与元数据
+        var reconcileItems = new java.util.LinkedHashMap<String, com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem>();
+        String numC = "40899583555";
+        String fullC = "CCL1289950590J40899583555";
+        var fbNumC = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
+                "zhilian", numC, numC, "丙智联", "运维C", "14-20K", "周HR", "HR",
+                PlatformCommSyncService.COMM_VIEWED, "已查看", 0, "已查看", false,
+                now.minusDays(4), "4天前", "https://i.zhaopin.com/schedule", "ZHILIAN_FEEDBACK",
+                "NONE", "ev_num_c");
+        var imNumC = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
+                "zhilian", numC, numC, "丙智联", "运维C", "14-20K", "周HR", "HR",
+                PlatformCommSyncService.COMM_REPLIED, "已回复", 1, "约个时间", true,
+                now.minusDays(2), "2天前", "https://i.zhaopin.com/im", "ZHILIAN_IM");
+        var interviewFullC = new com.zeqi.application.scoring.service.PlatformCommFetcher.FetchedCommItem(
+                "zhilian", fullC, fullC, "丙智联", "运维C", "14-20K", "周HR", "HR",
+                PlatformCommSyncService.COMM_VIEWED, "已查看", 0, "进展更新", false,
+                now.minusDays(3), "3天前", "https://www.zhaopin.com/jobdetail/" + fullC + ".htm", "ZHILIAN_FEEDBACK");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "mergeItem", reconcileItems, fbNumC);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "mergeItem", reconcileItems, imNumC);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "mergeItem", reconcileItems, interviewFullC);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                com.zeqi.worker.comm.PlaywrightPlatformCommFetcher.class, "reconcileZhilianFeedback", reconcileItems);
+        var reconciledC = reconcileItems.get(fullC);
+        assertNotNull(reconciledC);
+        assertTrue(reconciledC.hasImChat(), "reconcileZhilianFeedback 补全编号后必须保留 hasImChat 标记");
+        assertEquals("ev_num_c", reconciledC.deliveryEventId());
+
+        PlatformCommSnapshotEntity domSnapA = comm("zhilian", "甲智联", "运维A", "王HR",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), upgradedA.externalUrl());
+        domSnapA.setExternalJobKey(upgradedA.externalJobKey());
+        domSnapA.setRawSource(upgradedA.rawSource());
+        domSnapA.setHasImChat(upgradedA.hasImChat() ? 1 : 0);
+
+        PlatformCommSnapshotEntity domSnapB = comm("zhilian", "乙智联", "运维B", "赵HR",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), upgradedB.externalUrl());
+        domSnapB.setExternalJobKey(upgradedB.externalJobKey());
+        domSnapB.setRawSource(upgradedB.rawSource());
+        domSnapB.setHasImChat(upgradedB.hasImChat() ? 1 : 0);
+
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        when(commMapper.selectList(any()))
+                .thenReturn(List.of(sessionIm, sessionImDelivered, domSnapA, domSnapB))
+                .thenReturn(List.of());
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of()), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+        String md = service.buildDailyDigest(now, NotificationPolicyDto.builder()
+                .digestIncludeCommReminders(true)
+                .digestIncludeTrackerStale(false)
+                .build()).getMarkdown();
+
+        assertFalse(md.contains("talk_session_ab12.htm"), md);
+        assertFalse(md.contains("talk_session_cd34.htm"), md);
+        assertTrue(md.contains("[Linux运维](https://i.zhaopin.com/im)（会话甲科技）· 待回复已 2 天\n"), md);
+        assertTrue(md.contains("[系统运维](https://i.zhaopin.com/im)（会话乙科技）· 待回复已 2 天\n"), md);
+        assertTrue(md.contains("[运维A](https://www.zhaopin.com/jobdetail/" + fullA + ".htm)（甲智联）· 待回复已 2 天 · [聊天页](https://i.zhaopin.com/im)"), md);
+        assertTrue(md.contains("[运维B](https://www.zhaopin.com/jobdetail/" + fullB + ".htm)（乙智联）· 待回复已 2 天 · [聊天页](https://i.zhaopin.com/im)"), md);
+    }
+
+    @Test
+    void commReminderResolvesBossCompositeKeyAndWpinGxrcDetailLinks() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 23, 17, 0);
+
+        // 1) Boss 仅保留 matchedJobKey 复合键 encryptJobId:encryptBossId，无本地链接与 externalJobKey（发出后对方沉默分组）
+        PlatformCommSnapshotEntity bossComposite = comm("boss", "栖木数科", "后端研发", "林总",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_APPLIED,
+                0, now.minusDays(4), "https://www.zhipin.com/web/geek/chat");
+        bossComposite.setMatchedJobKey("encJob998877:encBoss112233");
+
+        // 2) Boss 纯招聘者键 boss:<bossId> 严禁拼接假 /job_detail/ 链接
+        PlatformCommSnapshotEntity bossRecruiterOnly = comm("boss", "未匹配公司", "沟通职位", "周女士",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), "https://www.zhipin.com/web/geek/chat");
+        bossRecruiterOnly.setMatchedJobKey("boss:encBoss445566");
+
+        // 3) 外聘网面试邀请（WPIN_INTERVIEW）：保留原岗详情链接，同时附带「查看面试邀请」处理入口；无岗位编号时回退面试邀请页
+        PlatformCommSnapshotEntity wpinInterview = comm("wpin", "出海科技", "海外运营", "陈HR",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_INTERVIEW_INVITED,
+                1, now.minusDays(2), "https://www.wpinjobs.com/personal/jobs_interview.htm");
+        wpinInterview.setExternalJobKey("wpin:778899");
+        wpinInterview.setRawSource("WPIN_INTERVIEW");
+
+        PlatformCommSnapshotEntity wpinInterviewNoKey = comm("wpin", "远航科技", "海外产品", "赵HR",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_INTERVIEW_INVITED,
+                1, now.minusDays(2), "https://www.wpinjobs.com/personal/jobs_interview.htm");
+        wpinInterviewNoKey.setRawSource("WPIN_INTERVIEW");
+
+        // 4) 广西人才网：优先解析规范原岗详情链接（剔除 trackingGuid）
+        PlatformCommSnapshotEntity gxrcRow = comm("gxrc", "南宁智造", "电气工程师", "梁HR",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), "https://www.gxrc.com/jobDetail/0123456789abcdef0123456789abcdef?trackingGuid=xyz");
+
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        when(commMapper.selectList(any()))
+                .thenReturn(List.of(bossRecruiterOnly, wpinInterview, wpinInterviewNoKey, gxrcRow))
+                .thenReturn(List.of(bossComposite));
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of()), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+        String md = service.buildDailyDigest(now, NotificationPolicyDto.builder()
+                .digestIncludeCommReminders(true)
+                .digestIncludeTrackerStale(false)
+                .build()).getMarkdown();
+
+        assertTrue(md.contains("[后端研发](https://www.zhipin.com/job_detail/encJob998877.html)（栖木数科）· 对方已沉默 4 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
+        assertFalse(md.contains("boss:encBoss445566"), md);
+        assertFalse(md.contains("encBoss445566.html"), md);
+        assertTrue(md.contains("[沟通职位](https://www.zhipin.com/web/geek/chat)（未匹配公司）· 待回复已 2 天\n"), md);
+        assertTrue(md.contains("[海外运营](https://www.wpinjobs.com/jobs/jobs-show-778899-.htm)（出海科技）· 待回复已 2 天 · [查看面试邀请](https://www.wpinjobs.com/personal/jobs_interview.htm)\n"), md);
+        assertTrue(md.contains("[海外产品](https://www.wpinjobs.com/personal/jobs_interview.htm)（远航科技）· 待回复已 2 天\n"), md);
+        assertTrue(md.contains("[电气工程师](https://www.gxrc.com/jobDetail/0123456789abcdef0123456789abcdef)（南宁智造）· 待回复已 2 天\n"), md);
+        assertFalse(md.contains("trackingGuid=xyz"), md);
+    }
+
     private static PlatformCommSnapshotEntity comm(
             String platform, String company, String job, String hr,
             String claimStatus, String commStatus, int fromHr, LocalDateTime activityAt, String url

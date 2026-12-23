@@ -143,7 +143,7 @@ class BossDeliveryAndGreetingTest {
         entity.setDeliveryStatus("未投递");
 
         when(bossService.getBossJobById(7L)).thenReturn(entity);
-        when(pm.preservePlatformPageIfUserBrowsing("boss")).thenReturn(mock(Page.class));
+        when(pm.acquireDeliveryBackgroundPage("boss")).thenReturn(mock(Page.class));
         when(pm.isLoggedIn("boss")).thenReturn(true);
         when(configService.getBossConfig()).thenReturn(new BossConfig());
         when(pm.callTrackingLoginExpiry(eq("boss"), any(), any())).thenAnswer(inv -> {
@@ -1235,5 +1235,55 @@ class BossDeliveryAndGreetingTest {
         assertTrue(candidate.getJobDescription().contains("招转培"), "目标岗位正文绝不能被其他岗位响应覆盖");
         assertTrue(worker.recheckAutoGreetBlocksBeforeClick(candidate).stream()
                 .anyMatch(r -> r.contains("招转培")));
+    }
+
+    @Test
+    void bossDeliveryVerificationPreservesActualTriggerPageAndDetachesSubTab() {
+        BossService bossSvc = mock(BossService.class);
+        PlaywrightManager pm = mock(PlaywrightManager.class);
+        Page outerBlankPage = mock(Page.class);
+        Page verifyDetailPage = mock(Page.class);
+        when(verifyDetailPage.isClosed()).thenReturn(false);
+        when(verifyDetailPage.url()).thenReturn("https://www.zhipin.com/web/user/safe/verify-slider?callback=foo");
+        when(pm.openBackgroundReadOnlySubTab(eq("boss"), anyString())).thenReturn(verifyDetailPage);
+
+        Boss worker = new Boss(bossSvc, mock(com.zeqi.application.service.AiService.class), mock(BossResumeImageService.class));
+        ReflectionTestUtils.setField(worker, "workPageManager", pm);
+        worker.setPage(outerBlankPage);
+        worker.setConfig(new BossConfig());
+
+        BossJobDataEntity entity = new BossJobDataEntity();
+        entity.setId(91L);
+        entity.setEncryptId("enc_verify_91");
+        entity.setCompanyName("风控测试公司");
+        entity.setJobName("运维工程师");
+        entity.setJobUrl("https://www.zhipin.com/job_detail/enc_verify_91.html");
+
+        Boss.SingleDeliverResult res = worker.deliverSingleJobWithResult(
+                entity, "您好", false, false, null, null, null, false);
+
+        assertFalse(res.success());
+        assertTrue(res.block().riskPaused(), "命中滑块验证必须返回 riskPaused=true");
+        verify(verifyDetailPage, never()).close();
+        verify(pm, times(1)).detachReadOnlySubTab(verifyDetailPage);
+
+        // 同时验证 BossChatNavigator.preservePage 只保留指定验证页，其余无关页仍正常关闭
+        Page origin = mock(Page.class);
+        Page verifyPopup = mock(Page.class);
+        Page unrelatedPopup = mock(Page.class);
+        when(origin.isClosed()).thenReturn(false);
+        when(verifyPopup.isClosed()).thenReturn(false);
+        when(unrelatedPopup.isClosed()).thenReturn(false);
+        @SuppressWarnings("unchecked")
+        var popupCaptor = org.mockito.ArgumentCaptor.forClass(java.util.function.Consumer.class);
+        try (BossChatNavigator nav = new BossChatNavigator(origin)) {
+            verify(origin).onPopup(popupCaptor.capture());
+            popupCaptor.getValue().accept(verifyPopup);
+            popupCaptor.getValue().accept(unrelatedPopup);
+            nav.preservePage(verifyPopup);
+        }
+        verify(verifyPopup, never()).close();
+        verify(origin, times(1)).close();
+        verify(unrelatedPopup, times(1)).close();
     }
 }

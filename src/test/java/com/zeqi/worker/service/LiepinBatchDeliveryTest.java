@@ -83,7 +83,7 @@ class LiepinBatchDeliveryTest {
             });
             var manager = mock(PlaywrightManager.class);
             var page = context.newPage();
-            when(manager.preservePlatformPageIfUserBrowsing("liepin")).thenReturn(page);
+            when(manager.acquireDeliveryBackgroundPage("liepin")).thenReturn(page);
             when(manager.isLoggedIn("liepin")).thenReturn(true);
             doAnswer(i -> ((Callable<?>) i.getArgument(1)).call()).when(manager)
                     .callTrackingLoginExpiry(eq("liepin"), any(), any());

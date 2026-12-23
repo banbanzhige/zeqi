@@ -224,6 +224,8 @@ public class ManualBatchDeliverService {
         String currentJobName;
         boolean waitingNext;
         String circuitBreakReason;
+        String timeoutCircuitBreakItemId;
+        boolean lateReconciledStopped;
         String finishedAt;
         boolean dismissed;
 
@@ -907,6 +909,8 @@ public class ManualBatchDeliverService {
                 journalFailed = true;
             }
             run.circuitBreakReason = "投递记录无法保存，已停止队列，请先核对";
+            run.timeoutCircuitBreakItemId = null;
+            run.lateReconciledStopped = false;
             log.error("保存队列收尾状态失败", failure);
         } finally {
             for (var item : run.items) {
@@ -922,7 +926,9 @@ public class ManualBatchDeliverService {
             run.currentJobName = null;
             run.waitingNext = false;
             run.finishedAt = Instant.now().toString();
-            run.state = run.circuitBreakReason != null ? "CIRCUIT_BROKEN" : run.stopRequested.get() ? "STOPPED" : "COMPLETED";
+            run.state = run.lateReconciledStopped ? "STOPPED"
+                    : run.circuitBreakReason != null ? "CIRCUIT_BROKEN"
+                    : run.stopRequested.get() ? "STOPPED" : "COMPLETED";
             if (lane.inFlight == null && coordinator != null) coordinator.endDeliveryBatch();
             lane.changed.signalAll();
             changes.incrementAndGet();
@@ -1063,11 +1069,17 @@ public class ManualBatchDeliverService {
                     applyResult(item, result);
                     String status = item.record.status();
                     failures = "FAILED".equals(status) ? failures + 1 : 0;
-                    if (lane.inFlight != null || "UNCONFIRMED".equals(status) || flag(result, "loginExpired") || flag(result, "riskPaused")
-                            || (failures > 0 && CIRCUIT_BREAKER_PATTERN.matcher(item.message).find())) {
+                    boolean loginExpired = flag(result, "loginExpired");
+                    boolean riskPaused = flag(result, "riskPaused");
+                    boolean patternBreak = failures > 0 && CIRCUIT_BREAKER_PATTERN.matcher(item.message).find();
+                    boolean timeoutOrUnconfirmed = lane.inFlight != null || "UNCONFIRMED".equals(status);
+                    if (timeoutOrUnconfirmed || loginExpired || riskPaused || patternBreak) {
                         run.circuitBreakReason = "本批已暂停，请先核对平台状态。" + item.message;
+                        run.timeoutCircuitBreakItemId = (timeoutOrUnconfirmed && !loginExpired && !riskPaused && !patternBreak)
+                                ? item.record.itemId() : null;
                     } else if (failures >= MAX_CONSECUTIVE_FAILURES) {
                         run.circuitBreakReason = "连续两次投递失败，已暂停后续投递";
+                        run.timeoutCircuitBreakItemId = null;
                     }
                     run.currentJobId = null;
                     run.currentJobName = null;
@@ -1088,6 +1100,8 @@ public class ManualBatchDeliverService {
                     journalFailed = true;
                 }
                 run.circuitBreakReason = "投递异常，已暂停本批，请先核对结果";
+                run.timeoutCircuitBreakItemId = null;
+                run.lateReconciledStopped = false;
             } finally { lane.lock.unlock(); }
         } finally {
             lane.lock.lock();
@@ -1145,7 +1159,7 @@ public class ManualBatchDeliverService {
                 && (nextOutcome.closed() || flag(completedResult, "alreadyApplied"));
     }
 
-    private void reconcileLateReceiptLocked(MutableItem item, Map<String, Object> completedResult) {
+    private void reconcileLateReceiptLocked(ActiveRun run, MutableItem item, Map<String, Object> completedResult) {
         if (completedResult == null) return;
         ResolvedOutcome nextOutcome = resolveOutcome(item, completedResult);
         if (!nextOutcome.definite()) return;
@@ -1172,9 +1186,52 @@ public class ManualBatchDeliverService {
             if (journal == null) localRecords.put(updated.requestId(), updated);
             item.record = updated;
             item.message = nextOutcome.message();
+            syncBatchAfterLateReconcileLocked(run, item);
             changes.incrementAndGet();
         } catch (RuntimeException failure) {
             log.warn("迟到投递回执写回失败，平台 {}，itemId={}: {}", before.platform(), before.itemId(), failure.getMessage());
+        }
+    }
+
+    private void syncBatchAfterLateReconcileLocked(ActiveRun run, MutableItem item) {
+        if (run == null || item == null || !item.record.itemId().equals(run.timeoutCircuitBreakItemId)) {
+            return;
+        }
+        DeliveryRecord updated = item.record;
+        if ("UNCONFIRMED".equals(updated.status()) || "UNCONFIRMED".equals(updated.imageResumeStatus())) {
+            run.circuitBreakReason = "本批已暂停，请先核对平台状态。" + item.message;
+            return;
+        }
+        // 仅检查同批是否还有其他「整条投递 UNCONFIRMED」条目；前序成功岗位的图简待核对不会触发批次熔断，
+        // 独立在条目上展示，不应阻止当前超时岗位迟到确认成功后解除旧熔断提示。
+        boolean anyOtherUnconfirmed = run.items.stream().anyMatch(entry ->
+                "UNCONFIRMED".equals(entry.record.status()));
+        if (anyOtherUnconfirmed) {
+            return;
+        }
+        run.timeoutCircuitBreakItemId = null;
+        boolean hasPendingOrStopped = run.items.stream().anyMatch(entry ->
+                "PENDING".equals(entry.record.status())
+                        || ("SKIPPED".equals(entry.record.status())
+                            && ("STOPPED".equals(entry.record.resultCode())
+                                || "INTERRUPTED".equals(entry.record.resultCode()))));
+        if (hasPendingOrStopped) {
+            String stopNotice = "SUCCESS".equals(updated.status())
+                    ? "原超时岗位已确认投递成功；其余后续岗位已停止未发送，如需继续请重新提交"
+                    : "原超时岗位已确认结果；其余后续岗位已停止未发送，如需继续请重新提交";
+            // 绝不自动恢复发送后续岗位，保留停止事实并清除失效的待核对警告。
+            run.stopRequested.set(true);
+            run.lateReconciledStopped = true;
+            run.circuitBreakReason = stopNotice;
+            if (!run.running()) {
+                run.state = "STOPPED";
+            }
+        } else {
+            run.lateReconciledStopped = false;
+            run.circuitBreakReason = null;
+            if (!run.running()) {
+                run.state = run.stopRequested.get() ? "STOPPED" : "COMPLETED";
+            }
         }
     }
 
@@ -1218,7 +1275,7 @@ public class ManualBatchDeliverService {
                     if (completedResult != null) {
                         lateCompleted.set(completedResult);
                         if (!"SENDING".equals(item.record.status())) {
-                            reconcileLateReceiptLocked(item, completedResult);
+                            reconcileLateReceiptLocked(run, item, completedResult);
                         }
                     }
                     if (itemId.equals(lane.inFlight)) {
