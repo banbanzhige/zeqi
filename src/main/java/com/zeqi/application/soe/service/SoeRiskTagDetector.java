@@ -14,7 +14,7 @@ import java.util.Map;
 public final class SoeRiskTagDetector {
 
     private static final List<String> NEGATION_PREFIXES = List.of(
-            "非", "不是", "并非", "绝非", "无", "不属", "非属", "不含", "杜绝", "禁止", "拒绝", "不采取", "不涉及"
+            "非", "不是", "并非", "绝非", "无", "无需", "不用", "不必", "不属", "非属", "不含", "杜绝", "禁止", "拒绝", "不采取", "不涉及"
     );
 
     private static final Map<String, List<String>> RISK_RULES = new LinkedHashMap<>();
@@ -23,7 +23,7 @@ public final class SoeRiskTagDetector {
         RISK_RULES.put("劳务派遣", List.of("劳务派遣", "人才派遣", "派遣制", "派遣用工", "劳务用工"));
         RISK_RULES.put("第三方签约", List.of("第三方签订", "第三方劳动合同", "与第三方签", "第三方人力资源", "第三方人力", "第三方公司签", "人力外包公司签订", "外服签约", "中智派遣", "FESCO派遣"));
         RISK_RULES.put("第三方代招", List.of("第三方代招", "委托招聘", "代理招聘", "代招"));
-        RISK_RULES.put("外包/驻场", List.of("劳务外包", "业务外包", "项目外包", "驻场外包", "技术外包", "外包岗", "外包人员"));
+        RISK_RULES.put("外包/驻场", List.of("劳务外包", "业务外包", "项目外包", "驻场外包", "技术外包", "外包岗", "外包人员", "驻场", "人力外派"));
         RISK_RULES.put("非正式编制", List.of("非正式编制", "非在编", "编外聘用", "编外人员", "合同制临时", "项目制外聘", "劳务协议"));
         RISK_RULES.put("警惕收费字样", List.of("培训费", "押金", "保证金", "内推费", "安置费", "服装费自理"));
     }

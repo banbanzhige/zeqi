@@ -386,6 +386,12 @@ class SoeCollectorsAndSchedulerM2Test {
         );
         assertTrue(clean.isEmpty(), "否定词（未委托任何第三方代招/非第三方委托招聘/非第三方代招）及宁德时代招聘/新一代招聘不得误报: " + clean);
 
+        // 驻场/人力外派排雷：正向出现须标出，否定表述与海外外派等正常语境不得误伤
+        assertTrue(SoeRiskTagDetector.detect("开发工程师", "长期驻场客户现场开发。", null).contains("外包/驻场"));
+        assertTrue(SoeRiskTagDetector.detect("运维工程师", "本岗位为人力外派用工。", null).contains("外包/驻场"));
+        assertFalse(SoeRiskTagDetector.detect("开发工程师", "本岗位无需驻场，不用驻场办公。", null).contains("外包/驻场"));
+        assertFalse(SoeRiskTagDetector.detect("海外项目工程师", "海外外派，派驻海外分公司。", null).contains("外包/驻场"));
+
         // SSRF 防护校验
         assertThrows(IllegalArgumentException.class, () -> SoeSourceValidator.validatePublicHttpUrl("http://127.0.0.1:8080/rss", false));
         assertThrows(IllegalArgumentException.class, () -> SoeSourceValidator.validatePublicHttpUrl("http://localhost/feed", false));
