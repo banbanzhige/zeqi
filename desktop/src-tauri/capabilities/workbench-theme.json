@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "workbench-theme",
-  "description": "Allow local loopback workbench origins to sync native window titlebar theme and close behavior only",
+  "description": "Allow local loopback workbench origins to call desktop UI bridge commands (theme, close behavior, export save, and Windows shortcuts verified against active backend port)",
   "local": false,
   "remote": {
     "urls": [
@@ -17,6 +17,8 @@
     "allow-get-close-behavior",
     "allow-set-close-behavior",
     "allow-perform-window-close",
-    "allow-save-exported-file"
+    "allow-save-exported-file",
+    "allow-get-windows-shortcut-status",
+    "allow-create-windows-shortcut"
   ]
 }

@@ -246,6 +246,8 @@ mod tests {
                 "set_close_behavior",
                 "perform_window_close",
                 "save_exported_file",
+                "get_windows_shortcut_status",
+                "create_windows_shortcut",
             ] {
                 assert!(
                     authority
@@ -274,6 +276,8 @@ mod tests {
             "set_close_behavior",
             "perform_window_close",
             "save_exported_file",
+            "get_windows_shortcut_status",
+            "create_windows_shortcut",
         ] {
             assert!(
                 authority
@@ -282,7 +286,7 @@ mod tests {
                 "external remote origin must NOT be allowed to call {cmd}"
             );
         }
-        // 本地启动页允许调用全部启动/主题/关闭行为/导出保存命令
+        // 本地启动页允许调用全部启动/主题/关闭行为/导出保存/快捷方式命令
         for cmd in [
             "get_startup_state",
             "open_logs_dir",
@@ -292,6 +296,8 @@ mod tests {
             "set_close_behavior",
             "perform_window_close",
             "save_exported_file",
+            "get_windows_shortcut_status",
+            "create_windows_shortcut",
         ] {
             assert!(
                 authority

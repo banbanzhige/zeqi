@@ -70,6 +70,7 @@ public class PlaywrightController {
         LocalAccessGuard.requireLocalAccess(request, "受控浏览器仅允许本机调用");
         String rawUrl = body != null && body.get("url") != null ? String.valueOf(body.get("url")) : null;
         String platformHint = body != null && body.get("platform") != null ? String.valueOf(body.get("platform")) : null;
+        boolean researchCheck = PlaywrightManager.isResearchCheckPlatform(platformHint);
         try {
             PlaywrightManager.OpenUrlResult result = playwrightManager.openUrlInControlledBrowser(rawUrl, platformHint);
             Map<String, Object> resp = new LinkedHashMap<>();
@@ -78,8 +79,9 @@ public class PlaywrightController {
             resp.put("mode", result.mode());
             resp.put("message", result.message());
             if (!result.opened()) {
-                // [T-52][PIT-08] 商业平台原页与安全验证均禁止引导前端自动回退系统浏览器，避免在另一电脑浏览器重复登录顶掉登录态
-                resp.put("fallbackToSystemBrowser", false);
+                // [T-52][PIT-08] 商业招聘平台原页与安全验证严禁引导回退系统浏览器；
+                // 仅只读外部背调核查页（知乎/小红书/脉脉/企查查）不存在招聘互踢，允许前端提供显式手动改用系统浏览器按钮。
+                resp.put("fallbackToSystemBrowser", researchCheck);
             }
             return ResponseEntity.ok(resp);
         } catch (IllegalArgumentException e) {
@@ -91,9 +93,11 @@ public class PlaywrightController {
             log.warn("在受控浏览器中打开目标页失败: {}", e.getMessage());
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", false);
-            resp.put("fallbackToSystemBrowser", false);
-            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(
-                    e, "未能自动打开择栖专用窗口，请稍候重试或手动切到该窗口操作（请勿在另一电脑浏览器重复登录）"));
+            resp.put("fallbackToSystemBrowser", researchCheck);
+            String defaultFallbackMsg = researchCheck
+                    ? "未能自动在择栖专用窗口打开外部核查页，可稍候重试或手动改用系统浏览器打开"
+                    : "未能自动打开择栖专用窗口，请稍候重试或手动切到该窗口操作（请勿在另一电脑浏览器重复登录）";
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, defaultFallbackMsg));
             return ResponseEntity.ok(resp);
         }
     }

@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the create_windows_shortcut command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-create-windows-shortcut",
+          "markdownDescription": "Enables the create_windows_shortcut command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_close_behavior command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-close-behavior",
@@ -187,6 +193,12 @@
           "type": "string",
           "const": "allow-get-startup-state",
           "markdownDescription": "Enables the get_startup_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_windows_shortcut_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-windows-shortcut-status",
+          "markdownDescription": "Enables the get_windows_shortcut_status command without any pre-configured scope."
         },
         {
           "description": "Enables the open_logs_dir command without any pre-configured scope.",
@@ -225,6 +237,12 @@
           "markdownDescription": "Enables the set_window_theme command without any pre-configured scope."
         },
         {
+          "description": "Denies the create_windows_shortcut command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-create-windows-shortcut",
+          "markdownDescription": "Denies the create_windows_shortcut command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_close_behavior command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-close-behavior",
@@ -235,6 +253,12 @@
           "type": "string",
           "const": "deny-get-startup-state",
           "markdownDescription": "Denies the get_startup_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_windows_shortcut_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-windows-shortcut-status",
+          "markdownDescription": "Denies the get_windows_shortcut_status command without any pre-configured scope."
         },
         {
           "description": "Denies the open_logs_dir command without any pre-configured scope.",

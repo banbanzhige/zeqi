@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-create-windows-shortcut"
+description = "Enables the create_windows_shortcut command without any pre-configured scope."
+commands.allow = ["create_windows_shortcut"]
+
+[[permission]]
+identifier = "deny-create-windows-shortcut"
+description = "Denies the create_windows_shortcut command without any pre-configured scope."
+commands.deny = ["create_windows_shortcut"]

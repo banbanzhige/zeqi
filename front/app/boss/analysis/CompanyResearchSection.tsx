@@ -5,7 +5,7 @@ import { Award, Building2, ChevronDown, ChevronUp, ExternalLink, Loader2, Messag
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { API_BASE } from "@/lib/api"
-import { openInControlledBrowser } from "@/lib/controlled-browser"
+import { handleControlledResearchLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import type { CompanySnapshot, EvidenceItem } from "./AiDeepReportPanel"
 
 function isZhilianDomain(url?: string | null): boolean {
@@ -487,17 +487,21 @@ export default function CompanyResearchSection({
         </div>
       )}
 
-      {/* 快捷外链核查条（直达封闭社区 / 工商公开搜索） */}
+      {/* 快捷外链核查条（直达封闭社区 / 工商公开搜索，默认收口至择栖受控窗口只读通道） */}
       {quickLinks.length > 0 && (
         <div className="pt-1.5 border-t border-slate-200/60 dark:border-white/10 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
-            <span>一键核查：</span>
+            <span className="inline-flex items-center gap-1">
+              <span>一键核查：</span>
+              <InfoTip content="默认在择栖专用窗口以只读方式打开这 4 个官方搜索页，避免在日常浏览器留下求职搜索记录；若需复用日常浏览器登录态，可按住 Ctrl 点击或按提示切换系统浏览器。" />
+            </span>
             {quickLinks.map((lnk) => (
               <a
                 key={lnk.label}
                 href={lnk.href}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => handleControlledResearchLinkClick(e, lnk.href, lnk.label)}
                 className="inline-flex items-center gap-0.5 rounded-md border border-slate-200/80 dark:border-white/10 bg-white/90 dark:bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-medium text-foreground/85 hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-300 transition-colors"
               >
                 {lnk.label}

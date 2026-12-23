@@ -18,7 +18,9 @@ pub(crate) fn invoke_handler() -> impl Fn(Invoke<Wry>) -> bool + Send + Sync + '
         get_close_behavior,
         set_close_behavior,
         perform_window_close,
-        save_exported_file
+        save_exported_file,
+        get_windows_shortcut_status,
+        create_windows_shortcut
     ]
 }
 
@@ -208,13 +210,78 @@ async fn save_exported_file(
     .map_err(|e| format!("保存导出文件任务异常中断: {e}"))?
 }
 
+#[tauri::command]
+async fn get_windows_shortcut_status(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+) -> Result<platform::WindowsShortcutStatus, String> {
+    verify_trusted_workbench_caller(&window, &state)?;
+    tauri::async_runtime::spawn_blocking(platform::get_windows_shortcut_status)
+        .await
+        .map_err(|e| format!("读取快捷方式状态失败: {e}"))
+}
+
+#[tauri::command]
+async fn create_windows_shortcut(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, AppState>,
+    target: String,
+) -> Result<platform::CreateWindowsShortcutResult, String> {
+    verify_trusted_workbench_caller(&window, &state)?;
+    let parsed = platform::WindowsShortcutTarget::parse(&target)
+        .ok_or_else(|| "不支持的快捷方式位置（仅支持 desktop / start_menu）".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || platform::create_windows_shortcut(parsed))
+        .await
+        .map_err(|e| format!("创建快捷方式任务异常中断: {e}"))?
+}
+
+fn verify_trusted_workbench_caller(
+    window: &tauri::WebviewWindow,
+    state: &AppState,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("仅允许在择栖主窗口中执行快捷方式操作".into());
+    }
+    let url = window
+        .url()
+        .map_err(|_| "无法校验当前页面来源，已拒绝执行快捷方式操作".to_string())?;
+    let active_port = state
+        .backend
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|h| h.port));
+    if is_trusted_workbench_origin(&url, active_port) {
+        Ok(())
+    } else {
+        Err("仅允许在当前择栖工作台页面执行快捷方式操作".into())
+    }
+}
+
+fn is_trusted_workbench_origin(url: &tauri::Url, active_backend_port: Option<u16>) -> bool {
+    let scheme = url.scheme();
+    if scheme == "tauri" {
+        return true;
+    }
+    if scheme == "http" && url.host_str() == Some("tauri.localhost") && url.port().is_none() {
+        return true;
+    }
+    if scheme != "http" {
+        return false;
+    }
+    let Some(expected_port) = active_backend_port else {
+        return false;
+    };
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.port_or_known_default() == Some(expected_port)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        remember_close_behavior, resolve_close_action_for_tray, validate_and_consume_close_action,
-        CloseActionError,
+        is_trusted_workbench_origin, remember_close_behavior, resolve_close_action_for_tray,
+        validate_and_consume_close_action, CloseActionError,
     };
     use crate::{close_behavior::CloseBehavior, state::AppState};
 
@@ -262,5 +329,37 @@ mod tests {
         assert_eq!(resolve_close_action_for_tray("tray", false), "exit");
         assert_eq!(resolve_close_action_for_tray("exit", false), "exit");
         assert_eq!(resolve_close_action_for_tray("cancel", false), "cancel");
+    }
+
+    #[test]
+    fn shortcut_origin_check_pins_to_active_backend_port_and_local_splash() {
+        let parse = |raw: &str| tauri::Url::parse(raw).expect("valid test url");
+
+        // 合法：本地启动页与当前实例实际后端端口的工作台页面
+        assert!(is_trusted_workbench_origin(&parse("tauri://localhost/index.html"), None));
+        assert!(is_trusted_workbench_origin(&parse("http://tauri.localhost/index.html"), None));
+        assert!(is_trusted_workbench_origin(
+            &parse("http://127.0.0.1:19527/env-config?tab=about"),
+            Some(19527)
+        ));
+        assert!(is_trusted_workbench_origin(
+            &parse("http://localhost:19527/env-config"),
+            Some(19527)
+        ));
+
+        // 拒绝：其他本地端口、后端未启动、非 http 回环、自定义端口 tauri.localhost 及外站
+        for (raw, port) in [
+            ("http://127.0.0.1:9527/env-config", Some(19527)),
+            ("http://localhost:8080/", Some(19527)),
+            ("http://127.0.0.1:19527/env-config", None),
+            ("https://127.0.0.1:19527/env-config", Some(19527)),
+            ("http://tauri.localhost:9999/index.html", Some(19527)),
+            ("https://example.com/", Some(19527)),
+        ] {
+            assert!(
+                !is_trusted_workbench_origin(&parse(raw), port),
+                "应拒绝非当前实例工作台来源: {raw} (active_port={port:?})"
+            );
+        }
     }
 }

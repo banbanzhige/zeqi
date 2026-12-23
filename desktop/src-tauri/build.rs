@@ -10,6 +10,8 @@ fn main() {
                 "set_close_behavior",
                 "perform_window_close",
                 "save_exported_file",
+                "get_windows_shortcut_status",
+                "create_windows_shortcut",
             ]),
         ),
     )

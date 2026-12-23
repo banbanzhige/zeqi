@@ -817,6 +817,532 @@ fn replace_file_atomically(tmp: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
+pub(crate) const WINDOWS_SHORTCUT_FILE_NAME: &str = "择栖 ZeQi.lnk";
+#[cfg(windows)]
+const WINDOWS_SHORTCUT_DESCRIPTION: &str = "择栖 ZeQi · AI 求职决策工作台";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsShortcutTarget {
+    Desktop,
+    StartMenu,
+}
+
+impl WindowsShortcutTarget {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "desktop" => Some(Self::Desktop),
+            "start_menu" => Some(Self::StartMenu),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::StartMenu => "start_menu",
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowsShortcutStatus {
+    pub supported: bool,
+    pub desktop_exists: bool,
+    pub desktop_points_here: bool,
+    pub start_menu_exists: bool,
+    pub start_menu_points_here: bool,
+}
+
+impl WindowsShortcutStatus {
+    pub(crate) fn unsupported() -> Self {
+        Self {
+            supported: false,
+            desktop_exists: false,
+            desktop_points_here: false,
+            start_menu_exists: false,
+            start_menu_points_here: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CreateWindowsShortcutResult {
+    pub target: String,
+    pub file_name: String,
+    pub created: bool,
+    pub status: WindowsShortcutStatus,
+}
+
+pub(crate) fn get_windows_shortcut_status() -> WindowsShortcutStatus {
+    #[cfg(windows)]
+    {
+        win_shortcut::inspect_current_shortcuts()
+    }
+    #[cfg(not(windows))]
+    {
+        WindowsShortcutStatus::unsupported()
+    }
+}
+
+pub(crate) fn create_windows_shortcut(
+    target: WindowsShortcutTarget,
+) -> Result<CreateWindowsShortcutResult, String> {
+    #[cfg(windows)]
+    {
+        win_shortcut::create_shortcut_for_current_exe(target)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Err("当前操作系统不支持创建 Windows 快捷方式".into())
+    }
+}
+
+#[cfg(windows)]
+mod win_shortcut {
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::core::{GUID, HRESULT, PWSTR};
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, STGM_READ,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath, ShellLink, SLGP_RAWPATH,
+    };
+
+    use super::{
+        reject_if_symlink_or_dir, replace_file_atomically, CreateWindowsShortcutResult,
+        WindowsShortcutStatus, WindowsShortcutTarget, WINDOWS_SHORTCUT_DESCRIPTION,
+        WINDOWS_SHORTCUT_FILE_NAME,
+    };
+
+    const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+    const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x0002_14f9_0000_0000_c000_0000_0000_0046);
+    const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000_010b_0000_0000_c000_0000_0000_0046);
+
+    #[repr(C)]
+    struct IShellLinkWVtbl {
+        query_interface: unsafe extern "system" fn(
+            this: *mut IShellLinkW,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT,
+        add_ref: unsafe extern "system" fn(this: *mut IShellLinkW) -> u32,
+        release: unsafe extern "system" fn(this: *mut IShellLinkW) -> u32,
+        get_path: unsafe extern "system" fn(
+            this: *mut IShellLinkW,
+            psz_file: *mut u16,
+            cch: i32,
+            pfd: *mut c_void,
+            f_flags: u32,
+        ) -> HRESULT,
+        get_id_list: unsafe extern "system" fn(this: *mut IShellLinkW, ppidl: *mut *mut c_void) -> HRESULT,
+        set_id_list: unsafe extern "system" fn(this: *mut IShellLinkW, pidl: *const c_void) -> HRESULT,
+        get_description: unsafe extern "system" fn(this: *mut IShellLinkW, psz_name: *mut u16, cch: i32) -> HRESULT,
+        set_description: unsafe extern "system" fn(this: *mut IShellLinkW, psz_name: *const u16) -> HRESULT,
+        get_working_directory: unsafe extern "system" fn(this: *mut IShellLinkW, psz_dir: *mut u16, cch: i32) -> HRESULT,
+        set_working_directory: unsafe extern "system" fn(this: *mut IShellLinkW, psz_dir: *const u16) -> HRESULT,
+        get_arguments: unsafe extern "system" fn(this: *mut IShellLinkW, psz_args: *mut u16, cch: i32) -> HRESULT,
+        set_arguments: unsafe extern "system" fn(this: *mut IShellLinkW, psz_args: *const u16) -> HRESULT,
+        get_hotkey: unsafe extern "system" fn(this: *mut IShellLinkW, pw_hotkey: *mut u16) -> HRESULT,
+        set_hotkey: unsafe extern "system" fn(this: *mut IShellLinkW, w_hotkey: u16) -> HRESULT,
+        get_show_cmd: unsafe extern "system" fn(this: *mut IShellLinkW, pi_show_cmd: *mut i32) -> HRESULT,
+        set_show_cmd: unsafe extern "system" fn(this: *mut IShellLinkW, i_show_cmd: i32) -> HRESULT,
+        get_icon_location: unsafe extern "system" fn(
+            this: *mut IShellLinkW,
+            psz_icon_path: *mut u16,
+            cch: i32,
+            pi_icon: *mut i32,
+        ) -> HRESULT,
+        set_icon_location: unsafe extern "system" fn(
+            this: *mut IShellLinkW,
+            psz_icon_path: *const u16,
+            i_icon: i32,
+        ) -> HRESULT,
+        set_relative_path: unsafe extern "system" fn(
+            this: *mut IShellLinkW,
+            psz_path_rel: *const u16,
+            dw_reserved: u32,
+        ) -> HRESULT,
+        resolve: unsafe extern "system" fn(this: *mut IShellLinkW, hwnd: *mut c_void, f_flags: u32) -> HRESULT,
+        set_path: unsafe extern "system" fn(this: *mut IShellLinkW, psz_file: *const u16) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IShellLinkW {
+        vtbl: *const IShellLinkWVtbl,
+    }
+
+    #[repr(C)]
+    struct IPersistFileVtbl {
+        query_interface: unsafe extern "system" fn(
+            this: *mut IPersistFile,
+            riid: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT,
+        add_ref: unsafe extern "system" fn(this: *mut IPersistFile) -> u32,
+        release: unsafe extern "system" fn(this: *mut IPersistFile) -> u32,
+        get_class_id: unsafe extern "system" fn(this: *mut IPersistFile, p_class_id: *mut GUID) -> HRESULT,
+        is_dirty: unsafe extern "system" fn(this: *mut IPersistFile) -> HRESULT,
+        load: unsafe extern "system" fn(
+            this: *mut IPersistFile,
+            psz_file_name: *const u16,
+            dw_mode: u32,
+        ) -> HRESULT,
+        save: unsafe extern "system" fn(
+            this: *mut IPersistFile,
+            psz_file_name: *const u16,
+            f_remember: i32,
+        ) -> HRESULT,
+        save_completed: unsafe extern "system" fn(this: *mut IPersistFile, psz_file_name: *const u16) -> HRESULT,
+        get_cur_file: unsafe extern "system" fn(this: *mut IPersistFile, ppsz_file_name: *mut *mut u16) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IPersistFile {
+        vtbl: *const IPersistFileVtbl,
+    }
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+
+    impl ComGuard {
+        fn init() -> Result<Self, String> {
+            let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+            if hr == 0 || hr == 1 {
+                Ok(Self { should_uninit: true })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self { should_uninit: false })
+            } else {
+                Err(format!("初始化 Windows COM 失败（HRESULT 0x{:08X}）", hr as u32))
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ShellLinkGuard(*mut IShellLinkW);
+    impl Drop for ShellLinkGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ((*(*self.0).vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+
+    struct PersistFileGuard(*mut IPersistFile);
+    impl Drop for PersistFileGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    ((*(*self.0).vtbl).release)(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn strip_win_extended_prefix(path: &Path) -> PathBuf {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(local) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(local);
+        }
+        path.to_path_buf()
+    }
+
+    fn normalize_path_key(path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let clean = strip_win_extended_prefix(&resolved);
+        clean
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
+    fn known_folder_path(folder_id: &GUID) -> Result<PathBuf, String> {
+        let mut raw_ptr: PWSTR = std::ptr::null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(folder_id, 0, std::ptr::null_mut(), &mut raw_ptr) };
+        if hr < 0 || raw_ptr.is_null() {
+            return Err(format!("获取系统目录失败（HRESULT 0x{:08X}）", hr as u32));
+        }
+        let path = unsafe {
+            let mut len = 0usize;
+            while *raw_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(raw_ptr, len);
+            let out = PathBuf::from(OsString::from_wide(slice));
+            CoTaskMemFree(raw_ptr as *const c_void);
+            out
+        };
+        if !path.is_absolute() {
+            return Err("系统目录路径无效".into());
+        }
+        Ok(path)
+    }
+
+    fn resolve_current_exe() -> Result<PathBuf, String> {
+        let raw = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+        let canonical = std::fs::canonicalize(&raw).unwrap_or(raw);
+        let clean = strip_win_extended_prefix(&canonical);
+        let meta = std::fs::symlink_metadata(&clean)
+            .map_err(|e| format!("检查当前程序文件失败: {e}"))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err("当前程序路径异常，已拒绝创建快捷方式".into());
+        }
+        let is_exe = clean
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Err("当前可执行文件不是有效的 Windows 程序".into());
+        }
+        Ok(clean)
+    }
+
+    fn create_shell_link_objects() -> Result<(ShellLinkGuard, PersistFileGuard), String> {
+        let mut link_raw: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &ShellLink,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_ISHELL_LINK_W,
+                &mut link_raw,
+            )
+        };
+        if hr < 0 || link_raw.is_null() {
+            return Err(format!("创建 ShellLink 组件失败（HRESULT 0x{:08X}）", hr as u32));
+        }
+        let link = ShellLinkGuard(link_raw as *mut IShellLinkW);
+
+        let mut persist_raw: *mut c_void = std::ptr::null_mut();
+        let hr_qi = unsafe {
+            ((*(*link.0).vtbl).query_interface)(link.0, &IID_IPERSIST_FILE, &mut persist_raw)
+        };
+        if hr_qi < 0 || persist_raw.is_null() {
+            return Err(format!(
+                "获取 IPersistFile 接口失败（HRESULT 0x{:08X}）",
+                hr_qi as u32
+            ));
+        }
+        Ok((link, PersistFileGuard(persist_raw as *mut IPersistFile)))
+    }
+
+    pub(super) fn read_shortcut_target_path(lnk_path: &Path) -> Option<PathBuf> {
+        if reject_if_symlink_or_dir(lnk_path).is_err() {
+            return None;
+        }
+        let _com = ComGuard::init().ok()?;
+        let (link, persist) = create_shell_link_objects().ok()?;
+        let wide_lnk = to_wide_null(lnk_path.as_os_str());
+        let hr_load = unsafe { ((*(*persist.0).vtbl).load)(persist.0, wide_lnk.as_ptr(), STGM_READ) };
+        if hr_load < 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; 4096];
+        let mut hr_get = unsafe {
+            ((*(*link.0).vtbl).get_path)(
+                link.0,
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                std::ptr::null_mut(),
+                SLGP_RAWPATH as u32,
+            )
+        };
+        let mut end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if hr_get < 0 || end == 0 {
+            buf.fill(0);
+            hr_get = unsafe {
+                ((*(*link.0).vtbl).get_path)(
+                    link.0,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        }
+        if hr_get < 0 || end == 0 {
+            return None;
+        }
+        Some(strip_win_extended_prefix(&PathBuf::from(
+            OsString::from_wide(&buf[..end]),
+        )))
+    }
+
+    pub(super) fn inspect_shortcut_in_dir(dir: &Path, expected_exe: &Path) -> (bool, bool) {
+        let lnk_path = dir.join(WINDOWS_SHORTCUT_FILE_NAME);
+        let Ok(meta) = std::fs::symlink_metadata(&lnk_path) else {
+            return (false, false);
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return (false, false);
+        }
+        let expected_key = normalize_path_key(expected_exe);
+        let points_here = read_shortcut_target_path(&lnk_path)
+            .is_some_and(|actual| normalize_path_key(&actual) == expected_key);
+        (true, points_here)
+    }
+
+    pub(super) fn create_shortcut_in_dir(dir: &Path, target_exe: &Path) -> Result<PathBuf, String> {
+        let clean_exe = strip_win_extended_prefix(target_exe);
+        let exe_meta = std::fs::symlink_metadata(&clean_exe)
+            .map_err(|e| format!("检查目标程序失败: {e}"))?;
+        if !exe_meta.is_file() || exe_meta.file_type().is_symlink() {
+            return Err("目标程序路径无效".into());
+        }
+        let work_dir = clean_exe
+            .parent()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| "无法确定当前程序工作目录".to_string())?;
+
+        std::fs::create_dir_all(dir).map_err(|e| format!("准备快捷方式目录失败: {e}"))?;
+        if !dir.is_dir() {
+            return Err("快捷方式目标目录不可用".into());
+        }
+
+        let dest = dir.join(WINDOWS_SHORTCUT_FILE_NAME);
+        reject_if_symlink_or_dir(&dest)?;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let mut tmp_path = None;
+        for attempt in 0..32u32 {
+            let candidate = dir.join(format!(".zeqi-shortcut-{pid}-{nanos}-{attempt}.lnk.tmp"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    drop(file);
+                    tmp_path = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("创建快捷方式临时文件失败: {err}")),
+            }
+        }
+        let tmp_path = tmp_path.ok_or_else(|| "无法分配快捷方式临时文件".to_string())?;
+
+        let write_result = (|| -> Result<(), String> {
+            let _com = ComGuard::init()?;
+            let (link, persist) = create_shell_link_objects()?;
+
+            let exe_wide = to_wide_null(clean_exe.as_os_str());
+            let work_wide = to_wide_null(work_dir.as_os_str());
+            let empty_wide = to_wide_null(OsStr::new(""));
+            let desc_wide = to_wide_null(OsStr::new(WINDOWS_SHORTCUT_DESCRIPTION));
+            let tmp_wide = to_wide_null(tmp_path.as_os_str());
+
+            unsafe {
+                let hr_path = ((*(*link.0).vtbl).set_path)(link.0, exe_wide.as_ptr());
+                if hr_path < 0 {
+                    return Err(format!("写入快捷方式程序路径失败（0x{:08X}）", hr_path as u32));
+                }
+                let hr_dir = ((*(*link.0).vtbl).set_working_directory)(link.0, work_wide.as_ptr());
+                if hr_dir < 0 {
+                    return Err(format!("写入快捷方式工作目录失败（0x{:08X}）", hr_dir as u32));
+                }
+                let hr_args = ((*(*link.0).vtbl).set_arguments)(link.0, empty_wide.as_ptr());
+                if hr_args < 0 {
+                    return Err(format!("写入快捷方式参数失败（0x{:08X}）", hr_args as u32));
+                }
+                let hr_desc = ((*(*link.0).vtbl).set_description)(link.0, desc_wide.as_ptr());
+                if hr_desc < 0 {
+                    return Err(format!("写入快捷方式说明失败（0x{:08X}）", hr_desc as u32));
+                }
+                let hr_icon = ((*(*link.0).vtbl).set_icon_location)(link.0, exe_wide.as_ptr(), 0);
+                if hr_icon < 0 {
+                    return Err(format!("写入快捷方式图标失败（0x{:08X}）", hr_icon as u32));
+                }
+                let hr_save = ((*(*persist.0).vtbl).save)(persist.0, tmp_wide.as_ptr(), 0);
+                if hr_save < 0 {
+                    return Err(format!("保存快捷方式文件失败（0x{:08X}）", hr_save as u32));
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = reject_if_symlink_or_dir(&dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = replace_file_atomically(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(dest)
+    }
+
+    pub(super) fn inspect_current_shortcuts() -> WindowsShortcutStatus {
+        let Ok(exe) = resolve_current_exe() else {
+            return WindowsShortcutStatus::unsupported();
+        };
+        let (desktop_exists, desktop_points_here) = known_folder_path(&FOLDERID_Desktop)
+            .map(|dir| inspect_shortcut_in_dir(&dir, &exe))
+            .unwrap_or((false, false));
+        let (start_menu_exists, start_menu_points_here) = known_folder_path(&FOLDERID_Programs)
+            .map(|dir| inspect_shortcut_in_dir(&dir, &exe))
+            .unwrap_or((false, false));
+        WindowsShortcutStatus {
+            supported: true,
+            desktop_exists,
+            desktop_points_here,
+            start_menu_exists,
+            start_menu_points_here,
+        }
+    }
+
+    pub(super) fn create_shortcut_for_current_exe(
+        target: WindowsShortcutTarget,
+    ) -> Result<CreateWindowsShortcutResult, String> {
+        let exe = resolve_current_exe()?;
+        let folder_id = match target {
+            WindowsShortcutTarget::Desktop => &FOLDERID_Desktop,
+            WindowsShortcutTarget::StartMenu => &FOLDERID_Programs,
+        };
+        let dir = known_folder_path(folder_id)?;
+        create_shortcut_in_dir(&dir, &exe)?;
+        Ok(CreateWindowsShortcutResult {
+            target: target.as_str().to_string(),
+            file_name: WINDOWS_SHORTCUT_FILE_NAME.to_string(),
+            created: true,
+            status: inspect_current_shortcuts(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1079,6 +1605,83 @@ mod tests {
             assert_eq!(unique_saved, tmp.join("dangling (1).md"));
             assert!(!missing_target.exists());
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_shortcut_target_parse_only_accepts_desktop_and_start_menu() {
+        assert_eq!(
+            WindowsShortcutTarget::parse("desktop"),
+            Some(WindowsShortcutTarget::Desktop)
+        );
+        assert_eq!(
+            WindowsShortcutTarget::parse(" START_MENU "),
+            Some(WindowsShortcutTarget::StartMenu)
+        );
+        for bad in ["", "   ", "startup", "../desktop", "C:\\Windows", "all"] {
+            assert_eq!(WindowsShortcutTarget::parse(bad), None, "非法目标应拒绝: {bad}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shortcut_creates_reads_updates_and_rejects_dir_or_symlink() {
+        let tmp = std::env::temp_dir().join(format!("zeqi-win-shortcut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir_v1 = tmp.join("v1");
+        let dir_v2 = tmp.join("v2");
+        let shortcut_dir = tmp.join("desktop-sim");
+        fs::create_dir_all(&dir_v1).expect("create v1 dir");
+        fs::create_dir_all(&dir_v2).expect("create v2 dir");
+        fs::create_dir_all(&shortcut_dir).expect("create shortcut dir");
+
+        let exe_v1 = dir_v1.join("ZeQi.exe");
+        let exe_v2 = dir_v2.join("ZeQi.exe");
+        fs::write(&exe_v1, b"MZ-v1").expect("write v1 exe");
+        fs::write(&exe_v2, b"MZ-v2").expect("write v2 exe");
+
+        // 1. 初始无快捷方式
+        assert_eq!(
+            win_shortcut::inspect_shortcut_in_dir(&shortcut_dir, &exe_v1),
+            (false, false)
+        );
+
+        // 2. 创建指向 v1 的快捷方式，无临时残留，且可精确回读目标路径
+        let created = win_shortcut::create_shortcut_in_dir(&shortcut_dir, &exe_v1)
+            .expect("create v1 shortcut");
+        assert_eq!(created, shortcut_dir.join(WINDOWS_SHORTCUT_FILE_NAME));
+        assert!(created.is_file());
+        for entry in fs::read_dir(&shortcut_dir).expect("list shortcut dir") {
+            let name = entry.expect("entry").file_name().to_string_lossy().to_string();
+            assert!(!name.ends_with(".tmp"), "不应残留临时文件: {name}");
+        }
+        assert_eq!(
+            win_shortcut::inspect_shortcut_in_dir(&shortcut_dir, &exe_v1),
+            (true, true)
+        );
+        // 挪动目录到 v2 后，检测应识别为“已存在但未指向当前路径”
+        assert_eq!(
+            win_shortcut::inspect_shortcut_in_dir(&shortcut_dir, &exe_v2),
+            (true, false)
+        );
+
+        // 3. 再次创建可原地刷新为 v2 路径
+        win_shortcut::create_shortcut_in_dir(&shortcut_dir, &exe_v2)
+            .expect("update shortcut to v2");
+        assert_eq!(
+            win_shortcut::inspect_shortcut_in_dir(&shortcut_dir, &exe_v2),
+            (true, true)
+        );
+        assert_eq!(
+            win_shortcut::inspect_shortcut_in_dir(&shortcut_dir, &exe_v1),
+            (true, false)
+        );
+
+        // 4. 目标路径为目录时必须拒绝覆盖
+        let blocked_dir = tmp.join("blocked-desktop");
+        fs::create_dir_all(blocked_dir.join(WINDOWS_SHORTCUT_FILE_NAME)).expect("create blocking dir");
+        assert!(win_shortcut::create_shortcut_in_dir(&blocked_dir, &exe_v2).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

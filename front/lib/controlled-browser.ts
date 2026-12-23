@@ -2,7 +2,7 @@ import { API_BASE } from '@/lib/api'
 
 const FALLBACK_NOTICE_ID = 'controlled-browser-fallback'
 
-function showControlledNotice(text: string, fallbackUrl?: string) {
+function showControlledNotice(text: string, fallbackUrl?: string, linkLabel = '用浏览器打开') {
   if (typeof document === 'undefined') return
   document.getElementById(FALLBACK_NOTICE_ID)?.remove()
   const notice = document.createElement('aside')
@@ -21,7 +21,7 @@ function showControlledNotice(text: string, fallbackUrl?: string) {
     link.target = '_blank'
     link.rel = 'noopener noreferrer'
     link.className = 'inline-flex min-h-11 items-center rounded px-1 font-semibold underline underline-offset-4 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2'
-    link.textContent = '用浏览器打开'
+    link.textContent = linkLabel
     link.addEventListener('click', () => notice.remove())
     notice.append(link)
   }
@@ -45,6 +45,74 @@ const CONTROLLED_COMMERCIAL_DOMAINS = [
   'gxrc.com',
 ]
 
+export const RESEARCH_CHECK_PLATFORM = 'research_check'
+
+const RESEARCH_CHECK_RULES: ReadonlyArray<{
+  origin: string
+  path: string
+  param: string
+  optionalType?: string
+}> = [
+  { origin: 'https://www.zhihu.com', path: '/search', param: 'q', optionalType: 'content' },
+  { origin: 'https://www.xiaohongshu.com', path: '/search_result', param: 'keyword' },
+  { origin: 'https://maimai.cn', path: '/web/search_center', param: 'query', optionalType: 'feed' },
+  { origin: 'https://www.qcc.com', path: '/web/search', param: 'key' },
+]
+
+function isSameTrustedOrigin(candidate: URL, trustedOrigin: string): boolean {
+  try {
+    const globalOrigin = (
+      globalThis as typeof globalThis & {
+        Origin?: { from(input: URL | string): { isSameOrigin(other: unknown): boolean } }
+      }
+    ).Origin
+    if (globalOrigin && typeof globalOrigin.from === 'function') {
+      return globalOrigin.from(candidate).isSameOrigin(globalOrigin.from(trustedOrigin))
+    }
+    const trusted = new URL(trustedOrigin)
+    return candidate.origin !== 'null' && candidate.origin === trusted.origin
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 严格校验「一键核查」只读外链：仅允许 https + 精确同源 + 精确搜索路径 + 授权查询参数，
+ * 拒绝子域重定向（如 link.zhihu.com）、未授权参数、自定义端口、认证信息与 fragment 拼接。
+ */
+export function isAllowedResearchCheckUrl(url?: string | URL | null): boolean {
+  let target: URL
+  try {
+    target = url instanceof URL ? url : new URL(String(url || '').trim())
+  } catch {
+    return false
+  }
+  if (target.protocol !== 'https:' || target.username || target.password || target.hash) {
+    return false
+  }
+  if (target.port !== '' && target.port !== '443') {
+    return false
+  }
+  return RESEARCH_CHECK_RULES.some((rule) => {
+    if (!isSameTrustedOrigin(target, rule.origin)) return false
+    if (target.pathname !== rule.path) return false
+    let foundRequired = false
+    let foundType = false
+    for (const [k, v] of target.searchParams.entries()) {
+      if (k === rule.param) {
+        if (foundRequired || !v.trim()) return false
+        foundRequired = true
+      } else if (k === 'type' && rule.optionalType) {
+        if (foundType || v !== rule.optionalType) return false
+        foundType = true
+      } else {
+        return false
+      }
+    }
+    return foundRequired
+  })
+}
+
 function isControlledCommercialHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/\.+$/, '')
   return CONTROLLED_COMMERCIAL_DOMAINS.some(
@@ -52,8 +120,8 @@ function isControlledCommercialHost(hostname: string): boolean {
   )
 }
 
-function showBrowserLink(url: string, text = '原页未能自动打开') {
-  showControlledNotice(text, url)
+function showBrowserLink(url: string, text = '原页未能自动打开', linkLabel = '用浏览器打开') {
+  showControlledNotice(text, url, linkLabel)
 }
 
 function openInSystemBrowser(url: URL) {
@@ -242,4 +310,98 @@ export function handleControlledJobLinkClick(
   }
   event.preventDefault()
   void openInControlledBrowser(url, platform)
+}
+
+/**
+ * 通过择栖受控浏览器的独立只读通道打开「一键核查」外部搜索页（知乎 / 小红书 / 脉脉 / 企查查）：
+ * - 前后端双重校验精确同源与搜索路径，绝不触碰招聘平台凭证；
+ * - 若受控窗口正忙或拉起失败，绝不静默跳走系统浏览器，仅展示轻提示并提供手动「改用系统浏览器打开」按钮。
+ */
+export async function openResearchCheckInControlledBrowser(
+  url?: string | null,
+  siteLabel?: string
+): Promise<void> {
+  let target: URL
+  try {
+    target = new URL((url || '').trim())
+  } catch {
+    return
+  }
+  if (!isAllowedResearchCheckUrl(target)) {
+    showControlledNotice('该核查链接不在受控核查白名单内，已拦截打开')
+    return
+  }
+
+  const label = siteLabel ? `「${siteLabel}」` : '外部'
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 12_000)
+  let res: Response
+  let data: Record<string, unknown> | null = null
+  try {
+    res = await fetch(`${API_BASE}/api/playwright/open-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: target.href, platform: RESEARCH_CHECK_PLATFORM }),
+      signal: controller.signal,
+    })
+    data = await res.json().catch(() => null)
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === 'AbortError'
+    showBrowserLink(
+      target.href,
+      isAbort
+        ? `在择栖专用窗口打开${label}核查页超时，可稍候重试`
+        : `暂未连上择栖后台，未能自动在专用窗口打开${label}核查页`,
+      '改用系统浏览器打开'
+    )
+    return
+  } finally {
+    clearTimeout(timeout)
+  }
+
+  if (res.ok && data?.success) return
+
+  const msg =
+    (typeof data?.message === 'string' && data.message.trim()) ||
+    `择栖专用窗口暂未能打开${label}核查页，请稍候重试`
+  if (data?.fallbackToSystemBrowser === true || res.status === 400) {
+    showBrowserLink(target.href, msg, '改用系统浏览器打开')
+    return
+  }
+  showControlledNotice(msg)
+}
+
+/**
+ * 绑定到「一键核查」`<a href={url} target="_blank">` 的点击事件：
+ * 普通左键点击收口到择栖受控浏览器只读通道；按住 Ctrl / Cmd / Shift 或中键时保留用户显式用系统浏览器打开。
+ */
+export function handleControlledResearchLinkClick(
+  event: {
+    button?: number
+    ctrlKey?: boolean
+    metaKey?: boolean
+    shiftKey?: boolean
+    altKey?: boolean
+    preventDefault: () => void
+    stopPropagation: () => void
+  },
+  url?: string | null,
+  siteLabel?: string,
+  stopPropagation = false
+): void {
+  if (!url) return
+  if (stopPropagation) {
+    event.stopPropagation()
+  }
+  if (
+    event.ctrlKey ||
+    event.metaKey ||
+    event.shiftKey ||
+    event.altKey ||
+    (event.button != null && event.button !== 0)
+  ) {
+    return
+  }
+  event.preventDefault()
+  void openResearchCheckInControlledBrowser(url, siteLabel)
 }

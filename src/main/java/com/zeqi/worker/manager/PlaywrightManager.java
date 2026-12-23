@@ -513,16 +513,31 @@ public class PlaywrightManager {
             } else {
                 playwrightQueueDepth.incrementAndGet();
             }
+            java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
+            Runnable releaseOnce = () -> {
+                if (released.compareAndSet(false, true)) {
+                    playwrightQueueDepth.decrementAndGet();
+                }
+            };
             try {
-                var command = new FutureTask<>(task) {
+                // 先在任务 finally 释放深度计数，再由 FutureTask 唤醒 get() 等待方，
+                // 避免调用方刚从 runOnPlaywright 返回就因 done() 尚未执行而误判 isPlaywrightBusy()=true；
+                // 任务在执行前被取消时，done() 兜底释放且 releaseOnce 保证至多扣减一次。
+                var command = new FutureTask<T>(() -> {
+                    try {
+                        return task.call();
+                    } finally {
+                        releaseOnce.run();
+                    }
+                }) {
                     @Override protected void done() {
-                        playwrightQueueDepth.decrementAndGet();
+                        releaseOnce.run();
                     }
                 };
                 playwrightExecutor.execute(command);
                 return command;
             } catch (RejectedExecutionException e) {
-                playwrightQueueDepth.decrementAndGet();
+                releaseOnce.run();
                 throw e;
             }
         }
@@ -3196,6 +3211,9 @@ public class PlaywrightManager {
         saveCookiesToDb("zhilian", remark);
     }
 
+    public static final String RESEARCH_CHECK_PLATFORM = "research_check";
+    private static final int MAX_RESEARCH_CHECK_URL_LENGTH = 2048;
+
     public record ValidatedPlatformUrl(String normalizedUrl, String platform) {}
 
     public record OpenUrlResult(boolean opened, String platform, String mode, String message) {}
@@ -3250,6 +3268,142 @@ public class PlaywrightManager {
         return new ValidatedPlatformUrl(normalizedUrl, platform);
     }
 
+    /**
+     * 严格校验「公司背调 · 一键核查」只读外链：
+     * - 仅放行 https 协议、禁止 userinfo、禁止非 443 端口、禁止 fragment 与路径穿越、限制最大长度；
+     * - 严格锁定 4 个精确主机 + 精确搜索路径（严禁子域通配，杜绝开放重定向如 link.zhihu.com 被滥用）；
+     * - 必须包含对应站点的非空搜索查询参数。
+     */
+    public static ValidatedPlatformUrl validateResearchCheckUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException("背调核查链接不能为空");
+        }
+        String trimmed = rawUrl.trim();
+        if (trimmed.length() > MAX_RESEARCH_CHECK_URL_LENGTH) {
+            throw new IllegalArgumentException("背调核查链接长度超出安全限制");
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (Character.isISOControl(ch) || Character.isWhitespace(ch)) {
+                throw new IllegalArgumentException("背调核查链接包含非法空白或控制字符");
+            }
+        }
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("背调核查链接格式无效");
+        }
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+        if (!"https".equals(scheme)) {
+            throw new IllegalArgumentException("背调核查链接仅支持 https 协议");
+        }
+        if (uri.getRawUserInfo() != null) {
+            throw new IllegalArgumentException("背调核查链接不支持携带认证信息");
+        }
+        int port = uri.getPort();
+        if (port != -1 && port != 443) {
+            throw new IllegalArgumentException("背调核查链接不支持自定义端口");
+        }
+        if (uri.getRawFragment() != null) {
+            throw new IllegalArgumentException("背调核查链接不支持携带片段标识");
+        }
+        String host = uri.getHost();
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("背调核查链接缺少有效域名");
+        }
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        String rawPath = uri.getRawPath();
+        if (rawPath == null || rawPath.isBlank() || rawPath.contains("..") || rawPath.contains("\\")) {
+            throw new IllegalArgumentException("背调核查链接路径不合法");
+        }
+        String lowerRawPath = rawPath.toLowerCase(Locale.ROOT);
+        if (lowerRawPath.contains("%2f") || lowerRawPath.contains("%5c") || lowerRawPath.contains("%2e")) {
+            throw new IllegalArgumentException("背调核查链接路径包含非法转义");
+        }
+        String rawQuery = uri.getRawQuery();
+        if (rawQuery == null || rawQuery.isBlank()) {
+            throw new IllegalArgumentException("背调核查链接缺少查询关键词");
+        }
+
+        validateResearchCheckEndpointAndQuery(lowerHost, rawPath, rawQuery);
+        URI asciiUri = URI.create(uri.toASCIIString());
+        String asciiQuery = asciiUri.getRawQuery();
+        if (asciiQuery == null || asciiQuery.isBlank()) {
+            throw new IllegalArgumentException("背调核查链接缺少有效查询参数");
+        }
+        // 统一规整为纯 ASCII 且不含显式 :443 的规范 https 地址，避免命令行参数或匹配出现变体
+        String normalizedUrl = "https://" + lowerHost + rawPath + "?" + asciiQuery;
+        if (normalizedUrl.length() > MAX_RESEARCH_CHECK_URL_LENGTH) {
+            throw new IllegalArgumentException("背调核查链接长度超出安全限制");
+        }
+        return new ValidatedPlatformUrl(normalizedUrl, RESEARCH_CHECK_PLATFORM);
+    }
+
+    private static void validateResearchCheckEndpointAndQuery(String exactLowerHost, String exactRawPath, String rawQuery) {
+        String requiredParam;
+        String optionalTypeValue = null;
+        if ("www.zhihu.com".equals(exactLowerHost) && "/search".equals(exactRawPath)) {
+            requiredParam = "q";
+            optionalTypeValue = "content";
+        } else if ("www.xiaohongshu.com".equals(exactLowerHost) && "/search_result".equals(exactRawPath)) {
+            requiredParam = "keyword";
+        } else if ("maimai.cn".equals(exactLowerHost) && "/web/search_center".equals(exactRawPath)) {
+            requiredParam = "query";
+            optionalTypeValue = "feed";
+        } else if ("www.qcc.com".equals(exactLowerHost) && "/web/search".equals(exactRawPath)) {
+            requiredParam = "key";
+        } else {
+            throw new IllegalArgumentException("仅支持在受控浏览器中打开知乎、小红书、脉脉或企查查的官方搜索核查页");
+        }
+
+        boolean foundRequired = false;
+        boolean foundType = false;
+        for (String pair : rawQuery.split("&", -1)) {
+            if (pair.isEmpty()) {
+                throw new IllegalArgumentException("背调核查链接包含空的查询参数");
+            }
+            int eq = pair.indexOf('=');
+            if (eq <= 0) {
+                throw new IllegalArgumentException("背调核查链接查询参数格式无效");
+            }
+            String key = pair.substring(0, eq);
+            String rawValue = pair.substring(eq + 1);
+            String decodedValue;
+            try {
+                decodedValue = java.net.URLDecoder.decode(rawValue, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("背调核查链接包含非法 URL 编码");
+            }
+            if (requiredParam.equals(key)) {
+                if (foundRequired) {
+                    throw new IllegalArgumentException("背调核查链接包含重复的搜索参数");
+                }
+                if (decodedValue.isBlank()) {
+                    throw new IllegalArgumentException("背调核查链接搜索关键词不能为空");
+                }
+                foundRequired = true;
+            } else if ("type".equals(key) && optionalTypeValue != null) {
+                if (foundType) {
+                    throw new IllegalArgumentException("背调核查链接包含重复的类型参数");
+                }
+                if (!optionalTypeValue.equals(decodedValue)) {
+                    throw new IllegalArgumentException("背调核查链接的检索类型参数不在白名单内");
+                }
+                foundType = true;
+            } else {
+                throw new IllegalArgumentException("背调核查链接包含未授权的查询参数: " + key);
+            }
+        }
+        if (!foundRequired) {
+            throw new IllegalArgumentException("背调核查链接缺少有效的搜索参数");
+        }
+    }
+
+    public static boolean isResearchCheckPlatform(String platform) {
+        return platform != null && RESEARCH_CHECK_PLATFORM.equalsIgnoreCase(platform.trim());
+    }
+
     private static String resolvePlatformByHost(String lowerHost) {
         if (matchesDomain(lowerHost, BOSS_DOMAIN)) return "boss";
         if (matchesDomain(lowerHost, ZHILIAN_DOMAIN)) return "zhilian";
@@ -3265,14 +3419,39 @@ public class PlaywrightManager {
     }
 
     /**
-     * [T-52] 在择栖受控浏览器中打开招聘平台职位原页、聊天页或滑块/安全验证页。
+     * [T-52] 在择栖受控浏览器中打开招聘平台职位原页、聊天页、滑块/安全验证页，
+     * 或显式指定的「公司背调 · 一键核查」只读搜索页（{@code platformHint = "research_check"}）。
      * // [PIT-08] Boss 直聘与智联招聘服务端实施 PC 网页端单会话互踢，电脑端不可拆到用户日常浏览器独立登录，商业平台原页与验证页统一收口至受控窗口（2026-12-21 真机实证）
      * 1. 若受控浏览器已运行，优先通过同 profile 的 Chromium 单实例 IPC 唤起新标签页并置前；
-     * 2. 若受控浏览器未启动，按需拉起持久化上下文并补注缺失凭证后打开目标页面；
-     * 3. 若受控窗口忙碌返回 BUSY，严禁声称或引导回退到系统浏览器。
+     * 2. 若受控浏览器未启动，按需拉起持久化上下文并（仅针对招聘平台）补注缺失凭证后打开目标页面；
+     * 3. 招聘平台受控窗口忙碌返回 BUSY 时严禁引导回退到系统浏览器；只读背调核查页零招聘凭证触碰，忙碌时由前端显式提示用户可选手动改用系统浏览器。
      */
     public OpenUrlResult openUrlInControlledBrowser(String rawUrl, String platformHint) {
+        if (isResearchCheckPlatform(platformHint)) {
+            return withForegroundBrowserOperation(() -> openControlledResearchUrl(rawUrl));
+        }
         return withForegroundBrowserOperation(() -> openControlledUrl(rawUrl));
+    }
+
+    private OpenUrlResult openControlledResearchUrl(String rawUrl) {
+        ValidatedPlatformUrl validated = validateResearchCheckUrl(rawUrl);
+        String url = validated.normalizedUrl();
+
+        if (isInitialized()) {
+            if (openViaRunningBrowserProcess(url)) {
+                return new OpenUrlResult(true, RESEARCH_CHECK_PLATFORM, "CONTROLLED_HANDOFF", "已在择栖专用窗口新标签页打开外部核查页");
+            }
+            if (!isPlaywrightBusy()) {
+                runOnPlaywright(() -> openNewTabOnPlaywrightThread(url));
+                return new OpenUrlResult(true, RESEARCH_CHECK_PLATFORM, "CONTROLLED_TAB", "已在择栖专用窗口新标签页打开外部核查页");
+            }
+            return new OpenUrlResult(false, RESEARCH_CHECK_PLATFORM, "BUSY",
+                    "择栖专用窗口正忙，暂未打开外部核查页；可稍候重试，或手动点击下方按钮改用系统浏览器打开");
+        }
+
+        ensureBrowserContextReady();
+        runOnPlaywright(() -> openNewTabOnPlaywrightThread(url));
+        return new OpenUrlResult(true, RESEARCH_CHECK_PLATFORM, "CONTROLLED_LAUNCHED", "已拉起择栖专用窗口并打开外部核查页");
     }
 
     private OpenUrlResult openControlledUrl(String rawUrl) {
@@ -3367,7 +3546,7 @@ public class PlaywrightManager {
             closeQuietly(tab, "未打开的原页标签页");
             throw e;
         }
-        tab.bringToFront();
+        bringPageToFront(tab);
     }
 
     private void injectSavedCookiesIfPresent(String key) {

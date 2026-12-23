@@ -8,7 +8,10 @@ import {
   Copy,
   FileArchive,
   FileText,
+  LayoutGrid,
+  Loader2,
   MessageSquare,
+  Monitor,
   RefreshCw,
 } from 'lucide-react'
 import BrandLogo from '@/app/components/BrandLogo'
@@ -19,6 +22,13 @@ import SponsorModal from './SponsorModal'
 import { API_BASE } from '@/lib/api'
 import { copyFreshText } from '@/lib/copy-fresh-text'
 import { BRAND, formatVersionTag } from '@/lib/brand'
+import {
+  createWindowsShortcut,
+  getWindowsShortcutStatus,
+  isTauriDesktop,
+  type WindowsShortcutStatus,
+  type WindowsShortcutTarget,
+} from '@/lib/desktop-bridge'
 import {
   PRESENCE_STATUS_CHANGED_EVENT,
   type PresenceStatusDto,
@@ -132,6 +142,146 @@ function DiagnosticModeRow() {
           ))}
         </div>
       )}
+    </div>
+  )
+}
+
+function WindowsShortcutRow() {
+  const [status, setStatus] = useState<WindowsShortcutStatus | null>(null)
+  const [creatingTarget, setCreatingTarget] = useState<WindowsShortcutTarget | null>(null)
+  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
+
+  useEffect(() => {
+    if (!isTauriDesktop()) return
+    let active = true
+    void getWindowsShortcutStatus().then((next) => {
+      if (active && next?.supported) {
+        setStatus(next)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  if (!status?.supported) return null
+
+  const handleCreate = async (target: WindowsShortcutTarget) => {
+    if (creatingTarget) return
+    const wasOutdated =
+      target === 'desktop'
+        ? status.desktopExists && !status.desktopPointsHere
+        : status.startMenuExists && !status.startMenuPointsHere
+    const targetLabel = target === 'desktop' ? '桌面快捷方式' : '开始菜单入口'
+    setCreatingTarget(target)
+    setFeedback(null)
+    try {
+      const result = await createWindowsShortcut(target)
+      setStatus(result.status)
+      setFeedback({
+        tone: 'ok',
+        text: wasOutdated
+          ? `已更新${targetLabel}「择栖 ZeQi」指向当前目录`
+          : `已创建${targetLabel}「择栖 ZeQi」`,
+      })
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error && err.message ? err.message : `创建${targetLabel}失败`,
+      })
+    } finally {
+      setCreatingTarget(null)
+    }
+  }
+
+  const desktopLabel = status.desktopExists
+    ? status.desktopPointsHere
+      ? '已建桌面图标'
+      : '更新桌面快捷方式'
+    : '创建桌面快捷方式'
+  const startMenuLabel = status.startMenuExists
+    ? status.startMenuPointsHere
+      ? '已在开始菜单'
+      : '更新开始菜单入口'
+    : '添加到开始菜单'
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
+      <div className="min-w-0 flex-1 basis-64 space-y-1">
+        <div className="text-sm font-medium text-slate-900 dark:text-slate-100">启动快捷方式</div>
+        <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
+          便携版不自动修改系统目录；可按需一键创建「择栖 ZeQi」入口，挪动程序目录后再次点击即可刷新路径。
+        </p>
+        {feedback && (
+          <p
+            role={feedback.tone === 'error' ? 'alert' : 'status'}
+            aria-live="polite"
+            className={`text-xs ${
+              feedback.tone === 'error'
+                ? 'text-rose-700 dark:text-rose-300'
+                : 'text-emerald-700 dark:text-emerald-300'
+            }`}
+          >
+            {feedback.text}
+          </p>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <button
+          type="button"
+          disabled={creatingTarget !== null}
+          onClick={() => void handleCreate('desktop')}
+          title={
+            status.desktopExists && status.desktopPointsHere
+              ? '桌面快捷方式已指向当前目录，点击可重新生成'
+              : '在 Windows 桌面创建指向当前 ZeQi.exe 的快捷方式'
+          }
+          className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition-colors disabled:opacity-60 cursor-pointer ${
+            status.desktopExists && !status.desktopPointsHere
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300'
+              : status.desktopExists && status.desktopPointsHere
+              ? 'border-emerald-500/35 bg-emerald-500/[0.08] text-emerald-700 hover:bg-emerald-500/[0.14] dark:text-emerald-300'
+              : 'border-primary/35 bg-primary/[0.08] text-primary hover:bg-primary/[0.14]'
+          }`}
+        >
+          {creatingTarget === 'desktop' ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : status.desktopExists && status.desktopPointsHere ? (
+            <Check className="h-3.5 w-3.5" />
+          ) : (
+            <Monitor className="h-3.5 w-3.5" />
+          )}
+          <span>{desktopLabel}</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={creatingTarget !== null}
+          onClick={() => void handleCreate('start_menu')}
+          title={
+            status.startMenuExists && status.startMenuPointsHere
+              ? '开始菜单入口已指向当前目录，点击可重新生成'
+              : '在 Windows 开始菜单创建指向当前 ZeQi.exe 的快捷方式'
+          }
+          className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3.5 text-xs font-medium transition-colors disabled:opacity-60 cursor-pointer ${
+            status.startMenuExists && !status.startMenuPointsHere
+              ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:text-amber-300'
+              : status.startMenuExists && status.startMenuPointsHere
+              ? 'border-emerald-500/35 bg-emerald-500/[0.08] text-emerald-700 hover:bg-emerald-500/[0.14] dark:text-emerald-300'
+              : 'border-slate-200/90 dark:border-white/12 bg-slate-50/80 dark:bg-white/[0.05] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10'
+          }`}
+        >
+          {creatingTarget === 'start_menu' ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : status.startMenuExists && status.startMenuPointsHere ? (
+            <Check className="h-3.5 w-3.5" />
+          ) : (
+            <LayoutGrid className="h-3.5 w-3.5" />
+          )}
+          <span>{startMenuLabel}</span>
+        </button>
+      </div>
     </div>
   )
 }
@@ -370,6 +520,8 @@ export default function AboutPanel() {
         </div>
 
         <DiagnosticModeRow />
+
+        <WindowsShortcutRow />
 
         <AnonymousPresenceRow variant="about" />
 

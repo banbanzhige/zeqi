@@ -70,11 +70,123 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
                 "https://zhipin.com.evil.com/job/1",
                 "https://user:pass@www.zhipin.com/job/1",
                 "https://www.zhipin.com/job/1\r\nInjected: true",
-                "https://example.com/job/1"
+                "https://example.com/job/1",
+                "https://www.zhihu.com/search?type=content&q=test",
+                "https://www.xiaohongshu.com/search_result?keyword=test",
+                "https://maimai.cn/web/search_center?type=feed&query=test",
+                "https://www.qcc.com/web/search?key=test"
         }) {
             assertThrows(IllegalArgumentException.class,
                     () -> PlaywrightManager.validatePlatformJobUrl(bad),
                     "非法链接应被拒绝: " + bad);
+        }
+    }
+
+    @Test
+    void validateResearchCheckUrlEnforcesExactOriginsPathsAndQueryAllowlist() {
+        var zhihu = PlaywrightManager.validateResearchCheckUrl("https://www.zhihu.com/search?type=content&q=%E6%98%9F%E6%BE%9C%20%E9%81%BF%E9%9B%B7");
+        assertEquals(PlaywrightManager.RESEARCH_CHECK_PLATFORM, zhihu.platform());
+        assertEquals("https://www.zhihu.com/search?type=content&q=%E6%98%9F%E6%BE%9C%20%E9%81%BF%E9%9B%B7", zhihu.normalizedUrl());
+
+        var zhihuRawUnicode = PlaywrightManager.validateResearchCheckUrl("https://www.zhihu.com/search?q=星澜科技");
+        assertTrue(zhihuRawUnicode.normalizedUrl().startsWith("https://www.zhihu.com/search?q=%"));
+
+        var xhs = PlaywrightManager.validateResearchCheckUrl("https://www.xiaohongshu.com/search_result?keyword=%E6%98%9F%E6%BE%9C");
+        assertEquals(PlaywrightManager.RESEARCH_CHECK_PLATFORM, xhs.platform());
+
+        var maimai = PlaywrightManager.validateResearchCheckUrl("https://maimai.cn/web/search_center?type=feed&query=%E6%98%9F%E6%BE%9C");
+        assertEquals(PlaywrightManager.RESEARCH_CHECK_PLATFORM, maimai.platform());
+
+        var qcc = PlaywrightManager.validateResearchCheckUrl("https://www.qcc.com:443/web/search?key=%E6%98%9F%E6%BE%9C");
+        assertEquals("https://www.qcc.com/web/search?key=%E6%98%9F%E6%BE%9C", qcc.normalizedUrl());
+
+        String overlong = "https://www.zhihu.com/search?q=" + "a".repeat(2100);
+        for (String bad : new String[]{
+                null,
+                "",
+                "http://www.zhihu.com/search?q=test",
+                "https://link.zhihu.com/?target=https://evil.com",
+                "https://www.zhihu.com.evil.com/search?q=test",
+                "https://sub.qcc.com/web/search?key=test",
+                "https://www.zhihu.com/people/someone?q=test",
+                "https://www.zhihu.com/search/../logout?q=test",
+                "https://www.zhihu.com/%2e%2e/search?q=test",
+                "https://www.zhihu.com/search?q=test&redirect=https://evil.com",
+                "https://www.zhihu.com/search?q=test&q=other",
+                "https://www.zhihu.com/search?type=content&type=content&q=test",
+                "https://www.zhihu.com/search?type=evil&q=test",
+                "https://www.xiaohongshu.com/search_result?keyword=test&next=https://evil.com",
+                "https://maimai.cn/web/search_center?type=evil&query=test",
+                "https://www.qcc.com/web/search?key=test&url=https://evil.com",
+                "https://www.zhihu.com/search?q=",
+                "https://www.zhihu.com/search?q=%20%20",
+                "https://www.zhihu.com/search?q=%ZZ",
+                "https://www.zhihu.com/search",
+                "https://www.zhihu.com/search?q=test#frag",
+                "https://user:pass@www.zhihu.com/search?q=test",
+                "https://www.zhihu.com:8443/search?q=test",
+                "https://www.zhipin.com/job_detail/abc.html",
+                overlong
+        }) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> PlaywrightManager.validateResearchCheckUrl(bad),
+                    "非白名单或越权背调核查链接必须被拒绝: " + bad);
+        }
+    }
+
+    @Test
+    void researchCheckControlledOpenIsReadOnlyZeroCookieAndAllowsExplicitBusyFallback() {
+        PlaywrightManager mgr = new PlaywrightManager();
+        BrowserContext context = initializeBrowser(mgr);
+        CookieService cookieService = mock(CookieService.class);
+        ReflectionTestUtils.setField(mgr, "cookieService", cookieService);
+        Page tab = mock(Page.class);
+        String zhihuUrl = "https://www.zhihu.com/search?type=content&q=%E6%B5%8B%E8%AF%95";
+        when(context.newPage()).thenReturn(tab);
+
+        try {
+            PlaywrightController controller = new PlaywrightController(mgr);
+            MockHttpServletRequest localReq = new MockHttpServletRequest();
+
+            // 1. 显式走 research_check 通道：正常打开新标签页，且绝不触碰任何招聘 Cookie
+            var okResp = controller.openUrlInControlledBrowser(
+                    localReq, Map.of("url", zhihuUrl, "platform", PlaywrightManager.RESEARCH_CHECK_PLATFORM));
+            assertEquals(HttpStatus.OK, okResp.getStatusCode());
+            assertNotNull(okResp.getBody());
+            assertEquals(Boolean.TRUE, okResp.getBody().get("success"));
+            assertEquals(PlaywrightManager.RESEARCH_CHECK_PLATFORM, okResp.getBody().get("platform"));
+            assertEquals("CONTROLLED_TAB", okResp.getBody().get("mode"));
+            verify(tab).navigate(eq(zhihuUrl), any(Page.NavigateOptions.class));
+            verifyNoInteractions(cookieService);
+            verify(context, never()).cookies();
+            verify(context, never()).addCookies(anyList());
+
+            // 2. 通道隔离：未显式传 research_check 时拒绝知乎链接；传 research_check 时拒绝招聘链接
+            var missingChannel = controller.openUrlInControlledBrowser(localReq, Map.of("url", zhihuUrl));
+            assertEquals(HttpStatus.BAD_REQUEST, missingChannel.getStatusCode());
+            var wrongPlatformInChannel = controller.openUrlInControlledBrowser(
+                    localReq, Map.of("url", "https://www.zhipin.com/job_detail/1.html",
+                            "platform", PlaywrightManager.RESEARCH_CHECK_PLATFORM));
+            assertEquals(HttpStatus.BAD_REQUEST, wrongPlatformInChannel.getStatusCode());
+
+            // 3. 受控窗口忙碌时，背调核查通道返回 BUSY 且 fallbackToSystemBrowser=true（允许前端提示用户手动改用系统浏览器）
+            java.util.concurrent.atomic.AtomicInteger queueDepth =
+                    (java.util.concurrent.atomic.AtomicInteger) ReflectionTestUtils.getField(mgr, "playwrightQueueDepth");
+            assertNotNull(queueDepth);
+            queueDepth.set(1);
+            try {
+                var busyResp = controller.openUrlInControlledBrowser(
+                        localReq, Map.of("url", zhihuUrl, "platform", PlaywrightManager.RESEARCH_CHECK_PLATFORM));
+                assertEquals(HttpStatus.OK, busyResp.getStatusCode());
+                assertNotNull(busyResp.getBody());
+                assertEquals(Boolean.FALSE, busyResp.getBody().get("success"));
+                assertEquals("BUSY", busyResp.getBody().get("mode"));
+                assertEquals(Boolean.TRUE, busyResp.getBody().get("fallbackToSystemBrowser"));
+            } finally {
+                queueDepth.set(0);
+            }
+        } finally {
+            mgr.destroy();
         }
     }
 

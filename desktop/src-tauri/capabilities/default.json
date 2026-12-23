@@ -13,6 +13,8 @@
     "allow-get-close-behavior",
     "allow-set-close-behavior",
     "allow-perform-window-close",
-    "allow-save-exported-file"
+    "allow-save-exported-file",
+    "allow-get-windows-shortcut-status",
+    "allow-create-windows-shortcut"
   ]
 }
