@@ -549,6 +549,7 @@ function OffersWorkbenchInner() {
   const autoSyncConfigSeq = useRef(0)
   const autoSyncSavingRef = useRef(false)
   const pageOpenAutoSyncRequest = useRef<Promise<boolean> | null>(null)
+  const lastPageOpenAutoSyncAtRef = useRef(0)
   const [intelPrefill, setIntelPrefill] = useState<{ key: string; seq: number; sourceType?: string; content: string } | null>(null)
 
   // T-16 右侧滑出 JD 详情抽屉（库内岗直开 BossJobDetailDrawer；库外打招呼岗先展示全文与一键只读拉取 JD 并原地升级）
@@ -1047,17 +1048,32 @@ function OffersWorkbenchInner() {
     let cancelled = false
     const runQuietAutoTrigger = async () => {
       try {
-        pageOpenAutoSyncRequest.current ??= fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/trigger`, { method: 'POST' })
-          .then(async (res) => {
-            if (!res.ok) return false
-            const data = await res.json().catch(() => ({}))
-            if (!cancelled) {
-              setHasDeferredAutoSync(Boolean(data.hasDeferredSync || data.deferred))
-              setAutoSyncDeferredHint(typeof data.deferredHint === 'string' && data.deferredHint ? data.deferredHint : null)
-            }
-            return Boolean(data.triggered || data.deferred)
-          })
-        if (!(await pageOpenAutoSyncRequest.current) || cancelled) return
+        const nowMs = Date.now()
+        if (!pageOpenAutoSyncRequest.current && nowMs - lastPageOpenAutoSyncAtRef.current < 30_000) {
+          return
+        }
+        let req = pageOpenAutoSyncRequest.current
+        if (!req) {
+          req = fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/trigger`, { method: 'POST' })
+            .then(async (res) => {
+              if (!res.ok) return false
+              lastPageOpenAutoSyncAtRef.current = Date.now()
+              const data = await res.json().catch(() => ({}))
+              if (!cancelled) {
+                setHasDeferredAutoSync(Boolean(data.hasDeferredSync || data.deferred))
+                setAutoSyncDeferredHint(typeof data.deferredHint === 'string' && data.deferredHint ? data.deferredHint : null)
+              }
+              return Boolean(data.triggered || data.deferred)
+            })
+            .catch(() => false)
+            .finally(() => {
+              if (pageOpenAutoSyncRequest.current === req) {
+                pageOpenAutoSyncRequest.current = null
+              }
+            })
+          pageOpenAutoSyncRequest.current = req
+        }
+        if (!(await req) || cancelled) return
         for (let i = 0; !cancelled; i++) {
           await new Promise((resolve) => window.setTimeout(resolve, i < 30 ? 2500 : 10000))
           if (cancelled) return
@@ -1080,7 +1096,7 @@ function OffersWorkbenchInner() {
     return () => {
       cancelled = true
     }
-  }, [loadAutoSyncConfig, loadCommFeed, loadWorkspace])
+  }, [mainTab, loadAutoSyncConfig, loadCommFeed, loadWorkspace])
 
   // 当存在任意后台顺延提示（如扫岗后顺延或定时顺延）时，低频复查状态并在补拉完成后自动消退提示与刷新页面
   useEffect(() => {

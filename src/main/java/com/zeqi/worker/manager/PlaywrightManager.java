@@ -3240,7 +3240,14 @@ public class PlaywrightManager {
         if (platform == null) {
             throw new IllegalArgumentException("仅支持在受控浏览器中打开 Boss直聘、智联招聘、猎聘、51job、外聘网或广西人才网职位页面");
         }
-        return new ValidatedPlatformUrl(uri.toASCIIString(), platform);
+        String normalizedUrl = uri.toASCIIString();
+        if ("51job".equals(platform) && com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(normalizedUrl)) {
+            Long parsedJobId = com.zeqi.worker.job51.Job51.parseJobIdFromHref(normalizedUrl);
+            if (parsedJobId != null && parsedJobId > 0) {
+                normalizedUrl = com.zeqi.worker.job51.Job51.normalizeJobLink(normalizedUrl, parsedJobId);
+            }
+        }
+        return new ValidatedPlatformUrl(normalizedUrl, platform);
     }
 
     private static String resolvePlatformByHost(String lowerHost) {
@@ -5376,7 +5383,8 @@ public class PlaywrightManager {
             case "boss" -> cleanLowerUrl.contains("/job_detail/");
             case "zhilian" -> cleanLowerUrl.contains("/jobdetail/");
             case "liepin" -> cleanLowerUrl.contains("/job/");
-            case "51job" -> cleanLowerUrl.contains("/jobdetail");
+            case "51job" -> cleanLowerUrl.contains("/jobdetail")
+                    || com.zeqi.worker.job51.Job51.isOfficialDetailUrl(cleanLowerUrl, null);
             default -> false;
         };
     }
@@ -5405,7 +5413,8 @@ public class PlaywrightManager {
                     || url.contains("/resume");
             case "51job" -> url.contains("/pc/my/")
                     || url.contains("/resume")
-                    || url.contains("/jobdetail");
+                    || url.contains("/jobdetail")
+                    || com.zeqi.worker.job51.Job51.isOfficialDetailUrl(url, null);
             default -> false;
         };
     }

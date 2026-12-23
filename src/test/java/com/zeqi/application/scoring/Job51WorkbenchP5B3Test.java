@@ -495,6 +495,88 @@ class Job51WorkbenchP5B3Test {
                 svc.getJob51ById(123456789L).getJobLink());
     }
 
+    @Test
+    void schemaMigrationAndDetailWritebackRepairLegacyPlaceholderUrlsWithoutTouchingUpdateTime() {
+        String origUpdateA = "2026-12-20T08:00:00";
+        String origUpdateB = "2026-12-20T09:00:00";
+        String recentFetch = LocalDateTime.now().minusMinutes(10).toString();
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, job_description, last_detail_fetched_at, observation_status, update_time)
+                VALUES (174563375, '研发专家', '阿里云计算', 'https://we.51job.com/pc/jobdetail?jobId=174563375', NULL, ?, 'ACTIVE', ?)
+                """, recentFetch, origUpdateA);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, job_description, last_detail_fetched_at, observation_status, update_time)
+                VALUES (174563376, '运维工程师', '某科技', 'https://we.51job.com/pc/jobdetail?jobId=174563376', '已有完整 JD 正文', ?, 'ACTIVE', ?)
+                """, recentFetch, origUpdateB);
+
+        // 1) 启动迁移幂等自愈：占位链接统一升级为官方 /all/<id>.html，缺 JD 行解除旧失败冷却，已有 JD 行保留冷却，且绝不改 update_time
+        migrate();
+        Job51Service svc = service();
+        Job51Entity afterMigA = svc.getJob51ById(174563375L);
+        Job51Entity afterMigB = svc.getJob51ById(174563376L);
+        assertEquals("https://jobs.51job.com/all/174563375.html", afterMigA.getJobLink());
+        assertNull(afterMigA.getLastDetailFetchedAt(), "历史占位死链且缺 JD 的记录迁移修复后应清空失败冷却");
+        assertEquals(origUpdateA, afterMigA.getUpdateTime(), "历史死链迁移绝不可篡改 update_time");
+        assertEquals("https://jobs.51job.com/all/174563376.html", afterMigB.getJobLink());
+        assertNotNull(afterMigB.getLastDetailFetchedAt(), "已有 JD 正文的记录迁移升级链接时应保留原冷却时间");
+        assertEquals(origUpdateB, afterMigB.getUpdateTime());
+
+        // 2) listActiveJobsMissingDetail 应返回缺 JD 且不在冷却期的历史在招岗，排除已有 JD 和已关闭/已忽略岗
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, job_description, last_detail_fetched_at, observation_status, user_ignored, update_time)
+                VALUES (174563377, '冷却中岗', '丙司', 'https://jobs.51job.com/all/174563377.html', NULL, ?, 'ACTIVE', 0, '2026-12-20T10:00:00')
+                """, recentFetch);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, job_description, observation_status, user_ignored, update_time)
+                VALUES (174563378, '已关闭岗', '丁司', 'https://jobs.51job.com/all/174563378.html', NULL, 'CLOSED_CONFIRMED', 0, '2026-12-20T10:00:00')
+                """);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, job_description, observation_status, user_ignored, user_archived, update_time)
+                VALUES (174563379, '久未见软折叠岗', '戊司', 'https://jobs.51job.com/all/174563379.html', NULL, 'ACTIVE', 0, 2, '2026-12-20T10:00:00')
+                """);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, job_description, observation_status, user_ignored, user_archived, update_time)
+                VALUES (174563380, '久未见归档岗', '己司', 'https://jobs.51job.com/all/174563380.html', NULL, 'STALE_ARCHIVED', 0, 0, '2026-12-20T10:00:00')
+                """);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, job_description, observation_status, user_ignored, user_archived, update_time)
+                VALUES (174563381, '旧忽略态岗', '庚司', 'https://jobs.51job.com/all/174563381.html', NULL, 'IGNORED', 0, 0, '2026-12-20T10:00:00')
+                """);
+        List<Job51Entity> missing = svc.listActiveJobsMissingDetail(LocalDateTime.now().minusHours(24), 10);
+        assertEquals(1, missing.size(), "历史缺 JD 回补必须排除 user_archived=2、STALE_ARCHIVED 与 IGNORED 岗位");
+        assertEquals(174563375L, missing.getFirst().getJobId());
+
+        // 3) 再次执行迁移幂等：不会误清已有非占位链接的冷却时间
+        migrate();
+        assertNotNull(svc.getJob51ById(174563377L).getLastDetailFetchedAt());
+
+        // 4) 手动/扫描详情写回应同步升级更优官方城市链接并按“仅补空”补齐薪资/地区/HR，同时拒绝错岗链接且不改 update_time
+        svc.updateDetailFields(174563375L, "完整 849 字 JD 正文", "杭州市余杭区", null, "[\"OSS\",\"Linux\"]",
+                "https://jobs.51job.com/hangzhou/174563375.html", "3-5万", "杭州-余杭区", "王女士", "技术招聘");
+        Job51Entity afterDetail = svc.getJob51ById(174563375L);
+        assertEquals("https://jobs.51job.com/hangzhou/174563375.html", afterDetail.getJobLink());
+        assertEquals("完整 849 字 JD 正文", afterDetail.getJobDescription());
+        assertEquals("3-5万", afterDetail.getJobSalaryText());
+        assertEquals("杭州-余杭区", afterDetail.getJobArea());
+        assertEquals("余杭区", afterDetail.getBusinessDistrict());
+        assertEquals("王女士", afterDetail.getHrName());
+        assertEquals("技术招聘", afterDetail.getHrTitle());
+        assertEquals(origUpdateA, afterDetail.getUpdateTime());
+
+        // 5) 收藏同步已有行修复链接与 adapter 出库兜底规范化
+        assertFalse(svc.repairJobLinkIfBetter(174563375L, "https://jobs.51job.com/chengdu/999999999.html"));
+        assertEquals("https://jobs.51job.com/hangzhou/174563375.html", svc.getJob51ById(174563375L).getJobLink());
+        assertTrue(svc.repairJobLinkIfBetter(174563376L, "https://jobs.51job.com/chengdu/174563376.html"));
+        assertEquals("https://jobs.51job.com/chengdu/174563376.html", svc.getJob51ById(174563376L).getJobLink());
+        assertEquals(origUpdateB, svc.getJob51ById(174563376L).getUpdateTime());
+
+        Job51Entity rawLegacy = new Job51Entity();
+        rawLegacy.setJobId(174563399L);
+        rawLegacy.setJobLink("https://we.51job.com/pc/jobdetail?jobId=174563399");
+        assertEquals("https://jobs.51job.com/all/174563399.html",
+                Job51PlatformJobAdapter.toCanonical(rawLegacy).getJobUrl());
+    }
+
     private void migrate() {
         new ScoringSchemaInitializer(dataSource).ensureSchema();
     }

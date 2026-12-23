@@ -766,6 +766,81 @@ class ResumeCenterTest {
     }
 
     @Test
+    void buildTailoredResumeMarkdownStripsAdviceToneWhilePreservingRealDataPlaceholders() {
+        BossJobDataEntity job = new BossJobDataEntity();
+        job.setJobName("运维工程师（长期夜班+可居家办公）");
+        job.setCompanyName("某数科");
+
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .homeCity("成都")
+                .coreSkills(List.of("Linux", "Shell", "Zabbix"))
+                .build();
+
+        List<ParsedResumeProjectDto> projects = List.of(
+                ParsedResumeProjectDto.builder()
+                        .name("Jenkins CI/CD 流水线")
+                        .role("运维工程师")
+                        .period("2026.11-2026.12")
+                        .techStack(List.of("Jenkins", "Ansible", "Docker"))
+                        .highlights(List.of("用Docker容器化部署Jenkins"))
+                        .build(),
+                ParsedResumeProjectDto.builder()
+                        .name("神农监控平台")
+                        .role("监控平台运维")
+                        .period("2023.08-2026.11")
+                        .highlights(List.of("负责告警研判", "建议团队引入自动化巡检脚本并主导落地"))
+                        .build()
+        );
+
+        ResumeTailorPackDto pack = ResumeTailorPackDto.builder()
+                .targetPositioning("3年监控值守运维工程师")
+                .tailoredSummary("建议开篇直接突出核心卖点：“3年运维经验，熟悉 Zabbix 与 Prometheus 监控体系，可胜任长期夜班与异地居家值守。”")
+                .rewriteSuggestions(List.of(
+                        ResumeRewriteItemDto.builder()
+                                .section("个人优势")
+                                .projectName("")
+                                .suggestedRewrite("建议在第一句先写明硬性条件：“3年运维经验，可长期固定夜班并异地居家办公”；最后一行写“可独立阅读英文技术文档（[待补充真实数据，如：英语四级/六级成绩]）”。")
+                                .build(),
+                        ResumeRewriteItemDto.builder()
+                                .section("核心技能")
+                                .projectName("")
+                                .suggestedRewrite("建议按JD顺序重排为六组：【Linux与Shell】日常运维与脚本巡检（[待补充真实数据，如：CentOS版本]）；【监控】Zabbix/Prometheus+Grafana——按真实掌握程度如实写，勿夸大。")
+                                .build(),
+                        ResumeRewriteItemDto.builder()
+                                .section("项目经历")
+                                .projectName("Jenkins CI/CD 流水线")
+                                .suggestedRewrite("建议保留流水线阶段，并补一句回滚结论：“- 标准化发布与回滚：参数化构建控制发布版本，可回退至任意历史版本；[待补充真实数据，如：单次发布耗时]”，Ansible部分点明“批量执行playbook推送jar并拉起服务”，对齐JD“Ansible批量执行”。")
+                                .build(),
+                        ResumeRewriteItemDto.builder()
+                                .section("项目经历")
+                                .projectName("神农监控平台")
+                                .suggestedRewrite("建议改写结果导向：“- 独立承担夜班监控值守，覆盖20+政务云项目，日均研判告警200+条；[待补充真实数据，如：夜间响应时长]”，收敛策略合并为子项并精简，避免与“值守”主线并列。")
+                                .build()
+                ))
+                .build();
+
+        String md = AiDeepAnalysisService.buildTailoredResumeMarkdown(job, profile, "", pack, projects);
+        assertFalse(md.contains("建议开篇直接突出"), "AI 生成的 tailoredSummary 指导前缀也应一并净化：\n" + md);
+        assertTrue(md.contains("3年运维经验，熟悉 Zabbix 与 Prometheus 监控体系，可胜任长期夜班与异地居家值守。"), md);
+        assertTrue(md.contains("建议团队引入自动化巡检脚本并主导落地"), "母版中用户真实履历包含“建议”二字不得被误删：\n" + md);
+        assertFalse(md.contains("- 建议在第一句"), "导出定制简历不得夹带 AI 改写指导口吻：\n" + md);
+        assertFalse(md.contains("- 建议按JD"), "导出定制简历不得夹带 AI 改写指导口吻：\n" + md);
+        assertFalse(md.contains("- 建议保留"), "导出定制简历不得夹带 AI 改写指导口吻：\n" + md);
+        assertFalse(md.contains("- 建议改写"), "导出定制简历不得夹带 AI 改写指导口吻：\n" + md);
+        assertFalse(md.contains("对齐JD"), "不得保留“对齐JD”元指导语：\n" + md);
+        assertFalse(md.contains("按真实掌握程度如实写"), "不得保留尾部编辑提醒：\n" + md);
+        assertFalse(md.contains("避免与“值守”主线并列"), "不得保留结构调整批注：\n" + md);
+        assertTrue(md.contains("3年运维经验，可长期固定夜班并异地居家办公"), md);
+        assertTrue(md.contains("【Linux与Shell】日常运维与脚本巡检"), md);
+        assertTrue(md.contains("标准化发布与回滚：参数化构建控制发布版本"), md);
+        assertTrue(md.contains("批量执行playbook推送jar并拉起服务"), md);
+        assertTrue(md.contains("独立承担夜班监控值守，覆盖20+政务云项目"), md);
+        assertTrue(md.contains("[待补充真实数据，如：英语四级/六级成绩]"), "零编造占位符必须完整保留");
+        assertTrue(md.contains("[待补充真实数据，如：单次发布耗时]"), "零编造占位符必须完整保留");
+        assertTrue(md.contains("[待补充真实数据，如：夜间响应时长]"), "零编造占位符必须完整保留");
+    }
+
+    @Test
     void unifiedResumePackAndResolutionServiceIsolatesPerResumeImageAndGreetingAcrossPriorities() throws Exception {
         Path dbFile = tempDir.resolve("resume_resolution.db");
         SQLiteDataSource ds = new SQLiteDataSource();

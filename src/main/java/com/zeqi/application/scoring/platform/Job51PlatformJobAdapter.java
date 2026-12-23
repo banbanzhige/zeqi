@@ -179,7 +179,7 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
                 .location(e.getJobArea())
                 .experience(e.getJobExpReq())
                 .degree(e.getJobEduReq())
-                .jobUrl(e.getJobLink())
+                .jobUrl(com.zeqi.worker.job51.Job51.normalizeJobLink(e.getJobLink(), e.getJobId()))
                 .industry(e.getCompIndustry())
                 .companyScale(e.getCompScale())
                 .financingStage(e.getFinancingStage())

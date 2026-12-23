@@ -300,6 +300,7 @@ class Job51ApplyReceiptTest {
         assertEquals("未投递", redirected.deliveryStatus());
         verify(applyBtn, never()).click(any());
         verify(svc, never()).updateDetailFields(anyLong(), any(), any(), any(), any());
+        verify(svc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         verify(svc, never()).markDelivered(anyLong());
         verify(svc, never()).recordDeliverAttempt();
 
@@ -1530,7 +1531,8 @@ class Job51ApplyReceiptTest {
             assertTrue(res.skipped());
             assertTrue(res.message().contains("招转培"));
         }
-        verify(svc, times(1)).updateDetailFields(eq(189201L), contains("招转培"), any(), any(), any());
+        verify(svc, times(1)).updateDetailFields(eq(189201L), contains("招转培"), any(), any(), any(),
+                any(), any(), any(), any(), any());
         verify(svc, never()).recordDeliverAttempt();
         verify(btnHandle, never()).click(any());
     }

@@ -52,6 +52,10 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         assertEquals("zhilian", PlaywrightManager.validatePlatformJobUrl("https://jobs.zhaopin.com/CC123.htm").platform());
         assertEquals("liepin", PlaywrightManager.validatePlatformJobUrl("https://www.liepin.com/job/1968.shtml").platform());
         assertEquals("51job", PlaywrightManager.validatePlatformJobUrl("https://we.51job.com/pc/search?keyword=test").platform());
+        var legacy51 = PlaywrightManager.validatePlatformJobUrl("https://we.51job.com/pc/jobdetail?jobId=174563375");
+        assertEquals("51job", legacy51.platform());
+        assertEquals("https://jobs.51job.com/all/174563375.html", legacy51.normalizedUrl(),
+                "受控浏览器打开历史 51job 占位空白链接时必须自动升级为官方详情链接");
         assertEquals("wpin", PlaywrightManager.validatePlatformJobUrl("https://www.wpinjobs.com/home/jobs/jobs_list.htm").platform());
         assertEquals("gxrc", PlaywrightManager.validatePlatformJobUrl("https://s.gxrc.com/").platform());
 
@@ -519,14 +523,15 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
             var deliveryWorkPages = (java.util.Set<Page>) ReflectionTestUtils.getField(mgr, "deliveryWorkPages");
             assertNotNull(deliveryWorkPages);
 
-            // 1. 智联 / 猎聘 / 51job / Boss 单岗与批量投递结束后停留在目标详情页：必须自动关闭且清理登记，绝不堆积标签页
-            Map<String, String> deliveryDetailUrls = Map.of(
-                    "zhilian", "https://www.zhaopin.com/jobdetail/CC857441410J40881110501.htm",
-                    "liepin", "https://www.liepin.com/job/1968888888.shtml",
-                    "51job", "https://we.51job.com/pc/jobdetail?jobid=123456789",
-                    "boss", "https://www.zhipin.com/job_detail/abc123def456.html"
+            // 1. 智联 / 猎聘 / 51job（含 jobs.51job.com 城市详情页与旧占位页） / Boss 单岗与批量投递结束后停留在目标详情页：必须自动关闭且清理登记，绝不堆积标签页
+            List<Map.Entry<String, String>> deliveryDetailUrls = List.of(
+                    Map.entry("zhilian", "https://www.zhaopin.com/jobdetail/CC857441410J40881110501.htm"),
+                    Map.entry("liepin", "https://www.liepin.com/job/1968888888.shtml"),
+                    Map.entry("51job", "https://we.51job.com/pc/jobdetail?jobid=123456789"),
+                    Map.entry("51job", "https://jobs.51job.com/chengdu/174563375.html"),
+                    Map.entry("boss", "https://www.zhipin.com/job_detail/abc123def456.html")
             );
-            for (var entry : deliveryDetailUrls.entrySet()) {
+            for (var entry : deliveryDetailUrls) {
                 Page detailTab = mock(Page.class);
                 when(detailTab.isClosed()).thenReturn(false);
                 when(detailTab.url()).thenReturn(entry.getValue());
@@ -542,6 +547,16 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
                 assertFalse(deliveryWorkPages.contains(detailTab),
                         entry.getKey() + " 投递临时页关闭后应清理 deliveryWorkPages 标记");
             }
+
+            // 1b. 定时扫描临时页被用户切往 51job 官方城市详情页时应识别为用户交互页并保留不误关
+            Page scanOfficial51Tab = mock(Page.class);
+            when(scanOfficial51Tab.isClosed()).thenReturn(false);
+            when(scanOfficial51Tab.url()).thenReturn("https://jobs.51job.com/chengdu/174563375.html");
+            when(scanOfficial51Tab.evaluate(anyString())).thenReturn(false);
+            mgr.getScanPages().put(scanOfficial51Tab, "51job");
+            mgr.releaseScheduledBackgroundScanPage("51job", scanOfficial51Tab, false);
+            verify(scanOfficial51Tab, never()).close();
+            assertFalse(mgr.getScanPages().containsKey(scanOfficial51Tab));
 
             // 2. 投递触发安全验证或待核对（keepOpenForUserAction=true）：真实业务页保留供用户核对，外层 about:blank 空白页直接关闭不留空标签
             Page unconfirmedTab = mock(Page.class);

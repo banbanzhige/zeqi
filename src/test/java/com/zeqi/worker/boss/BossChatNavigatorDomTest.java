@@ -117,14 +117,31 @@ class BossChatNavigatorDomTest {
         }
     }
 
-    @Test void stopsLookingForModalAfterOneSecond() {
+    @Test void confirmsSlowModalAppearingAfterOneSecond() {
+        context.route("http://zeqi.test/slow-modal-chat", route -> route.fulfill(new Route.FulfillOptions()
+                .setContentType("text/html; charset=utf-8")
+                .setBody("<textarea class='input-area' id='slow-chat-input'></textarea>")));
         page.setContent("""
                 <button id="start" onclick="setTimeout(()=>{document.querySelector('#mount').innerHTML=
-                '<div class=greet-boss-dialog><div class=greet-boss-footer><a class=sure-btn onclick=window.confirmClicked=true>继续沟通</a></div></div>'},1400)">立即沟通</button>
+                '<div class=greet-boss-dialog><div class=greet-boss-footer><a class=sure-btn onclick=&quot;location.href=\\'http://zeqi.test/slow-modal-chat\\'&quot;>继续沟通</a></div></div>'},1400)">立即沟通</button>
                 <div id="mount"></div>
                 """);
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#start"), false, true, null, 2_100));
+            var chat = navigator.open(page.locator("#start"), false, false, null, 5_000);
+            assertNotNull(chat, "超过 1 秒但在 6 秒检测窗内弹出的 Boss 确认框应自动点击并进入聊天页，避免残留空会话");
+            assertFalse(chat.repeat());
+            assertEquals("http://zeqi.test/slow-modal-chat", chat.page().url());
+        }
+    }
+
+    @Test void stopsLookingForModalAfterConfirmationWindowExpires() {
+        page.setContent("""
+                <button id="start" onclick="setTimeout(()=>{document.querySelector('#mount').innerHTML=
+                '<div class=greet-boss-dialog><div class=greet-boss-footer><a class=sure-btn onclick=window.confirmClicked=true>继续沟通</a></div></div>'},700)">立即沟通</button>
+                <div id="mount"></div>
+                """);
+        try (var navigator = new BossChatNavigator(page)) {
+            assertNull(navigator.open(page.locator("#start"), false, true, null, 1_300, 300));
             assertEquals(1, page.locator(".greet-boss-dialog").count());
             assertNotEquals(true, page.evaluate("() => window.confirmClicked === true"));
         }

@@ -623,13 +623,8 @@ public class Job51Service {
         }
 
         if (nonBlank(incoming.getJobTitle())) update.setJobTitle(incoming.getJobTitle().trim());
-        boolean linkRepaired = false;
-        String normalizedIncomingLink = com.zeqi.worker.job51.Job51.normalizeJobLink(incoming.getJobLink(), existing.getJobId());
-        if (nonBlank(normalizedIncomingLink)
-                && com.zeqi.worker.job51.Job51.isBetterJobLink(normalizedIncomingLink, existing.getJobLink(), existing.getJobId())) {
-            update.setJobLink(normalizedIncomingLink);
-            linkRepaired = com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(existing.getJobLink());
-        }
+        boolean linkRepaired = applyBetterJobLink(existing, update, incoming.getJobLink())
+                && com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(existing.getJobLink());
         if (nonBlank(incoming.getJobSalaryText())) update.setJobSalaryText(incoming.getJobSalaryText().trim());
         if (nonBlank(incoming.getJobArea())) update.setJobArea(incoming.getJobArea().trim());
         if (nonBlank(incoming.getJobEduReq())) update.setJobEduReq(incoming.getJobEduReq().trim());
@@ -700,6 +695,21 @@ public class Job51Service {
             String introduce,
             String jobLabels
     ) {
+        updateDetailFields(jobId, jobDescription, companyAddress, introduce, jobLabels, null, null, null, null, null);
+    }
+
+    public void updateDetailFields(
+            Long jobId,
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String jobLabels,
+            String jobLink,
+            String salaryText,
+            String jobArea,
+            String hrName,
+            String hrTitle
+    ) {
         if (jobId == null || job51Mapper == null) return;
         LocalDateTime now = LocalDateTime.now();
         Job51Entity existing = job51Mapper.selectById(jobId);
@@ -713,6 +723,25 @@ public class Job51Service {
             String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
             if (nonBlank(merged)) { upd.setJobLabels(merged); hasDetailPayload = true; }
         }
+        if (existing != null) {
+            applyBetterJobLink(existing, upd, jobLink);
+            if (nonBlank(salaryText) && !nonBlank(existing.getJobSalaryText())) {
+                upd.setJobSalaryText(salaryText.trim());
+            }
+            if (nonBlank(jobArea) && !nonBlank(existing.getJobArea())) {
+                String cleanArea = jobArea.trim();
+                upd.setJobArea(cleanArea);
+                if (!nonBlank(existing.getBusinessDistrict())) {
+                    String district = com.zeqi.worker.job51.Job51.extractDistrictFromArea(cleanArea);
+                    if (nonBlank(district)) upd.setBusinessDistrict(district);
+                }
+            }
+            if (nonBlank(hrName) && !nonBlank(existing.getHrName())) upd.setHrName(hrName.trim());
+            if (nonBlank(hrTitle) && !nonBlank(existing.getHrTitle())) upd.setHrTitle(hrTitle.trim());
+        } else {
+            String normalizedLink = com.zeqi.worker.job51.Job51.normalizeJobLink(jobLink, jobId);
+            if (nonBlank(normalizedLink)) upd.setJobLink(normalizedLink);
+        }
         upd.setLastDetailFetchedAt(now);
         if (hasDetailPayload) {
             upd.setLastVerifiedActiveAt(now);
@@ -720,7 +749,7 @@ public class Job51Service {
                 upd.setObservationStatus(BossService.OBS_ACTIVE);
             }
         }
-        // 详情补抓仅更新内容与观测时间，不修改 update_time
+        // 详情补抓仅更新内容、规范链接与观测时间，严禁修改 update_time
         job51Mapper.updateById(upd);
 
         if (jobChangeLogService != null && existing != null && nonBlank(existing.getJobDescription()) && nonBlank(jobDescription)) {
@@ -735,6 +764,53 @@ public class Job51Service {
                 log.debug("记录 51job 详情复扫 JD 异动失败: {}", ex.getMessage());
             }
         }
+    }
+
+    /** 仅当 incomingLink 规范化后归属同一岗位且优于库中现有链接时升级 job_link（严禁修改 update_time）。 */
+    public boolean repairJobLinkIfBetter(Long jobId, String incomingLink) {
+        if (job51Mapper == null || jobId == null) return false;
+        Job51Entity existing = job51Mapper.selectById(jobId);
+        if (existing == null) return false;
+        Job51Entity upd = new Job51Entity();
+        upd.setJobId(jobId);
+        if (!applyBetterJobLink(existing, upd, incomingLink)) {
+            return false;
+        }
+        job51Mapper.updateById(upd);
+        return true;
+    }
+
+    /** 查询库内仍在招、缺 JD 正文且未在冷却期内的历史 51job 岗位，供扫描余量按预算稳健补抓。 */
+    public List<Job51Entity> listActiveJobsMissingDetail(LocalDateTime cooldownCutoff, int limit) {
+        if (job51Mapper == null || limit <= 0) return Collections.emptyList();
+        int scanCap = Math.max(limit * 4, 120);
+        QueryWrapper<Job51Entity> qw = new QueryWrapper<Job51Entity>()
+                .and(w -> w.isNull("job_description").or().apply("TRIM(job_description) = ''"))
+                .and(w -> w.isNull("user_ignored").or().eq("user_ignored", 0))
+                .and(w -> w.isNull("user_archived").or().eq("user_archived", BossService.ARCHIVE_NONE))
+                .and(w -> w.isNull("observation_status").or().notIn("observation_status",
+                        BossService.OBS_CLOSED_CONFIRMED, BossService.OBS_STALE_ARCHIVED, BossService.OBS_IGNORED))
+                .last("ORDER BY COALESCE(last_seen_at, first_seen_at, create_time) DESC LIMIT " + scanCap);
+        List<Job51Entity> rows = job51Mapper.selectList(qw);
+        if (rows == null || rows.isEmpty()) return Collections.emptyList();
+        return rows.stream()
+                .filter(j -> j != null && j.getJobId() != null)
+                .filter(j -> cooldownCutoff == null
+                        || j.getLastDetailFetchedAt() == null
+                        || j.getLastDetailFetchedAt().isBefore(cooldownCutoff))
+                .limit(limit)
+                .toList();
+    }
+
+    private static boolean applyBetterJobLink(Job51Entity existing, Job51Entity update, String incomingLink) {
+        if (existing == null || update == null || existing.getJobId() == null) return false;
+        String normalized = com.zeqi.worker.job51.Job51.normalizeJobLink(incomingLink, existing.getJobId());
+        if (nonBlank(normalized)
+                && com.zeqi.worker.job51.Job51.isBetterJobLink(normalized, existing.getJobLink(), existing.getJobId())) {
+            update.setJobLink(normalized);
+            return true;
+        }
+        return false;
     }
 
     public void touchDetailAttempted(Long jobId) {
@@ -772,6 +848,7 @@ public class Job51Service {
             entity.setSourceType(CanonicalJob.SOURCE_KEYWORD_SEARCH);
         }
         if (entity.getIsPlatformFavorite() == null) entity.setIsPlatformFavorite(0);
+        entity.setJobLink(com.zeqi.worker.job51.Job51.normalizeJobLink(entity.getJobLink(), originalJobId));
         if (entity.getCreateTime() == null || entity.getCreateTime().isBlank()) entity.setCreateTime(nowIso);
         if (entity.getUpdateTime() == null || entity.getUpdateTime().isBlank()) entity.setUpdateTime(nowIso);
         job51Mapper.insert(entity);
@@ -858,6 +935,9 @@ public class Job51Service {
         Job51Entity upd = new Job51Entity();
         upd.setJobId(jobId);
         boolean changed = false;
+        if (applyBetterJobLink(existing, upd, detail.jobUrl())) {
+            changed = true;
+        }
         if (nonBlank(detail.jobDescription()) && !nonBlank(existing.getJobDescription())) {
             upd.setJobDescription(detail.jobDescription().trim());
             upd.setLastDetailFetchedAt(now);

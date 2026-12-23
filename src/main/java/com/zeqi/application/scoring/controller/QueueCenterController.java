@@ -10,11 +10,13 @@ import com.zeqi.worker.service.ManualBatchDeliverService;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.event.EventListener;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.context.request.async.AsyncRequestNotUsableException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
@@ -29,6 +31,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 /** 统一读取业务服务的快照，调度和停止仍由原平台执行。 */
+@Slf4j
 @RestController
 @RequestMapping("/api/queue-center")
 @RequiredArgsConstructor
@@ -69,6 +72,12 @@ public class QueueCenterController {
     @ExceptionHandler(IllegalStateException.class)
     ResponseEntity<Map<String, Object>> conflict(IllegalStateException e) {
         return ResponseEntity.status(409).body(Map.of("success", false, "message", e.getMessage()));
+    }
+
+    @ExceptionHandler({AsyncRequestNotUsableException.class, IOException.class})
+    void clientDisconnected(Exception e) {
+        // 系统休眠、页面切换或客户端中止 SSE 长连接属正常断连，静默降级为 debug，避免刷 ERROR 堆栈。
+        log.debug("任务中心 SSE 客户端连接已中止: {}", e.getMessage());
     }
 
     @EventListener
@@ -292,6 +301,7 @@ public class QueueCenterController {
 
         void start() {
             writer = Thread.startVirtualThread(() -> {
+                boolean disconnected = false;
                 try {
                     while (!closed.get()) {
                         var event = pending.poll(15, TimeUnit.SECONDS);
@@ -299,19 +309,33 @@ public class QueueCenterController {
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                } catch (IOException | IllegalStateException disconnected) {
-                    // 浏览器切页、锁定或离线。
-                } finally { close(); }
+                } catch (IOException | IllegalStateException e) {
+                    // 浏览器切页、系统休眠或离线。
+                    disconnected = true;
+                    log.debug("任务中心 SSE 推送断开: {}", e.getMessage());
+                } finally {
+                    close(disconnected);
+                }
             });
         }
 
         void close() {
+            close(false);
+        }
+
+        void close(boolean alreadyDisconnected) {
             if (!closed.compareAndSet(false, true)) return;
             clients.remove(this);
             if (unsubscribe != null) unsubscribe.run();
             if (writer != null && writer != Thread.currentThread()) writer.interrupt();
             pending.clear();
-            emitter.complete();
+            if (!alreadyDisconnected) {
+                try {
+                    emitter.complete();
+                } catch (Exception ignored) {
+                    // 连接已关闭时忽略二次完成异常
+                }
+            }
         }
     }
 }

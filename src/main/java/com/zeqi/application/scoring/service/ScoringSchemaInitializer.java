@@ -411,6 +411,23 @@ public class ScoringSchemaInitializer {
         addColumnIfMissing(stmt, cols, table, "latitude", "REAL");
         addColumnIfMissing(stmt, cols, table, "business_district", "TEXT");
         addColumnIfMissing(stmt, cols, table, "geo_source", "TEXT");
+        if ("job51_data".equals(table) && cols.contains("job_id") && cols.contains("job_link")) {
+            // 幂等自愈：将历史遗留的 we.51job.com/pc/jobdetail 空白占位链接批量升级为官方 jobs.51job.com/all/<id>.html，
+            // 并对同步修复且仍缺 JD 的记录清除旧失败冷却（严禁修改 update_time）。
+            int repairedLinks = stmt.executeUpdate(
+                    "UPDATE job51_data " +
+                    "SET job_link = 'https://jobs.51job.com/all/' || job_id || '.html', " +
+                    "    last_detail_fetched_at = CASE " +
+                    "      WHEN job_description IS NULL OR TRIM(job_description) = '' THEN NULL " +
+                    "      ELSE last_detail_fetched_at " +
+                    "    END " +
+                    "WHERE job_id IS NOT NULL AND job_id > 0 " +
+                    "  AND (job_link IS NULL OR TRIM(job_link) = '' OR LOWER(job_link) LIKE '%/pc/jobdetail%')"
+            );
+            if (repairedLinks > 0) {
+                log.info("已自动修复 {} 条 51job 历史占位详情链接并解除空 JD 冷却", repairedLinks);
+            }
+        }
     }
 
     private static void ensurePlatformConfigExtensionColumns(Statement stmt, String table) throws SQLException {

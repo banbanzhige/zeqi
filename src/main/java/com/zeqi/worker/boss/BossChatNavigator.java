@@ -19,6 +19,8 @@ final class BossChatNavigator implements AutoCloseable {
     static final String INPUT = "div#chat-input.chat-input[contenteditable='true'], textarea.input-area";
     // 2026-10-21 从真实 Boss 页面 DOM 采集确认：两个沟通入口都可能出现此通知框。
     static final String GREET_CONFIRM = ".greet-boss-dialog:visible .greet-boss-footer a.sure-btn";
+    // 2026-12-23 真机实证：点击「立即沟通」后 Boss 服务端建会话再弹确认框耗时常超过 1 秒，放宽至 6 秒避免漏点残留空会话。
+    static final long DEFAULT_CONFIRMATION_WINDOW_MS = 6_000L;
     // 先定位可见的“留在此页”，再取同时包含两个按钮的最近共同祖先。
     // 排除 body/html，不能退化为全页面点击同名的岗位按钮。
     static final String STAY = ":text-is('留在此页'):visible";
@@ -69,6 +71,10 @@ final class BossChatNavigator implements AutoCloseable {
     }
 
     Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
+        return open(button, repeat, allowRepeat, stop, timeoutMs, DEFAULT_CONFIRMATION_WINDOW_MS);
+    }
+
+    Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs, long confirmationWindowMs) {
         if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
         if (repeat && !allowRepeat) return null;
         long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
@@ -78,8 +84,8 @@ final class BossChatNavigator implements AutoCloseable {
         } catch (PlaywrightException navigationError) {
             log.debug("点击岗位按钮时发生页面切换，继续检查聊天入口：{}", navigationError.getMessage());
         }
-        // 弹框只在点击后的1秒内检测；聊天页面加载仍使用独立的总超时。
-        long confirmationDeadline = Math.min(deadline, System.nanoTime() + 1_000_000_000L);
+        // 弹框只在点击后的受限检测窗内检测（默认 6 秒）；聊天页面加载仍使用独立的总超时。
+        long confirmationDeadline = Math.min(deadline, System.nanoTime() + Math.max(0L, confirmationWindowMs) * 1_000_000L);
         Page confirmationPage = null;
         String confirmationUrl = null;
         boolean confirmed = false;
@@ -102,9 +108,9 @@ final class BossChatNavigator implements AutoCloseable {
                             long remainingMs = (confirmationDeadline - System.nanoTime()) / 1_000_000L;
                             if (remainingMs <= 0) continue;
                             try {
-                                confirmation.click(new Locator.ClickOptions().setTimeout(remainingMs));
+                                confirmation.click(new Locator.ClickOptions().setTimeout(Math.min(remainingMs, 2_000L)));
                             } catch (PlaywrightException clickError) {
-                                log.warn("弹框确认未在1秒检测窗口内完成，跳过当前岗位");
+                                log.warn("弹框确认未在检测窗口内完成，跳过当前岗位");
                                 return null;
                             }
                             log.info("已点击已沟通确认框内的【继续沟通】，等待聊天页跳转");

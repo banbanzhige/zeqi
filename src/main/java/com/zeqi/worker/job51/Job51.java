@@ -518,6 +518,7 @@ public class Job51 {
 
         ExecutionMode effectiveMode = mode != null ? mode : ExecutionMode.FULL_DELIVERY;
         this.activeExecutionMode = effectiveMode;
+        this.attemptedDetailJobIds.clear();
         boolean effectiveAutoDeliver = resolveEffectiveAutoDeliver(config, requestedAutoDeliver);
         if (BackgroundReads.active() && effectiveAutoDeliver) throw new IllegalStateException("只读巡检禁止自动联系");
         String modeLabel = effectiveMode == ExecutionMode.MONITOR_SCAN
@@ -627,6 +628,11 @@ public class Job51 {
                             kwIdx, keywords.size());
                     collectByKeyword(keyword, effectiveMode, effectiveAutoDeliver);
                 }
+            }
+
+            // 本轮扫描正常结束且本轮详情预算仍有余量时，按上限稳健回补库内仍缺 JD 且不在冷却期的历史在招 51job 岗位
+            if (!stoppedByUser && !isBlocked() && !(effectiveAutoDeliver && isLimit)) {
+                backfillStoredMissingDetailsWithinRemainingBudget();
             }
 
             long duration = System.currentTimeMillis() - startTime;
@@ -2829,17 +2835,51 @@ public class Job51 {
         return null;
     }
 
-    private void fetchDetailsWithinBudget(List<Job51Entity> candidates) {
-        if (candidates == null || candidates.isEmpty() || page == null) return;
-        int dailyCap = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
-                config.getMonitorDailyDetailLimit(), true);
+    private final Set<Long> attemptedDetailJobIds = new HashSet<>();
+
+    private int resolveDetailRoundCap(int dailyCap) {
         int rawRoundCap = activeExecutionMode == ExecutionMode.MONITOR_SCAN
                 ? (config.getMonitorDetailClickLimit() != null ? config.getMonitorDetailClickLimit() : Job51Config.DEFAULT_MONITOR_DETAIL_CLICK_LIMIT)
                 : (config.getFullDetailClickLimit() != null ? config.getFullDetailClickLimit() : Job51Config.DEFAULT_FULL_DETAIL_CLICK_LIMIT);
         int maxAllowedRound = activeExecutionMode == ExecutionMode.MONITOR_SCAN
                 ? com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxMonitorDetailClickLimit()
                 : com.zeqi.worker.utils.CollectionLimitPolicy.effectiveMaxFullDetailClickLimit();
-        int roundCap = Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
+        return Math.max(0, Math.min(rawRoundCap, Math.min(maxAllowedRound, dailyCap)));
+    }
+
+    private void backfillStoredMissingDetailsWithinRemainingBudget() {
+        if (job51Service == null || page == null || config == null || shouldStop() || isBlocked() || stoppedByUser) {
+            return;
+        }
+        int dailyCap = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
+                config.getMonitorDailyDetailLimit(), true);
+        int roundCap = resolveDetailRoundCap(dailyCap);
+        int remaining = roundCap - detailClickedCount;
+        if (remaining <= 0 || dailyCap <= 0) {
+            return;
+        }
+        int cooldownHours = config.getMonitorDetailCooldownHours() != null
+                ? config.getMonitorDetailCooldownHours() : Job51Config.DEFAULT_MONITOR_DETAIL_COOLDOWN_HOURS;
+        LocalDateTime cooldownCutoff = LocalDateTime.now().minusHours(Math.max(1, cooldownHours));
+        List<Job51Entity> missing = job51Service.listActiveJobsMissingDetail(cooldownCutoff, remaining + attemptedDetailJobIds.size());
+        if (missing == null || missing.isEmpty()) {
+            return;
+        }
+        List<Job51Entity> candidates = missing.stream()
+                .filter(j -> j != null && j.getJobId() != null && !attemptedDetailJobIds.contains(j.getJobId()))
+                .limit(remaining)
+                .toList();
+        if (!candidates.isEmpty()) {
+            log.info("51job 本轮详情预算余量 {} 条，开始顺手补抓库内历史缺 JD 岗位 {} 条", remaining, candidates.size());
+            fetchDetailsWithinBudget(candidates);
+        }
+    }
+
+    private void fetchDetailsWithinBudget(List<Job51Entity> candidates) {
+        if (candidates == null || candidates.isEmpty() || page == null) return;
+        int dailyCap = com.zeqi.worker.utils.CollectionLimitPolicy.clampDailyDetailLimit(
+                config.getMonitorDailyDetailLimit(), true);
+        int roundCap = resolveDetailRoundCap(dailyCap);
         if (roundCap <= 0 || dailyCap <= 0) return;
 
         for (Job51Entity job : candidates) {
@@ -2847,6 +2887,7 @@ public class Job51 {
             if (detailClickedCount >= roundCap) break;
             String link = normalizeJobLink(job.getJobLink(), job.getJobId());
             if (job.getJobId() == null || isBlank(link)) continue;
+            if (!attemptedDetailJobIds.add(job.getJobId())) continue;
             BackgroundReads.checkActive();
             if (!job51Service.reserveDetailAttempt(dailyCap)) break;
 
@@ -2942,6 +2983,20 @@ public class Job51 {
                 ".tmsg.inbox",
                 "[class*='company-intro']",
                 ".company-introduction");
+        String salary = extractFirstText(detailPage, ".cn strong");
+        String msgLine = extractFirstText(detailPage, ".msg.ltype");
+        String area = null;
+        if (!isBlank(msgLine)) {
+            String firstPart = msgLine.split("\\|")[0].trim();
+            if (!firstPart.isEmpty() && firstPart.length() <= 32) {
+                area = firstPart;
+            }
+        }
+        String hrName = extractFirstText(detailPage, ".hr-name");
+        String hrTitle = extractFirstText(detailPage, ".hr-title");
+        String landedUrl = safeUrl(detailPage);
+        String verifiedUrl = (jobId != null && isOfficialDetailUrl(landedUrl, jobId) && !isLegacyPlaceholderDetailUrl(landedUrl))
+                ? landedUrl : null;
 
         if (isBlank(jd) && isBlank(address) && isBlank(introduce)) {
             return false;
@@ -2952,9 +3007,17 @@ public class Job51 {
             if (!isBlank(jd)) enrichedTarget.setJobDescription(jd);
             if (!isBlank(address)) enrichedTarget.setCompanyAddress(address);
             if (!isBlank(introduce)) enrichedTarget.setIntroduce(introduce);
+            if (verifiedUrl != null && isBetterJobLink(verifiedUrl, enrichedTarget.getJobLink(), jobId)) {
+                enrichedTarget.setJobLink(verifiedUrl);
+            }
+            if (!isBlank(salary) && isBlank(enrichedTarget.getJobSalaryText())) enrichedTarget.setJobSalaryText(salary);
+            if (!isBlank(area) && isBlank(enrichedTarget.getJobArea())) enrichedTarget.setJobArea(area);
+            if (!isBlank(hrName) && isBlank(enrichedTarget.getHrName())) enrichedTarget.setHrName(hrName);
+            if (!isBlank(hrTitle) && isBlank(enrichedTarget.getHrTitle())) enrichedTarget.setHrTitle(hrTitle);
         }
         if (jobId != null && job51Service != null) {
-            job51Service.updateDetailFields(jobId, jd, address, introduce, null);
+            job51Service.updateDetailFields(jobId, jd, address, introduce, null,
+                    verifiedUrl, salary, area, hrName, hrTitle);
         }
         return !isBlank(jd);
     }

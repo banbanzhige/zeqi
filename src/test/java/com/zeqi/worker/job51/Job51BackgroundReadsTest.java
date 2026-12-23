@@ -229,7 +229,8 @@ class Job51BackgroundReadsTest {
             assertTrue(result.hitLoginExpired());
             assertEquals(0, result.deliveredCount());
             assertEquals(1, result.detailClickedCount());
-            verify(db).updateDetailFields(1001L, "独立详情", null, null, null);
+            verify(db).updateDetailFields(1001L, "独立详情", null, null, null,
+                    "https://jobs.51job.com/all/1001.html", null, null, null, null);
             verify(db, never()).reserveDeliverAttempt(anyLong());
             assertEquals(1, manager.callOnPlaywright(() -> context.pages().size()));
             assertFalse(manager.hasPendingBrowserEvents());

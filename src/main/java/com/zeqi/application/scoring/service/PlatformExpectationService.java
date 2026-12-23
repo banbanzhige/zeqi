@@ -1203,6 +1203,7 @@ public class PlatformExpectationService {
         default void markFavorite(Long rowId, boolean favorite, String favoritedAt) {
             markFavorite(rowId, favorite);
         }
+        default void refreshExistingFavoriteMeta(Long rowId, PlatformFavoriteItem item) {}
         void markClosed(Long rowId);
         void reopen(Long rowId);
         void touchDetailAttempted(Long rowId);
@@ -1518,6 +1519,7 @@ public class PlatformExpectationService {
             } else {
                 if (!matchedIds.add(row.rowId())) continue;
                 store.markFavorite(row.rowId(), true, item.favoritedAt());
+                store.refreshExistingFavoriteMeta(row.rowId(), item);
                 if (ScoringModels.PLATFORM_GXRC.equals(platform) && item.delivered() && gxrcService != null) {
                     gxrcService.backfillHistoricalDelivery(row.rowId(), null, GxrcService.PRECISION_UNKNOWN);
                 }
@@ -1715,7 +1717,7 @@ public class PlatformExpectationService {
                     e.setHrTitle(trimNullable(item.hrPosition()));
                     e.setHrActiveStatus(trimNullable(item.hrActiveStatus()));
                     e.setJobLabels(trimNullable(item.jobLabels()));
-                    e.setJobLink(firstNonBlank(item.jobUrl(), "https://jobs.51job.com/all/" + jobId + ".html"));
+                    e.setJobLink(com.zeqi.worker.job51.Job51.normalizeJobLink(item.jobUrl(), jobId));
                     e.setDelivered(0);
                     e.setDeliveryStatus("未投递");
                     if (item.platformClosed()) {
@@ -1732,6 +1734,9 @@ public class PlatformExpectationService {
                     return jobId;
                 }
                 @Override public void markFavorite(Long rowId, boolean fav) { job51Service.markJob51JobFavorite(rowId, fav); }
+                @Override public void refreshExistingFavoriteMeta(Long rowId, PlatformFavoriteItem item) {
+                    if (item != null) job51Service.repairJobLinkIfBetter(rowId, item.jobUrl());
+                }
                 @Override public void markClosed(Long rowId) { job51Service.markJob51JobClosedWithoutTouchingUpdatedAt(rowId); }
                 @Override public void reopen(Long rowId) { job51Service.reopenJob51JobWithoutTouchingUpdatedAt(rowId); }
                 @Override public void touchDetailAttempted(Long rowId) { job51Service.touchDetailAttempted(rowId); }

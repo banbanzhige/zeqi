@@ -335,8 +335,12 @@ public class PlatformCommSyncService {
         List<String> eligible = new ArrayList<>();
         for (String platform : targets) {
             if (!isAutoSyncPlatformAvailable(platform)) continue;
+            LocalDateTime failedAt = lastFailedAttempt.get(platform);
+            if (failedAt != null && Math.max(0L, Duration.between(failedAt, now).getSeconds()) < FAILED_ATTEMPT_COOLDOWN_SECONDS) {
+                continue;
+            }
             LocalDateTime lastAttempt = lastAutoAttemptAt.get(platform);
-            if (lastAttempt != null && Duration.between(lastAttempt, now).getSeconds() < minSeconds) continue;
+            if (lastAttempt != null && Math.max(0L, Duration.between(lastAttempt, now).getSeconds()) < minSeconds) continue;
             PlatformCommSyncStateEntity prev = syncStateMapper.selectById(platform);
             if (prev != null && PlatformCommFetcher.STATUS_RISK_PAUSED.equals(prev.getLastStatus())) continue;
             if (computeCooldownRemainingSeconds(prev, now) > 0) continue;
@@ -373,24 +377,32 @@ public class PlatformCommSyncService {
                 LocalDateTime now = LocalDateTime.now();
                 var session = PlatformSyncSession.capture(platform);
                 PlatformCommSyncStateEntity prevState = syncStateMapper.selectById(platform);
-                lastAutoAttemptAt.put(platform, now);
                 FetchedCommBatch batch;
                 try {
                     batch = commFetcher.fetchPlatformCommHot(platform);
                 } catch (Exception ex) {
+                    // 瞬时网络/休眠唤醒重建异常仅进入短失败冷却，绝不写入完整周期 lastAutoAttemptAt 锁死 15~60 分钟。
                     log.debug("自动只读同步 {} 进展异常（静默跳过）: {}", platform, ex.getMessage());
                     lastFailedAttempt.put(platform, LocalDateTime.now());
                     continue;
                 }
-                if (batch == null) continue;
+                if (batch == null) {
+                    lastFailedAttempt.put(platform, LocalDateTime.now());
+                    continue;
+                }
                 if (!session.current()) continue;
                 if (!PlatformCommFetcher.STATUS_SUCCESS.equals(batch.status())) {
                     if (ScoringModels.PLATFORM_GXRC.equals(platform) && batch.items() != null && !batch.items().isEmpty()) {
                         ingestPlatformBatch(platform, batch, now, session);
                     }
                     LocalDateTime completedAt = LocalDateTime.now();
+                    boolean transientFailure = PlatformCommFetcher.STATUS_ERROR.equals(batch.status())
+                            || PlatformCommFetcher.STATUS_BROWSER_BUSY.equals(batch.status());
                     if (!PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
                         lastFailedAttempt.put(platform, completedAt);
+                    }
+                    if (!transientFailure) {
+                        lastAutoAttemptAt.put(platform, completedAt);
                     }
                     int keptFetched = prevState != null && prevState.getFetchedCount() != null ? prevState.getFetchedCount() : 0;
                     int keptUnread = prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0;
@@ -400,6 +412,8 @@ public class PlatformCommSyncService {
                 }
 
                 IngestStats stats = ingestPlatformBatch(platform, batch, now, session);
+                LocalDateTime completedAt = LocalDateTime.now();
+                lastAutoAttemptAt.put(platform, completedAt);
                 lastFailedAttempt.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
@@ -410,7 +424,7 @@ public class PlatformCommSyncService {
                         ? batch.message() : buildPlatformSuccessMessage(stats);
                 saveSyncState(session, platform, prevState, PlatformCommFetcher.STATUS_SUCCESS, msg,
                         stats.fetchedCount(), stats.unreadTotal(), stats.autoAdvancedCount(),
-                        countPendingByPlatform(platform), LocalDateTime.now(), true);
+                        countPendingByPlatform(platform), completedAt, true);
                 notes.add(ScoringModels.platformLabel(platform) + "：" + msg);
             }
 
@@ -2193,7 +2207,8 @@ public class PlatformCommSyncService {
         }
         if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null) {
             job51Service.updateDetailFields(rowId, detail.jobDescription(), detail.companyAddress(), null,
-                    detail.jobLabels());
+                    detail.jobLabels(), detail.jobUrl(), detail.salary(), detail.location(),
+                    detail.hrName(), detail.hrPosition());
             return;
         }
         if (ScoringModels.PLATFORM_WPIN.equals(platform) && wpinService != null) {

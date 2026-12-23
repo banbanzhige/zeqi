@@ -4165,6 +4165,134 @@ class PlatformCommSyncTest {
         assertEquals("https://i.zhaopin.com/im", PlatformCommSyncService.resolveChatUrl(afterSecondFb));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void transientAutoSyncFailureDoesNotLockOutFullIntervalAndDeferredTaskRequeuesWhenBusy(@TempDir Path tempDir) throws Exception {
+        TestHarness h = createHarness(tempDir);
+        PlatformCommFetcher fetcher = mock(PlatformCommFetcher.class);
+        when(fetcher.isPlatformHot("boss")).thenReturn(true);
+        AtomicInteger attempts = new AtomicInteger(0);
+        when(fetcher.fetchPlatformCommHot("boss")).thenAnswer(inv -> {
+            int n = attempts.incrementAndGet();
+            if (n == 1) {
+                throw new IllegalStateException("wake-up transient network disconnect");
+            }
+            return new FetchedCommBatch("boss", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of());
+        });
+        h.syncService.setCommFetcher(fetcher);
+
+        // 1) 首次唤醒瞬断失败：30 秒短冷却内不重复刷，但绝不写入 30 分钟完整周期 lastAutoAttemptAt
+        h.syncService.syncPlatformsQuietAuto(List.of("boss"), 30, "后台定时拉取");
+        assertEquals(1, attempts.get());
+        assertTrue(h.syncService.findEligibleAutoSyncPlatforms(List.of("boss"), 30).isEmpty(),
+                "30 秒短失败冷却内应防刷");
+
+        // 模拟 35 秒后（短失败冷却过期，但远未到 30 分钟完整间隔）即可立即恢复重试并成功
+        Map<String, LocalDateTime> failedMap =
+                (Map<String, LocalDateTime>) ReflectionTestUtils.getField(h.syncService, "lastFailedAttempt");
+        assertNotNull(failedMap);
+        failedMap.put("boss", LocalDateTime.now().minusSeconds(35));
+        assertEquals(List.of("boss"), h.syncService.findEligibleAutoSyncPlatforms(List.of("boss"), 30),
+                "瞬断失败不应锁死整个 30 分钟自动同步周期");
+        var recovered = h.syncService.syncPlatformsQuietAuto(List.of("boss"), 30, "后台定时拉取");
+        assertNotNull(recovered);
+        assertEquals(1, recovered.getSyncedPlatformsCount());
+        assertEquals(2, attempts.get());
+        assertTrue(h.syncService.findEligibleAutoSyncPlatforms(List.of("boss"), 30).isEmpty(),
+                "成功后必须严格进入 30 分钟完整同步间隔");
+
+        // 2) 顺延任务到期时若并发同步在跑，必须自动重排，不得静默丢弃顺延或清空 deferredKeys
+        PlatformCommSyncService busySync = mock(PlatformCommSyncService.class);
+        when(busySync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true).syncOnPageOpen(true).periodicEnabled(true)
+                .intervalMinutes(15).avoidInterruptingUser(true).build());
+        when(busySync.isSyncRunning()).thenReturn(true);
+        var scheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(busySync);
+        try {
+            ReflectionTestUtils.invokeMethod(scheduler, "scheduleDeferredPageOpenSync", 1, 0L);
+            Thread.sleep(150L);
+            assertTrue(scheduler.hasDeferredPageOpenSync(), "到期撞忙时顺延任务应自动重排，不能静默丢失");
+            assertTrue(scheduler.hasAnyDeferredSync());
+        } finally {
+            ReflectionTestUtils.invokeMethod(scheduler, "shutdown");
+        }
+
+        // 3) 回调开始前检查通过、进入 runQuietSyncSafely 后浏览器槽位被占（tryAcquireBrowserSlot=false）的竞态：必须重排而不静默丢弃
+        PlatformCommSyncService slotRaceSync = mock(PlatformCommSyncService.class);
+        when(slotRaceSync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true).syncOnPageOpen(true).periodicEnabled(true)
+                .intervalMinutes(15).avoidInterruptingUser(true).build());
+        when(slotRaceSync.isSyncRunning()).thenReturn(false);
+        when(slotRaceSync.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of("boss"));
+        var coordinator = mock(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.class);
+        when(coordinator.isMaintenanceFrozen()).thenReturn(false);
+        when(coordinator.isBrowserInUse()).thenReturn(false);
+        when(coordinator.tryAcquireBrowserSlot("boss")).thenReturn(false);
+        var slotScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(slotRaceSync);
+        ReflectionTestUtils.setField(slotScheduler, "monitorCoordinator", coordinator);
+        try {
+            ReflectionTestUtils.invokeMethod(slotScheduler, "scheduleDeferredPageOpenSync", 1, 0L);
+            Thread.sleep(150L);
+            assertTrue(slotScheduler.hasDeferredPageOpenSync(), "槽位获取失败竞态必须重排顺延任务");
+            assertTrue(slotScheduler.hasAnyDeferredSync());
+            verify(coordinator, atLeastOnce()).tryAcquireBrowserSlot("boss");
+        } finally {
+            ReflectionTestUtils.invokeMethod(slotScheduler, "shutdown");
+        }
+
+        // 4) 回调开始前检查通过、进入 runQuietSyncSafely 后 isSyncRunning 变忙的竞态：必须重排；
+        //    而正常冷却期内返回 null 且未在同步（DONE）不得误重排
+        PlatformCommSyncService midBusySync = mock(PlatformCommSyncService.class);
+        when(midBusySync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true).syncOnPageOpen(true).periodicEnabled(true)
+                .intervalMinutes(15).avoidInterruptingUser(true).build());
+        when(midBusySync.isSyncRunning()).thenReturn(false, true);
+        when(midBusySync.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of("boss"));
+        var midBusyScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(midBusySync);
+        try {
+            ReflectionTestUtils.invokeMethod(midBusyScheduler, "scheduleDeferredPageOpenSync", 1, 0L);
+            Thread.sleep(150L);
+            assertTrue(midBusyScheduler.hasDeferredPageOpenSync(), "检查通过后中途同步变忙必须重排");
+        } finally {
+            ReflectionTestUtils.invokeMethod(midBusyScheduler, "shutdown");
+        }
+
+        PlatformCommSyncService idleSkipSync = mock(PlatformCommSyncService.class);
+        when(idleSkipSync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true).syncOnPageOpen(true).periodicEnabled(true)
+                .intervalMinutes(15).avoidInterruptingUser(true).build());
+        when(idleSkipSync.isSyncRunning()).thenReturn(false);
+        when(idleSkipSync.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of("boss"));
+        when(idleSkipSync.syncPlatformsQuietAuto(eq(List.of("boss")), eq(15), anyString())).thenReturn(null);
+        var idleScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(idleSkipSync);
+        try {
+            ReflectionTestUtils.invokeMethod(idleScheduler, "scheduleDeferredPageOpenSync", 1, 0L);
+            Thread.sleep(150L);
+            assertFalse(idleScheduler.hasDeferredPageOpenSync(), "冷却期内正常返回 null 且无并发同步时不得误重排");
+        } finally {
+            ReflectionTestUtils.invokeMethod(idleScheduler, "shutdown");
+        }
+    }
+
+    @Test
+    void applyDetailToExistingJob51LocalJobForwardsJobUrlAndMissingMeta(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        com.zeqi.application.service.Job51Service job51Service = mock(com.zeqi.application.service.Job51Service.class);
+        ReflectionTestUtils.setField(h.syncService, "job51Service", job51Service);
+        FetchedJobDetail detail = new FetchedJobDetail(
+                PlatformCommFetcher.STATUS_SUCCESS, "ok", "174563375", null,
+                "研发专家", "阿里云计算", "3-5万", "杭州-余杭区", "5年", "本科",
+                "云计算", "10000人以上", "已上市", "杭州市余杭区", "王女士", "招聘经理",
+                "今日活跃", "完整 JD 正文", "[\"OSS\"]",
+                "https://jobs.51job.com/hangzhou/174563375.html"
+        );
+        ReflectionTestUtils.invokeMethod(h.syncService, "applyDetailToExistingLocalJob",
+                ScoringModels.PLATFORM_JOB51, 174563375L, "174563375", detail);
+        verify(job51Service).updateDetailFields(
+                174563375L, "完整 JD 正文", "杭州市余杭区", null, "[\"OSS\"]",
+                "https://jobs.51job.com/hangzhou/174563375.html", "3-5万", "杭州-余杭区", "王女士", "招聘经理");
+    }
+
     private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {
         BossJobDataEntity j = new BossJobDataEntity();
         j.setId(id);
