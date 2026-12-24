@@ -636,6 +636,7 @@ class ZhilianDeliveryDomTest {
             verify(imgClosedSvc, times(1)).markZhilianJobClosedWithoutTouchingUpdatedAt(202605L);
             verify(imgClosedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
             verify(imgClosedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+            verify(imgClosedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
             var r6 = fetcher.fetchSingleJobDetail("zhilian", imageOnlyExpiredUrl, "CCL20261220J90000000006");
             assertEquals(com.zeqi.application.scoring.service.PlatformCommFetcher.STATUS_CLOSED, r6.status(),

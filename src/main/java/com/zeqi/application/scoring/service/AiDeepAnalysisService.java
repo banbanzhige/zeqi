@@ -428,14 +428,25 @@ public class AiDeepAnalysisService {
         if (interviewPrep != null && reportContextStale) interviewPrep.setStale(true);
         if (resumeTailor != null) {
             markResumeTailorStaleness(resumeTailor, eval, profile, resumeTailorJobInputHash(job), reportContextStale);
-            if (!resumeTailor.isStale() && !resumeTailor.isExplicitSourceResume()
+            if (!resumeTailor.isStale()
                     && (!isNonBlank(resumeTailor.getTailoredResumeMarkdown())
                     || ResumeTailorService.needsLegacySynthesisUpgrade(resumeTailor.getTailoredResumeMarkdown()))) {
-                if (!isNonBlank(resumeTailor.getSourceResumeTitle())) {
-                    resumeTailor.setSourceResumeTitle(resume.title());
+                String beforeMd = resumeTailor.getTailoredResumeMarkdown();
+                String upgradedMd;
+                if (!resumeTailor.isExplicitSourceResume()) {
+                    if (!isNonBlank(resumeTailor.getSourceResumeTitle())) {
+                        resumeTailor.setSourceResumeTitle(resume.title());
+                    }
+                    upgradedMd = buildTailoredResumeMarkdown(
+                            job, profile, resume.sanitizedText(), resumeTailor, resume.projects());
+                } else {
+                    String conservative = sanitizeTailoredResumeMarkdownInPlace(beforeMd, resumeTailor.getRewriteSuggestions());
+                    upgradedMd = UserResumeService.isConservativeSanitizationIntact(beforeMd, conservative) ? conservative : "";
                 }
-                resumeTailor.setTailoredResumeMarkdown(buildTailoredResumeMarkdown(
-                        job, profile, resume.sanitizedText(), resumeTailor, resume.projects()));
+                if (isNonBlank(upgradedMd) && !upgradedMd.equals(beforeMd)) {
+                    resumeTailor.setTailoredResumeMarkdown(upgradedMd);
+                    persistUpgradedResumeTailorIfUnchanged(eval, resumeTailor);
+                }
             }
         }
         boolean webEnabled = !scopeChanged && (signals != null ? signals.isWebSearchEnabled()
@@ -666,7 +677,19 @@ public class AiDeepAnalysisService {
                 boolean sameResume = cached.isExplicitSourceResume() == explicitSource
                         && Objects.equals(sourceResumeId, cached.getSourceResumeId());
                 markResumeTailorStaleness(cached, eval, profile, jobInputHash, reportContextStale);
-                if (!cached.isStale() && sameResume) return cached;
+                if (!cached.isStale() && sameResume) {
+                    if (!isNonBlank(cached.getTailoredResumeMarkdown())
+                            || ResumeTailorService.needsLegacySynthesisUpgrade(cached.getTailoredResumeMarkdown())) {
+                        String beforeMd = cached.getTailoredResumeMarkdown();
+                        String upgradedMd = buildTailoredResumeMarkdown(
+                                job, resumeFacts, sanitizedResume, cached, chosenResume.projects());
+                        if (isNonBlank(upgradedMd) && !upgradedMd.equals(beforeMd)) {
+                            cached.setTailoredResumeMarkdown(upgradedMd);
+                            persistUpgradedResumeTailorIfUnchanged(eval, cached);
+                        }
+                    }
+                    return cached;
+                }
             }
         }
         if (llmCaller == null) {
@@ -2808,7 +2831,7 @@ public class AiDeepAnalysisService {
                 md.append(tailoredSummary).append("\n");
             }
             for (ResumeRewriteItemDto rw : summaryRewrites) {
-                String text = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
+                String text = resolveDeliverableRewriteText(rw);
                 if (!text.isEmpty() && !isTextAlreadyCovered(text, tailoredSummary)) {
                     md.append("- ").append(text).append("\n");
                 }
@@ -2825,7 +2848,7 @@ public class AiDeepAnalysisService {
                 md.append(String.join(" · ", orderedSkills)).append("\n");
             }
             for (ResumeRewriteItemDto rw : skillRewrites) {
-                String text = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
+                String text = resolveDeliverableRewriteText(rw);
                 if (!text.isEmpty()) {
                     md.append("- ").append(text).append("\n");
                 }
@@ -2865,7 +2888,7 @@ public class AiDeepAnalysisService {
                 for (Integer rwIdx : matchedIdxs) {
                     ResumeRewriteItemDto rw = allRewrites.get(rwIdx);
                     if (rw != null && isNonBlank(rw.getSuggestedRewrite())) {
-                        String cleanRewrite = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
+                        String cleanRewrite = resolveDeliverableRewriteText(rw);
                         if (!cleanRewrite.isEmpty()) {
                             matchedRewrites.add(rw);
                             md.append("- ").append(cleanRewrite).append("\n");
@@ -2913,7 +2936,7 @@ public class AiDeepAnalysisService {
         for (Map.Entry<String, List<ResumeRewriteItemDto>> entry : namedGroups.entrySet()) {
             md.append("### ").append(entry.getKey()).append("\n");
             for (ResumeRewriteItemDto rw : entry.getValue()) {
-                String cleanRewrite = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
+                String cleanRewrite = resolveDeliverableRewriteText(rw);
                 if (!cleanRewrite.isEmpty()) {
                     md.append("- ").append(cleanRewrite).append("\n");
                 }
@@ -2922,7 +2945,7 @@ public class AiDeepAnalysisService {
         }
         if (!unnamed.isEmpty()) {
             for (ResumeRewriteItemDto rw : unnamed) {
-                String cleanRewrite = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
+                String cleanRewrite = resolveDeliverableRewriteText(rw);
                 if (!cleanRewrite.isEmpty()) {
                     md.append("- ").append(cleanRewrite).append("\n");
                 }
@@ -2931,8 +2954,18 @@ public class AiDeepAnalysisService {
         }
     }
 
+    private static final String RESUME_COACHING_VERBS =
+            "在|按|保留|改为|改写|显式|突出|强化|优化|调整|补充|补一句|补齐|增加|增添|加入|删除|删去|去掉|弱化|合并|前置|直接|将|把|先写明|写明|用|开篇|优先|聚焦|明确|量化|细化|拆分|精简|强调|说明|体现|描述|重写|完善|新增|整合|提炼";
     private static final Pattern RESUME_ADVICE_LEAD_PATTERN = Pattern.compile(
-            "^(?:建议|可考虑|可以改为|推荐改为|请将|此处建议|改写建议|修改建议|建议将|建议改为|建议补|建议按|建议在|建议保留|建议显式|建议突出|建议强化|建议优化|建议调整|建议改写|建议直接)"
+            "^(?:建议(?:" + RESUME_COACHING_VERBS + ")|可考虑|可以改为|推荐改为|请将|此处建议|改写建议|修改建议|优化建议)"
+    );
+    private static final Pattern RESUME_ADVICE_BOILERPLATE_LINE_PATTERN = Pattern.compile(
+            "^(?:[-•·*]\\s+)?(?:建议(?:" + RESUME_COACHING_VERBS + ")|可考虑|可以改为|推荐改为|请将|此处建议|改写建议|修改建议|优化建议)"
+    );
+    private static final Pattern PLACEHOLDER_TOKEN_PATTERN = Pattern.compile("\\uE000PH(\\d+)\\uE001");
+    private static final Pattern PLACEHOLDER_ONLY_PATTERN = Pattern.compile("^(?:\\s|\\uE000PH\\d+\\uE001|[，,；;。、\\-—:：])+$");
+    private static final Pattern RESUME_EDITOR_META_PHRASE_PATTERN = Pattern.compile(
+            "对齐\\s*JD|匹配\\s*JD|呼应\\s*JD|贴合\\s*JD|按真实(?:掌握程度|情况)?如实写|勿夸大|切勿夸大|切忌夸大|避免与[“\"][^”\"]{1,16}[”\"]主线并列"
     );
     private static final Pattern QUOTED_CN_SEGMENT_PATTERN = Pattern.compile("“([^”]+)”");
     private static final Pattern QUOTED_EN_SEGMENT_PATTERN = Pattern.compile("\"([^\"]+)\"");
@@ -2940,19 +2973,202 @@ public class AiDeepAnalysisService {
             "(?:对齐\\s*JD|匹配\\s*JD|呼应\\s*JD|贴合\\s*JD|关键词|避免与|不要与|而非|而不是|替代|替换|删去|去掉)\\s*$"
     );
     private static final Pattern TRAILING_EDITOR_NOTE_PATTERN = Pattern.compile(
-            "(?:——|--)[\\s]*(?:按真实|请按真实|如实填写|勿夸大|切勿夸大|切忌夸大|注意不要编造).*$"
+            "(?:(?:——|--)[\\s]*(?:按真实|请按真实|如实填写|勿夸大|切勿夸大|切忌夸大|注意不要编造).*$|"
+                    + "[（(][\\s]*(?:按真实|请按真实|如实填写|勿夸大|切勿夸大|切忌夸大|注意不要编造|对齐\\s*JD)[^）)\\n]*[）)][。.]?$|"
+                    + "[，,；;][\\s]*(?:按真实(?:掌握程度|情况)?如实写|请按真实|如实填写|勿夸大|切勿夸大|切忌夸大|注意不要编造|对齐\\s*JD[^。；;\\n]*)[。.]?$)"
     );
 
     /**
+     * 检测自动生成的定制简历 Markdown 是否仍残留未净化的 AI 指导口吻/元批注（如「- 建议…」「对齐JD」「勿夸大」），
+     * 用于 0-Token 触发历史缓存的自动升级与回写；刻意避开「建议团队…」等真实业务履历句式，防止误判。
+     */
+    public static boolean containsAiAdviceBoilerplate(String markdown) {
+        if (!isNonBlank(markdown)) return false;
+        String[] lines = markdown.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        for (String rawLine : lines) {
+            String trimmed = rawLine != null ? rawLine.trim() : "";
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(">")) continue;
+            if (RESUME_ADVICE_BOILERPLATE_LINE_PATTERN.matcher(trimmed).find()
+                    || RESUME_EDITOR_META_PHRASE_PATTERN.matcher(trimmed).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 针对无法按母版重合成的旧定制稿（如显式指定其他母版、母版已删或已变更），原地按行净化残余 AI 指导语并保留真实履历与零编造占位符。
+     */
+    public static String sanitizeTailoredResumeMarkdownInPlace(String markdown) {
+        return sanitizeTailoredResumeMarkdownInPlace(markdown, null);
+    }
+
+    public static String sanitizeTailoredResumeMarkdownInPlace(
+            String markdown,
+            List<ResumeRewriteItemDto> rewrites
+    ) {
+        if (!isNonBlank(markdown)) return "";
+        String[] lines = markdown.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
+        List<String> outLines = new ArrayList<>(lines.length);
+        for (String line : lines) {
+            String trimmed = line != null ? line.trim() : "";
+            if (!trimmed.isEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith(">")
+                    && (RESUME_ADVICE_BOILERPLATE_LINE_PATTERN.matcher(trimmed).find()
+                    || RESUME_EDITOR_META_PHRASE_PATTERN.matcher(trimmed).find())) {
+                boolean isBullet = trimmed.matches("^[-•·*]\\s+.*");
+                String strippedLine = stripBulletPrefix(trimmed);
+                String cleaned = sanitizeTailoredResumeText(trimmed);
+                if (cleaned.isEmpty() || isRestoredPlaceholderOnly(cleaned)) {
+                    String originalFallback = findOriginalFocusFallback(strippedLine, rewrites);
+                    if (!originalFallback.isEmpty()) {
+                        cleaned = (!cleaned.isEmpty() && !originalFallback.contains(cleaned))
+                                ? (originalFallback + " " + cleaned)
+                                : originalFallback;
+                    }
+                }
+                if (cleaned.isEmpty()) {
+                    continue;
+                }
+                outLines.add((isBullet ? "- " : "") + cleaned);
+            } else {
+                outLines.add(line != null ? line : "");
+            }
+        }
+        return String.join("\n", outLines).trim();
+    }
+
+    private static String findOriginalFocusFallback(String strippedAdviceLine, List<ResumeRewriteItemDto> rewrites) {
+        if (!isNonBlank(strippedAdviceLine) || rewrites == null || rewrites.isEmpty()) return "";
+        String normLine = normalizeCompactText(strippedAdviceLine);
+        for (ResumeRewriteItemDto rw : rewrites) {
+            if (rw == null || !isNonBlank(rw.getSuggestedRewrite()) || !isNonBlank(rw.getOriginalFocus())) continue;
+            String normSuggested = normalizeCompactText(stripBulletPrefix(rw.getSuggestedRewrite().trim()));
+            if (!normSuggested.isEmpty() && (normSuggested.equals(normLine)
+                    || normSuggested.contains(normLine) || normLine.contains(normSuggested))) {
+                String fallback = sanitizeTailoredResumeText(rw.getOriginalFocus());
+                if (!fallback.isEmpty() && !isRestoredPlaceholderOnly(fallback)) {
+                    return fallback;
+                }
+            }
+        }
+        return "";
+    }
+
+    static String resolveDeliverableRewriteText(ResumeRewriteItemDto rw) {
+        if (rw == null || !isNonBlank(rw.getSuggestedRewrite())) return "";
+        String cleaned = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
+        boolean placeholderOnly = !cleaned.isEmpty() && isRestoredPlaceholderOnly(cleaned);
+        if (!cleaned.isEmpty() && !placeholderOnly) {
+            return cleaned;
+        }
+        // 纯编辑建议无法提取成品正文时，安全回退原始履历要点（originalFocus），并保留原占位符
+        String fallback = isNonBlank(rw.getOriginalFocus()) ? sanitizeTailoredResumeText(rw.getOriginalFocus()) : "";
+        if (!fallback.isEmpty() && !isRestoredPlaceholderOnly(fallback)) {
+            if (placeholderOnly && !fallback.contains(cleaned)) {
+                return fallback + " " + cleaned;
+            }
+            return fallback;
+        }
+        return placeholderOnly ? cleaned : "";
+    }
+
+    private static boolean isRestoredPlaceholderOnly(String text) {
+        if (!isNonBlank(text)) return false;
+        List<String> placeholders = new ArrayList<>();
+        String masked = maskProtectedPlaceholders(text.trim(), placeholders);
+        return !placeholders.isEmpty() && PLACEHOLDER_ONLY_PATTERN.matcher(masked).matches();
+    }
+
+    private void persistUpgradedResumeTailorIfUnchanged(JobEvaluationEntity eval, ResumeTailorPackDto upgradedPack) {
+        if (evaluationMapper == null || eval == null || eval.getId() == null || upgradedPack == null) {
+            return;
+        }
+        String prevJson = eval.getResumeTailorJson();
+        if (!isNonBlank(prevJson)) {
+            return;
+        }
+        String nextJson = writeJson(upgradedPack);
+        if (!isNonBlank(nextJson) || nextJson.equals(prevJson)) {
+            return;
+        }
+        try {
+            int affected = ScoringWriteLock.executeInWriteTransaction(
+                    transactionManager,
+                    () -> evaluationMapper.update(null, new UpdateWrapper<JobEvaluationEntity>()
+                            .setSql("id = id").apply("1 = 0")),
+                    () -> evaluationMapper.update(null, new UpdateWrapper<JobEvaluationEntity>()
+                            .eq("id", eval.getId())
+                            .eq("resume_tailor_json", prevJson)
+                            .set("resume_tailor_json", nextJson))
+            );
+            if (affected > 0) {
+                eval.setResumeTailorJson(nextJson);
+            }
+        } catch (Exception e) {
+            log.debug("回写已净化的历史简历微调缓存失败（忽略，不影响本次展示）: {}", e.getMessage());
+        }
+    }
+
+    /**
      * 净化定制简历导出正文中的单条改写文本：
-     * - 兼容历史已缓存或偶发带「建议…：“成品正文”」/「建议按JD顺序重排：…」指导口吻的条目，提取可直接投递的纯正文；
-     * - 严格保留「[待补充真实数据，如：...]」零编造占位符与真实内容，绝不编造或清空有效信息。
+     * - 先锁定并保护完整「[待补充真实数据，如：...]」防编造占位符区间（支持嵌套括号），绝不截断占位符内部冒号；
+     * - 兼容历史已缓存或偶发带「建议…：“成品正文”」/「建议按JD顺序重排：…」/多行指导口吻的条目，提取可直接投递的纯正文；
+     * - 无法提取成品正文的纯编辑建议返回空串（仅含占位符时完整保留占位符），由上层安全回退原始履历；
+     * - 严格放行「建议团队…」等真实业务履历句式，不按“建议”一刀切误删。
      */
     public static String sanitizeTailoredResumeText(String raw) {
         if (!isNonBlank(raw)) return "";
-        String trimmed = stripBulletPrefix(raw.trim());
+        String normalized = raw.replace("\r\n", "\n").replace('\r', '\n').trim();
+        List<String> placeholders = new ArrayList<>();
+        String masked = maskProtectedPlaceholders(normalized, placeholders);
+
+        String result;
+        if (masked.indexOf('\n') >= 0) {
+            result = sanitizeMultilineMaskedText(masked);
+        } else {
+            result = sanitizeSingleLineMaskedText(masked, 0);
+        }
+        return restoreProtectedPlaceholders(result, placeholders);
+    }
+
+    private static String sanitizeMultilineMaskedText(String masked) {
+        String[] rawLines = masked.split("\n");
+        List<String> nonEmpty = new ArrayList<>();
+        for (String line : rawLines) {
+            String t = line != null ? line.trim() : "";
+            if (!t.isEmpty()) nonEmpty.add(t);
+        }
+        if (nonEmpty.isEmpty()) return "";
+        if (nonEmpty.size() == 1) {
+            return sanitizeSingleLineMaskedText(nonEmpty.get(0), 0);
+        }
+        // 多行块先尝试整块引号提取（兼容跨行双引号成品正文）
+        String firstStripped = stripBulletPrefix(nonEmpty.get(0));
+        if (RESUME_ADVICE_LEAD_PATTERN.matcher(firstStripped).find()) {
+            String wholeQuoted = extractQuotedResumeSegments(masked, QUOTED_CN_SEGMENT_PATTERN);
+            if (wholeQuoted.isEmpty()) {
+                wholeQuoted = extractQuotedResumeSegments(masked, QUOTED_EN_SEGMENT_PATTERN);
+            }
+            if (!wholeQuoted.isEmpty()) {
+                return cleanTrailingEditorNotes(wholeQuoted);
+            }
+        }
+        List<String> kept = new ArrayList<>();
+        for (String line : nonEmpty) {
+            String cleaned = sanitizeSingleLineMaskedText(line, 0);
+            if (!cleaned.isEmpty()) {
+                kept.add(cleaned);
+            }
+        }
+        return joinDeliverableSegments(kept);
+    }
+
+    private static String sanitizeSingleLineMaskedText(String maskedLine, int depth) {
+        if (!isNonBlank(maskedLine) || depth > 2) return "";
+        String trimmed = stripBulletPrefix(maskedLine.trim());
+        if (trimmed.isEmpty()) return "";
         if (!RESUME_ADVICE_LEAD_PATTERN.matcher(trimmed).find()) {
-            return trimmed;
+            return cleanTrailingEditorNotes(trimmed);
         }
         // 1. 优先提取被中文双引号（或英文双引号）包裹的改写成品片段，过滤「对齐JD“关键词”」「避免与“某词”并列」类短标签
         String extractedQuoted = extractQuotedResumeSegments(trimmed, QUOTED_CN_SEGMENT_PATTERN);
@@ -2962,15 +3178,98 @@ public class AiDeepAnalysisService {
         if (!extractedQuoted.isEmpty()) {
             return cleanTrailingEditorNotes(extractedQuoted);
         }
-        // 2. 无引号包裹时，若前缀为简短指导语 + 冒号（如「建议按JD顺序重排为六组：【Linux与Shell】...」），截去冒号前指导语
-        int colonIdx = indexOfFirstColon(trimmed);
-        if (colonIdx > 0 && colonIdx <= 32) {
+        // 2. 无引号包裹时，仅在括号/占位符外部查找简短指导语后的冒号分隔符（如「建议按JD顺序重排为六组：【Linux与Shell】...」）
+        int colonIdx = indexOfFirstColonOutsideBrackets(trimmed);
+        if (colonIdx > 0 && colonIdx <= 48) {
             String afterColon = stripBulletPrefix(trimmed.substring(colonIdx + 1).trim());
-            if (afterColon.length() >= 8) {
+            boolean hasPlaceholder = PLACEHOLDER_TOKEN_PATTERN.matcher(afterColon).find();
+            if (!afterColon.isEmpty() && (afterColon.length() >= 8 || hasPlaceholder)) {
+                if (RESUME_ADVICE_LEAD_PATTERN.matcher(afterColon).find()) {
+                    return sanitizeSingleLineMaskedText(afterColon, depth + 1);
+                }
                 return cleanTrailingEditorNotes(afterColon);
             }
         }
-        return cleanTrailingEditorNotes(trimmed);
+        // 3. 既无引号成品也无括号外冒号正文：属于纯编辑指导语（如「建议补充监控项目的实际效果」）；
+        // 若内嵌防编造占位符（如「建议补充[待补充真实数据，如：...]」），仅提取完整占位符，其余纯批注清空交由上层回退原始履历
+        return extractProtectedPlaceholderTokens(trimmed);
+    }
+
+    /** 锁定完整 `[待补充...]` 防编造占位符区间（支持内部嵌套方括号），避免内部冒号/引号/短语被净化误截断。 */
+    private static String maskProtectedPlaceholders(String text, List<String> sink) {
+        if (text == null || !text.contains("[待补充")) return text == null ? "" : text;
+        StringBuilder out = new StringBuilder(text.length());
+        int i = 0;
+        int len = text.length();
+        while (i < len) {
+            if (text.startsWith("[待补充", i)) {
+                int depth = 0;
+                int j = i;
+                while (j < len) {
+                    char ch = text.charAt(j);
+                    if (ch == '\n') break;
+                    if (ch == '[') depth++;
+                    else if (ch == ']') {
+                        depth--;
+                        if (depth == 0) {
+                            j++;
+                            break;
+                        }
+                    }
+                    j++;
+                }
+                if (depth == 0 && j > i) {
+                    int idx = sink.size();
+                    sink.add(text.substring(i, j));
+                    out.append('\uE000').append("PH").append(idx).append('\uE001');
+                    i = j;
+                    continue;
+                }
+            }
+            out.append(text.charAt(i));
+            i++;
+        }
+        return out.toString();
+    }
+
+    private static String restoreProtectedPlaceholders(String text, List<String> placeholders) {
+        if (text == null || text.isEmpty() || placeholders == null || placeholders.isEmpty()) {
+            return text == null ? "" : text;
+        }
+        Matcher m = PLACEHOLDER_TOKEN_PATTERN.matcher(text);
+        StringBuilder sb = new StringBuilder(text.length() + 32);
+        while (m.find()) {
+            int idx = Integer.parseInt(m.group(1));
+            String replacement = (idx >= 0 && idx < placeholders.size()) ? placeholders.get(idx) : "";
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static String extractProtectedPlaceholderTokens(String maskedText) {
+        Matcher m = PLACEHOLDER_TOKEN_PATTERN.matcher(maskedText);
+        List<String> tokens = new ArrayList<>();
+        while (m.find()) {
+            tokens.add(m.group(0));
+        }
+        return tokens.isEmpty() ? "" : String.join(" ", tokens);
+    }
+
+    private static String joinDeliverableSegments(List<String> kept) {
+        if (kept == null || kept.isEmpty()) return "";
+        StringBuilder joined = new StringBuilder();
+        for (String seg : kept) {
+            if (!isNonBlank(seg)) continue;
+            if (!joined.isEmpty()) {
+                char prevLast = joined.charAt(joined.length() - 1);
+                if (prevLast != '；' && prevLast != '。' && prevLast != ';') {
+                    joined.append("；");
+                }
+            }
+            joined.append(seg.trim());
+        }
+        return joined.toString().trim();
     }
 
     private static String extractQuotedResumeSegments(String text, Pattern quotePattern) {
@@ -2978,7 +3277,7 @@ public class AiDeepAnalysisService {
         List<String> kept = new ArrayList<>();
         while (m.find()) {
             String inner = stripBulletPrefix(m.group(1).trim());
-            if (inner.length() < 6) continue;
+            if (inner.length() < 6 && !PLACEHOLDER_TOKEN_PATTERN.matcher(inner).find()) continue;
             int start = m.start();
             String before = text.substring(Math.max(0, start - 16), start).trim();
             if (NON_CONTENT_QUOTE_CONTEXT_PATTERN.matcher(before).find()) {
@@ -2992,37 +3291,41 @@ public class AiDeepAnalysisService {
                 kept.add(inner);
             }
         }
-        if (kept.isEmpty()) return "";
-        StringBuilder joined = new StringBuilder();
-        for (int i = 0; i < kept.size(); i++) {
-            String seg = kept.get(i);
-            if (i > 0) {
-                char prevLast = joined.charAt(joined.length() - 1);
-                if (prevLast != '；' && prevLast != '。' && prevLast != ';') {
-                    joined.append("；");
-                }
-            }
-            joined.append(seg);
-        }
-        return joined.toString().trim();
+        return joinDeliverableSegments(kept);
     }
 
     private static String stripBulletPrefix(String text) {
         return text == null ? "" : text.replaceFirst("^(?:[-•·*]+\\s+)+", "").trim();
     }
 
-    private static int indexOfFirstColon(String text) {
-        int cn = text.indexOf('：');
-        int en = text.indexOf(':');
-        if (cn < 0) return en;
-        if (en < 0) return cn;
-        return Math.min(cn, en);
+    /** 仅查找括号（[] / 【】 / () / （））外部的首个冒号，绝不误切分占位符或括号说明内部的冒号。 */
+    private static int indexOfFirstColonOutsideBrackets(String text) {
+        if (text == null || text.isEmpty()) return -1;
+        int bracketDepth = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (ch == '[' || ch == '【' || ch == '(' || ch == '（') {
+                bracketDepth++;
+            } else if (ch == ']' || ch == '】' || ch == ')' || ch == '）') {
+                if (bracketDepth > 0) bracketDepth--;
+            } else if (bracketDepth == 0 && (ch == '：' || ch == ':')) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static String cleanTrailingEditorNotes(String text) {
         if (text == null || text.isBlank()) return "";
-        String cleaned = TRAILING_EDITOR_NOTE_PATTERN.matcher(text.trim()).replaceFirst("").trim();
-        return cleaned.isEmpty() ? text.trim() : cleaned;
+        String current = text.trim();
+        for (int i = 0; i < 3; i++) {
+            String next = TRAILING_EDITOR_NOTE_PATTERN.matcher(current).replaceFirst("").trim();
+            if (next.isEmpty() || next.equals(current)) {
+                break;
+            }
+            current = next;
+        }
+        return current;
     }
 
     private static String classifyRewriteSection(String section) {

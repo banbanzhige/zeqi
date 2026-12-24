@@ -653,6 +653,7 @@ class ZhilianApplyReceiptTest {
         verify(svc2, times(1)).markZhilianJobClosedWithoutTouchingUpdatedAt(603L);
         verify(svc2, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
         verify(svc2, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(svc2, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         verify(svc2, never()).recordDeliverAttempt();
     }
 
@@ -1027,6 +1028,7 @@ class ZhilianApplyReceiptTest {
             ReflectionTestUtils.invokeMethod(worker, "fetchDetailsWithinBudget", java.util.List.of(job));
         }
         verify(svc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
+        verify(svc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         verify(svc, times(1)).touchDetailAttempted(88L);
 
         // 2. P2-10：超过 20 个岗位链接后的第 21 个冲突链接仍必须被检出
@@ -1134,6 +1136,7 @@ class ZhilianApplyReceiptTest {
         }
         verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
         verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(svcRedirect, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1175,6 +1178,7 @@ class ZhilianApplyReceiptTest {
         verify(closedSvc, times(1)).markZhilianJobClosedWithoutTouchingUpdatedAt(881L);
         verify(closedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
         verify(closedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(closedSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         // 2. 404 页面（「啊哦，页面不小心走丢了…」）：既不可误标停招，也不可反向刷新详情
         ZhilianService notFoundSvc = mock(ZhilianService.class);
@@ -1204,6 +1208,7 @@ class ZhilianApplyReceiptTest {
         verify(notFoundSvc, never()).markZhilianJobClosedWithoutTouchingUpdatedAt(anyLong());
         verify(notFoundSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any());
         verify(notFoundSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(notFoundSvc, never()).updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -1445,7 +1450,7 @@ class ZhilianApplyReceiptTest {
             assertTrue(batchRes.skipped(), "批量投递补抓正文命中黑名单必须返回 skipped=true 跳过而非报错熔断");
             assertTrue(batchRes.message().contains("招转培"));
         }
-        verify(zhilianSvc, times(1)).updateDetailFields(eq(889L), contains("招转培"), any(), any(), any(), any(), any(), any(), any(), any());
+        verify(zhilianSvc, times(1)).updateDetailFields(eq(889L), contains("招转培"), any(), any(), any(), any(), any(), any(), any(), any(), any());
         verify(zhilianSvc, never()).recordDeliverAttempt();
         verify(applyHandle, never()).click(any());
 
@@ -1463,7 +1468,7 @@ class ZhilianApplyReceiptTest {
         ZhilianService zhilianSvc = mock(ZhilianService.class);
         doThrow(new RuntimeException("sqlite busy"))
                 .when(zhilianSvc)
-                .updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+                .updateDetailFields(anyLong(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         ZhilianJobDataEntity staleDbRow = new ZhilianJobDataEntity();
         staleDbRow.setId(890L);
         staleDbRow.setJobId("CCL8900000001J90000000090");

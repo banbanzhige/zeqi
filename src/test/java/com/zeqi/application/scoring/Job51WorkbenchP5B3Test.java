@@ -5,6 +5,8 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.baomidou.mybatisplus.core.config.GlobalConfig;
 import com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils;
+import com.microsoft.playwright.Locator;
+import com.microsoft.playwright.Page;
 import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.mapper.Job51Mapper;
 import com.zeqi.application.mapper.Job51OptionMapper;
@@ -35,6 +37,9 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Phase 5-B3（51job 统一工作台、富字段 JSON 解析、持久化跨重启预算、历史同步隔离、异动与 10 维初筛）端到端单元测试。
@@ -575,6 +580,102 @@ class Job51WorkbenchP5B3Test {
         rawLegacy.setJobLink("https://we.51job.com/pc/jobdetail?jobId=174563399");
         assertEquals("https://jobs.51job.com/all/174563399.html",
                 Job51PlatformJobAdapter.toCanonical(rawLegacy).getJobUrl());
+    }
+
+    @Test
+    void detailHrCardParserAndEnrichWritebackExtractVueSfcHrFieldsWithoutTouchingUpdateTime() {
+        // 1) 现网 .hr-card .ict .iname + .itag span.at 双段（职位 + " · 活跃度"）
+        Job51.DetailHrInfo fullCard = Job51.parseDetailHrInfo(
+                " 吴先生 ", List.of("招聘经理", " · 7小时前活跃"), null, null, null, null);
+        assertEquals("吴先生", fullCard.hrName());
+        assertEquals("招聘经理", fullCard.hrTitle());
+        assertEquals("7小时前活跃", fullCard.hrActiveStatus());
+
+        // 2) 仅展示招聘官职位、不渲染活跃度（如实测 174043779）
+        Job51.DetailHrInfo titleOnly = Job51.parseDetailHrInfo(
+                "张先生", List.of("招聘", ""), null, null, null, null);
+        assertEquals("张先生", titleOnly.hrName());
+        assertEquals("招聘", titleOnly.hrTitle());
+        assertNull(titleOnly.hrActiveStatus());
+
+        // 3) 仅展示活跃度、不展示职位
+        Job51.DetailHrInfo activeOnly = Job51.parseDetailHrInfo(
+                "李女士", List.of(" · 刚刚活跃"), null, null, null, null);
+        assertEquals("李女士", activeOnly.hrName());
+        assertNull(activeOnly.hrTitle());
+        assertEquals("刚刚活跃", activeOnly.hrActiveStatus());
+
+        // 4) 职位含“在线”二字不得误判为活跃状态
+        Job51.DetailHrInfo onlineInTitle = Job51.parseDetailHrInfo(
+                "赵先生", List.of("在线教育招聘专员"), null, null, null, null);
+        assertEquals("赵先生", onlineInTitle.hrName());
+        assertEquals("在线教育招聘专员", onlineInTitle.hrTitle());
+        assertNull(onlineInTitle.hrActiveStatus());
+
+        // 5) 历史旧选择器兜底与空卡片不伪造
+        Job51.DetailHrInfo legacy = Job51.parseDetailHrInfo(null, List.of(), null, "周女士", "HRBP", "今日活跃");
+        assertEquals("周女士", legacy.hrName());
+        assertEquals("HRBP", legacy.hrTitle());
+        assertEquals("今日活跃", legacy.hrActiveStatus());
+        Job51.DetailHrInfo empty = Job51.parseDetailHrInfo(null, List.of(), null, null, null, null);
+        assertNull(empty.hrName());
+        assertNull(empty.hrTitle());
+        assertNull(empty.hrActiveStatus());
+
+        // 6) 端到端 enrichDetailFromCurrentPage -> Job51Service.updateDetailFields 写库且严禁修改 update_time
+        String originalUpdateTime = "2026-12-20T09:15:00";
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_link, observation_status, update_time)
+                VALUES (173148256, '运维工程师', '成都示例科技', 'https://jobs.51job.com/chengdu/173148256.html', 'ACTIVE', ?)
+                """, originalUpdateTime);
+
+        Page page = mock(Page.class);
+        Locator emptyLoc = mock(Locator.class);
+        when(emptyLoc.count()).thenReturn(0);
+        when(emptyLoc.first()).thenReturn(emptyLoc);
+        when(page.locator(anyString())).thenReturn(emptyLoc);
+        when(page.url()).thenReturn("https://jobs.51job.com/chengdu/173148256.html");
+
+        Locator jdLoc = mock(Locator.class);
+        when(jdLoc.count()).thenReturn(1);
+        when(jdLoc.first()).thenReturn(jdLoc);
+        when(jdLoc.textContent()).thenReturn("负责生产集群监控与故障排查。");
+        when(page.locator(".bmsg.job_msg.inbox")).thenReturn(jdLoc);
+
+        Locator hrNameLoc = mock(Locator.class);
+        when(hrNameLoc.count()).thenReturn(1);
+        when(hrNameLoc.first()).thenReturn(hrNameLoc);
+        when(hrNameLoc.textContent()).thenReturn("吴先生");
+        when(page.locator(".hr-card .ict .iname")).thenReturn(hrNameLoc);
+
+        Locator tagSpan0 = mock(Locator.class);
+        when(tagSpan0.textContent()).thenReturn("招聘经理");
+        Locator tagSpan1 = mock(Locator.class);
+        when(tagSpan1.textContent()).thenReturn(" · 7小时前活跃");
+        Locator hrTagLoc = mock(Locator.class);
+        when(hrTagLoc.count()).thenReturn(2);
+        when(hrTagLoc.nth(0)).thenReturn(tagSpan0);
+        when(hrTagLoc.nth(1)).thenReturn(tagSpan1);
+        when(page.locator(".hr-card .ict .itag span.at")).thenReturn(hrTagLoc);
+
+        Job51Service svc = service();
+        Job51 worker = new Job51(svc);
+        Job51Entity enriched = new Job51Entity();
+        enriched.setJobId(173148256L);
+        Boolean ok = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                worker, "enrichDetailFromCurrentPage", page, 173148256L, enriched);
+        assertEquals(Boolean.TRUE, ok);
+        assertEquals("吴先生", enriched.getHrName());
+        assertEquals("招聘经理", enriched.getHrTitle());
+        assertEquals("7小时前活跃", enriched.getHrActiveStatus());
+
+        Job51Entity saved = svc.getJob51ById(173148256L);
+        assertEquals("负责生产集群监控与故障排查。", saved.getJobDescription());
+        assertEquals("吴先生", saved.getHrName());
+        assertEquals("招聘经理", saved.getHrTitle());
+        assertEquals("7小时前活跃", saved.getHrActiveStatus());
+        assertNotNull(saved.getHrStatusObservedAt());
+        assertEquals(originalUpdateTime, saved.getUpdateTime(), "51job 详情补抓 HR 字段绝不可篡改 update_time");
     }
 
     private void migrate() {

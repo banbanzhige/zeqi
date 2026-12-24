@@ -16,9 +16,9 @@ import java.util.regex.Pattern;
 public final class ZhilianJobKey {
 
     private static final Pattern NUMERIC_ONLY = Pattern.compile("^[0-9]{6,18}$");
-    private static final Pattern VALID_DETAIL_NUMBER = Pattern.compile("^[A-Za-z][A-Za-z0-9_-]{2,63}$");
+    private static final Pattern VALID_DETAIL_NUMBER = Pattern.compile("^CC[A-Za-z]?[0-9]{6,12}J[0-9]{2,14}$", Pattern.CASE_INSENSITIVE);
     private static final Pattern FULL_CC_NUMBER = Pattern.compile("^CC(?:[0-9]{9}|L[0-9]{10})J([0-9]{11})$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern GENERIC_J_SUFFIX = Pattern.compile("^[A-Za-z][A-Za-z0-9_-]*J([0-9]{8,14})$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GENERIC_J_SUFFIX = Pattern.compile("^CC[A-Za-z]?[0-9]{6,12}J([0-9]{6,14})$", Pattern.CASE_INSENSITIVE);
     private static final Pattern DETAIL_PATH = Pattern.compile("^/jobdetail/([A-Za-z0-9_-]+)\\.html?/?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern LEGACY_PATH = Pattern.compile("^/([A-Za-z0-9_-]+)\\.html?/?$", Pattern.CASE_INSENSITIVE);
 
@@ -72,6 +72,14 @@ public final class ZhilianJobKey {
     public static boolean isBrokenNumericDetailUrl(String rawUrl) {
         String id = extractRawPathId(rawUrl);
         return isNumericOnlyJobId(id);
+    }
+
+    /**
+     * 判断 URL 是否为任意畸形智联详情链接（纯数字、缺少 {@code J} 分隔符的错拼编号或会话号拼接等）。
+     */
+    public static boolean isBrokenDetailUrl(String rawUrl) {
+        String id = extractRawPathId(rawUrl);
+        return id != null && !isValidDetailJobNumber(id);
     }
 
     /**

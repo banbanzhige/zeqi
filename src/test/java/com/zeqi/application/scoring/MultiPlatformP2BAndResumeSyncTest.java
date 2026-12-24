@@ -471,14 +471,16 @@ class MultiPlatformP2BAndResumeSyncTest {
 
         var zlFavs = ZhilianPlatformFeedProvider.parseFavoritesFromJson("""
                 {"code":200,"data":{"list":[
-                  {"jobNumber":"CCL001","jobName":"资深电商运营","companyName":"星辰商贸","salary60":"18-25K","workCity":"上海","isOffline":false},
-                  {"jobNumber":"CCL002","jobName":"旧岗位","companyName":"旧公司","salary60":"10-15K","isOffline":true}
+                  {"jobNumber":"CCL1000000001J90000000001","jobName":"资深电商运营","companyName":"星辰商贸","salary60":"18-25K","workCity":"上海","isOffline":false},
+                  {"jobNumber":"CCL1000000002J90000000002","jobName":"旧岗位","companyName":"旧公司","salary60":"10-15K","isOffline":true},
+                  {"jobNumber":"CCL15310927014090186014","jobName":"畸形编号岗","companyName":"畸形公司","salary60":"10-15K","isOffline":false}
                 ]}}
                 """);
-        assertEquals(2, zlFavs.size());
-        assertEquals("https://www.zhaopin.com/jobdetail/CCL001.htm", zlFavs.get(0).jobUrl());
+        assertEquals(3, zlFavs.size());
+        assertEquals("https://www.zhaopin.com/jobdetail/CCL1000000001J90000000001.htm", zlFavs.get(0).jobUrl());
         assertFalse(zlFavs.get(0).platformClosed());
         assertTrue(zlFavs.get(1).platformClosed());
+        assertNull(zlFavs.get(2).jobUrl(), "缺少 J 分隔符的畸形智联编号严禁拼出 /jobdetail/ 链接");
 
         var zlResume = ZhilianPlatformResumeProvider.parseResumeJsonSnapshot("""
                 {"code":200,"data":{"resumeName":"智联运营简历",

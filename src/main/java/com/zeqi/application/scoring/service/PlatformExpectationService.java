@@ -21,6 +21,7 @@ import com.zeqi.application.scoring.mapper.PlatformExpectationBindingMapper;
 import com.zeqi.application.scoring.mapper.PlatformExpectationSyncStateMapper;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.LiepinJobKey;
+import com.zeqi.application.scoring.platform.ZhilianJobKey;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
@@ -1584,7 +1585,9 @@ public class PlatformExpectationService {
                     e.setHrTitle(trimNullable(item.hrPosition()));
                     e.setHrActiveStatus(trimNullable(item.hrActiveStatus()));
                     e.setJobLabels(trimNullable(item.jobLabels()));
-                    e.setJobLink(firstNonBlank(item.jobUrl(), "https://www.zhaopin.com/jobdetail/" + key + ".htm"));
+                    String validZhilianUrl = ZhilianJobKey.extractDetailNumberFromUrl(item.jobUrl()) != null
+                            ? item.jobUrl().trim() : null;
+                    e.setJobLink(trimNullable(firstNonBlank(validZhilianUrl, ZhilianJobKey.canonicalDetailUrl(key))));
                     e.setDeliveryStatus("未投递");
                     if (item.platformClosed()) {
                         e.setObservationStatus(BossService.OBS_CLOSED_CONFIRMED);

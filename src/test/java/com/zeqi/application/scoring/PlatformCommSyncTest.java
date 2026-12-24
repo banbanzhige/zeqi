@@ -308,13 +308,15 @@ class PlatformCommSyncTest {
         h.registerPlatformJobs("zhilian"); // 本地智联库为空，模拟手机直投库外岗位
 
         LocalDateTime now = LocalDateTime.now().minusMinutes(5);
+        String offDbKey1 = "CC100000001J90000000001";
+        String offDbKey2 = "CC100000002J90000000002";
         h.setBatch("zhilian", new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 2, List.of(
-                new FetchedCommItem("zhilian", "ZL-OFFDB-1", "ZL-OFFDB-1", "南宁绿城科技", "运营经理", "11-15K",
+                new FetchedCommItem("zhilian", offDbKey1, offDbKey1, "南宁绿城科技", "运营经理", "11-15K",
                         "黄经理", "招聘主管", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 2,
-                        "看了简历，方便电话沟通吗", true, now, "今天 10:20", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-1.htm", "ZHILIAN_IM"),
-                new FetchedCommItem("zhilian", "ZL-OFFDB-2", "ZL-OFFDB-2", "桂象商贸", "行政专员", "5-7K",
+                        "看了简历，方便电话沟通吗", true, now, "今天 10:20", "https://www.zhaopin.com/jobdetail/" + offDbKey1 + ".htm", "ZHILIAN_IM"),
+                new FetchedCommItem("zhilian", offDbKey2, offDbKey2, "桂象商贸", "行政专员", "5-7K",
                         null, null, PlatformCommSyncService.COMM_VIEWED, "已查看", 0,
-                        "HR 已查看简历", false, now, "今天 09:00", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-2.htm", "ZHILIAN_FEEDBACK")
+                        "HR 已查看简历", false, now, "今天 09:00", "https://www.zhaopin.com/jobdetail/" + offDbKey2 + ".htm", "ZHILIAN_FEEDBACK")
         )));
 
         h.syncService.syncPlatforms(List.of("zhilian"));
@@ -334,7 +336,7 @@ class PlatformCommSyncTest {
         // 2. 认领第一条库外岗进入「面试与 Offer」主工作台
         ApplicationTrackerDto claimed = h.syncService.claimSnapshot(first.getId());
         assertNotNull(claimed.getId());
-        assertEquals("comm:ZL-OFFDB-1", claimed.getJobKey());
+        assertEquals("comm:" + offDbKey1, claimed.getJobKey());
         assertEquals(ApplicationTrackerService.STAGE_REPLIED, claimed.getStage());
 
         OfferWorkspaceResponse ws = h.offerDecisionService.getOfferWorkspace("ALL");
@@ -346,7 +348,7 @@ class PlatformCommSyncTest {
         assertEquals("11-15K", item.getListedSalary(), "库外岗薪资应从平台动态回填");
         assertNotNull(item.getLatestComm());
         assertEquals("黄经理", item.getLatestComm().getHrName());
-        assertEquals("https://www.zhaopin.com/jobdetail/ZL-OFFDB-1.htm", item.getExternalUrl());
+        assertEquals("https://www.zhaopin.com/jobdetail/" + offDbKey1 + ".htm", item.getExternalUrl());
 
         // 3. 更新库外岗备忘与排期
         ApplicationTrackerDto updated = h.trackerService.updateTrackerById(
@@ -356,17 +358,17 @@ class PlatformCommSyncTest {
 
         // 4. 后续同步该库外岗收到邀面试 -> 自动单向推进到 INTERVIEW_SCHEDULED；同时已忽略的第二条若升级为邀面试，可重新提示
         h.setBatch("zhilian", new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "同步成功", 3, List.of(
-                new FetchedCommItem("zhilian", "ZL-OFFDB-1", "ZL-OFFDB-1", "南宁绿城科技", "运营经理", "11-15K",
+                new FetchedCommItem("zhilian", offDbKey1, offDbKey1, "南宁绿城科技", "运营经理", "11-15K",
                         "黄经理", "招聘主管", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 2,
-                        "正式邀请您下周一复试", true, LocalDateTime.now(), "今天 11:00", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-1.htm", "ZHILIAN_INTERVIEW"),
-                new FetchedCommItem("zhilian", "ZL-OFFDB-2", "ZL-OFFDB-2", "桂象商贸", "行政专员", "5-7K",
+                        "正式邀请您下周一复试", true, LocalDateTime.now(), "今天 11:00", "https://www.zhaopin.com/jobdetail/" + offDbKey1 + ".htm", "ZHILIAN_INTERVIEW"),
+                new FetchedCommItem("zhilian", offDbKey2, offDbKey2, "桂象商贸", "行政专员", "5-7K",
                         "陆女士", "HR", PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 1,
-                        "邀请面试", true, LocalDateTime.now(), "今天 11:10", "https://www.zhaopin.com/jobdetail/ZL-OFFDB-2.htm", "ZHILIAN_INTERVIEW")
+                        "邀请面试", true, LocalDateTime.now(), "今天 11:10", "https://www.zhaopin.com/jobdetail/" + offDbKey2 + ".htm", "ZHILIAN_INTERVIEW")
         )));
         PlatformCommSyncResultDto upRes = h.syncService.syncPlatforms(List.of("zhilian"));
         assertEquals(1, upRes.getTotalAutoAdvancedCount(), "已认领库外岗收到邀面试应自动单向推进");
         assertEquals(ApplicationTrackerService.STAGE_INTERVIEW_SCHEDULED,
-                h.trackerService.getTrackerByJobKey("zhilian", "comm:ZL-OFFDB-1").getStage());
+                h.trackerService.getTrackerByJobKey("zhilian", "comm:" + offDbKey1).getStage());
         assertEquals(1, h.syncService.loadPendingInboxItems().size(), "曾忽略项升级为邀面试后应重新提醒");
 
         // 5. 移出该库外岗后，后续同级别重扫绝不再复活
@@ -786,7 +788,8 @@ class PlatformCommSyncTest {
     @Test
     void activeCommClaimStaysActiveWhenMergedWithPreviouslyRemovedLocalTrackerAndUpgradesZhilianInterviewUrl(@TempDir Path tempDir) {
         TestHarness h = createHarness(tempDir);
-        BossJobDataEntity existingLocal = sampleJob(207L, "zhilian", "CC-MERGE", "同名科技", "产品经理", "15-20K");
+        String mergeKey = "CC100000207J90000000207";
+        BossJobDataEntity existingLocal = sampleJob(207L, "zhilian", mergeKey, "同名科技", "产品经理", "15-20K");
         existingLocal.setJobDescription(null);
         h.registerPlatformJobs("zhilian", existingLocal);
 
@@ -798,11 +801,11 @@ class PlatformCommSyncTest {
         // 模拟库外历史快照（带旧 /interview 列表链接），尚未关联本地岗时先认领形成活跃 comm: 轨
         h.registerPlatformJobs("zhilian");
         LocalDateTime now = LocalDateTime.now();
-        ingest(h, new FetchedCommItem("zhilian", "CC-MERGE", "CC-MERGE", "同名科技", "产品经理", "15-20K",
+        ingest(h, new FetchedCommItem("zhilian", mergeKey, mergeKey, "同名科技", "产品经理", "15-20K",
                 null, null, PlatformCommSyncService.COMM_INTERVIEW_INVITED, "邀面试", 0,
                 "面试邀请", true, now, now.toString(), "https://i.zhaopin.com/interview", "ZHILIAN_INTERVIEW"), now);
         PlatformCommSnapshotDto pending = h.syncService.loadPendingInboxItems().get(0);
-        assertEquals("https://www.zhaopin.com/jobdetail/CC-MERGE.htm", pending.getExternalUrl(),
+        assertEquals("https://www.zhaopin.com/jobdetail/" + mergeKey + ".htm", pending.getExternalUrl(),
                 "旧 /interview 列表链接带正式岗位 ID 时应自动升级为详情页 URL");
         var claimed = h.syncService.claimSnapshot(pending.getId());
         h.trackerService.updateTrackerById(claimed.getId(), ApplicationTrackerService.STAGE_INTERVIEWING, "一面", null, null, "新笔记");
@@ -816,11 +819,11 @@ class PlatformCommSyncTest {
             return new ZhilianService.UpsertObservationResult(entity, false, false, null);
         });
         ReflectionTestUtils.setField(h.syncService, "zhilianService", importer);
-        h.detailFetcher = () -> detail("CC-MERGE", null, "https://www.zhaopin.com/jobdetail/CC-MERGE.htm");
+        h.detailFetcher = () -> detail(mergeKey, null, "https://www.zhaopin.com/jobdetail/" + mergeKey + ".htm");
 
         h.syncService.enrichSnapshotJobDetail(pending.getId());
 
-        var merged = h.trackerService.getTrackerByJobKey("zhilian", "CC-MERGE");
+        var merged = h.trackerService.getTrackerByJobKey("zhilian", mergeKey);
         assertNotNull(merged, "活跃 comm 轨合并历史已移出的本地轨后仍应保持活跃状态");
         assertEquals(ApplicationTrackerService.STAGE_INTERVIEWING, merged.getStage());
         assertTrue(merged.getUserNotes().contains("新笔记") && merged.getUserNotes().contains("旧笔记"));
@@ -829,18 +832,23 @@ class PlatformCommSyncTest {
 
     @Test
     void detailUrlsRequireExpectedJobAndActualDescription() {
-        assertEquals("https://www.zhaopin.com/jobdetail/CC123.htm",
-                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("zhilian", "https://i.zhaopin.com/interview", "CC123"));
+        String validZlKey = "CC100000123J90000000123";
+        String otherZlKey = "CC100000999J90000000999";
+        assertEquals("https://www.zhaopin.com/jobdetail/" + validZlKey + ".htm",
+                PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("zhilian", "https://i.zhaopin.com/interview", validZlKey));
+        assertNull(PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("zhilian",
+                "https://www.zhaopin.com/jobdetail/CCL15310927014090186014.htm", "CCL15310927014090186014"),
+                "缺少 J 分隔符的畸形智联编号与坏链严禁解析为详情页");
         assertEquals("https://jobs.51job.com/all/123.html",
                 PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("job51", "/pc/jobdetail?jobId=123", "123"));
         assertNull(PlaywrightPlatformCommFetcher.resolveSingleJobDetailUrl("job51", "https://i.51job.com/userset/my_apply.php", null));
         var redirected = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom("zhilian",
                 Map.of("jobName", "另一个岗位", "jobDescription", "与原岗无关的正文"),
-                "https://www.zhaopin.com/jobdetail/CC999.htm", "CC123");
+                "https://www.zhaopin.com/jobdetail/" + otherZlKey + ".htm", validZlKey);
         assertEquals(PlatformCommFetcher.STATUS_ERROR, redirected.status());
         var headerOnly = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom("zhilian",
                 Map.of("jobName", "测试岗位", "jobDescription", "职位描述"),
-                "https://www.zhaopin.com/jobdetail/CC123.htm", "CC123");
+                "https://www.zhaopin.com/jobdetail/" + validZlKey + ".htm", validZlKey);
         assertEquals(PlatformCommFetcher.STATUS_ERROR, headerOnly.status());
     }
 
@@ -1150,13 +1158,16 @@ class PlatformCommSyncTest {
         assertEquals("https://i.zhaopin.com/schedule?component=interview", ivItems.get(0).externalUrl());
 
         // 2. 现网 cgate /imapi/imV2/getTalkList 字段映射 + jobResumeId 保守分层
+        String deliveredKey = "CC100000301J90000000301";
+        String prechatKey = "CC100000302J90000000302";
+        String rejectedKey = "CC100000303J90000000303";
         String liveTalkJson = """
                 {
                   "code": 200,
                   "data": [
                     {
                       "sessionid": "s-delivered",
-                      "jobNumber": "CC_DELIVERED",
+                      "jobNumber": "%s",
                       "jobResumeId": 987654321,
                       "companyName": "已投科技",
                       "jobName": "后端工程师",
@@ -1169,7 +1180,7 @@ class PlatformCommSyncTest {
                     },
                     {
                       "sessionid": "s-prechat",
-                      "jobNumber": "CC_PRECHAT",
+                      "jobNumber": "%s",
                       "jobResumeId": 0,
                       "companyName": "先聊聊科技",
                       "jobName": "系统架构师",
@@ -1182,7 +1193,7 @@ class PlatformCommSyncTest {
                     },
                     {
                       "sessionid": "s-rejected",
-                      "jobNumber": "CC_REJECTED",
+                      "jobNumber": "%s",
                       "jobResumeId": 12345,
                       "companyName": "筛掉科技",
                       "jobName": "运维开发",
@@ -1192,7 +1203,7 @@ class PlatformCommSyncTest {
                     }
                   ]
                 }
-                """;
+                """.formatted(deliveredKey, prechatKey, rejectedKey);
         var talkItems = PlaywrightPlatformCommFetcher.parseZhilianTalkListJson(liveTalkJson);
         assertEquals(3, talkItems.size());
         assertEquals("ZHILIAN_IM_DELIVERED", talkItems.get(0).rawSource());
@@ -1204,9 +1215,9 @@ class PlatformCommSyncTest {
 
         // 3. 保守回写本地已投递：仅 ZHILIAN_FEEDBACK / ZHILIAN_INTERVIEW / ZHILIAN_IM_DELIVERED 触发，普通 ZHILIAN_IM 绝不误标
         TestHarness h = createHarness(tempDir);
-        BossJobDataEntity localDelivered = sampleJob(301L, "zhilian", "CC_DELIVERED", "已投科技", "后端工程师", "15-20K");
+        BossJobDataEntity localDelivered = sampleJob(301L, "zhilian", deliveredKey, "已投科技", "后端工程师", "15-20K");
         localDelivered.setDeliveryStatus("未投递");
-        BossJobDataEntity localPrechat = sampleJob(302L, "zhilian", "CC_PRECHAT", "先聊聊科技", "系统架构师", "20-30K");
+        BossJobDataEntity localPrechat = sampleJob(302L, "zhilian", prechatKey, "先聊聊科技", "系统架构师", "20-30K");
         localPrechat.setDeliveryStatus("未投递");
         h.registerPlatformJobs("zhilian", localDelivered, localPrechat);
 
@@ -1335,28 +1346,29 @@ class PlatformCommSyncTest {
         TestHarness h = createHarness(tempDir);
         h.registerPlatformJobs("zhilian");
         LocalDateTime t1 = LocalDateTime.now().minusMinutes(5);
-        ingest(h, new FetchedCommItem("zhilian", "CC_KEEP_DELIV", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K",
+        String keepDelivKey = "CC100000801J90000000801";
+        ingest(h, new FetchedCommItem("zhilian", keepDelivKey, keepDelivKey, "保留凭证科技", "后端开发", "15-20K",
                 "王女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 1,
-                "看到你的简历了", true, t1, "刚刚", "https://www.zhaopin.com/jobdetail/CC_KEEP_DELIV.htm",
+                "看到你的简历了", true, t1, "刚刚", "https://www.zhaopin.com/jobdetail/" + keepDelivKey + ".htm",
                 "ZHILIAN_IM_DELIVERED"), t1);
-        ingest(h, new FetchedCommItem("zhilian", "CC_KEEP_DELIV", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K",
+        ingest(h, new FetchedCommItem("zhilian", keepDelivKey, keepDelivKey, "保留凭证科技", "后端开发", "15-20K",
                 "王女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 0,
-                "你好方便聊聊吗", true, t1.plusMinutes(2), "刚刚", "https://www.zhaopin.com/jobdetail/CC_KEEP_DELIV.htm",
+                "你好方便聊聊吗", true, t1.plusMinutes(2), "刚刚", "https://www.zhaopin.com/jobdetail/" + keepDelivKey + ".htm",
                 "ZHILIAN_IM"), t1.plusMinutes(2));
 
         var snap = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().stream()
-                .filter(s -> "CC_KEEP_DELIV".equals(s.getExternalThreadKey())).findFirst().orElseThrow();
+                .filter(s -> keepDelivKey.equals(s.getExternalThreadKey())).findFirst().orElseThrow();
         assertEquals("ZHILIAN_IM_DELIVERED", snap.getRawSource(), "普通聊天不得覆盖已确认的智联投递凭证");
 
         // 4. 该岗位后来采入本地库（仍未投递）后，下一次仅同步到普通 ZHILIAN_IM 时，应复用快照里已核实的投递凭证回写已投递
-        BossJobDataEntity laterScraped = sampleJob(801L, "zhilian", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K");
+        BossJobDataEntity laterScraped = sampleJob(801L, "zhilian", keepDelivKey, "保留凭证科技", "后端开发", "15-20K");
         laterScraped.setDeliveryStatus("未投递");
         h.registerPlatformJobs("zhilian", laterScraped);
         ZhilianService zlSvc2 = mock(ZhilianService.class);
         ReflectionTestUtils.setField(h.syncService, "zhilianService", zlSvc2);
-        ingest(h, new FetchedCommItem("zhilian", "CC_KEEP_DELIV", "CC_KEEP_DELIV", "保留凭证科技", "后端开发", "15-20K",
+        ingest(h, new FetchedCommItem("zhilian", keepDelivKey, keepDelivKey, "保留凭证科技", "后端开发", "15-20K",
                 "王女士", "HR", PlatformCommSyncService.COMM_REPLIED, "HR 已回复", 0,
-                "再聊一下", true, t1.plusMinutes(4), "刚刚", "https://www.zhaopin.com/jobdetail/CC_KEEP_DELIV.htm",
+                "再聊一下", true, t1.plusMinutes(4), "刚刚", "https://www.zhaopin.com/jobdetail/" + keepDelivKey + ".htm",
                 "ZHILIAN_IM"), t1.plusMinutes(4));
         verify(zlSvc2, times(1)).syncAlreadyDeliveredById(801L);
 
@@ -1652,17 +1664,18 @@ class PlatformCommSyncTest {
         PlatformRiskCooldown cooldown = mock(PlatformRiskCooldown.class);
         PlaywrightPlatformCommFetcher fetcher = fetcherOnPage("zhilian", page);
         ReflectionTestUtils.setField(fetcher, "platformRiskCooldown", cooldown);
-        String jobUrl = "https://www.zhaopin.com/jobdetail/CCL123.html";
+        String jobKey = "CCL1000000123J90000000123";
+        String jobUrl = "https://www.zhaopin.com/jobdetail/" + jobKey + ".html";
 
         when(page.url()).thenReturn("https://passport.zhaopin.com/login");
-        var login = fetcher.fetchSingleJobDetail("zhilian", jobUrl, "CCL123");
+        var login = fetcher.fetchSingleJobDetail("zhilian", jobUrl, jobKey);
         assertEquals(PlatformCommFetcher.STATUS_NOT_LOGGED_IN, login.status());
         verifyNoInteractions(cooldown);
 
         when(page.url()).thenReturn("https://www.zhaopin.com/security-check");
         when(page.navigate(eq(jobUrl), any(Page.NavigateOptions.class)))
                 .thenThrow(new com.microsoft.playwright.PlaywrightException("timeout after redirect"));
-        var verify = fetcher.fetchSingleJobDetail("zhilian", jobUrl, "CCL123");
+        var verify = fetcher.fetchSingleJobDetail("zhilian", jobUrl, jobKey);
         assertEquals(PlatformCommFetcher.STATUS_RISK_PAUSED, verify.status());
         verify(cooldown).recordPause(eq("zhilian"), any());
     }
@@ -4290,7 +4303,263 @@ class PlatformCommSyncTest {
                 ScoringModels.PLATFORM_JOB51, 174563375L, "174563375", detail);
         verify(job51Service).updateDetailFields(
                 174563375L, "完整 JD 正文", "杭州市余杭区", null, "[\"OSS\"]",
-                "https://jobs.51job.com/hangzhou/174563375.html", "3-5万", "杭州-余杭区", "王女士", "招聘经理");
+                "https://jobs.51job.com/hangzhou/174563375.html", "3-5万", "杭州-余杭区", "王女士", "招聘经理", "今日活跃");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void autoSyncTransientFailureBacksOffExponentiallyAndPageOpenQueuesWhenBrowserBusy(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        PlatformCommFetcher fetcher = mock(PlatformCommFetcher.class);
+        when(fetcher.isPlatformHot("zhilian")).thenReturn(true);
+        AtomicInteger calls = new AtomicInteger(0);
+        when(fetcher.fetchPlatformCommHot("zhilian")).thenAnswer(inv -> {
+            int n = calls.incrementAndGet();
+            if (n <= 4) {
+                throw new IllegalStateException("offline network failure #" + n);
+            }
+            return new FetchedCommBatch("zhilian", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of());
+        });
+        h.syncService.setCommFetcher(fetcher);
+
+        Map<String, LocalDateTime> failedMap =
+                (Map<String, LocalDateTime>) ReflectionTestUtils.getField(h.syncService, "lastFailedAttempt");
+        assertNotNull(failedMap);
+
+        // 第 1 次瞬断：30s 后允许快速重试（保障休眠唤醒恢复）
+        h.syncService.syncPlatformsQuietAuto(List.of("zhilian"), 15, "后台定时拉取");
+        assertEquals(1, calls.get());
+        failedMap.put("zhilian", LocalDateTime.now().minusSeconds(35));
+        assertEquals(List.of("zhilian"), h.syncService.findEligibleAutoSyncPlatforms(List.of("zhilian"), 15));
+
+        // 第 2 次连续失败：退避升至 180s，60s 后绝不再狂刷
+        h.syncService.syncPlatformsQuietAuto(List.of("zhilian"), 15, "后台定时拉取");
+        assertEquals(2, calls.get());
+        failedMap.put("zhilian", LocalDateTime.now().minusSeconds(65));
+        assertTrue(h.syncService.findEligibleAutoSyncPlatforms(List.of("zhilian"), 15).isEmpty(),
+                "连续 2 次瞬断后 65 秒内必须处于 180 秒退避窗，杜绝 60 秒死循环狂刷");
+        failedMap.put("zhilian", LocalDateTime.now().minusSeconds(185));
+        assertEquals(List.of("zhilian"), h.syncService.findEligibleAutoSyncPlatforms(List.of("zhilian"), 15));
+
+        // 第 3 次连续失败：退避升至 600s
+        h.syncService.syncPlatformsQuietAuto(List.of("zhilian"), 15, "后台定时拉取");
+        assertEquals(3, calls.get());
+        failedMap.put("zhilian", LocalDateTime.now().minusSeconds(300));
+        assertTrue(h.syncService.findEligibleAutoSyncPlatforms(List.of("zhilian"), 15).isEmpty(),
+                "连续 3 次瞬断后 300 秒内必须处于 600 秒退避窗");
+        failedMap.put("zhilian", LocalDateTime.now().minusSeconds(605));
+        assertEquals(List.of("zhilian"), h.syncService.findEligibleAutoSyncPlatforms(List.of("zhilian"), 15));
+
+        // 第 4 次连续失败：封顶回落到完整 intervalMinutes（15 分钟 = 900s）
+        h.syncService.syncPlatformsQuietAuto(List.of("zhilian"), 15, "后台定时拉取");
+        assertEquals(4, calls.get());
+        failedMap.put("zhilian", LocalDateTime.now().minusSeconds(700));
+        assertTrue(h.syncService.findEligibleAutoSyncPlatforms(List.of("zhilian"), 15).isEmpty(),
+                "连续 4 次瞬断后必须回落到完整 15 分钟周期");
+        failedMap.put("zhilian", LocalDateTime.now().minusSeconds(905));
+        assertEquals(List.of("zhilian"), h.syncService.findEligibleAutoSyncPlatforms(List.of("zhilian"), 15));
+
+        // 恢复成功后连败计数清零
+        var ok = h.syncService.syncPlatformsQuietAuto(List.of("zhilian"), 15, "后台定时拉取");
+        assertNotNull(ok);
+        assertEquals(1, ok.getSyncedPlatformsCount());
+        Map<String, Integer> failCounts =
+                (Map<String, Integer>) ReflectionTestUtils.getField(h.syncService, "consecutiveAutoTransientFailures");
+        assertNotNull(failCounts);
+        assertFalse(failCounts.containsKey("zhilian"), "恢复成功后应清零连续失败计数");
+
+        // 进页自动补拉遇浏览器忙碌：自动排队顺延而非直接丢弃；维护冻结期不排队
+        PlatformCommSyncService busyPageSync = mock(PlatformCommSyncService.class);
+        when(busyPageSync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncAfterScan(true).syncOnPageOpen(true).periodicEnabled(true)
+                .intervalMinutes(15).avoidInterruptingUser(true).build());
+        when(busyPageSync.isSyncRunning()).thenReturn(false);
+        when(busyPageSync.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of("zhilian"));
+        var coord = mock(com.zeqi.worker.scheduler.PlatformMonitorCoordinator.class);
+        when(coord.isMaintenanceFrozen()).thenReturn(false);
+        when(coord.isBrowserInUse()).thenReturn(true);
+        var busyScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(busyPageSync);
+        ReflectionTestUtils.setField(busyScheduler, "monitorCoordinator", coord);
+        try {
+            assertFalse(busyScheduler.triggerOnPageOpenAsync());
+            assertTrue(busyScheduler.hasDeferredPageOpenSync(), "浏览器忙碌时进页补拉必须排队顺延，不能静默丢弃");
+            assertNotNull(busyScheduler.getDeferredHint());
+            assertTrue(busyScheduler.getDeferredHint().contains("正忙"), busyScheduler.getDeferredHint());
+        } finally {
+            ReflectionTestUtils.invokeMethod(busyScheduler, "shutdown");
+        }
+
+        when(coord.isMaintenanceFrozen()).thenReturn(true);
+        var frozenScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(busyPageSync);
+        ReflectionTestUtils.setField(frozenScheduler, "monitorCoordinator", coord);
+        try {
+            assertFalse(frozenScheduler.triggerOnPageOpenAsync());
+            assertFalse(frozenScheduler.hasDeferredPageOpenSync(), "维护冻结期不应新排顺延任务");
+        } finally {
+            ReflectionTestUtils.invokeMethod(frozenScheduler, "shutdown");
+        }
+    }
+
+    @Test
+    void zhilianMalformedDetailUrlFallsBackToImOrScheduleInsteadOfBrokenJobdetail(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.now().minusMinutes(3);
+        String malformedKey = "CCL15310927014090186014";
+        ingest(h, new FetchedCommItem("zhilian", malformedKey, malformedKey, "畸形测试科技", "运维工程师", "10-15K",
+                "陈女士", "HR", PlatformCommSyncService.COMM_REPLIED, "已回复", 1,
+                "你好", true, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + malformedKey + ".htm", "ZHILIAN_IM"), now);
+        ingest(h, new FetchedCommItem("zhilian", "fb-" + malformedKey, malformedKey, "畸形反馈科技", "网络运维", "8-12K",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + malformedKey + ".htm", "ZHILIAN_FEEDBACK"), now);
+
+        var items = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        var imItem = items.stream().filter(i -> "畸形测试科技".equals(i.getCompanyName())).findFirst().orElseThrow();
+        var fbItem = items.stream().filter(i -> "畸形反馈科技".equals(i.getCompanyName())).findFirst().orElseThrow();
+        assertEquals("https://i.zhaopin.com/im", imItem.getExternalUrl(), "畸形编号 IM 必须回退智联聊天页");
+        assertEquals("https://i.zhaopin.com/schedule", fbItem.getExternalUrl(), "畸形编号反馈必须回退智联求职进展页");
+    }
+
+    @Test
+    void bossFriendListAndResolveChatUrlBuildVerifiedDeepLinksWithoutUsingEncryptJobId() {
+        String json = """
+                {
+                  "code": 0,
+                  "zpData": {
+                    "result": [
+                      {
+                        "uid": 10001,
+                        "encryptBossId": "a1b2c3d4e5f6g7h8i9j0k1l2m3n~",
+                        "encryptJobId": "jobEnc11223344556677889900a~",
+                        "brandName": "示例云科",
+                        "jobName": "Linux运维",
+                        "name": "陈女士",
+                        "title": "招聘主管",
+                        "unreadMsgCount": 0,
+                        "lastMessageInfo": {"showText": "方便发下简历吗", "fromId": 10001, "msgTime": 1798080000000}
+                      },
+                      {
+                        "uid": 10002,
+                        "encryptBossId": "z9y8x7w6v5u4t3s2r1q0p9o8n7m~",
+                        "encryptJobId": "",
+                        "brandName": "示例数智",
+                        "name": "林先生",
+                        "title": "技术总监",
+                        "unreadMsgCount": 1,
+                        "lastMessageInfo": {"showText": "你好", "fromId": 10002, "msgTime": 1798080060000}
+                      }
+                    ]
+                  }
+                }
+                """;
+        List<FetchedCommItem> items = PlaywrightPlatformCommFetcher.parseBossFriendListJson(json, Set.of());
+        assertEquals(2, items.size());
+
+        FetchedCommItem withJob = items.get(0);
+        assertEquals("jobEnc11223344556677889900a~:a1b2c3d4e5f6g7h8i9j0k1l2m3n~", withJob.externalThreadKey());
+        assertEquals("https://www.zhipin.com/job_detail/jobEnc11223344556677889900a~.html", withJob.externalUrl());
+
+        PlatformCommSnapshotEntity snapWithJob = new PlatformCommSnapshotEntity();
+        snapWithJob.setPlatform(ScoringModels.PLATFORM_BOSS);
+        snapWithJob.setExternalThreadKey(withJob.externalThreadKey());
+        snapWithJob.setExternalJobKey(withJob.externalJobKey());
+        snapWithJob.setExternalUrl(withJob.externalUrl());
+        assertEquals("https://www.zhipin.com/web/geek/chat?id=a1b2c3d4e5f6g7h8i9j0k1l2m3n~",
+                PlatformCommSyncService.resolveChatUrl(snapWithJob));
+        assertTrue(PlatformCommSyncService.isBossChatDeepLinkUrl(PlatformCommSyncService.resolveChatUrl(snapWithJob)));
+
+        FetchedCommItem bossOnly = items.get(1);
+        assertEquals("boss:z9y8x7w6v5u4t3s2r1q0p9o8n7m~", bossOnly.externalThreadKey());
+        assertEquals("https://www.zhipin.com/web/geek/chat?id=z9y8x7w6v5u4t3s2r1q0p9o8n7m~", bossOnly.externalUrl());
+
+        // 无招聘者 ID 的旧快照仅退回聊天列表，不得误用 encryptJobId
+        PlatformCommSnapshotEntity jobIdOnly = new PlatformCommSnapshotEntity();
+        jobIdOnly.setPlatform(ScoringModels.PLATFORM_BOSS);
+        jobIdOnly.setExternalThreadKey("jobEncOnly123456");
+        jobIdOnly.setExternalJobKey("jobEncOnly123456");
+        jobIdOnly.setExternalUrl("https://www.zhipin.com/job_detail/jobEncOnly123456.html");
+        assertEquals("https://www.zhipin.com/web/geek/chat", PlatformCommSyncService.resolveChatUrl(jobIdOnly));
+        assertFalse(PlatformCommSyncService.isBossChatDeepLinkUrl(PlatformCommSyncService.resolveChatUrl(jobIdOnly)));
+
+        // 反例：任意伪前缀（如 row:12345）、旧 URL 误把岗位 ID 填进 ?id=、非官方域名或错误路径均必须拒绝
+        PlatformCommSnapshotEntity pseudoRowKey = new PlatformCommSnapshotEntity();
+        pseudoRowKey.setPlatform(ScoringModels.PLATFORM_BOSS);
+        pseudoRowKey.setExternalThreadKey("row:12345");
+        assertEquals("https://www.zhipin.com/web/geek/chat", PlatformCommSyncService.resolveChatUrl(pseudoRowKey),
+                "row:12345 绝不可被误转为 ?id=12345");
+
+        PlatformCommSnapshotEntity pollutedJobIdUrl = new PlatformCommSnapshotEntity();
+        pollutedJobIdUrl.setPlatform(ScoringModels.PLATFORM_BOSS);
+        pollutedJobIdUrl.setExternalJobKey("encJobWrong8899");
+        pollutedJobIdUrl.setExternalUrl("https://www.zhipin.com/web/geek/chat?id=encJobWrong8899");
+        assertFalse(PlatformCommSyncService.isBossChatDeepLinkUrl(pollutedJobIdUrl.getExternalUrl(), "encJobWrong8899"));
+        assertEquals("https://www.zhipin.com/web/geek/chat", PlatformCommSyncService.resolveChatUrl(pollutedJobIdUrl),
+                "旧链接误把 externalJobKey 填进 ?id= 时不得继续透出");
+
+        assertFalse(PlatformCommSyncService.isBossChatDeepLinkUrl("https://evil.example.com/web/geek/chat?id=encBoss12345"));
+        assertFalse(PlatformCommSyncService.isBossChatDeepLinkUrl("https://www.zhipin.com/web/geek/jobs?id=encBoss12345"));
+    }
+
+    @Test
+    void zhilianLinkInvalidInCommCenterUnifiedWithBriefAndPageOpenDeferralCoalescesRepeatedTriggers(@TempDir Path tempDir) throws Exception {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.now().minusMinutes(5);
+        String deadKeyIm = "CCL1530910270J40901860014";
+        String deadKeyFb = "CCL1530910270J40901860015";
+        ingest(h, new FetchedCommItem("zhilian", deadKeyIm, deadKeyIm, "已删IM公司", "运维工程师", "10-15K",
+                "李女士", "HR", PlatformCommSyncService.COMM_REPLIED, "已回复", 1,
+                "方便沟通吗", true, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + deadKeyIm + ".htm", "ZHILIAN_IM"), now);
+        ingest(h, new FetchedCommItem("zhilian", deadKeyFb, deadKeyFb, "已删反馈公司", "系统运维", "10-15K",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + deadKeyFb + ".htm", "ZHILIAN_FEEDBACK"), now);
+
+        // 模拟核验 404 后标记 LINK_INVALID（区别于客观停招 CLOSED_CONFIRMED）
+        PlatformCommSnapshotMapper snapMapper = (PlatformCommSnapshotMapper) ReflectionTestUtils.getField(h.syncService, "snapshotMapper");
+        assertNotNull(snapMapper);
+        snapMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<PlatformCommSnapshotEntity>()
+                .in("external_job_key", List.of(deadKeyIm, deadKeyFb))
+                .set("job_availability_status", PlatformCommSyncService.AVAIL_LINK_INVALID)
+                .set("job_availability_note", "该智联原岗链接返回 404（待核对）"));
+
+        var items = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        var imDto = items.stream().filter(i -> "已删IM公司".equals(i.getCompanyName())).findFirst().orElseThrow();
+        var fbDto = items.stream().filter(i -> "已删反馈公司".equals(i.getCompanyName())).findFirst().orElseThrow();
+
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, imDto.getJobAvailabilityStatus());
+        assertFalse(imDto.isHasDirectDetailUrl(), "已标记 LINK_INVALID 的智联 IM 在沟通中心不得再标 hasDirectDetailUrl=true");
+        assertEquals("https://i.zhaopin.com/im", imDto.getExternalUrl(), "已标记 LINK_INVALID 的智联 IM 必须统一回退聊天页");
+
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, fbDto.getJobAvailabilityStatus());
+        assertFalse(fbDto.isHasDirectDetailUrl());
+        assertEquals("https://i.zhaopin.com/schedule", fbDto.getExternalUrl(), "已标记 LINK_INVALID 的非 IM 智联记录必须统一回退求职进展");
+
+        // 重复进页触发顺延任务时必须合并到最早任务，不可取消重置倒计时
+        PlatformCommSyncService busySync = mock(PlatformCommSyncService.class);
+        when(busySync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(15).avoidInterruptingUser(true).build());
+        when(busySync.isSyncRunning()).thenReturn(true);
+        when(busySync.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of("boss"));
+        var scheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(busySync);
+        try {
+            assertFalse(scheduler.triggerOnPageOpenAsync());
+            @SuppressWarnings("unchecked")
+            Map<String, java.util.concurrent.ScheduledFuture<?>> pending =
+                    (Map<String, java.util.concurrent.ScheduledFuture<?>>) ReflectionTestUtils.getField(scheduler, "pendingAfterScan");
+            assertNotNull(pending);
+            var firstFuture = pending.get("__PAGE_OPEN__");
+            assertNotNull(firstFuture);
+
+            assertFalse(scheduler.triggerOnPageOpenAsync());
+            var secondFuture = pending.get("__PAGE_OPEN__");
+            assertSame(firstFuture, secondFuture, "重复进页触发必须合并已有待执行顺延任务，不得取消重置倒计时");
+            assertFalse(firstFuture.isCancelled());
+
+            // 重试达上限时必须清空滞留提示，交还定时巡检
+            ReflectionTestUtils.invokeMethod(scheduler, "scheduleDeferredPageOpenSync", 4, 0L);
+            Thread.sleep(150L);
+            assertNull(scheduler.getDeferredHint(), "顺延重试达上限后必须清除界面顺延提示，避免持续承诺空闲即补拉");
+        } finally {
+            ReflectionTestUtils.invokeMethod(scheduler, "shutdown");
+        }
     }
 
     private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {

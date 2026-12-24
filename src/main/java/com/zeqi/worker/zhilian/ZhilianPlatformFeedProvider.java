@@ -486,7 +486,9 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                 }
                 if (jobKey == null || !jobKey.matches("[A-Za-z0-9_-]{1,128}")) continue;
                 if (url == null || url.isBlank()) {
-                    url = "https://www.zhaopin.com/jobdetail/" + jobKey.trim() + ".htm";
+                    url = com.zeqi.application.scoring.platform.ZhilianJobKey.canonicalDetailUrl(jobKey);
+                } else if (com.zeqi.application.scoring.platform.ZhilianJobKey.isBrokenDetailUrl(url)) {
+                    url = com.zeqi.application.scoring.platform.ZhilianJobKey.canonicalDetailUrl(jobKey);
                 }
                 String jobName = PlatformWebReadUtils.firstText(node, "jobName", "positionName", "name", "title");
                 String companyName = PlatformWebReadUtils.firstText(node, "companyName", "orgName");
@@ -708,7 +710,9 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                         PlatformWebReadUtils.firstNonBlank(title, "智联收藏岗位"),
                         PlatformWebReadUtils.firstNonBlank(company, "未知公司"),
                         str(m.get("salary")), null, null, null, null, null, null, null, null, null,
-                        PlatformWebReadUtils.firstNonBlank(str(m.get("url")), "https://www.zhaopin.com/jobdetail/" + key + ".htm"),
+                        PlatformWebReadUtils.firstNonBlank(
+                                com.zeqi.application.scoring.platform.ZhilianJobKey.isBrokenDetailUrl(str(m.get("url"))) ? null : str(m.get("url")),
+                                com.zeqi.application.scoring.platform.ZhilianJobKey.canonicalDetailUrl(key)),
                         null,
                         Boolean.TRUE.equals(m.get("closed"))
                 ));

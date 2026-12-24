@@ -18,6 +18,7 @@ import com.zeqi.application.scoring.platform.Job51PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.LiepinPlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.platform.ZhilianJobKey;
 import com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
@@ -662,8 +663,9 @@ public class StarredJobService {
                 e.setJobDescription(c.getJobDescription());
                 e.setJdComplete(c.isHasFullJd() ? 1 : 0);
                 e.setJobLabels(labelsJson);
-                e.setJobLink(isNonBlank(c.getJobUrl()) ? c.getJobUrl().trim()
-                        : ("https://www.zhaopin.com/jobdetail/" + jobId + ".htm"));
+                String validZhilianUrl = ZhilianJobKey.extractDetailNumberFromUrl(c.getJobUrl()) != null
+                        ? c.getJobUrl().trim() : null;
+                e.setJobLink(validZhilianUrl != null ? validZhilianUrl : ZhilianJobKey.canonicalDetailUrl(jobId));
                 e.setLongitude(c.getLongitude());
                 e.setLatitude(c.getLatitude());
                 e.setDeliveryStatus("未投递");

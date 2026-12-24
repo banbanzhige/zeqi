@@ -1657,8 +1657,17 @@ public class PlaywrightManager {
         if (initialState == BossLoginState.SIGNED_IN) {
             setLoginStatus("boss", true);
             syncAuthCookiesIfRotated("boss", "boss init sync", false);
-        } else {
+        } else if (initialState == BossLoginState.SIGNED_OUT) {
             setLoginStatus("boss", false);
+        } else {
+            String initUrl = safePageUrl(bossPage);
+            boolean transientUnreachable = !navigateSuccess
+                    || (initUrl != null && initUrl.toLowerCase(Locale.ROOT).startsWith("chrome-error://"));
+            if (transientUnreachable && hasActivePlatformAuthCookie("boss") && !needsFreshPlatformAuth("boss")) {
+                log.warn("Boss直聘初始化页面暂不可达（当前页={}），本地鉴权凭证仍有效，暂不误判登录失效", stripUrlQuery(initUrl));
+            } else {
+                setLoginStatus("boss", false);
+            }
         }
         // 设置登录状态监控
         setupLoginMonitoring(bossPage);

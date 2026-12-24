@@ -294,7 +294,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (targetKey == null) {
             if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)
                     && (ZhilianJobKey.isNumericOnlyJobId(externalJobKey)
-                    || ZhilianJobKey.isBrokenNumericDetailUrl(rawJobUrl))) {
+                    || ZhilianJobKey.isBrokenDetailUrl(rawJobUrl)
+                    || (!isBlank(externalJobKey) && !ZhilianJobKey.isValidDetailJobNumber(externalJobKey)))) {
                 return FetchedJobDetail.linkInvalid(
                         "该智联记录缺少完整职位编号，原链接不可直接打开（请先点击「同步进展」尝试补齐，或前往智联求职进展核对）");
             }
@@ -328,7 +329,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (targetKey == null) {
             if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)
                     && (ZhilianJobKey.isNumericOnlyJobId(externalJobKey)
-                    || ZhilianJobKey.isBrokenNumericDetailUrl(rawJobUrl))) {
+                    || ZhilianJobKey.isBrokenDetailUrl(rawJobUrl)
+                    || (!isBlank(externalJobKey) && !ZhilianJobKey.isValidDetailJobNumber(externalJobKey)))) {
                 return FetchedJobDetail.linkInvalid(
                         "该智联记录缺少完整职位编号，原链接不可直接打开（请先点击「同步进展」尝试补齐，或前往智联求职进展核对）");
             }
@@ -857,6 +859,31 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               const closed = !notFound && !hasActiveApply && statusLines.some(line => closedPattern.test(line));
               const labels = Array.from(document.querySelectorAll('.t1 span, .jtag span')).map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
               const msgParts = txt('.msg.ltype').split('|').map(s => s.trim()).filter(Boolean);
+              const cleanSep = (s) => (s || '').replace(/^[\\s·•・|/]+|[\\s·•・|/]+$/g, '').trim();
+              const activeRe = /^(?:(?:刚刚|今日|本日|昨日|昨天|本周|本月|当前|近期|最近|近[一二两三四五六七\\d]+(?:日|天|周|月)|\\d+\\s*(?:秒|分钟|小时|天|日|周|个月)前)?(?:活跃|在线)|活跃(?:中|度高)?)$/;
+              // [PIT-11] 51job 详情页登录前后旧 .hr-name/.hr-title/.hr-active 均为 0，现网「职位招聘官」统一为 .hr-card .ict .iname 与 .itag span.at（2026-12-24 真机实证）
+              const hrCard = document.querySelector('.hr-card');
+              const cardTxt = (sel) => {
+                const el = hrCard ? hrCard.querySelector(sel) : null;
+                return el ? (el.innerText || el.textContent || '').trim() : '';
+              };
+              const cardHrName = cleanSep(cardTxt('.ict .iname') || cardTxt('.iname'));
+              let hrTagNodes = hrCard ? Array.from(hrCard.querySelectorAll('.ict .itag span.at')) : [];
+              if (!hrTagNodes.length && hrCard) hrTagNodes = Array.from(hrCard.querySelectorAll('.itag span.at'));
+              let hrTagParts = hrTagNodes.slice(0, 4).map(el => cleanSep(el.textContent || '')).filter(Boolean);
+              if (!hrTagParts.length && hrCard) {
+                const rawTag = cardTxt('.ict .itag') || cardTxt('.itag');
+                if (rawTag) hrTagParts = rawTag.split(/[·•・|]/).map(cleanSep).filter(Boolean);
+              }
+              let cardHrTitle = '';
+              let cardHrActive = '';
+              if (hrTagParts.length >= 2) {
+                cardHrTitle = hrTagParts[0];
+                cardHrActive = hrTagParts[1];
+              } else if (hrTagParts.length === 1) {
+                if (activeRe.test(hrTagParts[0].replace(/\\s+/g, ''))) cardHrActive = hrTagParts[0];
+                else cardHrTitle = hrTagParts[0];
+              }
               return {
                 closed,
                 notFound,
@@ -867,9 +894,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 degree: msgParts[2] || '',
                 companyName: txt('.cname a, .com_name'),
                 companyAddress: txt('.bmsg.inbox p.fp'),
-                hrName: txt('.hr-name'),
-                hrPosition: txt('.hr-title'),
-                hrActiveStatus: txt('.hr-active'),
+                hrName: cardHrName || cleanSep(txt('.hr-name')),
+                hrPosition: cardHrTitle || cleanSep(txt('.hr-title')),
+                hrActiveStatus: cardHrActive || cleanSep(txt('.hr-active')),
                 jobDescription: descText,
                 jobLabels: labels.join(',')
               };
@@ -1169,9 +1196,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                     commStatus = PlatformCommSyncService.COMM_APPLIED;
                 }
 
+                // [PIT-10] Boss 无岗纯聊天会话使用 `/web/geek/chat?id=<encryptBossId>` 深链直达具体会话，严禁拼入 encryptJobId（2026-12-24 真机实证）
                 String bossDetailUrl = !isBlank(encryptJobId)
                         ? ("https://www.zhipin.com/job_detail/" + encryptJobId.trim() + ".html")
-                        : "https://www.zhipin.com/web/geek/chat";
+                        : PlatformCommSyncService.buildBossChatUrl(encryptBossId);
 
                 out.add(new FetchedCommItem(
                         ScoringModels.PLATFORM_BOSS,

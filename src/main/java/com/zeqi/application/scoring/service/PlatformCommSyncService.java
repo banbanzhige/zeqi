@@ -47,6 +47,9 @@ import org.springframework.context.annotation.DependsOn;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -122,6 +125,11 @@ public class PlatformCommSyncService {
 
     public static final long DEFAULT_COOLDOWN_SECONDS = 180L;
     private static final long FAILED_ATTEMPT_COOLDOWN_SECONDS = 30L;
+    private static final long[] AUTO_TRANSIENT_FAILURE_BACKOFF_SECONDS = {
+            FAILED_ATTEMPT_COOLDOWN_SECONDS,
+            180L,
+            600L
+    };
     private static final DateTimeFormatter TS_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
 
     public static final String CFG_AUTO_SYNC_AFTER_SCAN = "OFFERS_AUTO_SYNC_AFTER_SCAN";
@@ -208,6 +216,7 @@ public class PlatformCommSyncService {
     private final AtomicBoolean syncRunning = new AtomicBoolean(false);
     private final AtomicBoolean detailFetchRunning = new AtomicBoolean(false);
     private final Map<String, LocalDateTime> lastFailedAttempt = new ConcurrentHashMap<>();
+    private final Map<String, Integer> consecutiveAutoTransientFailures = new ConcurrentHashMap<>();
     private volatile long cooldownSeconds = DEFAULT_COOLDOWN_SECONDS;
     private volatile LocalDateTime lastAutoSyncAt;
     private volatile String lastAutoSyncMessage;
@@ -336,8 +345,11 @@ public class PlatformCommSyncService {
         for (String platform : targets) {
             if (!isAutoSyncPlatformAvailable(platform)) continue;
             LocalDateTime failedAt = lastFailedAttempt.get(platform);
-            if (failedAt != null && Math.max(0L, Duration.between(failedAt, now).getSeconds()) < FAILED_ATTEMPT_COOLDOWN_SECONDS) {
-                continue;
+            if (failedAt != null) {
+                long retryWaitSeconds = resolveAutoFailureBackoffSeconds(platform, minSeconds);
+                if (Math.max(0L, Duration.between(failedAt, now).getSeconds()) < retryWaitSeconds) {
+                    continue;
+                }
             }
             LocalDateTime lastAttempt = lastAutoAttemptAt.get(platform);
             if (lastAttempt != null && Math.max(0L, Duration.between(lastAttempt, now).getSeconds()) < minSeconds) continue;
@@ -381,13 +393,13 @@ public class PlatformCommSyncService {
                 try {
                     batch = commFetcher.fetchPlatformCommHot(platform);
                 } catch (Exception ex) {
-                    // 瞬时网络/休眠唤醒重建异常仅进入短失败冷却，绝不写入完整周期 lastAutoAttemptAt 锁死 15~60 分钟。
+                    // 瞬时网络/休眠唤醒重建异常按指数退避冷却：首次 30 秒快速重试（避免休眠唤醒锁死整周期），连败后逐步拉长至完整间隔防高频轰炸。
                     log.debug("自动只读同步 {} 进展异常（静默跳过）: {}", platform, ex.getMessage());
-                    lastFailedAttempt.put(platform, LocalDateTime.now());
+                    recordAutoTransientFailure(platform, LocalDateTime.now());
                     continue;
                 }
                 if (batch == null) {
-                    lastFailedAttempt.put(platform, LocalDateTime.now());
+                    recordAutoTransientFailure(platform, LocalDateTime.now());
                     continue;
                 }
                 if (!session.current()) continue;
@@ -398,10 +410,13 @@ public class PlatformCommSyncService {
                     LocalDateTime completedAt = LocalDateTime.now();
                     boolean transientFailure = PlatformCommFetcher.STATUS_ERROR.equals(batch.status())
                             || PlatformCommFetcher.STATUS_BROWSER_BUSY.equals(batch.status());
-                    if (!PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
-                        lastFailedAttempt.put(platform, completedAt);
-                    }
-                    if (!transientFailure) {
+                    if (transientFailure) {
+                        recordAutoTransientFailure(platform, completedAt);
+                    } else {
+                        consecutiveAutoTransientFailures.remove(platform);
+                        if (!PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
+                            lastFailedAttempt.put(platform, completedAt);
+                        }
                         lastAutoAttemptAt.put(platform, completedAt);
                     }
                     int keptFetched = prevState != null && prevState.getFetchedCount() != null ? prevState.getFetchedCount() : 0;
@@ -415,6 +430,7 @@ public class PlatformCommSyncService {
                 LocalDateTime completedAt = LocalDateTime.now();
                 lastAutoAttemptAt.put(platform, completedAt);
                 lastFailedAttempt.remove(platform);
+                consecutiveAutoTransientFailures.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
                 totalAutoAdvanced += stats.autoAdvancedCount();
@@ -448,6 +464,23 @@ public class PlatformCommSyncService {
         } finally {
             syncRunning.set(false);
         }
+    }
+
+    private void recordAutoTransientFailure(String platform, LocalDateTime at) {
+        if (platform == null || platform.isBlank()) return;
+        lastFailedAttempt.put(platform, at != null ? at : LocalDateTime.now());
+        consecutiveAutoTransientFailures.merge(platform, 1, Integer::sum);
+    }
+
+    private long resolveAutoFailureBackoffSeconds(String platform, long minIntervalSeconds) {
+        int failures = consecutiveAutoTransientFailures.getOrDefault(platform, 0);
+        if (failures <= 0) {
+            return FAILED_ATTEMPT_COOLDOWN_SECONDS;
+        }
+        long stepSeconds = failures <= AUTO_TRANSIENT_FAILURE_BACKOFF_SECONDS.length
+                ? AUTO_TRANSIENT_FAILURE_BACKOFF_SECONDS[failures - 1]
+                : minIntervalSeconds;
+        return Math.min(Math.max(FAILED_ATTEMPT_COOLDOWN_SECONDS, stepSeconds), Math.max(FAILED_ATTEMPT_COOLDOWN_SECONDS, minIntervalSeconds));
     }
 
     private static int clampIntervalMinutes(int raw) {
@@ -526,6 +559,7 @@ public class PlatformCommSyncService {
                 }
                 if (!commFetcher.isPlatformLoggedIn(platform) && !commFetcher.hasPlatformSavedSession(platform)) {
                     lastFailedAttempt.remove(platform);
+                    consecutiveAutoTransientFailures.remove(platform);
                     saveSyncState(session, platform, prevState, PlatformCommFetcher.STATUS_NOT_LOGGED_IN,
                             "未登录，已跳过", 0, prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0,
                             0, countPendingByPlatform(platform), now, false);
@@ -566,6 +600,7 @@ public class PlatformCommSyncService {
 
                 IngestStats stats = ingestPlatformBatch(platform, batch, now, session);
                 lastFailedAttempt.remove(platform);
+                consecutiveAutoTransientFailures.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
                 totalAutoAdvanced += stats.autoAdvancedCount();
@@ -2208,7 +2243,7 @@ public class PlatformCommSyncService {
         if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null) {
             job51Service.updateDetailFields(rowId, detail.jobDescription(), detail.companyAddress(), null,
                     detail.jobLabels(), detail.jobUrl(), detail.salary(), detail.location(),
-                    detail.hrName(), detail.hrPosition());
+                    detail.hrName(), detail.hrPosition(), detail.hrActiveStatus());
             return;
         }
         if (ScoringModels.PLATFORM_WPIN.equals(platform) && wpinService != null) {
@@ -2900,7 +2935,9 @@ public class PlatformCommSyncService {
             LocalDateTime now
     ) {
         String preview = clampPreview(item.lastMessagePreview(), 140);
-        String extUrl = resolveUpsertExternalUrl(platform, externalJobKey, item.externalUrl(), existing);
+        boolean hasZhilianIm = ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                && (hasRealZhilianImChat(existing) || item.hasImChat() || isZhilianImSource(item.rawSource()));
+        String extUrl = resolveUpsertExternalUrl(platform, externalJobKey, item.externalUrl(), existing, hasZhilianIm);
         int sender = lastMessageSender(item);
         boolean incomingFromHr = sender == MESSAGE_FROM_HR;
         String incomingEvidence = normalizeInterviewEvidence(item.interviewEvidence());
@@ -3099,7 +3136,8 @@ public class PlatformCommSyncService {
             String platform,
             String externalJobKey,
             String rawIncomingUrl,
-            PlatformCommSnapshotEntity existing
+            PlatformCommSnapshotEntity existing,
+            boolean hasZhilianIm
     ) {
         String incoming = !isBlank(rawIncomingUrl) ? rawIncomingUrl.trim() : "";
         if (ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
@@ -3114,10 +3152,10 @@ public class PlatformCommSyncService {
             if (ZhilianJobKey.extractDetailNumberFromUrl(existingUrl) != null) {
                 return existingUrl;
             }
-            if (!incoming.isEmpty() && !ZhilianJobKey.isBrokenNumericDetailUrl(incoming)) {
+            if (!incoming.isEmpty() && !ZhilianJobKey.isBrokenDetailUrl(incoming)) {
                 return incoming;
             }
-            return defaultPlatformCommUrl(platform);
+            return hasZhilianIm ? "https://i.zhaopin.com/im" : defaultPlatformCommUrl(platform);
         }
         return !incoming.isEmpty() ? incoming : defaultPlatformCommUrl(platform);
     }
@@ -3446,6 +3484,105 @@ public class PlatformCommSyncService {
         return !isBlank(e.getExternalUrl()) && e.getExternalUrl().contains("/im");
     }
 
+    private static final Pattern BOSS_ENCRYPT_ID_PATTERN = Pattern.compile("^(?=.*[A-Za-z])[A-Za-z0-9._~+/=-]{6,128}$");
+    private static final Pattern BOSS_THREAD_JOB_PREFIX_PATTERN = Pattern.compile("^(?=.*[A-Za-z])[A-Za-z0-9._~-]{6,128}$");
+    private static final Set<String> BOSS_DISALLOWED_THREAD_PREFIXES = Set.of(
+            "row", "id", "job", "thread", "msg", "chat", "item", "key", "snapshot", "unknown", "record", "user"
+    );
+
+    // [PIT-10] Boss `/web/geek/chat` 仅认 `?id=<encryptBossId>` 深链（无需 securityId），严禁把 encryptJobId 拼入 `?id=`（2026-12-24 真机实证）
+    public static boolean isBossChatDeepLinkUrl(String rawUrl) {
+        return isBossChatDeepLinkUrl(rawUrl, null);
+    }
+
+    public static boolean isBossChatDeepLinkUrl(String rawUrl, String externalJobKey) {
+        if (isBlank(rawUrl)) return false;
+        String trimmed = rawUrl.trim();
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (Exception ignored) {
+            return false;
+        }
+        String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.ROOT) : "";
+        if (!"https".equals(scheme) && !"http".equals(scheme)) return false;
+        if (uri.getRawUserInfo() != null) return false;
+        String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.ROOT) : "";
+        if (!"www.zhipin.com".equals(host) && !"zhipin.com".equals(host)) return false;
+        String path = uri.getPath() != null ? uri.getPath() : "";
+        if (!"/web/geek/chat".equals(path) && !"/web/geek/chat/".equals(path)) return false;
+        String query = uri.getRawQuery();
+        if (isBlank(query)) return false;
+        String cleanJobKey = (!isBlank(externalJobKey) && !externalJobKey.contains(":")) ? externalJobKey.trim() : null;
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && "id".equals(pair.substring(0, eq).trim())) {
+                String rawVal = pair.substring(eq + 1).trim();
+                if (rawVal.isEmpty()) continue;
+                String decoded;
+                try {
+                    decoded = java.net.URLDecoder.decode(rawVal, StandardCharsets.UTF_8).trim();
+                } catch (Exception ignored) {
+                    return false;
+                }
+                if (!BOSS_ENCRYPT_ID_PATTERN.matcher(decoded).matches()) return false;
+                if (cleanJobKey != null && decoded.equals(cleanJobKey)) return false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static String buildBossChatUrl(String encryptBossId) {
+        if (isBlank(encryptBossId)) return defaultPlatformCommUrl(ScoringModels.PLATFORM_BOSS);
+        String trimmed = encryptBossId.trim();
+        if (!BOSS_ENCRYPT_ID_PATTERN.matcher(trimmed).matches()) {
+            return defaultPlatformCommUrl(ScoringModels.PLATFORM_BOSS);
+        }
+        String encoded = URLEncoder.encode(trimmed, StandardCharsets.UTF_8).replace("%7E", "~");
+        return defaultPlatformCommUrl(ScoringModels.PLATFORM_BOSS) + "?id=" + encoded;
+    }
+
+    /**
+     * 仅从合法 Boss 线程键（`boss:<encryptBossId>` 或 `<encryptJobId>:<encryptBossId>`）提取招聘者加密 ID；
+     * 拒绝任意伪前缀（如 `row:12345`）、纯数字或与 `externalJobKey` 相同的岗位编号，严防触发官网「该boss不在好友列表」。
+     */
+    public static String extractBossEncryptBossId(PlatformCommSnapshotEntity e) {
+        if (e == null) return null;
+        String jobKey = !isBlank(e.getExternalJobKey()) ? e.getExternalJobKey().trim() : null;
+        String fromThread = extractBossEncryptIdFromCompositeKey(e.getExternalThreadKey(), jobKey);
+        if (fromThread != null) return fromThread;
+        return extractBossEncryptIdFromCompositeKey(e.getMatchedJobKey(), jobKey);
+    }
+
+    private static String extractBossEncryptIdFromCompositeKey(String compositeKey, String externalJobKey) {
+        if (isBlank(compositeKey)) return null;
+        String trimmed = compositeKey.trim();
+        int firstColon = trimmed.indexOf(':');
+        if (firstColon <= 0 || firstColon != trimmed.lastIndexOf(':') || firstColon >= trimmed.length() - 1) {
+            return null;
+        }
+        String prefix = trimmed.substring(0, firstColon).trim();
+        String candidate = trimmed.substring(firstColon + 1).trim();
+        if (!BOSS_ENCRYPT_ID_PATTERN.matcher(candidate).matches()) return null;
+        String cleanJobKey = (!isBlank(externalJobKey) && !externalJobKey.contains(":")) ? externalJobKey.trim() : null;
+        if (cleanJobKey != null && candidate.equals(cleanJobKey)) {
+            return null;
+        }
+        boolean validPrefix = "boss".equalsIgnoreCase(prefix)
+                || (cleanJobKey != null && prefix.equals(cleanJobKey))
+                || (BOSS_THREAD_JOB_PREFIX_PATTERN.matcher(prefix).matches()
+                && !BOSS_DISALLOWED_THREAD_PREFIXES.contains(prefix.toLowerCase(Locale.ROOT)));
+        return validPrefix ? candidate : null;
+    }
+
+    /** 智联详情链接失效/畸形时的统一回退地址（与每日简报、沟通中心共用）：有真实 IM 退聊天页，否则退求职进展。 */
+    public static String resolveInvalidZhilianFallbackUrl(PlatformCommSnapshotEntity e) {
+        return hasRealZhilianImChat(e)
+                ? "https://i.zhaopin.com/im"
+                : defaultPlatformCommUrl(ScoringModels.PLATFORM_ZHILIAN);
+    }
+
     public static String resolveChatUrl(PlatformCommSnapshotEntity e) {
         if (e == null) return "";
         String platform = ScoringModels.normalizePlatform(e.getPlatform());
@@ -3467,8 +3604,15 @@ public class PlatformCommSyncService {
                 default -> defaultPlatformCommUrl(platform);
             };
         }
-        if (ScoringModels.PLATFORM_BOSS.equals(platform) && url.contains("/web/geek/chat")) {
-            return url;
+        if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
+            if (isBossChatDeepLinkUrl(url, e.getExternalJobKey())) {
+                return url;
+            }
+            String bossId = extractBossEncryptBossId(e);
+            if (!isBlank(bossId)) {
+                return buildBossChatUrl(bossId);
+            }
+            return defaultPlatformCommUrl(platform);
         }
         if (ScoringModels.PLATFORM_LIEPIN.equals(platform) && url.contains("/im")) {
             return url;
@@ -3483,24 +3627,29 @@ public class PlatformCommSyncService {
         String p = ScoringModels.normalizePlatform(e.getPlatform());
         String url = !isBlank(e.getExternalUrl()) ? e.getExternalUrl().trim() : "";
         String key = !isBlank(e.getExternalJobKey()) ? e.getExternalJobKey().trim() : "";
-        if (ScoringModels.PLATFORM_BOSS.equals(p) && !key.isEmpty() && (url.isEmpty() || url.contains("/web/geek/chat"))) {
-            return "https://www.zhipin.com/job_detail/" + key + ".html";
+        if (ScoringModels.PLATFORM_BOSS.equals(p)) {
+            if (!key.isEmpty() && (url.isEmpty() || url.contains("/web/geek/chat"))) {
+                return "https://www.zhipin.com/job_detail/" + key + ".html";
+            }
+            if (url.isEmpty() || (url.contains("/web/geek/chat") && !isBossChatDeepLinkUrl(url, key))) {
+                return resolveChatUrl(e);
+            }
         }
         if (ScoringModels.PLATFORM_LIEPIN.equals(p) && !key.isEmpty() && (url.isEmpty() || url.contains("/im"))) {
             return "https://www.liepin.com/job/" + key + ".shtml";
         }
         if (ScoringModels.PLATFORM_ZHILIAN.equals(p)) {
-            boolean brokenNumericUrl = ZhilianJobKey.isBrokenNumericDetailUrl(url);
+            boolean brokenDetailUrl = ZhilianJobKey.isBrokenDetailUrl(url);
             if (ZhilianJobKey.extractDetailNumberFromUrl(url) != null) {
                 return url;
             }
             String canonical = ZhilianJobKey.canonicalDetailUrl(key);
-            if (canonical != null && (url.isEmpty() || brokenNumericUrl
+            if (canonical != null && (url.isEmpty() || brokenDetailUrl
                     || url.contains("/schedule") || url.contains("/im") || url.contains("/interview"))) {
                 return canonical;
             }
-            if (brokenNumericUrl) {
-                return defaultPlatformCommUrl(p);
+            if (brokenDetailUrl || (url.contains("/schedule") && hasRealZhilianImChat(e))) {
+                return hasRealZhilianImChat(e) ? "https://i.zhaopin.com/im" : defaultPlatformCommUrl(p);
             }
         }
         if (ScoringModels.PLATFORM_WPIN.equals(p) && !key.isEmpty()) {
@@ -3794,8 +3943,10 @@ public class PlatformCommSyncService {
             }
         }
         String normPlatform = ScoringModels.normalizePlatform(e.getPlatform());
+        String storedAvail = normalizeAvailabilityStatus(e.getJobAvailabilityStatus());
         String resolvedUrl = resolvePreferredExternalUrl(e);
         if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)
+                && !AVAIL_LINK_INVALID.equals(storedAvail)
                 && ZhilianJobKey.extractDetailNumberFromUrl(resolvedUrl) == null
                 && localMeta != null && ZhilianJobKey.extractDetailNumberFromUrl(localMeta.jobUrl()) != null) {
             resolvedUrl = localMeta.jobUrl();
@@ -3803,7 +3954,6 @@ public class PlatformCommSyncService {
         boolean hasDirectDetailUrl = isDirectDetailUrl(normPlatform, resolvedUrl);
         boolean hasLocalJd = localMeta != null && localMeta.hasJd();
 
-        String storedAvail = normalizeAvailabilityStatus(e.getJobAvailabilityStatus());
         String availStatus;
         String availNote = trimNullable(e.getJobAvailabilityNote());
         if ((localMeta != null && localMeta.objectiveClosed()) || AVAIL_CLOSED_CONFIRMED.equals(storedAvail)) {
@@ -3817,10 +3967,18 @@ public class PlatformCommSyncService {
         } else if (AVAIL_LINK_INVALID.equals(storedAvail)
                 || (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform) && !hasDirectDetailUrl && !hasLocalJd
                 && (ZhilianJobKey.isNumericOnlyJobId(e.getExternalJobKey())
-                || ZhilianJobKey.isBrokenNumericDetailUrl(e.getExternalUrl())))) {
+                || ZhilianJobKey.isBrokenDetailUrl(e.getExternalUrl())
+                || (!isBlank(e.getExternalJobKey()) && !ZhilianJobKey.isValidDetailJobNumber(e.getExternalJobKey()))))) {
             availStatus = AVAIL_LINK_INVALID;
+            if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
+                // 统一简报与沟通中心出口：智联链接已确认失效（如 404）或编号畸形时，严禁继续输出失效 jobdetail 与 hasDirectDetailUrl=true
+                resolvedUrl = resolveInvalidZhilianFallbackUrl(e);
+                hasDirectDetailUrl = false;
+            }
             if (isBlank(availNote)) {
-                availNote = "该智联记录缺少完整职位编号，无法直达详情页（可点「同步进展」尝试补齐，或前往智联求职进展查看）";
+                availNote = hasRealZhilianImChat(e)
+                        ? "该智联原岗链接暂不可访问，已回退到智联聊天页核对（也可点「同步进展」尝试刷新）"
+                        : "该智联记录缺少完整职位编号或原链接暂不可访问，已回退到智联求职进展核对";
             }
         } else if (hasLocalJd || AVAIL_ACTIVE.equals(storedAvail)) {
             availStatus = AVAIL_ACTIVE;

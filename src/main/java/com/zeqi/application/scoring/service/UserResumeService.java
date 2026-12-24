@@ -3728,12 +3728,53 @@ public class UserResumeService {
                 tailorReport.setTailoredMarkdown(storedMd);
             } else if (ResumeTailorService.needsLegacySynthesisUpgrade(storedMd)
                     || ResumeTailorService.needsLegacySynthesisUpgrade(tailorReport.getTailoredMarkdown())) {
-                UserResumeEntity parent = entity.getParentResumeId() != null
-                        ? userResumeMapper.selectById(entity.getParentResumeId()) : null;
-                StoredParsePayload parentPayload = parent != null ? parseStoredPayload(parent.getParsedProfileJson()) : null;
-                String synthesized = synthesizeTailoredMarkdownFromParent(tailorReport, parent, parentPayload, draft);
-                if (!synthesized.isBlank()) {
-                    tailorReport.setTailoredMarkdown(synthesized);
+                Long expectedParentId = tailorReport.getSourceResumeId() != null
+                        ? tailorReport.getSourceResumeId() : entity.getParentResumeId();
+                UserResumeEntity parent = expectedParentId != null
+                        ? userResumeMapper.selectById(expectedParentId) : null;
+                boolean canResynthesizeFromParent = isParentAlignedForResynthesis(entity, tailorReport, parent);
+                String upgradedMd = "";
+                if (canResynthesizeFromParent) {
+                    StoredParsePayload parentPayload = parseStoredPayload(parent.getParsedProfileJson());
+                    upgradedMd = synthesizeTailoredMarkdownFromParent(tailorReport, parent, parentPayload, draft);
+                } else if (!storedMd.isBlank()
+                        && !ResumeTailorService.isChecklistOnlyMarkdown(storedMd)
+                        && AiDeepAnalysisService.containsAiAdviceBoilerplate(storedMd)) {
+                    // 母版已删除或版本已变更：禁止跨版本重合成，仅对旧正文做保守原地净化并在确认章节完整后才允许写回
+                    String conservative = AiDeepAnalysisService.sanitizeTailoredResumeMarkdownInPlace(
+                            storedMd, tailorReport.getRewriteSuggestions());
+                    if (isConservativeSanitizationIntact(storedMd, conservative) && !conservative.equals(storedMd)) {
+                        upgradedMd = conservative;
+                    }
+                }
+                if (!upgradedMd.isBlank() && !upgradedMd.equals(storedMd)) {
+                    tailorReport.setTailoredMarkdown(upgradedMd);
+                    if (draft != null) {
+                        draft.setStructuredMarkdown(upgradedMd);
+                    }
+                    LocalDateTime persistedUpdatedAt = persistUpgradedTailoredMarkdownIfUnedited(
+                            entity, tailorReport, upgradedMd, canResynthesizeFromParent ? parent : null);
+                    if (persistedUpdatedAt != null) {
+                        entity.setUpdatedAt(persistedUpdatedAt);
+                        entity.setStructuredMarkdown(upgradedMd);
+                        summaryDto.setUpdatedAt(persistedUpdatedAt);
+                        summaryDto.setStructuredMarkdownLength(upgradedMd.length());
+                        if (summaryDto.isHasImageResume()) {
+                            Optional<Path> imgOpt = resolveResumeImagePath(entity);
+                            if (imgOpt.isPresent()) {
+                                try {
+                                    LocalDateTime imgAt = LocalDateTime.ofInstant(
+                                            Files.getLastModifiedTime(imgOpt.get()).toInstant(), ZoneId.systemDefault());
+                                    if (imgAt.isBefore(persistedUpdatedAt)) {
+                                        summaryDto.setImagePredatesSuggestion(true);
+                                    }
+                                } catch (IOException ignored) {}
+                            }
+                        }
+                    }
+                } else if (!storedMd.isBlank()) {
+                    // 无法安全确认完整性（如母版已删或已替换且旧稿不可保守净化）：保留原稿，绝不静默覆盖
+                    tailorReport.setTailoredMarkdown(storedMd);
                 }
             }
         }
@@ -3747,6 +3788,147 @@ public class UserResumeService {
                 warnings,
                 tailorReport
         );
+    }
+
+    /**
+     * 仅当来源母版存在、归属一致且版本未漂移（未删除、未更新替换）时，才允许基于母版重新合成旧定制简历。
+     */
+    private static boolean isParentAlignedForResynthesis(
+            UserResumeEntity entity,
+            ResumeModels.ResumeTailorWorkbenchDto report,
+            UserResumeEntity parent
+    ) {
+        if (entity == null || report == null || parent == null) return false;
+        Long reportSourceId = report.getSourceResumeId();
+        if (reportSourceId != null && !Objects.equals(reportSourceId, parent.getId())) {
+            return false;
+        }
+        if (entity.getParentResumeId() != null && reportSourceId != null
+                && !Objects.equals(entity.getParentResumeId(), reportSourceId)) {
+            return false;
+        }
+        if (report.getSourceResumeUpdatedAt() != null) {
+            if (!report.getSourceResumeUpdatedAt().equals(parent.getUpdatedAt())) {
+                return false;
+            }
+        } else if (report.getGeneratedAt() != null && parent.getUpdatedAt() != null) {
+            if (parent.getUpdatedAt().isAfter(report.getGeneratedAt())) {
+                return false;
+            }
+        } else {
+            // 早期记录未写入 sourceResumeUpdatedAt / generatedAt 时，以定制记录自身时间兜底校验母版未晚于该定制稿被修改
+            LocalDateTime baselineAt = entity.getCreatedAt() != null ? entity.getCreatedAt() : entity.getUpdatedAt();
+            if (baselineAt == null || parent.getUpdatedAt() == null || parent.getUpdatedAt().isAfter(baselineAt)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 保守原地净化完整性校验：确保原稿所有二级章节标题完整保留、原本非空章节不会在净化后被清空，且主体正文未异常缩水。
+     */
+    static boolean isConservativeSanitizationIntact(String originalMd, String sanitizedMd) {
+        if (originalMd == null || originalMd.isBlank() || sanitizedMd == null || sanitizedMd.isBlank()) {
+            return false;
+        }
+        Map<String, Boolean> origSections = scanMarkdownLevel2Sections(originalMd);
+        Map<String, Boolean> nextSections = scanMarkdownLevel2Sections(sanitizedMd);
+        for (Map.Entry<String, Boolean> entry : origSections.entrySet()) {
+            if (!nextSections.containsKey(entry.getKey())) {
+                return false;
+            }
+            if (Boolean.TRUE.equals(entry.getValue()) && !Boolean.TRUE.equals(nextSections.get(entry.getKey()))) {
+                return false;
+            }
+        }
+        int nextLen = sanitizedMd.replaceAll("\\s+", "").length();
+        return nextLen >= 24;
+    }
+
+    private static Map<String, Boolean> scanMarkdownLevel2Sections(String markdown) {
+        Map<String, Boolean> sections = new LinkedHashMap<>();
+        String currentHeading = null;
+        for (String rawLine : markdown.replace("\r\n", "\n").replace('\r', '\n').split("\n")) {
+            String trimmed = rawLine != null ? rawLine.trim() : "";
+            if (trimmed.isEmpty()) continue;
+            if (trimmed.startsWith("## ")) {
+                currentHeading = trimmed;
+                sections.putIfAbsent(currentHeading, Boolean.FALSE);
+            } else if (currentHeading != null) {
+                sections.put(currentHeading, Boolean.TRUE);
+            }
+        }
+        return sections;
+    }
+
+    /**
+     * 对未手工编辑的旧定制简历缓存，在 0-Token 净化/重合成后安全回写数据库（严格保护手工编辑稿、并发更新与母版一致性，遵守 [PIT-07] 单调 updated_at）。
+     */
+    private LocalDateTime persistUpgradedTailoredMarkdownIfUnedited(
+            UserResumeEntity snapshot,
+            ResumeModels.ResumeTailorWorkbenchDto upgradedReport,
+            String synthesizedMarkdown,
+            UserResumeEntity expectedParent
+    ) {
+        if (userResumeMapper == null || snapshot == null || snapshot.getId() == null || synthesizedMarkdown == null || synthesizedMarkdown.isBlank()) {
+            return null;
+        }
+        try {
+            return ScoringWriteLock.executeInWriteTransaction(
+                    transactionManager,
+                    () -> userResumeMapper.update(null, new UpdateWrapper<UserResumeEntity>()
+                            .setSql("id = id").apply("1 = 0")),
+                    () -> {
+                        UserResumeEntity current = userResumeMapper.selectById(snapshot.getId());
+                        if (current == null || !Objects.equals(current.getUpdatedAt(), snapshot.getUpdatedAt())) {
+                            return null;
+                        }
+                        if (expectedParent != null) {
+                            UserResumeEntity liveParent = userResumeMapper.selectById(expectedParent.getId());
+                            if (liveParent == null || !Objects.equals(liveParent.getUpdatedAt(), expectedParent.getUpdatedAt())) {
+                                return null;
+                            }
+                        }
+                        StoredParsePayload curPayload = parseStoredPayload(current.getParsedProfileJson());
+                        if (curPayload != null && curPayload.isManuallyEditedText()) {
+                            return null;
+                        }
+                        String curStoredMd = current.getStructuredMarkdown() != null ? current.getStructuredMarkdown().trim() : "";
+                        ResumeModels.ResumeTailorWorkbenchDto curReport = parseTailorReport(current.getTailorReportJson());
+                        if (!ResumeTailorService.needsLegacySynthesisUpgrade(curStoredMd)
+                                && (curReport == null || !ResumeTailorService.needsLegacySynthesisUpgrade(curReport.getTailoredMarkdown()))) {
+                            return null;
+                        }
+                        if (synthesizedMarkdown.equals(curStoredMd)) {
+                            return null;
+                        }
+                        LocalDateTime nextAt = nextUpdatedAt(current.getUpdatedAt());
+                        current.setStructuredMarkdown(synthesizedMarkdown);
+                        try {
+                            StoredParsePayload payloadToSave = curPayload != null ? curPayload : StoredParsePayload.builder().build();
+                            if (payloadToSave.getDraft() != null) {
+                                payloadToSave.getDraft().setStructuredMarkdown(synthesizedMarkdown);
+                            }
+                            payloadToSave.setMarkdownUpdatedAt(nextAt);
+                            current.setParsedProfileJson(MAPPER.writeValueAsString(payloadToSave));
+                            ResumeModels.ResumeTailorWorkbenchDto reportToSave = curReport != null ? curReport : upgradedReport;
+                            if (reportToSave != null) {
+                                reportToSave.setTailoredMarkdown(synthesizedMarkdown);
+                                current.setTailorReportJson(MAPPER.writeValueAsString(reportToSave));
+                            }
+                        } catch (com.fasterxml.jackson.core.JsonProcessingException ex) {
+                            throw new IllegalStateException("序列化净化简历 JSON 失败", ex);
+                        }
+                        current.setUpdatedAt(nextAt);
+                        userResumeMapper.updateById(current);
+                        return nextAt;
+                    }
+            );
+        } catch (Exception e) {
+            log.debug("回写已净化的历史定制简历正文失败（忽略，不影响本次展示与导出）: {}", e.getMessage());
+            return null;
+        }
     }
 
     private static String synthesizeTailoredMarkdownFromParent(
@@ -3801,8 +3983,12 @@ public class UserResumeService {
         boolean hasSrcFile = hasReadableSourceFile(entity);
         ResumeModels.ResumeTailorWorkbenchDto parsedReport = parseTailorReport(entity.getTailorReportJson());
         boolean hasReport = parsedReport != null;
-        boolean imagePredatesSuggestion = hasReport && imageUpdatedAt != null && parsedReport.getGeneratedAt() != null
-                && imageUpdatedAt.isBefore(parsedReport.getGeneratedAt());
+        StoredParsePayload summaryPayload = parseStoredPayload(entity.getParsedProfileJson());
+        LocalDateTime markdownUpdatedAt = summaryPayload != null ? summaryPayload.getMarkdownUpdatedAt() : null;
+        boolean imagePredatesSuggestion = hasReport && imageUpdatedAt != null && (
+                (parsedReport.getGeneratedAt() != null && imageUpdatedAt.isBefore(parsedReport.getGeneratedAt()))
+                || (markdownUpdatedAt != null && imageUpdatedAt.isBefore(markdownUpdatedAt))
+        );
         int rewriteCnt = parsedReport != null && parsedReport.getRewriteSuggestions() != null
                 ? parsedReport.getRewriteSuggestions().size()
                 : 0;

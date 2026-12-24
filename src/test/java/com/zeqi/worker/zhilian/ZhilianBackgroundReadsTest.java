@@ -93,14 +93,14 @@ class ZhilianBackgroundReadsTest {
                     if (path.equals("/c/i/search/positions")) {
                         scrolls.incrementAndGet();
                         route.fulfill(new Route.FulfillOptions().setContentType("application/json")
-                                .setBody("{\"data\":{\"list\":[{\"number\":\"CC202\",\"name\":\"岗位二\"}],\"isEndPage\":1}}"));
+                                .setBody("{\"data\":{\"list\":[{\"number\":\"CC202000002J90000000202\",\"name\":\"岗位二\"}],\"isEndPage\":1}}"));
                     } else if (path.equals("/jobs/")) {
                         route.fulfill(new Route.FulfillOptions().setContentType("text/html;charset=utf-8").setBody("""
-                                <!doctype html><div class="job-list-panel"><div class="job-card" data-job-id="CC101">
+                                <!doctype html><div class="job-list-panel"><div class="job-card" data-job-id="CC101000001J90000000101">
                                 <div class="job-card__title-main">岗位一</div><div class="job-card__company-name">企业甲</div>
                                 </div></div><script>window.scrollTo=()=>{void fetch('/c/i/search/positions')}</script>
                                 """));
-                    } else if (path.equals("/jobdetail/CC101.htm")) {
+                    } else if (path.equals("/jobdetail/CC101000001J90000000101.htm")) {
                         route.fulfill(new Route.FulfillOptions().setContentType("text/html;charset=utf-8").setBody("""
                                 <!doctype html><div class="summary-planes">
                                 <img class="summary-planes__invalid-text" width="30" height="15"
@@ -128,7 +128,7 @@ class ZhilianBackgroundReadsTest {
             }).get(25, TimeUnit.SECONDS);
             assertEquals(2, summary.scannedCount());
             assertEquals(0, summary.deliveredCount());
-            assertEquals(List.of("CC101", "CC202"), writes);
+            assertEquals(List.of("CC101000001J90000000101", "CC202000002J90000000202"), writes);
             assertEquals(1, scrolls.get());
             verify(service).markZhilianJobClosedWithoutTouchingUpdatedAt(1L);
             verify(service, never()).reserveDeliverAttempt(anyLong());

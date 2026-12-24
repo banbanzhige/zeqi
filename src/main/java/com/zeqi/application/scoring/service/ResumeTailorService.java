@@ -792,14 +792,15 @@ public class ResumeTailorService {
     }
 
     /**
-     * 判断未手工编辑的定制版正文是否仍属于早期拼接形态（含「母版已脱敏底稿」「请合并至对应履历位置」或仅建议清单），
-     * 读取时可 0-Token 自动升级为纯净可投递版本。
+     * 判断未手工编辑的定制版正文是否仍属于早期拼接形态（含「母版已脱敏底稿」「请合并至对应履历位置」、仅建议清单，
+     * 或历史缓存中残留未净化的 AI 指导口吻/元批注），读取时可 0-Token 自动升级为纯净可投递版本并安全回写落库。
      */
     public static boolean needsLegacySynthesisUpgrade(String markdown) {
         if (isChecklistOnlyMarkdown(markdown)) return true;
         return markdown.contains("母版已脱敏底稿")
                 || markdown.contains("请合并至对应履历位置")
-                || markdown.contains("**定制优化表述**：");
+                || markdown.contains("**定制优化表述**：")
+                || AiDeepAnalysisService.containsAiAdviceBoilerplate(markdown);
     }
 
     /**

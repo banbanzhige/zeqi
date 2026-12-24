@@ -1119,8 +1119,9 @@ public class NotificationRhythmService {
      * 解析简报沟通提醒的目标链接：
      * - 各平台优先解析到该条记录对应的具体原岗详情页（本地已关联岗位 job_link → 快照合法原岗链接 → 完整岗位编号构造官方原岗链接），
      *   避免点击岗位名时只落到平台通用的聊天首页或求职进展列表页；
-     * - 对拥有独立聊天收件箱的会话（Boss / 猎聘 / 智联真实 IM），命中具体原岗链接时同时附带 chatUrl（聊天页入口），
-     *   既支持点岗位名直达具体岗位，也在岗位已关闭时保留一键进入聊天列表的退路；
+     * - 对拥有独立聊天收件箱的会话（Boss / 猎聘 / 智联真实 IM），命中具体原岗链接时同时附带 chatUrl：
+     *   Boss 含 `encryptBossId` 时生成 `/web/geek/chat?id=<encryptBossId>` 精确直达会话并标注「聊天页」，
+     *   缺失招聘者 ID 退回聊天首页时明确标注「聊天列表」，避免过度承诺定位；
      * - 若无法解析出具体原岗链接：真实聊天入口（Boss / 猎聘 / 智联 IM）回落到平台聊天页；智联非 IM 投递反馈则显式标记
      *   fallbackListPage=true 并输出「查看求职进展」兜底链接。
      */
@@ -1139,17 +1140,19 @@ public class NotificationRhythmService {
 
         if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
             boolean isRealIm = PlatformCommSyncService.hasRealZhilianImChat(row);
+            boolean knownUnavailable = isKnownUnavailableCommJob(row);
+            String invalidFallbackUrl = PlatformCommSyncService.resolveInvalidZhilianFallbackUrl(row);
             if (isRealIm) {
                 String chatUrl = PlatformCommSyncService.resolveChatUrl(row);
-                if (notBlank(specificJobUrl)) {
+                if (!knownUnavailable && notBlank(specificJobUrl)) {
                     return new ResolvedCommReminderLink(specificJobUrl, chatUrl, false);
                 }
-                return new ResolvedCommReminderLink(chatUrl, null, false);
+                return new ResolvedCommReminderLink(invalidFallbackUrl, null, false);
             }
-            if (notBlank(specificJobUrl)) {
+            if (!knownUnavailable && notBlank(specificJobUrl)) {
                 return new ResolvedCommReminderLink(specificJobUrl, null, false);
             }
-            return new ResolvedCommReminderLink(PlatformCommSyncService.defaultPlatformCommUrl(normPlatform), null, true);
+            return new ResolvedCommReminderLink(invalidFallbackUrl, null, true);
         }
 
         String chatUrl = PlatformCommSyncService.resolveChatUrl(row);
@@ -1163,9 +1166,21 @@ public class NotificationRhythmService {
             }
             String secondaryChat = (hasSeparateChatInbox && notBlank(chatUrl) && !specificJobUrl.equalsIgnoreCase(chatUrl))
                     ? chatUrl : null;
+            if (secondaryChat != null && ScoringModels.PLATFORM_BOSS.equals(normPlatform)
+                    && !PlatformCommSyncService.isBossChatDeepLinkUrl(secondaryChat, row.getExternalJobKey())) {
+                return new ResolvedCommReminderLink(specificJobUrl, secondaryChat, "聊天列表", false);
+            }
             return new ResolvedCommReminderLink(specificJobUrl, secondaryChat, false);
         }
         return new ResolvedCommReminderLink(chatUrl, null, false);
+    }
+
+    private static boolean isKnownUnavailableCommJob(PlatformCommSnapshotEntity row) {
+        if (row == null || !notBlank(row.getJobAvailabilityStatus())) return false;
+        String avail = row.getJobAvailabilityStatus().trim().toUpperCase(Locale.ROOT);
+        return PlatformCommSyncService.AVAIL_LINK_INVALID.equals(avail)
+                || PlatformCommSyncService.AVAIL_CLOSED_CONFIRMED.equals(avail)
+                || PlatformCommSyncService.AVAIL_MANUAL_CLOSED.equals(avail);
     }
 
     private static String resolveSpecificCommJobDetailUrl(

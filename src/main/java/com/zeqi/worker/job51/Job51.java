@@ -49,7 +49,8 @@ import java.util.regex.Pattern;
  * 51job（前程无忧）采集与投递执行器（Phase 5-B3 加固版）。
  * <p>
  * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 张列表卡 + 3 类独立详情页交叉核验：
- * https://we.51job.com/pc/search 与 https://jobs.51job.com/all/*.html）。
+ * https://we.51job.com/pc/search 与 https://jobs.51job.com/all/*.html）；
+ * 2026-12-24 补充实测详情页「职位招聘官」卡片 DOM（.hr-card .ict .iname / .itag span.at，兼容旧 .hr-name/.hr-title/.hr-active）。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击申请按钮）：
  * - 拦截 /api/job/search-pc JSON 提取富元数据（JSON 数组标签、公司性质/融资、商圈、经纬度与 HR 信息）；
@@ -489,6 +490,7 @@ public class Job51 {
         copy.setIntroduce(src.getIntroduce());
         copy.setHrName(src.getHrName());
         copy.setHrTitle(src.getHrTitle());
+        copy.setHrActiveStatus(src.getHrActiveStatus());
         copy.setJobDescription(src.getJobDescription());
         copy.setJobLabels(src.getJobLabels());
         return copy;
@@ -2992,8 +2994,10 @@ public class Job51 {
                 area = firstPart;
             }
         }
-        String hrName = extractFirstText(detailPage, ".hr-name");
-        String hrTitle = extractFirstText(detailPage, ".hr-title");
+        DetailHrInfo hrInfo = extractDetailHrInfo(detailPage);
+        String hrName = hrInfo.hrName();
+        String hrTitle = hrInfo.hrTitle();
+        String hrActiveStatus = hrInfo.hrActiveStatus();
         String landedUrl = safeUrl(detailPage);
         String verifiedUrl = (jobId != null && isOfficialDetailUrl(landedUrl, jobId) && !isLegacyPlaceholderDetailUrl(landedUrl))
                 ? landedUrl : null;
@@ -3014,12 +3018,162 @@ public class Job51 {
             if (!isBlank(area) && isBlank(enrichedTarget.getJobArea())) enrichedTarget.setJobArea(area);
             if (!isBlank(hrName) && isBlank(enrichedTarget.getHrName())) enrichedTarget.setHrName(hrName);
             if (!isBlank(hrTitle) && isBlank(enrichedTarget.getHrTitle())) enrichedTarget.setHrTitle(hrTitle);
+            if (!isBlank(hrActiveStatus)) enrichedTarget.setHrActiveStatus(hrActiveStatus);
         }
         if (jobId != null && job51Service != null) {
             job51Service.updateDetailFields(jobId, jd, address, introduce, null,
-                    verifiedUrl, salary, area, hrName, hrTitle);
+                    verifiedUrl, salary, area, hrName, hrTitle, hrActiveStatus);
         }
         return !isBlank(jd);
+    }
+
+    public record DetailHrInfo(String hrName, String hrTitle, String hrActiveStatus) {
+        public static final DetailHrInfo EMPTY = new DetailHrInfo(null, null, null);
+    }
+
+    private static final Pattern DETAIL_HR_EDGE_SEPARATORS = Pattern.compile("^[\\s·•・|/]+|[\\s·•・|/]+$");
+    private static final Pattern DETAIL_HR_ACTIVE_STATUS_PATTERN = Pattern.compile(
+            "^(?:(?:刚刚|今日|本日|昨日|昨天|本周|本月|当前|近期|最近|近[一二两三四五六七\\d]+(?:日|天|周|月)|\\d+\\s*(?:秒|分钟|小时|天|日|周|个月)前)?(?:活跃|在线)|活跃(?:中|度高)?)$"
+    );
+
+    /**
+     * 解析 51job 详情页「职位招聘官」卡片 HR 元信息（兼容历史 `.hr-name` / `.hr-title` / `.hr-active`）。
+     * // [PIT-11] 51job 详情页登录前后旧 .hr-name/.hr-title/.hr-active 均为 0，现网「职位招聘官」统一为 .hr-card .ict .iname 与 .itag span.at（2026-12-24 真机实证）
+     */
+    public static DetailHrInfo parseDetailHrInfo(
+            String cardName,
+            List<String> cardTagParts,
+            String rawTagBlock,
+            String legacyName,
+            String legacyTitle,
+            String legacyActive
+    ) {
+        String resolvedName = firstNonBlankStr(cleanDetailHrToken(cardName), cleanDetailHrToken(legacyName));
+        List<String> cleanedTags = new ArrayList<>();
+        if (cardTagParts != null) {
+            for (String raw : cardTagParts) {
+                String clean = cleanDetailHrToken(raw);
+                if (clean != null) cleanedTags.add(clean);
+            }
+        }
+        if (cleanedTags.isEmpty() && !isBlank(rawTagBlock)) {
+            for (String piece : rawTagBlock.split("[·•・|]")) {
+                String clean = cleanDetailHrToken(piece);
+                if (clean != null) cleanedTags.add(clean);
+            }
+        }
+        String cardTitle = null;
+        String cardActive = null;
+        if (cleanedTags.size() >= 2) {
+            cardTitle = cleanedTags.get(0);
+            cardActive = cleanedTags.get(1);
+        } else if (cleanedTags.size() == 1) {
+            String only = cleanedTags.get(0);
+            if (looksLikeDetailHrActiveStatus(only)) {
+                cardActive = only;
+            } else {
+                cardTitle = only;
+            }
+        }
+        String resolvedTitle = firstNonBlankStr(cardTitle, cleanDetailHrToken(legacyTitle));
+        String resolvedActive = firstNonBlankStr(cardActive, cleanDetailHrToken(legacyActive));
+        return new DetailHrInfo(resolvedName, resolvedTitle, resolvedActive);
+    }
+
+    private static String cleanDetailHrToken(String raw) {
+        if (raw == null) return null;
+        String cleaned = DETAIL_HR_EDGE_SEPARATORS.matcher(raw).replaceAll("").trim();
+        return cleaned.isEmpty() ? null : cleaned;
+    }
+
+    private static boolean looksLikeDetailHrActiveStatus(String token) {
+        if (isBlank(token)) return false;
+        return DETAIL_HR_ACTIVE_STATUS_PATTERN.matcher(token.replaceAll("\\s+", "")).matches();
+    }
+
+    private static String firstNonBlankStr(String a, String b) {
+        return !isBlank(a) ? a : (!isBlank(b) ? b : null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private DetailHrInfo extractDetailHrInfo(Page detailPage) {
+        if (detailPage == null) return DetailHrInfo.EMPTY;
+        if (BackgroundReads.active()) {
+            try {
+                Object raw = BackgroundReads.read(() -> detailPage.evaluate("""
+                        () => {
+                          const txt = (root, sel) => {
+                            const el = root ? root.querySelector(sel) : null;
+                            return el ? (el.textContent || '').trim() : '';
+                          };
+                          const card = document.querySelector('.hr-card');
+                          const cardName = txt(card, '.ict .iname') || txt(card, '.iname');
+                          let tagNodes = card ? Array.from(card.querySelectorAll('.ict .itag span.at')) : [];
+                          if (!tagNodes.length && card) tagNodes = Array.from(card.querySelectorAll('.itag span.at'));
+                          const cardTags = tagNodes.slice(0, 4).map(el => (el.textContent || '').trim());
+                          const rawTagBlock = cardTags.length ? '' : (txt(card, '.ict .itag') || txt(card, '.itag'));
+                          return {
+                            cardName,
+                            cardTags,
+                            rawTagBlock,
+                            legacyName: txt(document, '.hr-name'),
+                            legacyTitle: txt(document, '.hr-title'),
+                            legacyActive: txt(document, '.hr-active')
+                          };
+                        }
+                        """));
+                if (raw instanceof Map<?, ?> map) {
+                    List<String> tags = new ArrayList<>();
+                    Object rawTags = map.get("cardTags");
+                    if (rawTags instanceof List<?> list) {
+                        for (Object item : list) {
+                            if (item != null) tags.add(String.valueOf(item));
+                        }
+                    }
+                    return parseDetailHrInfo(
+                            map.get("cardName") != null ? String.valueOf(map.get("cardName")) : null,
+                            tags,
+                            map.get("rawTagBlock") != null ? String.valueOf(map.get("rawTagBlock")) : null,
+                            map.get("legacyName") != null ? String.valueOf(map.get("legacyName")) : null,
+                            map.get("legacyTitle") != null ? String.valueOf(map.get("legacyTitle")) : null,
+                            map.get("legacyActive") != null ? String.valueOf(map.get("legacyActive")) : null
+                    );
+                }
+            } catch (Exception ignored) {
+                return DetailHrInfo.EMPTY;
+            }
+            return DetailHrInfo.EMPTY;
+        }
+        String cardName = extractFirstText(detailPage, ".hr-card .ict .iname", ".hr-card .iname");
+        List<String> cardTags = extractLocatorTexts(detailPage, ".hr-card .ict .itag span.at", 4);
+        if (cardTags.isEmpty()) {
+            cardTags = extractLocatorTexts(detailPage, ".hr-card .itag span.at", 4);
+        }
+        String rawTagBlock = cardTags.isEmpty()
+                ? extractFirstText(detailPage, ".hr-card .ict .itag", ".hr-card .itag")
+                : null;
+        String legacyName = extractFirstText(detailPage, ".hr-name");
+        String legacyTitle = extractFirstText(detailPage, ".hr-title");
+        String legacyActive = extractFirstText(detailPage, ".hr-active");
+        return parseDetailHrInfo(cardName, cardTags, rawTagBlock, legacyName, legacyTitle, legacyActive);
+    }
+
+    private List<String> extractLocatorTexts(Page targetPage, String selector, int maxCount) {
+        List<String> out = new ArrayList<>();
+        try {
+            Locator loc = targetPage.locator(selector);
+            if (loc == null) return out;
+            int count = Math.min(loc.count(), Math.max(0, maxCount));
+            for (int i = 0; i < count; i++) {
+                Locator nth = loc.nth(i);
+                if (nth == null) continue;
+                String txt = nth.textContent();
+                if (txt != null && !txt.trim().isEmpty()) {
+                    out.add(txt.trim());
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
     }
 
     private String extractFirstText(Page targetPage, String... selectors) {

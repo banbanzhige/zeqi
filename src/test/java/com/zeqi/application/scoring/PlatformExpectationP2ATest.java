@@ -1586,4 +1586,61 @@ class PlatformExpectationP2ATest {
         verify(gxrcService, times(1)).backfillEmptyTargetRegionsFromExpectations(argThat(
                 list -> list != null && list.contains("2") && list.contains("南宁市")));
     }
+
+    @Test
+    void zhilianFavoriteAndStarredPersistNeverConcatenateNumericOrMalformedJobDetailUrl() {
+        // 1) 智联收藏同步：上游对纯数字编号返回 jobUrl=null 后，下游入库必须保持 job_link=null，绝不可重新拼回 /jobdetail/90000000012.htm
+        InMemoryExpectationStore store = new InMemoryExpectationStore();
+        PlatformExpectationService expService = new PlatformExpectationService(store.bindingMapper, store.syncStateMapper);
+        ZhilianService zhilianService = mock(ZhilianService.class);
+        expService.setZhilianServiceForTesting(zhilianService);
+        var insertedFavorites = new ArrayList<com.zeqi.application.entity.ZhilianJobDataEntity>();
+        doAnswer(inv -> {
+            com.zeqi.application.entity.ZhilianJobDataEntity e = inv.getArgument(0);
+            e.setId((long) (insertedFavorites.size() + 1));
+            insertedFavorites.add(e);
+            return null;
+        }).when(zhilianService).insertZhilianJob(any());
+        when(zhilianService.listAllZhilianJobs()).thenReturn(List.of());
+
+        List<PlatformFavoriteItem> favItems = List.of(
+                new PlatformFavoriteItem(
+                        "90000000012", null, "运维工程师", "纯数字测试公司", "10-15K", "成都", "3年", "本科",
+                        "互联网", "100-499人", null, "张女士", "HR", null, null, null),
+                new PlatformFavoriteItem(
+                        "CCL1530910270J40901860014", null, "SRE工程师", "完整编号公司", "15-20K", "成都", "3年", "本科",
+                        "互联网", "100-499人", null, "李先生", "HR", null, null, null)
+        );
+        Object nonBossStore = ReflectionTestUtils.invokeMethod(expService, "buildNonBossFavoriteStore", ScoringModels.PLATFORM_ZHILIAN);
+        ReflectionTestUtils.invokeMethod(expService, "applyFavoriteSnapshot",
+                ScoringModels.PLATFORM_ZHILIAN, nonBossStore, favItems, null, false);
+        assertEquals(2, insertedFavorites.size());
+        var numericFav = insertedFavorites.stream().filter(j -> "90000000012".equals(j.getJobId())).findFirst().orElseThrow();
+        var validFav = insertedFavorites.stream().filter(j -> "CCL1530910270J40901860014".equals(j.getJobId())).findFirst().orElseThrow();
+        assertNull(numericFav.getJobLink(), "智联纯数字收藏编号绝不可被重新拼成 /jobdetail/90000000012.htm");
+        assertEquals("https://www.zhaopin.com/jobdetail/CCL1530910270J40901860014.htm", validFav.getJobLink());
+
+        // 2) 探索寻岗/星标收录：畸形/纯数字编号同样严禁拼假 /jobdetail/ 链接
+        var starredService = new StarredJobService(null);
+        ReflectionTestUtils.setField(starredService, "zhilianService", zhilianService);
+        var upsertedStarred = new ArrayList<com.zeqi.application.entity.ZhilianJobDataEntity>();
+        when(zhilianService.upsertObservedJob(any(), any(), anyBoolean())).thenAnswer(inv -> {
+            com.zeqi.application.entity.ZhilianJobDataEntity e = inv.getArgument(0);
+            e.setId((long) (upsertedStarred.size() + 100));
+            upsertedStarred.add(e);
+            return new ZhilianService.UpsertObservationResult(e, true, false, null);
+        });
+        var badCandidate = com.zeqi.application.scoring.dto.ExploreSearchModels.ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .externalJobId("CCL15310927014090186014")
+                .jobKey("CCL15310927014090186014")
+                .jobName("运维工程师")
+                .companyName("畸形星标公司")
+                .jobUrl("https://www.zhaopin.com/jobdetail/CCL15310927014090186014.htm")
+                .build();
+        ReflectionTestUtils.invokeMethod(starredService, "persistCandidateIntoPlatformTable",
+                ScoringModels.PLATFORM_ZHILIAN, badCandidate, "运维", null);
+        assertEquals(1, upsertedStarred.size());
+        assertNull(upsertedStarred.get(0).getJobLink(), "星标收录畸形智联编号绝不可落库坏的 /jobdetail/ 链接");
+    }
 }

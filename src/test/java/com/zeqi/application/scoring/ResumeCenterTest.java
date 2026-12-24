@@ -1878,6 +1878,364 @@ class ResumeCenterTest {
         assertThrows(IllegalArgumentException.class, () -> service.replaceMasterFile(tailoredMock.getId(), v2, false));
     }
 
+    @Test
+    void cachedLegacyTailoredResumeWithAiAdviceUpgradesAndPersistsWhilePreservingManualEdits() throws Exception {
+        Path dbFile = tempDir.resolve("resume_legacy_sanitize.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new MybatisSqlSessionFactoryBuilder().build(cfg);
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(sessionFactory);
+
+        UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
+        UserPreferenceProfileMapper profileMapper = sqlSessionTemplate.getMapper(UserPreferenceProfileMapper.class);
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("data_legacy").toString());
+        ResumeParserService parser = new ResumeParserService(null, null);
+        UserResumeService service = new UserResumeService(resumeMapper, profileMapper, extractor, parser, runtimeProps);
+        ReflectionTestUtils.setField(service, "transactionManager", new DataSourceTransactionManager(ds));
+
+        String motherMd = """
+                # 运维简历
+                ## 教育背景
+                电子科技大学 · 计算机科学与技术 本科
+                ## 工作经历
+                - 某政务云公司 · 运维工程师（2023-2026）
+                """;
+        MockMultipartFile motherFile = new MockMultipartFile(
+                "file", "ops_mother.md", "text/markdown", motherMd.getBytes(StandardCharsets.UTF_8));
+        var mother = service.uploadResume(motherFile, "运维母版", false, true);
+        Long motherId = mother.resume().getId();
+
+        var legacyReport = ResumeModels.ResumeTailorWorkbenchDto.builder()
+                .sourceResumeId(motherId)
+                .sourceResumeUpdatedAt(mother.resume().getUpdatedAt())
+                .targetCompanyName("中软国际")
+                .targetJobTitle("运维工程师（长期夜班+可居家办公）")
+                .targetPositioning("3年监控值守运维工程师")
+                .tailoredSummary("3年运维经验，熟悉 Zabbix 与 Prometheus，可长期固定夜班与异地居家办公。")
+                .rewriteSuggestions(List.of(
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto.builder()
+                                .section("个人优势")
+                                .suggestedRewrite("建议在概要第一句先写明硬性条件：“3年运维经验，可长期固定夜班并异地居家办公”；最后一行写“可独立阅读英文技术文档（[待补充真实数据，如：英语等级]）”。")
+                                .build(),
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto.builder()
+                                .section("核心技能")
+                                .suggestedRewrite("建议按JD顺序重排为六组：【Linux与Shell】日常运维与脚本巡检；【监控】Zabbix/Prometheus+Grafana——按真实掌握程度如实写，勿夸大。")
+                                .build(),
+                        com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto.builder()
+                                .section("项目经历")
+                                .projectName("Jenkins CI/CD 流水线")
+                                .suggestedRewrite("建议保留流水线阶段，并补一句结果：“- 标准化发布与回滚：参数化构建控制发布版本，[待补充真实数据，如：单次发布耗时]”，对齐JD“Ansible批量执行”。")
+                                .build()
+                ))
+                .build();
+
+        String pollutedBeta2Md = """
+                # 个人简历 · 运维工程师（长期夜班+可居家办公）
+
+                ## 个人优势
+
+                - 建议在概要第一句先写明硬性条件：“3年运维经验，可长期固定夜班并异地居家办公”；最后一行写“可独立阅读英文技术文档（[待补充真实数据，如：英语等级]）”。
+
+                ## 核心技能
+
+                - 建议按JD顺序重排为六组：【Linux与Shell】日常运维与脚本巡检；【监控】Zabbix/Prometheus+Grafana——按真实掌握程度如实写，勿夸大。
+
+                ## 核心项目经历
+
+                ### Jenkins CI/CD 流水线
+                - 建议保留流水线阶段，并补一句结果：“- 标准化发布与回滚：参数化构建控制发布版本，[待补充真实数据，如：单次发布耗时]”，对齐JD“Ansible批量执行”。
+                """;
+
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        legacyReport.setTailoredMarkdown(pollutedBeta2Md);
+        java.time.LocalDateTime initialUpdatedAt = java.time.LocalDateTime.of(2026, 12, 23, 2, 9, 0);
+
+        // 1) 未手工编辑的 beta.2 旧缓存：读取时自动 0-Token 净化重合成并回写 SQLite（单调递增 updated_at）
+        UserResumeEntity autoCached = new UserResumeEntity();
+        autoCached.setTitle("定制简历_中软国际_运维工程师");
+        autoCached.setFileName("tailored.md");
+        autoCached.setFileExt("md");
+        autoCached.setFileSize((long) pollutedBeta2Md.length());
+        autoCached.setFileSha256("sha-legacy-auto");
+        autoCached.setRelativePath("tailored/legacy_auto.md");
+        autoCached.setResumeKind(ResumeModels.KIND_TAILORED);
+        autoCached.setParentResumeId(motherId);
+        autoCached.setTargetCompanyName("中软国际");
+        autoCached.setTargetJobTitle("运维工程师（长期夜班+可居家办公）");
+        autoCached.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        autoCached.setParseMode(ResumeModels.PARSE_AI_STRUCTURED);
+        autoCached.setStructuredMarkdown(pollutedBeta2Md);
+        autoCached.setSanitizedText(pollutedBeta2Md);
+        autoCached.setTailorReportJson(mapper.writeValueAsString(legacyReport));
+        autoCached.setParsedProfileJson("{\"manuallyEditedText\":false,\"draft\":{\"structuredMarkdown\":null}}");
+        autoCached.setCreatedAt(initialUpdatedAt);
+        autoCached.setUpdatedAt(initialUpdatedAt);
+        resumeMapper.insert(autoCached);
+
+        // 模拟自动升级前已存在一张旧渲染图片简历（文件修改时间早于净化升级），升级后必须标出 imagePredatesSuggestion=true
+        Path oldImg = tempDir.resolve("data_legacy").resolve("resumes").resolve(autoCached.getId() + "/image.png");
+        Files.createDirectories(oldImg.getParent());
+        Files.write(oldImg, createTinyPngBytes());
+        Files.setLastModifiedTime(oldImg, java.nio.file.attribute.FileTime.from(
+                initialUpdatedAt.minusMinutes(10).atZone(java.time.ZoneId.systemDefault()).toInstant()));
+        autoCached.setImageRelativePath(autoCached.getId() + "/image.png");
+        resumeMapper.updateById(autoCached);
+
+        assertTrue(ResumeTailorService.needsLegacySynthesisUpgrade(pollutedBeta2Md));
+        assertFalse(AiDeepAnalysisService.containsAiAdviceBoilerplate("- 建议团队引入自动化巡检脚本并主导落地"),
+                "用户真实履历中的“建议团队…”绝不可被误判为 AI 指导批注");
+
+        var upgraded = service.getResumeDetail(autoCached.getId());
+        String cleanedMd = upgraded.tailorReport().getTailoredMarkdown();
+        assertFalse(cleanedMd.contains("- 建议"), "导出正文不得残留 AI 建议开头：\n" + cleanedMd);
+        assertFalse(cleanedMd.contains("对齐JD"), "导出正文不得残留“对齐JD”：\n" + cleanedMd);
+        assertFalse(cleanedMd.contains("勿夸大"), "导出正文不得残留“勿夸大”：\n" + cleanedMd);
+        assertTrue(cleanedMd.contains("[待补充真实数据，如：英语等级]"), "防幻觉占位符必须完整保留：\n" + cleanedMd);
+        assertTrue(cleanedMd.contains("[待补充真实数据，如：单次发布耗时]"), "防幻觉占位符必须完整保留：\n" + cleanedMd);
+        assertTrue(cleanedMd.contains("电子科技大学"), "母版真实教育背景必须完整保留：\n" + cleanedMd);
+        assertTrue(upgraded.resume().getUpdatedAt().isAfter(initialUpdatedAt), "持久化回写后 updated_at 必须严格单调递增");
+        assertTrue(upgraded.resume().isImagePredatesSuggestion(), "净化落库后旧图片简历必须标为待刷新");
+        assertTrue(service.getResumeDetail(autoCached.getId()).resume().isImagePredatesSuggestion(),
+                "再次读取详情时旧图片简历过期标记必须持续生效");
+
+        UserResumeEntity reloadedRow = resumeMapper.selectById(autoCached.getId());
+        assertFalse(reloadedRow.getStructuredMarkdown().contains("- 建议"), "净化结果必须同步落库持久化");
+        assertEquals(upgraded.resume().getUpdatedAt(), reloadedRow.getUpdatedAt());
+
+        // 2) 已手工编辑过的定制稿：即使含「- 建议...」也必须 100% 原样保留，绝不覆盖
+        UserResumeEntity manualEdited = new UserResumeEntity();
+        manualEdited.setTitle("定制简历_手工稿");
+        manualEdited.setFileName("manual.md");
+        manualEdited.setFileExt("md");
+        manualEdited.setFileSize((long) pollutedBeta2Md.length());
+        manualEdited.setFileSha256("sha-legacy-manual");
+        manualEdited.setRelativePath("tailored/legacy_manual.md");
+        manualEdited.setResumeKind(ResumeModels.KIND_TAILORED);
+        manualEdited.setParentResumeId(motherId);
+        manualEdited.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        manualEdited.setParseMode(ResumeModels.PARSE_AI_STRUCTURED);
+        manualEdited.setStructuredMarkdown(pollutedBeta2Md);
+        manualEdited.setSanitizedText(pollutedBeta2Md);
+        manualEdited.setTailorReportJson(mapper.writeValueAsString(legacyReport));
+        manualEdited.setParsedProfileJson("{\"manuallyEditedText\":true}");
+        manualEdited.setCreatedAt(initialUpdatedAt);
+        manualEdited.setUpdatedAt(initialUpdatedAt);
+        resumeMapper.insert(manualEdited);
+
+        var manualDetail = service.getResumeDetail(manualEdited.getId());
+        assertEquals(pollutedBeta2Md.trim(), manualDetail.tailorReport().getTailoredMarkdown());
+        assertEquals(initialUpdatedAt, resumeMapper.selectById(manualEdited.getId()).getUpdatedAt());
+
+        // 3) AI 面板原地净化路径同样清除批注并保留占位符
+        String inPlace = AiDeepAnalysisService.sanitizeTailoredResumeMarkdownInPlace(pollutedBeta2Md);
+        assertFalse(inPlace.contains("- 建议"), inPlace);
+        assertFalse(inPlace.contains("对齐JD"), inPlace);
+        assertFalse(inPlace.contains("勿夸大"), inPlace);
+        assertTrue(inPlace.contains("[待补充真实数据，如：英语等级]"), inPlace);
+    }
+
+    @Test
+    void legacyTailoredResumeNeverOverwritesWhenParentDeletedOrReplacedAndSanitizerProtectsPlaceholders() throws Exception {
+        // 1) 净化器反例：括号内占位符冒号、无引号纯建议、真实履历「建议团队…」、多行批注、嵌套占位符与原始履历回退
+        assertEquals("", AiDeepAnalysisService.sanitizeTailoredResumeText("建议补充监控项目的实际效果"),
+                "无引号无冒号的纯编辑建议必须清除，不可裸露进简历正文");
+        assertEquals("[待补充真实数据，如：生产环境部署的节点总数]",
+                AiDeepAnalysisService.sanitizeTailoredResumeText("建议补充[待补充真实数据，如：生产环境部署的节点总数]"),
+                "必须先保护完整占位符区间，严禁按占位符内部冒号截断");
+        assertEquals("建议团队引入自动化巡检脚本并主导落地",
+                AiDeepAnalysisService.sanitizeTailoredResumeText("建议团队引入自动化巡检脚本并主导落地"),
+                "真实履历中的“建议团队…”必须原样保留");
+        assertEquals("负责数据库集群的日常运维",
+                AiDeepAnalysisService.sanitizeTailoredResumeText("建议在第一句写明：“负责数据库集群的日常运维”"));
+        assertEquals("主导核心数据库巡检，管理[待补充真实数据，如：[主库/从库]生产节点总数]台",
+                AiDeepAnalysisService.sanitizeTailoredResumeText(
+                        "建议改为：主导核心数据库巡检，管理[待补充真实数据，如：[主库/从库]生产节点总数]台"));
+        assertEquals("负责K8s集群日常巡检；编写自动化运维脚本",
+                AiDeepAnalysisService.sanitizeTailoredResumeText(
+                        "修改建议：\n- 负责K8s集群日常巡检\n- 编写自动化运维脚本（按真实掌握程度如实写，勿夸大）"));
+
+        var pureCoachingRw = com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto.builder()
+                .section("项目经历")
+                .originalFocus("负责 Prometheus + Alertmanager 告警平台维护与日常巡检")
+                .suggestedRewrite("建议补充监控项目的实际效果")
+                .build();
+        var placeholderCoachingRw = com.zeqi.application.scoring.dto.Phase3Models.ResumeRewriteItemDto.builder()
+                .section("项目经历")
+                .originalFocus("负责生产环境多节点容器运维")
+                .suggestedRewrite("建议补充[待补充真实数据，如：生产环境部署的节点总数]")
+                .build();
+        assertEquals("负责 Prometheus + Alertmanager 告警平台维护与日常巡检",
+                ReflectionTestUtils.invokeMethod(AiDeepAnalysisService.class, "resolveDeliverableRewriteText", pureCoachingRw),
+                "纯编辑建议无法提纯正文时必须回退原始履历");
+        assertEquals("负责生产环境多节点容器运维 [待补充真实数据，如：生产环境部署的节点总数]",
+                ReflectionTestUtils.invokeMethod(AiDeepAnalysisService.class, "resolveDeliverableRewriteText", placeholderCoachingRw),
+                "纯占位符建议回退原始履历时须同时保留完整防编造占位符");
+
+        // 2) 独立 SQLite 验证母版删除与母版替换（tailorStale=true）下的防覆盖红线
+        Path dbFile = tempDir.resolve("resume_stale_guard.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        SqlSessionTemplate sqlSessionTemplate = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(cfg));
+        UserResumeMapper resumeMapper = sqlSessionTemplate.getMapper(UserResumeMapper.class);
+        UserPreferenceProfileMapper profileMapper = sqlSessionTemplate.getMapper(UserPreferenceProfileMapper.class);
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("data_stale_guard").toString());
+        UserResumeService service = new UserResumeService(
+                resumeMapper, profileMapper, extractor, new ResumeParserService(null, null), runtimeProps);
+        ReflectionTestUtils.setField(service, "transactionManager", new DataSourceTransactionManager(ds));
+
+        String origMotherMd = """
+                # 运维简历
+                ## 教育背景
+                电子科技大学 · 计算机科学与技术 本科
+                ## 工作经历
+                - 某政务云公司 · 运维工程师（2023-2026）
+                """;
+        var mother = service.uploadResume(new MockMultipartFile(
+                "file", "orig_mother.md", "text/markdown", origMotherMd.getBytes(StandardCharsets.UTF_8)), "原运维母版", false, true);
+        Long motherId = mother.resume().getId();
+        java.time.LocalDateTime origMotherUpdatedAt = mother.resume().getUpdatedAt();
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+
+        String fullOldTailoredMd = """
+                # 个人简历 · 运维工程师
+
+                ## 个人优势
+
+                - 建议在第一句写明：“3年Linux运维与集群排障经验”
+
+                ## 工作经历
+
+                - 某政务云公司 · 运维工程师（2023-2026）
+
+                ## 教育背景
+
+                电子科技大学 · 计算机科学与技术 本科
+                """;
+        String checklistOnlyOldMd = """
+                # 简历优化建议清单 · 运维工程师
+                - 建议补充监控项目的实际效果
+                """;
+        var staleReport = ResumeModels.ResumeTailorWorkbenchDto.builder()
+                .sourceResumeId(motherId)
+                .sourceResumeUpdatedAt(origMotherUpdatedAt)
+                .targetCompanyName("某云公司")
+                .targetJobTitle("运维工程师")
+                .tailoredSummary("3年运维经验")
+                .tailoredMarkdown(fullOldTailoredMd)
+                .build();
+        java.time.LocalDateTime t0 = java.time.LocalDateTime.of(2026, 12, 23, 8, 0, 0);
+
+        // 2a) 母版已更新/替换（tailorStale=true）：绝不可把新母版履历混入旧定制简历，仅保守净化原稿
+        UserResumeEntity tailoredForReplaced = new UserResumeEntity();
+        tailoredForReplaced.setTitle("旧定制稿_母版将被替换");
+        tailoredForReplaced.setFileName("t1.md");
+        tailoredForReplaced.setFileExt("md");
+        tailoredForReplaced.setFileSize((long) fullOldTailoredMd.length());
+        tailoredForReplaced.setFileSha256("sha-t1");
+        tailoredForReplaced.setRelativePath("tailored/t1.md");
+        tailoredForReplaced.setResumeKind(ResumeModels.KIND_TAILORED);
+        tailoredForReplaced.setParentResumeId(motherId);
+        tailoredForReplaced.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        tailoredForReplaced.setParseMode(ResumeModels.PARSE_AI_STRUCTURED);
+        tailoredForReplaced.setStructuredMarkdown(fullOldTailoredMd);
+        tailoredForReplaced.setSanitizedText(fullOldTailoredMd);
+        tailoredForReplaced.setTailorReportJson(mapper.writeValueAsString(staleReport));
+        tailoredForReplaced.setParsedProfileJson("{\"manuallyEditedText\":false}");
+        tailoredForReplaced.setCreatedAt(t0);
+        tailoredForReplaced.setUpdatedAt(t0);
+        resumeMapper.insert(tailoredForReplaced);
+
+        String newMotherMd = """
+                # 金融投研简历
+                ## 教育背景
+                北京大学 · 金融学 硕士
+                ## 工作经历
+                - 华泰投资 · 行业研究经理（2021-2026）
+                """;
+        service.replaceMasterFile(motherId, new MockMultipartFile(
+                "file", "new_mother.md", "text/markdown", newMotherMd.getBytes(StandardCharsets.UTF_8)), false);
+
+        var afterReplaced = service.getResumeDetail(tailoredForReplaced.getId());
+        assertTrue(afterReplaced.resume().isTailorStale(), "母版替换后应正确标出 tailorStale=true");
+        String afterReplacedMd = afterReplaced.tailorReport().getTailoredMarkdown();
+        assertTrue(afterReplacedMd.contains("电子科技大学"), "母版替换时必须保留旧定制稿原有教育背景");
+        assertTrue(afterReplacedMd.contains("某政务云公司"), "母版替换时必须保留旧定制稿原有工作经历");
+        assertFalse(afterReplacedMd.contains("北京大学"), "母版替换时绝不可混入新母版学历");
+        assertFalse(afterReplacedMd.contains("华泰投资"), "母版替换时绝不可混入新母版工作经历");
+        assertFalse(afterReplacedMd.contains("- 建议"), "母版替换时仍可保守原地净化可提取的批注行");
+
+        // 2b) 母版已删除（parent == null）：完整旧稿保留原有工作与教育背景；纯建议清单稿不可静默覆盖写库
+        UserResumeEntity tailoredForDeleted = new UserResumeEntity();
+        tailoredForDeleted.setTitle("旧定制稿_母版将被删除");
+        tailoredForDeleted.setFileName("t2.md");
+        tailoredForDeleted.setFileExt("md");
+        tailoredForDeleted.setFileSize((long) fullOldTailoredMd.length());
+        tailoredForDeleted.setFileSha256("sha-t2");
+        tailoredForDeleted.setRelativePath("tailored/t2.md");
+        tailoredForDeleted.setResumeKind(ResumeModels.KIND_TAILORED);
+        tailoredForDeleted.setParentResumeId(motherId);
+        tailoredForDeleted.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        tailoredForDeleted.setParseMode(ResumeModels.PARSE_AI_STRUCTURED);
+        tailoredForDeleted.setStructuredMarkdown(fullOldTailoredMd);
+        tailoredForDeleted.setSanitizedText(fullOldTailoredMd);
+        tailoredForDeleted.setTailorReportJson(mapper.writeValueAsString(staleReport));
+        tailoredForDeleted.setParsedProfileJson("{\"manuallyEditedText\":false}");
+        tailoredForDeleted.setCreatedAt(t0);
+        tailoredForDeleted.setUpdatedAt(t0);
+        resumeMapper.insert(tailoredForDeleted);
+
+        UserResumeEntity checklistForDeleted = new UserResumeEntity();
+        checklistForDeleted.setTitle("旧建议清单_母版将被删除");
+        checklistForDeleted.setFileName("t3.md");
+        checklistForDeleted.setFileExt("md");
+        checklistForDeleted.setFileSize((long) checklistOnlyOldMd.length());
+        checklistForDeleted.setFileSha256("sha-t3");
+        checklistForDeleted.setRelativePath("tailored/t3.md");
+        checklistForDeleted.setResumeKind(ResumeModels.KIND_TAILORED);
+        checklistForDeleted.setParentResumeId(motherId);
+        checklistForDeleted.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        checklistForDeleted.setParseMode(ResumeModels.PARSE_AI_STRUCTURED);
+        checklistForDeleted.setStructuredMarkdown(checklistOnlyOldMd);
+        checklistForDeleted.setSanitizedText(checklistOnlyOldMd);
+        checklistForDeleted.setTailorReportJson(mapper.writeValueAsString(staleReport));
+        checklistForDeleted.setParsedProfileJson("{\"manuallyEditedText\":false}");
+        checklistForDeleted.setCreatedAt(t0);
+        checklistForDeleted.setUpdatedAt(t0);
+        resumeMapper.insert(checklistForDeleted);
+
+        resumeMapper.deleteById(motherId);
+
+        var afterDeleted = service.getResumeDetail(tailoredForDeleted.getId());
+        String afterDeletedMd = afterDeleted.tailorReport().getTailoredMarkdown();
+        assertTrue(afterDeletedMd.contains("电子科技大学"), "母版删除后旧定制稿教育背景绝不可丢失");
+        assertTrue(afterDeletedMd.contains("某政务云公司"), "母版删除后旧定制稿工作经历绝不可丢失");
+        assertFalse(afterDeletedMd.contains("- 建议"), afterDeletedMd);
+
+        var checklistDetail = service.getResumeDetail(checklistForDeleted.getId());
+        assertEquals(checklistOnlyOldMd.trim(), checklistDetail.tailorReport().getTailoredMarkdown(),
+                "母版已删且无法保证完整性的旧建议清单稿必须保留原稿");
+        assertEquals(t0, resumeMapper.selectById(checklistForDeleted.getId()).getUpdatedAt(),
+                "无法保证完整性时严禁静默覆盖写库");
+    }
+
     private static boolean importSuggestion(UserResumeService service, Long parent, ResumeModels.SaveTailoredResumeRequest req) {
         try {
             return service.importJobSuggestion(parent, req);

@@ -2269,7 +2269,10 @@ public class ZhiLian {
             }
         }
         if (state[1] == null && state[0] != null) {
-            state[1] = "https://www.zhaopin.com/jobdetail/" + state[0] + ".htm";
+            String canonical = com.zeqi.application.scoring.platform.ZhilianJobKey.canonicalDetailUrl(state[0]);
+            if (canonical != null) {
+                state[1] = canonical;
+            }
         }
         return new ModernJobIdentity(state[0], state[1], false);
     }
@@ -3267,7 +3270,10 @@ public class ZhiLian {
                     }
                     e.setJobLink(normalizedLink);
                 } else {
-                    e.setJobLink("https://www.zhaopin.com/jobdetail/" + jobId.trim() + ".htm");
+                    String canonical = com.zeqi.application.scoring.platform.ZhilianJobKey.canonicalDetailUrl(jobId);
+                    if (canonical != null) {
+                        e.setJobLink(canonical);
+                    }
                 }
 
                 String salary = firstText(item, "salary60", "salaryReal", "salary");

@@ -710,6 +710,23 @@ public class Job51Service {
             String hrName,
             String hrTitle
     ) {
+        updateDetailFields(jobId, jobDescription, companyAddress, introduce, jobLabels,
+                jobLink, salaryText, jobArea, hrName, hrTitle, null);
+    }
+
+    public void updateDetailFields(
+            Long jobId,
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String jobLabels,
+            String jobLink,
+            String salaryText,
+            String jobArea,
+            String hrName,
+            String hrTitle,
+            String hrActiveStatus
+    ) {
         if (jobId == null || job51Mapper == null) return;
         LocalDateTime now = LocalDateTime.now();
         Job51Entity existing = job51Mapper.selectById(jobId);
@@ -738,6 +755,10 @@ public class Job51Service {
             }
             if (nonBlank(hrName) && !nonBlank(existing.getHrName())) upd.setHrName(hrName.trim());
             if (nonBlank(hrTitle) && !nonBlank(existing.getHrTitle())) upd.setHrTitle(hrTitle.trim());
+            if (nonBlank(hrActiveStatus)) {
+                upd.setHrActiveStatus(hrActiveStatus.trim());
+                upd.setHrStatusObservedAt(now);
+            }
         } else {
             String normalizedLink = com.zeqi.worker.job51.Job51.normalizeJobLink(jobLink, jobId);
             if (nonBlank(normalizedLink)) upd.setJobLink(normalizedLink);

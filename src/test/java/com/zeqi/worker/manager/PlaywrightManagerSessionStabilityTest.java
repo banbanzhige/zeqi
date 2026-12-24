@@ -833,6 +833,37 @@ class PlaywrightManagerSessionStabilityTest {
         }
     }
 
+    @Test
+    void setupBossPlatformDoesNotMarkSessionLostOnTransientChromeErrorWhenAuthCookieValid() {
+        PlaywrightManager pm = new PlaywrightManager();
+        BrowserContext ctx = mock(BrowserContext.class);
+        long future = (System.currentTimeMillis() / 1000L) + 86400L;
+        when(ctx.cookies()).thenReturn(List.of(
+                cookie("wt2", "valid-boss-token", ".zhipin.com", future),
+                cookie("zp_at", "valid-zp-at", ".zhipin.com", future)
+        ));
+        pm.setContextForTest(ctx);
+        pm.setLoginStatus("boss", true);
+
+        Page offlinePage = mockBossPage("chrome-error://chromewebdata/");
+        when(offlinePage.navigate(anyString(), any(Page.NavigateOptions.class)))
+                .thenThrow(new PlaywrightException("net::ERR_INTERNET_DISCONNECTED"));
+        pm.setBossPageForTest(offlinePage);
+
+        try {
+            ReflectionTestUtils.invokeMethod(pm, "setupBossPlatform");
+            assertTrue(pm.isLoggedIn("boss"),
+                    "Boss 初始化遇断网落入 chrome-error:// 且本地鉴权 Cookie 仍有效时，绝不可误判为 SESSION_LOST");
+
+            // 对照：若本地鉴权 Cookie 已缺失，即使落入 chrome-error:// 也应标为未登录
+            when(ctx.cookies()).thenReturn(List.of());
+            ReflectionTestUtils.invokeMethod(pm, "setupBossPlatform");
+            assertFalse(pm.isLoggedIn("boss"), "本地已无有效鉴权 Cookie 时仍应标记为未登录");
+        } finally {
+            pm.destroy();
+        }
+    }
+
     private static void setActiveSession(PlaywrightManager pm, Path profile) {
         ReflectionTestUtils.setField(pm, "playwright", mock(Playwright.class));
         ReflectionTestUtils.setField(pm, "activeBrowserSession", new PlaywrightManager.ActiveBrowserSession(

@@ -47,6 +47,9 @@ public class PlatformCommAutoSyncScheduler {
     private final AtomicBoolean autoTaskActive = new AtomicBoolean(false);
     private volatile long lastDeferredAtMs = 0L;
     private volatile String lastDeferredTrigger = null;
+    private volatile String lastDeferredReason = null;
+    private static final String DEFER_REASON_USER_ACTIVE = "USER_ACTIVE";
+    private static final String DEFER_REASON_BROWSER_BUSY = "BROWSER_BUSY";
     private static final long DEFERRED_HINT_TTL_MS = 180_000L;
 
     @PreDestroy
@@ -119,7 +122,11 @@ public class PlatformCommAutoSyncScheduler {
                                 if (userActive || isBrowserBusyOrFrozen()) {
                                     deferredNow = true;
                                     if (attempt < MAX_DEFER_ATTEMPTS) {
-                                        if (userActive) recordDeferral("扫岗顺手同步");
+                                        if (userActive) {
+                                            recordDeferral("扫岗顺手同步", DEFER_REASON_USER_ACTIVE);
+                                        } else if (!isMaintenanceFrozen()) {
+                                            recordDeferral("扫岗顺手同步", DEFER_REASON_BROWSER_BUSY);
+                                        }
                                         shouldRetry = true;
                                         log.debug("[offers-auto-sync] 扫岗后同步 {} 遇{}，将在 {} 秒后重排（第 {}/{} 次延后）",
                                                 platform, userActive ? "用户活跃" : "浏览器忙碌",
@@ -166,7 +173,17 @@ public class PlatformCommAutoSyncScheduler {
     }
 
     private void scheduleDeferredPageOpenSync(int attempt, long delaySeconds) {
+        scheduleDeferredPageOpenSync(attempt, delaySeconds, false);
+    }
+
+    private void scheduleDeferredPageOpenSync(int attempt, long delaySeconds, boolean preserveExistingPending) {
         synchronized (pendingAfterScan) {
+            ScheduledFuture<?> existing = pendingAfterScan.get(PAGE_OPEN_DEFER_KEY);
+            if (preserveExistingPending && existing != null && !existing.isDone() && !existing.isCancelled()) {
+                // 合并重复进页触发，保留最早一次待执行倒计时，避免反复切回页面把补拉无限推迟
+                deferredKeys.add(PAGE_OPEN_DEFER_KEY);
+                return;
+            }
             ScheduledFuture<?> prev = pendingAfterScan.remove(PAGE_OPEN_DEFER_KEY);
             if (prev != null) prev.cancel(false);
 
@@ -204,14 +221,18 @@ public class PlatformCommAutoSyncScheduler {
                                 if (userActive || isBrowserBusyOrFrozen()) {
                                     deferredNow = true;
                                     if (attempt < MAX_DEFER_ATTEMPTS) {
-                                        if (userActive) recordDeferral("进页自动补拉");
+                                        if (userActive) {
+                                            recordDeferral("进页自动补拉", DEFER_REASON_USER_ACTIVE);
+                                        } else if (!isMaintenanceFrozen()) {
+                                            recordDeferral("进页自动补拉", DEFER_REASON_BROWSER_BUSY);
+                                        }
                                         shouldRetry = true;
                                         log.debug("[offers-auto-sync] 进页自动补拉遇{}，将在 {} 秒后重排（第 {}/{} 次延后）",
                                                 userActive ? "用户活跃" : "浏览器忙碌",
                                                 DEFER_RETRY_DELAY_SECONDS, attempt + 1, MAX_DEFER_ATTEMPTS);
                                     } else {
                                         if (deferredKeys.isEmpty()) clearDeferralHint();
-                                        log.debug("[offers-auto-sync] 进页自动补拉连续延后已达上限，本轮结束");
+                                        log.debug("[offers-auto-sync] 进页自动补拉连续延后已达上限，已交还下一轮定时巡检");
                                     }
                                 } else {
                                     List<String> eligible = commSyncService.findEligibleAutoSyncPlatforms(null, current.getIntervalMinutes());
@@ -254,20 +275,28 @@ public class PlatformCommAutoSyncScheduler {
 
     /**
      * 进页静默补拉入口（非阻塞）：若配置开启且当前存在已在线且超间隔未同步的平台，异步后台拉取；
-     * 若遇用户在受控浏览器编辑未发送草稿，自动顺延排队等待空闲后补拉（不丢弃任务）。
+     * 若遇用户在受控浏览器编辑未发送草稿或浏览器正被扫描/投递占用，自动顺延排队等待空闲后补拉（不丢弃任务）。
      *
      * @return true 表示已立即提交后台静默同步任务；false 表示无需立即触发或已顺延排队
      */
     public boolean triggerOnPageOpenAsync() {
-        if (commSyncService == null || commSyncService.isSyncRunning()) return false;
+        if (commSyncService == null) return false;
         CommAutoSyncConfigDto cfg = commSyncService.loadAutoSyncConfig();
         if (!cfg.isSyncOnPageOpen()) return false;
-        if (isBrowserBusyOrFrozen()) return false;
+        if (isMaintenanceFrozen()) return false;
+        if (commSyncService.isSyncRunning() || isBrowserInUse()) {
+            List<String> pendingEligible = commSyncService.findEligibleAutoSyncPlatforms(null, cfg.getIntervalMinutes());
+            if (!pendingEligible.isEmpty()) {
+                recordDeferral("进页自动补拉", DEFER_REASON_BROWSER_BUSY);
+                scheduleDeferredPageOpenSync(1, DEFER_RETRY_DELAY_SECONDS, true);
+            }
+            return false;
+        }
         if (shouldDeferForUserActivity(cfg)) {
             List<String> pendingEligible = commSyncService.findEligibleAutoSyncPlatforms(null, cfg.getIntervalMinutes());
             if (!pendingEligible.isEmpty()) {
-                recordDeferral("进页自动补拉");
-                scheduleDeferredPageOpenSync(1, DEFER_RETRY_DELAY_SECONDS);
+                recordDeferral("进页自动补拉", DEFER_REASON_USER_ACTIVE);
+                scheduleDeferredPageOpenSync(1, DEFER_RETRY_DELAY_SECONDS, true);
             }
             return false;
         }
@@ -311,7 +340,7 @@ public class PlatformCommAutoSyncScheduler {
         if (shouldDeferForUserActivity(cfg)) {
             List<String> eligibleWhileActive = commSyncService.findEligibleAutoSyncPlatforms(null, cfg.getIntervalMinutes());
             if (!eligibleWhileActive.isEmpty()) {
-                recordDeferral("后台定时拉取");
+                recordDeferral("后台定时拉取", DEFER_REASON_USER_ACTIVE);
             }
             return;
         }
@@ -369,29 +398,41 @@ public class PlatformCommAutoSyncScheduler {
     }
 
     /**
-     * 当不打扰模式正在顺延后台沟通进展同步（或 3 分钟内刚因用户活跃顺延且尚未完成补拉）时，返回简明人话提示。
+     * 当不打扰模式或浏览器忙碌正在顺延后台沟通进展同步时，返回简明人话提示。
      */
     public String getDeferredHint() {
         if (!hasAnyDeferredSync()) {
             return null;
         }
         String kind = lastDeferredTrigger != null && !lastDeferredTrigger.isBlank() ? lastDeferredTrigger : "自动拉取";
+        if (DEFER_REASON_BROWSER_BUSY.equals(lastDeferredReason)) {
+            return "抓岗浏览器当前正忙，本轮沟通进展同步（" + kind + "）已顺延，空闲后将自动补拉";
+        }
         return "检测到你正在招聘浏览器中编辑或浏览，本轮沟通进展同步（" + kind + "）已顺延，空闲后将自动补拉";
     }
 
-    private void recordDeferral(String triggerLabel) {
+    private void recordDeferral(String triggerLabel, String reason) {
         lastDeferredTrigger = triggerLabel;
+        lastDeferredReason = reason;
         lastDeferredAtMs = System.currentTimeMillis();
     }
 
     private void clearDeferralHint() {
         lastDeferredAtMs = 0L;
         lastDeferredTrigger = null;
+        lastDeferredReason = null;
+    }
+
+    private boolean isMaintenanceFrozen() {
+        return monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen();
+    }
+
+    private boolean isBrowserInUse() {
+        return monitorCoordinator != null && monitorCoordinator.isBrowserInUse();
     }
 
     private boolean isBrowserBusyOrFrozen() {
-        return monitorCoordinator != null
-                && (monitorCoordinator.isMaintenanceFrozen() || monitorCoordinator.isBrowserInUse());
+        return isMaintenanceFrozen() || isBrowserInUse();
     }
 
     private boolean shouldDeferForUserActivity(CommAutoSyncConfigDto cfg) {
@@ -416,7 +457,7 @@ public class PlatformCommAutoSyncScheduler {
             if (playwrightManager != null
                     && (playwrightManager.isAnyPlatformLoggingIn()
                     || (avoidInterruptingUser && playwrightManager.isUserActiveInControlledBrowser()))) {
-                recordDeferral(triggerLabel);
+                recordDeferral(triggerLabel, DEFER_REASON_USER_ACTIVE);
                 log.debug("自动同步 {} 进展已顺延（用户正在操作受控招聘浏览器）", platform);
                 return QuietSyncOutcome.DEFERRED_USER_ACTIVE;
             }

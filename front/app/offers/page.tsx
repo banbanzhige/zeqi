@@ -2655,12 +2655,12 @@ function OffersWorkbenchInner() {
                                 <MessageSquare className="h-3 w-3" />
                                 回复参谋
                               </button>
-                              {safeHttpUrl(selectedItem.latestComm.externalUrl) && (
+                              {safeHttpUrl(selectedItem.latestComm.chatUrl || selectedItem.latestComm.externalUrl) && (
                                 <a
-                                  href={safeHttpUrl(selectedItem.latestComm.externalUrl)!}
+                                  href={safeHttpUrl(selectedItem.latestComm.chatUrl || selectedItem.latestComm.externalUrl)!}
                                   target="_blank"
                                   rel="noopener noreferrer"
-                                  onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(selectedItem.latestComm?.externalUrl), selectedItem.latestComm?.platform || selectedItem.platform)}
+                                  onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(selectedItem.latestComm?.chatUrl || selectedItem.latestComm?.externalUrl), selectedItem.latestComm?.platform || selectedItem.platform)}
                                   title="在择栖专用窗口中打开沟通页回复（日常聊天也推荐手机 APP）"
                                   className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
                                 >

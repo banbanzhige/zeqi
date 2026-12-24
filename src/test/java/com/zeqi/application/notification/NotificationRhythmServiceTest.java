@@ -317,7 +317,7 @@ class NotificationRhythmServiceTest {
         DigestPreviewDto preview = service.buildDailyDigest(now, policy);
         String md = preview.getMarkdown();
 
-        assertTrue(md.contains("[后端岗](https://www.zhipin.com/job_detail/abc123.html)（甲公司）· 待回复已 2 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
+        assertTrue(md.contains("[后端岗](https://www.zhipin.com/job_detail/abc123.html)（甲公司）· 待回复已 2 天 · [聊天列表](https://www.zhipin.com/web/geek/chat)"), md);
         assertTrue(md.contains("[产品岗](https://i.zhaopin.com/im)（乙公司）· 待回复已 2 天\n"), md);
         assertTrue(md.contains("[运营岗](https://www.liepin.com/job/999.shtml)（丙公司）· 对方已沉默 5 天 · [聊天页](https://c.liepin.com/im/)"), md);
         assertFalse(md.contains("/schedule"), md);
@@ -409,9 +409,9 @@ class NotificationRhythmServiceTest {
         DigestPreviewDto preview = service.buildDailyDigest(now, policy);
         String md = preview.getMarkdown();
 
-        assertTrue(md.contains("[系统运维工程师](https://www.zhipin.com/job_detail/enc_job_88.html)（甲科技）· 待回复已 5 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
-        assertTrue(md.contains("[Linux运维](https://www.zhipin.com/job_detail/enc_job_89.html)（戊云科）· 待回复已 5 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
-        assertTrue(md.contains("[与赵女士沟通](https://www.zhipin.com/job_detail/enc_ambig.html)（己网络）· 待回复已 5 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
+        assertTrue(md.contains("[系统运维工程师](https://www.zhipin.com/job_detail/enc_job_88.html)（甲科技）· 待回复已 5 天 · [聊天页](https://www.zhipin.com/web/geek/chat?id=boss_r88)"), md);
+        assertTrue(md.contains("[Linux运维](https://www.zhipin.com/job_detail/enc_job_89.html)（戊云科）· 待回复已 5 天 · [聊天页](https://www.zhipin.com/web/geek/chat?id=boss_r2)"), md);
+        assertTrue(md.contains("[与赵女士沟通](https://www.zhipin.com/job_detail/enc_ambig.html)（己网络）· 待回复已 5 天 · [聊天页](https://www.zhipin.com/web/geek/chat?id=boss_c)"), md);
         assertTrue(md.contains("[与李女士·招聘主管沟通](https://www.zhipin.com/web/geek/chat)（乙网络）"), md);
         assertTrue(md.contains("[与王HR沟通](https://www.zhipin.com/web/geek/chat)（丙信息）"), md);
         assertTrue(md.contains("[沟通职位](https://www.zhipin.com/web/geek/chat)（丁数科）"), md);
@@ -526,8 +526,8 @@ class NotificationRhythmServiceTest {
         assertTrue(md.contains("基础运维（丁网络）· 对方已沉默 7 天 · [查看求职进展](https://i.zhaopin.com/schedule)"), md);
         assertFalse(md.contains("[基础运维](https://i.zhaopin.com/schedule)"), md);
         assertFalse(md.contains("[计算机运维工程师](https://i.zhaopin.com/schedule)"), md);
-        assertTrue(md.contains("[SRE工程师](https://www.zhipin.com/job_detail/boss_xyz.html)（戊科技）· 对方已沉默 4 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
-        assertTrue(md.contains("[中间件运维](https://www.zhipin.com/job_detail/encrypt_boss_999.html)（己数科）· 对方已沉默 5 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
+        assertTrue(md.contains("[SRE工程师](https://www.zhipin.com/job_detail/boss_xyz.html)（戊科技）· 对方已沉默 4 天 · [聊天列表](https://www.zhipin.com/web/geek/chat)"), md);
+        assertTrue(md.contains("[中间件运维](https://www.zhipin.com/job_detail/encrypt_boss_999.html)（己数科）· 对方已沉默 5 天 · [聊天列表](https://www.zhipin.com/web/geek/chat)"), md);
         assertTrue(md.contains("[与王女士·HR沟通](https://www.zhipin.com/web/geek/chat)（庚信息）· 待回复已 2 天\n"), md);
     }
 
@@ -848,14 +848,134 @@ class NotificationRhythmServiceTest {
                 .digestIncludeTrackerStale(false)
                 .build()).getMarkdown();
 
-        assertTrue(md.contains("[后端研发](https://www.zhipin.com/job_detail/encJob998877.html)（栖木数科）· 对方已沉默 4 天 · [聊天页](https://www.zhipin.com/web/geek/chat)"), md);
+        assertTrue(md.contains("[后端研发](https://www.zhipin.com/job_detail/encJob998877.html)（栖木数科）· 对方已沉默 4 天 · [聊天页](https://www.zhipin.com/web/geek/chat?id=encBoss112233)"), md);
         assertFalse(md.contains("boss:encBoss445566"), md);
         assertFalse(md.contains("encBoss445566.html"), md);
-        assertTrue(md.contains("[沟通职位](https://www.zhipin.com/web/geek/chat)（未匹配公司）· 待回复已 2 天\n"), md);
+        assertTrue(md.contains("[沟通职位](https://www.zhipin.com/web/geek/chat?id=encBoss445566)（未匹配公司）· 待回复已 2 天\n"), md);
         assertTrue(md.contains("[海外运营](https://www.wpinjobs.com/jobs/jobs-show-778899-.htm)（出海科技）· 待回复已 2 天 · [查看面试邀请](https://www.wpinjobs.com/personal/jobs_interview.htm)\n"), md);
         assertTrue(md.contains("[海外产品](https://www.wpinjobs.com/personal/jobs_interview.htm)（远航科技）· 待回复已 2 天\n"), md);
         assertTrue(md.contains("[电气工程师](https://www.gxrc.com/jobDetail/0123456789abcdef0123456789abcdef)（南宁智造）· 待回复已 2 天\n"), md);
         assertFalse(md.contains("trackingGuid=xyz"), md);
+    }
+
+    @Test
+    void zhilianMalformedNumberAndUnavailableSnapshotFallbackAndMixedPlatformBriefCoverage() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 24, 10, 0);
+        String malformedKey = "CCL15310927014090186014";
+        assertFalse(com.zeqi.application.scoring.platform.ZhilianJobKey.isValidDetailJobNumber(malformedKey));
+        assertNull(com.zeqi.application.scoring.platform.ZhilianJobKey.canonicalDetailUrl(malformedKey));
+        assertTrue(com.zeqi.application.scoring.platform.ZhilianJobKey.isBrokenDetailUrl(
+                "https://www.zhaopin.com/jobdetail/" + malformedKey + ".htm"));
+
+        // 1) 智联畸形编号（无 J）IM 必须回退到 https://i.zhaopin.com/im，绝不生成 jobdetail
+        PlatformCommSnapshotEntity malformedIm = comm("zhilian", "畸形IM公司", "运维专员", "张HR",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(3), "https://www.zhaopin.com/jobdetail/" + malformedKey + ".htm");
+        malformedIm.setExternalJobKey(malformedKey);
+        malformedIm.setRawSource("ZHILIAN_IM");
+        malformedIm.setHasImChat(1);
+
+        // 2) 智联畸形编号（无 J）非 IM 投递反馈必须回退「查看求职进展」
+        PlatformCommSnapshotEntity malformedFb = comm("zhilian", "畸形反馈公司", "系统运维", "李HR",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_APPLIED,
+                0, now.minusDays(5), "https://www.zhaopin.com/jobdetail/" + malformedKey + ".htm");
+        malformedFb.setExternalJobKey(malformedKey);
+        malformedFb.setRawSource("ZHILIAN_FEEDBACK");
+
+        // 3) 智联完整编号但已核实 LINK_INVALID -> 回退求职进展，不再输出已知 404 链接
+        String deadKey = "CCL1530910270J40901860014";
+        PlatformCommSnapshotEntity deadFeedback = comm("zhilian", "已删岗公司", "运维工程师", "王HR",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_VIEWED,
+                0, now.minusDays(4), "https://www.zhaopin.com/jobdetail/" + deadKey + ".htm");
+        deadFeedback.setExternalJobKey(deadKey);
+        deadFeedback.setRawSource("ZHILIAN_FEEDBACK");
+        deadFeedback.setJobAvailabilityStatus(PlatformCommSyncService.AVAIL_LINK_INVALID);
+
+        // 4) Boss + 51job 混合样本同时出现在「待我回复」与「发出后对方沉默」分组
+        PlatformCommSnapshotEntity bossReply = comm("boss", "青瓷云", "SRE工程师", "周总",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), "https://www.zhipin.com/job_detail/encBossSre123.html");
+        PlatformCommSnapshotEntity job51Reply = comm("job51", "天工科技", "Linux运维", "陈HR",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), "https://jobs.51job.com/chengdu/174581839.html");
+        PlatformCommSnapshotEntity bossSilent = comm("boss", "锦江数据", "云平台运维", "刘HR",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_APPLIED,
+                0, now.minusDays(6), "https://www.zhipin.com/job_detail/encBossCloud99.html");
+        PlatformCommSnapshotEntity job51Silent = comm("job51", "蜀道数科", "自动化运维", "吴HR",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_VIEWED,
+                0, now.minusDays(4), "https://jobs.51job.com/all/172190414.html");
+
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        when(commMapper.selectList(any()))
+                .thenReturn(List.of(malformedIm, bossReply, job51Reply))
+                .thenReturn(List.of(malformedFb, deadFeedback, bossSilent, job51Silent));
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of()), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+
+        String md = service.buildDailyDigest(now, NotificationPolicyDto.builder()
+                .digestIncludeCommReminders(true)
+                .digestIncludeTrackerStale(false)
+                .build()).getMarkdown();
+
+        assertFalse(md.contains(malformedKey), "简报绝不能输出畸形智联编号链接：\n" + md);
+        assertFalse(md.contains(deadKey), "已标记 LINK_INVALID 的智联失效岗不应继续输出 404 原岗链接：\n" + md);
+        assertTrue(md.contains("[运维专员](https://i.zhaopin.com/im)（畸形IM公司）"), md);
+        assertTrue(md.contains("系统运维（畸形反馈公司）· 对方已沉默 5 天 · [查看求职进展](https://i.zhaopin.com/schedule)"), md);
+        assertTrue(md.contains("运维工程师（已删岗公司）· 对方已沉默 4 天 · [查看求职进展](https://i.zhaopin.com/schedule)"), md);
+        assertTrue(md.contains("**[Boss直聘]** [SRE工程师](https://www.zhipin.com/job_detail/encBossSre123.html)"), md);
+        assertTrue(md.contains("**[51job]** [Linux运维](https://jobs.51job.com/chengdu/174581839.html)"), md);
+        assertTrue(md.contains("**[Boss直聘]** [云平台运维](https://www.zhipin.com/job_detail/encBossCloud99.html)"), md);
+        assertTrue(md.contains("**[51job]** [自动化运维](https://jobs.51job.com/all/172190414.html)"), md);
+    }
+
+    @Test
+    void bossChatDeepLinkTargetsDistinctConversationsAndFallsBackToChatListWhenBossIdMissing() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 24, 19, 30);
+
+        PlatformCommSnapshotEntity convA = comm("boss", "甲云科技", "运维开发", "张女士",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), "https://www.zhipin.com/job_detail/encJobA01~.html");
+        convA.setExternalThreadKey("encJobA01~:encBossA8899~");
+        convA.setExternalJobKey("encJobA01~");
+
+        PlatformCommSnapshotEntity convB = comm("boss", "乙数智", "SRE工程师", "李先生",
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(3), "https://www.zhipin.com/job_detail/encJobB02~.html");
+        convB.setExternalThreadKey("encJobB02~:encBossB7766~");
+        convB.setExternalJobKey("encJobB02~");
+
+        // 仅有岗位 ID、无招聘者 ID 时绝不可误拼 ?id=<encryptJobId>，且次级文案须降级为「聊天列表」
+        PlatformCommSnapshotEntity noBossId = comm("boss", "丙网络", "平台工程师", "王HR",
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_APPLIED,
+                0, now.minusDays(4), "https://www.zhipin.com/job_detail/encJobOnly03.html");
+        noBossId.setExternalThreadKey("encJobOnly03");
+        noBossId.setExternalJobKey("encJobOnly03");
+
+        // 纯 Boss 线程（无岗位 ID）主链接直达深链，不拼假 job_detail
+        PlatformCommSnapshotEntity bossOnly = comm("boss", "丁科技", "", "周总",
+                PlatformCommSyncService.CLAIM_PENDING, PlatformCommSyncService.COMM_REPLIED,
+                1, now.minusDays(2), "https://www.zhipin.com/web/geek/chat");
+        bossOnly.setExternalThreadKey("boss:encBossOnly55~");
+
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        when(commMapper.selectList(any()))
+                .thenReturn(List.of(convA, convB, bossOnly))
+                .thenReturn(List.of(noBossId));
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of()), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+
+        String md = service.buildDailyDigest(now, NotificationPolicyDto.builder()
+                .digestIncludeCommReminders(true)
+                .digestIncludeTrackerStale(false)
+                .build()).getMarkdown();
+
+        assertTrue(md.contains("[运维开发](https://www.zhipin.com/job_detail/encJobA01~.html)（甲云科技）· 待回复已 2 天 · [聊天页](https://www.zhipin.com/web/geek/chat?id=encBossA8899~)"), md);
+        assertTrue(md.contains("[SRE工程师](https://www.zhipin.com/job_detail/encJobB02~.html)（乙数智）· 待回复已 3 天 · [聊天页](https://www.zhipin.com/web/geek/chat?id=encBossB7766~)"), md);
+        assertTrue(md.contains("[平台工程师](https://www.zhipin.com/job_detail/encJobOnly03.html)（丙网络）· 对方已沉默 4 天 · [聊天列表](https://www.zhipin.com/web/geek/chat)"), md);
+        assertFalse(md.contains("?id=encJobOnly03"), md);
+        assertTrue(md.contains("[与周总沟通](https://www.zhipin.com/web/geek/chat?id=encBossOnly55~)（丁科技）· 待回复已 2 天\n"), md);
     }
 
     private static PlatformCommSnapshotEntity comm(

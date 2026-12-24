@@ -380,6 +380,9 @@ public final class ResumeModels {
         /** 结构化解析器版本号：升级本地/AI 提取逻辑后允许未手工编辑的同哈希简历自动重提画像。 */
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
         private int parserVersion;
+        /** 最近一次自动净化升级定制正文的时间（用于识别旧图片简历已落后于净化后正文，避免误发旧图）。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        private LocalDateTime markdownUpdatedAt;
         @Builder.Default
         private List<String> warnings = new ArrayList<>();
     }
