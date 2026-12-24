@@ -12,7 +12,7 @@ import java.time.LocalDateTime;
  * 待确认建议（安全增量）：系统只生成建议，用户确认才生效，可撤销。
  * <p>
  * kind=BLACKLIST_COMPANY：HR 回复「不合适」类状态后，建议把该公司加入黑名单；
- * 确认前绝不写入黑名单。kind=AI_SKIP：AI 判定完全不匹配时建议跳过该岗位；
+ * 确认前绝不写入黑名单。kind=SKIP_JOB：用户手动标记建议跳过该岗位；
  * 确认只是标记已知悉，不删岗、不阻止手动投递。
  * 纯本地表，绝不入纯净模板库白名单。
  */
@@ -23,7 +23,7 @@ public class PendingSuggestionEntity {
     @TableId(type = IdType.AUTO)
     private Long id;
 
-    /** BLACKLIST_COMPANY / AI_SKIP */
+    /** BLACKLIST_COMPANY / SKIP_JOB */
     @TableField("kind")
     private String kind;
 

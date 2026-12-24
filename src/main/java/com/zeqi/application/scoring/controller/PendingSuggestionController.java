@@ -48,7 +48,8 @@ public class PendingSuggestionController {
 
     /** 手动标记某公司已拒绝，生成「建议加入黑名单」待确认项。 */
     @PostMapping("/manual-blacklist")
-    public PendingSuggestionEntity manualBlacklist(@RequestBody Map<String, String> body) {
+    public PendingSuggestionEntity manualBlacklist(@RequestBody(required = false) Map<String, String> body) {
+        if (body == null) body = Map.of();
         PendingSuggestionEntity created = suggestionService.suggestBlacklistFromRejection(
                 body.get("platform"), body.get("companyName"), body.get("jobKey"),
                 body.get("jobName"), body.get("note"));
@@ -60,7 +61,8 @@ public class PendingSuggestionController {
 
     /** 手动标记「建议跳过」某岗位，纯本地，不影响投递。 */
     @PostMapping("/manual-skip")
-    public PendingSuggestionEntity manualSkip(@RequestBody Map<String, String> body) {
+    public PendingSuggestionEntity manualSkip(@RequestBody(required = false) Map<String, String> body) {
+        if (body == null) body = Map.of();
         PendingSuggestionEntity created = suggestionService.suggestSkipManually(
                 body.get("platform"), body.get("companyName"), body.get("jobKey"),
                 body.get("jobName"), body.get("note"));
