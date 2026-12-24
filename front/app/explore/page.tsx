@@ -39,7 +39,9 @@ import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import {
+  normalizeDegBucket,
   notifyStarsChanged,
+  rebuildDegreeBuckets,
   STARS_CHANGED_EVENT,
   type ExploreJobItemDto,
   type PlatformReadinessDto,
@@ -79,17 +81,6 @@ function normalizeExpBucket(raw?: string | null): string {
   return '未标注'
 }
 
-function normalizeDegBucket(raw?: string | null): string {
-  const s = (raw || '').trim()
-  if (!s) return '未标注'
-  if (s.includes('不限')) return '学历不限'
-  if (s.includes('博士')) return '博士'
-  if (s.includes('硕士') || s.includes('研究生')) return '硕士'
-  if (s.includes('本科') || s.includes('统招')) return '本科'
-  if (s.includes('大专') || s.includes('专科')) return '大专'
-  return '未标注'
-}
-
 function matchesExpFilter(raw: string | null | undefined, filter: string): boolean {
   if (!filter) return true
   const b = normalizeExpBucket(raw)
@@ -115,8 +106,10 @@ function matchesDegFilter(raw: string | null | undefined, filter: string): boole
   switch (filter) {
     case 'unlimited':
       return b === '学历不限'
+    case 'highschool':
+      return b === '高中/中专' || b === '学历不限'
     case 'college':
-      return b === '大专' || b === '学历不限'
+      return b === '大专' || b === '高中/中专' || b === '学历不限'
     case 'bachelor':
       return b === '本科'
     case 'master':
@@ -799,15 +792,18 @@ function ExplorePageContent() {
               void refreshLocalDrawerScoreForTrack(targetPlatform, fetched.id, curTrackId)
             }
           }
-          const sameListTrack = (selectedTrackIdRef.current ?? null) === (targetTrackId ?? null)
           setSearchResult((prev) => {
             if (!prev) return prev
+            const sameListTrack =
+              (selectedTrackIdRef.current ?? null) === (targetTrackId ?? null) &&
+              (prev.trackId ?? null) === (targetTrackId ?? null)
             const nextItems = prev.items.map((x) =>
               x.platform === targetPlatform &&
               (x.localRowId === fetched.id || (Boolean(fetched.jobKey) && x.jobKey === fetched.jobKey))
                 ? {
                     ...x,
                     jobDescription: fetched.jobDescription ?? x.jobDescription,
+                    degree: fetched.degree !== undefined ? fetched.degree : x.degree,
                     hasFullJd: Boolean(fetched.jobDescription && fetched.jobDescription.trim().length > 0) || x.hasFullJd,
                     localScore: sameListTrack ? (fetched.preScreen?.totalScore ?? x.localScore) : x.localScore,
                     localGrade: sameListTrack ? (fetched.preScreen?.grade ?? x.localGrade) : x.localGrade,
@@ -818,7 +814,13 @@ function ExplorePageContent() {
             return {
               ...prev,
               items: nextItems,
-              analytics: prev.analytics ? { ...prev.analytics, jdCoverageCount: jdCoverage } : prev.analytics,
+              analytics: prev.analytics
+                ? {
+                    ...prev.analytics,
+                    jdCoverageCount: jdCoverage,
+                    degreeBuckets: rebuildDegreeBuckets(nextItems),
+                  }
+                : prev.analytics,
             }
           })
         }
@@ -1122,25 +1124,53 @@ function ExplorePageContent() {
     } catch {}
   }
 
-  const handleSampleJdsFetched = (resp: SampleJdFetchResponse) => {
-    const jdMap = new Map<string, { jd: string; rowId?: number | null }>()
+  const handleSampleJdsFetched = (
+    resp: SampleJdFetchResponse,
+    reqTrackId?: number | null,
+    reqGeneratedAt?: string | null
+  ) => {
+    const jdMap = new Map<
+      string,
+      {
+        jd: string
+        rowId?: number | null
+        degree?: string | null
+        localScore?: number | null
+        localGrade?: string | null
+      }
+    >()
     for (const r of resp.results || []) {
       if (r.fetched && r.jobDescription) {
-        jdMap.set(`${r.platform}|${r.jobKey}`, { jd: r.jobDescription, rowId: r.localRowId })
+        jdMap.set(`${r.platform}|${r.jobKey}`, {
+          jd: r.jobDescription,
+          rowId: r.localRowId,
+          degree: r.degree,
+          localScore: r.localScore,
+          localGrade: r.localGrade,
+        })
       }
     }
     if (jdMap.size === 0) return
     setSearchResult((prev) => {
       if (!prev) return prev
+      // 正文与有效学历为岗位固有信息可共享，但求职方向评分严格按当前方向、列表归属方向与搜索批次隔离，防止跨方向串分
+      const sameListTrack =
+        (selectedTrackIdRef.current ?? null) === (reqTrackId ?? null) &&
+        (prev.trackId ?? null) === (reqTrackId ?? null)
+      const sameSearchBatch = !reqGeneratedAt || (prev.generatedAt ?? null) === reqGeneratedAt
+      const canApplyTrackScore = sameListTrack && sameSearchBatch
       const nextItems = prev.items.map((it) => {
         const hit = jdMap.get(`${it.platform}|${it.jobKey}`)
         return hit
           ? {
               ...it,
               jobDescription: hit.jd,
+              degree: hit.degree !== undefined ? hit.degree : it.degree,
               hasFullJd: true,
               localExists: true,
               localRowId: hit.rowId ?? it.localRowId,
+              localScore: canApplyTrackScore ? (hit.localScore ?? it.localScore) : it.localScore,
+              localGrade: canApplyTrackScore ? (hit.localGrade ?? it.localGrade) : it.localGrade,
             }
           : it
       })
@@ -1148,7 +1178,13 @@ function ExplorePageContent() {
       return {
         ...prev,
         items: nextItems,
-        analytics: prev.analytics ? { ...prev.analytics, jdCoverageCount: jdCoverage } : prev.analytics,
+        analytics: prev.analytics
+          ? {
+              ...prev.analytics,
+              jdCoverageCount: jdCoverage,
+              degreeBuckets: rebuildDegreeBuckets(nextItems),
+            }
+          : prev.analytics,
       }
     })
   }
@@ -1753,6 +1789,7 @@ function ExplorePageContent() {
                     onIncludeResumeChange={setIncludeResume}
                     items={searchResult.items}
                     analytics={searchResult.analytics}
+                    searchGeneratedAt={searchResult.generatedAt}
                     onJdsFetched={handleSampleJdsFetched}
                     onNotice={setNotice}
                   />
@@ -1857,6 +1894,7 @@ function ExplorePageContent() {
                   >
                     <option value="">学历不限</option>
                     <option value="unlimited">不限学历</option>
+                    <option value="highschool">高中/中专可投</option>
                     <option value="college">大专可投</option>
                     <option value="bachelor">本科</option>
                     <option value="master">硕士及以上</option>

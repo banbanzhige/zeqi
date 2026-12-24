@@ -179,6 +179,79 @@ class SoeCollectorsAndSchedulerM2Test {
         assertEquals("7-10K", items.get(0).getSalary());
         assertEquals("中国信息通信研究院", items.get(1).getCompanyName());
         assertEquals(SoeModels.TIER_PUBLIC_INSTITUTION, items.get(1).getCompanyTier());
+
+        String noticeJson = """
+                {
+                  "flag": true,
+                  "data": {
+                    "list": [
+                      {
+                        "jobId": "ncss-notice-1",
+                        "jobName": "某师范大学2026年教师与辅导员公开招聘公告",
+                        "recName": "某师范大学",
+                        "recProperty": "机关/事业单位",
+                        "areaCodeName": "北京市",
+                        "degreeName": "学历不限"
+                      },
+                      {
+                        "jobId": "ncss-notice-2",
+                        "jobName": "某省属国企2026年市场化选聘公告",
+                        "recName": "某省属国企",
+                        "recProperty": "国有企业",
+                        "areaCodeName": "北京市",
+                        "degreeName": "学历不限"
+                      }
+                    ]
+                  }
+                }
+                """;
+        List<CollectedSoeItem> noticeItems = Ncss24365SoeCollector.parseAjaxResponse(noticeJson, src, true, false);
+        assertEquals(2, noticeItems.size());
+        assertEquals(SoeModels.ENTRY_NOTICE, noticeItems.get(0).getEntryType());
+        assertEquals(SoeModels.ENTRY_NOTICE, noticeItems.get(1).getEntryType(), "公开/市场化选聘公告必须识别为 NOTICE");
+        assertEquals("学历不限", noticeItems.get(0).getDegree(), "采集层保留源站原始学历字段，避免覆盖源数据");
+        assertEquals("", com.zeqi.application.scoring.service.PreScreenScoringService.resolveEffectiveDegree(
+                noticeItems.get(0).getDegree(), noticeItems.get(0).getJobName(),
+                noticeItems.get(0).getJobDescription(), noticeItems.get(0).getEntryType()),
+                "读取层汇总招考公告的占位「学历不限」不得污染单岗学历筛选");
+
+        String iguopinUnrestrictedJson = """
+                {
+                  "code": 200,
+                  "data": {
+                    "list": [
+                      {
+                        "job_id": "gp-edu-1",
+                        "job_name": "中学语文教师",
+                        "company_name": "某国企附属学校",
+                        "education_cn": "学历不限",
+                        "contents": "任职要求：全日制本科及以上学历，持有相应学科教师资格证。",
+                        "company_info": { "nature_cn": "国有企业" }
+                      },
+                      {
+                        "job_id": "gp-ir-1",
+                        "job_name": "证券事务及公告披露专员",
+                        "company_name": "某上市国企",
+                        "education_cn": "本科",
+                        "min_wage": 10000,
+                        "max_wage": 15000,
+                        "contents": "负责上市公司信息披露及公告编制。",
+                        "company_info": { "nature_cn": "国有企业" }
+                      }
+                    ]
+                  }
+                }
+                """;
+        SourceItemView gpSrc = SourceItemView.builder().id("iguopin_cujiuye").name("国聘网").build();
+        List<CollectedSoeItem> gpItems = IguopinSoeCollector.parseListResponse(iguopinUnrestrictedJson, gpSrc, null, Set.of());
+        assertEquals(2, gpItems.size());
+        assertEquals("学历不限", gpItems.get(0).getDegree(), "采集层保留源站原始学历");
+        assertEquals("本科", com.zeqi.application.scoring.service.PreScreenScoringService.resolveEffectiveDegree(
+                gpItems.get(0).getDegree(), gpItems.get(0).getJobName(),
+                gpItems.get(0).getJobDescription(), gpItems.get(0).getEntryType()),
+                "读取层结构化标不限但正文明确要求本科及以上时应自动纠偏为本科");
+        assertEquals(SoeModels.ENTRY_JOB, gpItems.get(1).getEntryType(), "含「公告披露」的证券岗位不得误判为 NOTICE 招聘公告");
+        assertEquals("10-15K", gpItems.get(1).getSalary());
     }
 
     @Test
@@ -300,12 +373,18 @@ class SoeCollectorsAndSchedulerM2Test {
         assertTrue(risky.contains("劳务派遣"));
         assertTrue(risky.contains("第三方签约"));
 
+        for (String title : List.of("秩序维护员（代招）", "物业管理专员（代招）", "采购专员（代招）", "管理培训生（代招）")) {
+            List<String> titleProxyRisk = SoeRiskTagDetector.detect(title, "负责日常工作执行。", null);
+            assertTrue(titleProxyRisk.contains("第三方代招"),
+                    "含管理/采购词的代招岗位不得被误豁免: " + title + " -> " + titleProxyRisk);
+        }
+
         List<String> clean = SoeRiskTagDetector.detect(
-                "系统运维工程师",
-                "集团正式编制直签，非劳务派遣，非外包岗位，不收取任何费用。",
+                "宁德时代招聘专员 · 新一代招聘平台运营",
+                "集团正式编制直签，非劳务派遣，非第三方代招，非代招，本公司未委托任何第三方代招，非第三方委托招聘，非外包岗位，不收取任何费用，服务新一代招商与替代招标平台。",
                 null
         );
-        assertTrue(clean.isEmpty(), "带否定词（非劳务派遣/非外包/不收取费用）不得误报: " + clean);
+        assertTrue(clean.isEmpty(), "否定词（未委托任何第三方代招/非第三方委托招聘/非第三方代招）及宁德时代招聘/新一代招聘不得误报: " + clean);
 
         // SSRF 防护校验
         assertThrows(IllegalArgumentException.class, () -> SoeSourceValidator.validatePublicHttpUrl("http://127.0.0.1:8080/rss", false));

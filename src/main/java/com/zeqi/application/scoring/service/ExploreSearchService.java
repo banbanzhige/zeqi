@@ -53,7 +53,7 @@ public class ExploreSearchService {
 
     private static final List<String> OUTSOURCE_HINTS = List.of(
             "外包", "外派", "驻场", "劳务派遣", "人力派遣", "人力资源", "人才服务",
-            "猎头", "中软国际", "软通动力", "法本", "博彦", "德科", "科锐", "外企德科", "易宝软件"
+            "猎头", "代招", "委托招聘", "代理招聘", "中软国际", "软通动力", "法本", "博彦", "德科", "科锐", "外企德科", "易宝软件"
     );
 
     private static final List<String> EXPERIENCE_ORDER = List.of(
@@ -61,7 +61,7 @@ public class ExploreSearchService {
     );
 
     private static final List<String> DEGREE_ORDER = List.of(
-            "学历不限", "大专", "本科", "硕士", "博士", "未标注"
+            "学历不限", "高中/中专", "大专", "本科", "硕士", "博士", "未标注"
     );
 
     private final TargetedSearchHistoryMapper historyMapper;
@@ -251,30 +251,18 @@ public class ExploreSearchService {
                     ExploreJobItemDto merged = mergedByKey.get(ck);
 
                     if (merged != null) {
-                        // 本机搜索已命中 + 实时再次出现 → 标记 BOTH，补齐缺失展示字段但不改本地状态
+                        // 本机搜索已命中 + 实时再次出现 → 标记 BOTH，合并更新鲜的展示与时效字段后重算排名
                         merged.setSourceOrigin(ExploreSearchModels.ORIGIN_BOTH);
                         platformLiveOverlap++;
-                        if (!isNonBlank(merged.getSalary()) && isNonBlank(liveItem.getSalary())) {
-                            merged.setSalary(liveItem.getSalary());
-                            merged.setParsedSalaryMedianK(liveItem.getParsedSalaryMedianK());
-                        }
-                        if (!isNonBlank(merged.getHrActiveStatus()) && isNonBlank(liveItem.getHrActiveStatus())) {
-                            merged.setHrActiveStatus(liveItem.getHrActiveStatus());
-                        }
-                        if (!merged.isHasFullJd() && liveItem.isHasFullJd()) {
-                            merged.setJobDescription(liveItem.getJobDescription());
-                            merged.setHasFullJd(true);
-                        }
+                        mergeLiveFieldsIntoLocalDto(merged, liveItem);
+                        applyRelevanceAndNoise(merged, company, role);
                     } else if (localExisting != null) {
                         // 本机存在该记录（可能因城市或词未命中本地过滤），补齐熟人徽章并标 BOTH
                         ExploreJobItemDto hydrated = buildFromLocalJob(
                                 normP, liveItem.getJobKey(), localExisting, localPreEvalMap.get(ck), starredMap.get(ck));
                         hydrated.setSourceOrigin(ExploreSearchModels.ORIGIN_BOTH);
                         platformLiveOverlap++;
-                        if (!hydrated.isHasFullJd() && liveItem.isHasFullJd()) {
-                            hydrated.setJobDescription(liveItem.getJobDescription());
-                            hydrated.setHasFullJd(true);
-                        }
+                        mergeLiveFieldsIntoLocalDto(hydrated, liveItem);
                         applyRelevanceAndNoise(hydrated, company, role);
                         mergedByKey.put(ck, hydrated);
                     } else {
@@ -369,6 +357,9 @@ public class ExploreSearchService {
                         .jdLength(cand.getJobDescription().trim().length())
                         .message("已有完整 JD，已直接复用")
                         .jobDescription(cand.getJobDescription())
+                        .degree(cand.getDegree())
+                        .localScore(cand.getLocalScore())
+                        .localGrade(cand.getLocalGrade())
                         .build());
                 continue;
             }
@@ -446,6 +437,7 @@ public class ExploreSearchService {
                 boolean ok = fetchRes.fetched() && isNonBlank(jd);
                 if (ok) successCount++;
                 if (fetchRes.closed()) closedCount++;
+                var preSummary = fetchRes.item() != null ? fetchRes.item().getPreScreen() : null;
                 results.add(SampleJdFetchItemResult.builder()
                         .platform(p)
                         .jobKey(cand.getJobKey())
@@ -457,6 +449,9 @@ public class ExploreSearchService {
                         .jdLength(jd != null ? jd.trim().length() : 0)
                         .message(fetchRes.message())
                         .jobDescription(jd)
+                        .degree(fetchRes.item() != null ? fetchRes.item().getDegree() : null)
+                        .localScore(preSummary != null ? preSummary.getTotalScore() : null)
+                        .localGrade(preSummary != null ? preSummary.getGrade() : null)
                         .build());
             } catch (Exception e) {
                 String errMsg = e.getMessage() != null ? e.getMessage() : "拉取失败";
@@ -764,7 +759,18 @@ public class ExploreSearchService {
                 || BossService.isClosedRecruitmentStatus(job.getRecruitmentStatus());
         boolean ignored = Integer.valueOf(1).equals(job.getUserIgnored())
                 || BossService.OBS_IGNORED.equals(job.getObservationStatus());
-        boolean hasJd = isNonBlank(job.getJobDescription()) && job.getJobDescription().trim().length() >= 60;
+        boolean hasJd;
+        if (Boolean.TRUE.equals(job.getJdComplete())) {
+            hasJd = isNonBlank(job.getJobDescription());
+        } else if (Boolean.FALSE.equals(job.getJdComplete())) {
+            hasJd = false;
+        } else {
+            hasJd = isNonBlank(job.getJobDescription())
+                    && (job.getLastDetailFetchedAt() != null || job.getJobDescription().trim().length() >= 60);
+        }
+        String jdForDegree = Boolean.FALSE.equals(job.getJdComplete()) ? null : job.getJobDescription();
+        String effectiveDegree = PreScreenScoringService.resolveEffectiveDegree(
+                job.getDegree(), job.getJobName(), jdForDegree, job.getEntryType());
         return ExploreJobItemDto.builder()
                 .platform(platform)
                 .platformLabel(ScoringModels.platformLabel(platform))
@@ -779,7 +785,8 @@ public class ExploreSearchService {
                 .location(job.getLocation())
                 .district(job.getBusinessDistrict())
                 .experience(job.getExperience())
-                .degree(job.getDegree())
+                .degree(effectiveDegree.isBlank() ? null : effectiveDegree)
+                .rawDegree(safeTrim(job.getDegree()))
                 .industry(job.getIndustry())
                 .companyScale(job.getCompanyScale())
                 .financingStage(job.getFinancingStage())
@@ -801,11 +808,53 @@ public class ExploreSearchService {
                 .localClosed(closed)
                 .localFirstSeenAt(job.getFirstSeenAt())
                 .localLastSeenAt(job.getLastSeenAt())
+                .publishedAt(job.getPublishedAt())
+                .deadlineAt(job.getDeadlineAt())
+                .entryType(job.getEntryType())
                 .localScore(eval != null ? eval.getTotalScore() : null)
                 .localGrade(eval != null ? eval.getGrade() : null)
                 .starred(star != null)
                 .starredAt(star != null ? star.getCreatedAt() : null)
                 .build();
+    }
+
+    private static void mergeLiveFieldsIntoLocalDto(ExploreJobItemDto target, ExploreJobItemDto liveItem) {
+        if (target == null || liveItem == null) return;
+        if (!isNonBlank(target.getSalary()) && isNonBlank(liveItem.getSalary())) {
+            target.setSalary(liveItem.getSalary());
+            target.setParsedSalaryMedianK(liveItem.getParsedSalaryMedianK());
+        }
+        if (!isNonBlank(target.getHrActiveStatus()) && isNonBlank(liveItem.getHrActiveStatus())) {
+            target.setHrActiveStatus(liveItem.getHrActiveStatus());
+        }
+        if (!target.isHasFullJd() && liveItem.isHasFullJd()) {
+            target.setJobDescription(liveItem.getJobDescription());
+            target.setHasFullJd(true);
+        }
+        // 实时识别为公告时允许纠正历史误标为 JOB 的记录
+        if ("NOTICE".equalsIgnoreCase(liveItem.getEntryType())) {
+            target.setEntryType(liveItem.getEntryType());
+        } else if (!isNonBlank(target.getEntryType()) && isNonBlank(liveItem.getEntryType())) {
+            target.setEntryType(liveItem.getEntryType());
+        }
+        if (liveItem.getPublishedAt() != null
+                && (target.getPublishedAt() == null || liveItem.getPublishedAt().isAfter(target.getPublishedAt()))) {
+            target.setPublishedAt(liveItem.getPublishedAt());
+        }
+        if (liveItem.getDeadlineAt() != null
+                && (target.getDeadlineAt() == null || liveItem.getDeadlineAt().isAfter(target.getDeadlineAt()))) {
+            target.setDeadlineAt(liveItem.getDeadlineAt());
+        }
+        String liveRawDeg = liveItem.getRawDegree() != null ? liveItem.getRawDegree().trim() : safeTrim(liveItem.getDegree());
+        String targetRawDeg = target.getRawDegree() != null ? target.getRawDegree().trim() : safeTrim(target.getDegree());
+        String effectiveRawDeg = isNonBlank(liveRawDeg) && !PreScreenScoringService.isBlankOrUnrestrictedDegree(liveRawDeg)
+                ? liveRawDeg
+                : (isNonBlank(targetRawDeg) ? targetRawDeg : liveRawDeg);
+        target.setRawDegree(effectiveRawDeg);
+        String jdForDegree = target.isHasFullJd() ? target.getJobDescription() : null;
+        String resolvedDegree = PreScreenScoringService.resolveEffectiveDegree(
+                effectiveRawDeg, target.getJobName(), jdForDegree, target.getEntryType());
+        target.setDegree(resolvedDegree.isBlank() ? null : resolvedDegree);
     }
 
     private void enrichLiveCandidateWithPreview(
@@ -816,6 +865,13 @@ public class ExploreSearchService {
         item.setLocalExists(false);
         item.setStarred(star != null);
         item.setStarredAt(star != null ? star.getCreatedAt() : null);
+        // 明确用空字符串区分「源站确无学历」与「旧调用未传 rawDegree」，防止推断值回流覆盖源数据
+        String rawDeg = item.getRawDegree() != null ? item.getRawDegree().trim() : safeTrim(item.getDegree());
+        item.setRawDegree(rawDeg);
+        // 展示学历与预览打分共用同一完整正文开关，杜绝卡片展示与预览否决口径打架
+        String resolvedDegree = PreScreenScoringService.resolveEffectiveDegree(
+                rawDeg, item.getJobName(), item.isHasFullJd() ? item.getJobDescription() : null, item.getEntryType());
+        item.setDegree(resolvedDegree.isBlank() ? null : resolvedDegree);
         if (preScreenScoringService == null || profile == null) return;
         try {
             BossJobDataEntity view = new BossJobDataEntity();
@@ -826,7 +882,7 @@ public class ExploreSearchService {
             view.setLocation(item.getLocation());
             view.setBusinessDistrict(item.getDistrict());
             view.setExperience(item.getExperience());
-            view.setDegree(item.getDegree());
+            view.setDegree(rawDeg);
             view.setIndustry(item.getIndustry());
             view.setCompanyScale(item.getCompanyScale());
             view.setFinancingStage(item.getFinancingStage());
@@ -835,10 +891,14 @@ public class ExploreSearchService {
             view.setHrPosition(item.getHrPosition());
             view.setHrActiveStatus(item.getHrActiveStatus());
             view.setJobDescription(item.getJobDescription());
+            view.setJdComplete(item.isHasFullJd());
             view.setJobLabels(item.getJobLabels() != null && !item.getJobLabels().isEmpty()
                     ? writeJson(item.getJobLabels()) : null);
             view.setFirstSeenAt(LocalDateTime.now());
             view.setLastSeenAt(LocalDateTime.now());
+            view.setPublishedAt(item.getPublishedAt());
+            view.setDeadlineAt(item.getDeadlineAt());
+            view.setEntryType(item.getEntryType());
 
             BossService.BlacklistSnapshot blacklist = BossService.BlacklistSnapshot.EMPTY;
             if (adapterRegistry != null) {
@@ -850,7 +910,7 @@ public class ExploreSearchService {
 
             JobEvaluationEntity eval = preScreenScoringService.evaluateSingleJob(
                     item.getPlatform(), view, profile, blacklist,
-                    null, Collections.emptyList(), LocalDateTime.now()
+                    null, Collections.emptyList(), LocalDateTime.now(), item.isHasFullJd()
             );
             if (eval != null) {
                 item.setPreviewScore(eval.getTotalScore());
@@ -887,22 +947,46 @@ public class ExploreSearchService {
         }
         if (!rq.isEmpty()) {
             String[] tokens = rq.split("[\\s,/，、]+");
-            int hits = 0;
+            int titleHits = 0;
+            int bodyOnlyHits = 0;
             for (String tok : tokens) {
                 if (tok.isEmpty()) continue;
-                if (title.contains(tok)) hits += 2;
-                else if (jd.contains(tok)) hits += 1;
+                if (title.contains(tok)) {
+                    titleHits++;
+                } else if (jd.contains(tok)) {
+                    bodyOnlyHits++;
+                }
             }
-            rank += hits * 15;
+            if (titleHits == 0 && bodyOnlyHits == 0) {
+                // 上游模糊召回但标题与正文均未出现查询词时显著降权
+                rank -= 30;
+            } else {
+                rank += titleHits * 40 + bodyOnlyHits * 10;
+            }
+        }
+        // 通用时效降权：过滤或后置已截止与陈年旧岗，不做单个关键词特判
+        LocalDateTime now = LocalDateTime.now();
+        if (item.getDeadlineAt() != null && item.getDeadlineAt().isBefore(now)) {
+            rank -= 40;
+        }
+        if (item.getPublishedAt() != null && !item.getPublishedAt().isAfter(now)) {
+            long ageDays = java.time.Duration.between(item.getPublishedAt(), now).toDays();
+            if (ageDays >= 180) {
+                rank -= 30;
+            } else if (ageDays >= 90) {
+                rank -= 15;
+            } else if (ageDays >= 60) {
+                rank -= 8;
+            }
         }
         item.setExactCompanyMatch(exactCompany);
         item.setRelevanceRank(rank);
 
-        // 外包/驻场/蹭大厂噪音识别
+        // 外包/驻场/代招/蹭大厂噪音识别
         String combined = comp + " " + title + " " + String.join(" ", item.getJobLabels() != null ? item.getJobLabels() : List.of());
         String matchedHint = null;
         for (String hint : OUTSOURCE_HINTS) {
-            if (combined.contains(hint.toLowerCase(Locale.ROOT))) {
+            if (matchesOutsourceHint(combined, hint)) {
                 matchedHint = hint;
                 break;
             }
@@ -913,10 +997,24 @@ public class ExploreSearchService {
         } else if (!cq.isEmpty() && !exactCompany && matchedHint != null) {
             item.setOutsourceSuspect(true);
             item.setOutsourceHint("公司名未直接匹配，且含「" + matchedHint + "」");
-        } else if (matchedHint != null && (title.contains("外包") || title.contains("驻场") || title.contains("派遣"))) {
+        } else if (matchedHint != null && (matchesOutsourceHint(title, "外包")
+                || matchesOutsourceHint(title, "驻场")
+                || matchesOutsourceHint(title, "派遣")
+                || matchesOutsourceHint(title, "代招")
+                || matchesOutsourceHint(title, "委托招聘")
+                || matchesOutsourceHint(title, "代理招聘"))) {
             item.setOutsourceSuspect(true);
             item.setOutsourceHint("岗位标题标明「" + matchedHint + "」");
         }
+    }
+
+    private static boolean matchesOutsourceHint(String textLower, String hint) {
+        if (textLower == null || textLower.isBlank() || hint == null || hint.isBlank()) return false;
+        String target = hint.toLowerCase(Locale.ROOT);
+        if ("代招".equals(target) || "委托招聘".equals(target) || "代理招聘".equals(target)) {
+            return PreScreenScoringService.containsPositiveProxyHireTerm(textLower, target);
+        }
+        return PreScreenScoringService.containsPositiveTerm(textLower, target);
     }
 
     private static boolean matchesLocalQuery(CanonicalJob job, String company, String role, String city) {
@@ -1091,6 +1189,7 @@ public class ExploreSearchService {
         if (s.contains("硕士") || s.contains("研究生")) return "硕士";
         if (s.contains("本科") || s.contains("统招")) return "本科";
         if (s.contains("大专") || s.contains("专科")) return "大专";
+        if (s.contains("高中") || s.contains("中专") || s.contains("中技") || s.contains("初中")) return "高中/中专";
         return "未标注";
     }
 

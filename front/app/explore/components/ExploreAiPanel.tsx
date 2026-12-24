@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   AlertTriangle,
@@ -19,13 +19,15 @@ import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { API_BASE } from '@/lib/api'
-import type {
-  DirectionCardDto,
-  DirectionExploreResponse,
-  ExploreAiInsightResponse,
-  ExploreJobItemDto,
-  ExploreSearchAnalyticsDto,
-  SampleJdFetchResponse,
+import {
+  rebuildDegreeBuckets,
+  type DirectionCardDto,
+  type DirectionExploreResponse,
+  type ExploreAiInsightResponse,
+  type ExploreJobItemDto,
+  type ExploreSearchAnalyticsDto,
+  type SampleJdFetchItemResult,
+  type SampleJdFetchResponse,
 } from '@/lib/explore-search'
 
 /**
@@ -288,6 +290,7 @@ export function ExploreAiInsightContent({
   onIncludeResumeChange,
   items,
   analytics,
+  searchGeneratedAt,
   onJdsFetched,
   onNotice,
 }: {
@@ -302,22 +305,35 @@ export function ExploreAiInsightContent({
   onIncludeResumeChange?: (val: boolean) => void
   items: ExploreJobItemDto[]
   analytics: ExploreSearchAnalyticsDto | null
-  onJdsFetched: (resp: SampleJdFetchResponse) => void
+  searchGeneratedAt?: string | null
+  onJdsFetched: (resp: SampleJdFetchResponse, reqTrackId: number | null, reqGeneratedAt?: string | null) => void
   onNotice?: (n: { success: boolean; text: string }) => void
 }) {
   const [insight, setInsight] = useState<ExploreAiInsightResponse | null>(null)
   const [analyzing, setAnalyzing] = useState(false)
   const [fetchingSamples, setFetchingSamples] = useState(false)
   const [sampleNotice, setSampleNotice] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
   const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
 
   const jdCount = items.filter((it) => it.hasFullJd && it.jobDescription).length
   const needsMoreJd = jdCount < 3
 
-  const runAnalyze = async (mode: 'OVERVIEW' | 'DEEP_JD', overrideItems?: ExploreJobItemDto[]) => {
+  const runAnalyze = async (
+    mode: 'OVERVIEW' | 'DEEP_JD',
+    overrideItems?: ExploreJobItemDto[],
+    overrideAnalytics?: ExploreSearchAnalyticsDto | null
+  ) => {
     setAnalyzing(true)
     try {
       const targetItems = overrideItems ?? items
+      const targetAnalytics = overrideAnalytics !== undefined ? overrideAnalytics : analytics
       const res = await fetch(`${API_BASE}/api/scoring/explore/ai/insight`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -329,7 +345,7 @@ export function ExploreAiInsightContent({
           selfDescription,
           includeResume,
           mode,
-          analytics,
+          analytics: targetAnalytics,
           items: targetItems.slice(0, 40),
         }),
       })
@@ -347,6 +363,8 @@ export function ExploreAiInsightContent({
   }
 
   const runSampleFetchAndDeepAnalyze = async () => {
+    const reqTrackId = trackId
+    const reqGeneratedAt = searchGeneratedAt ?? null
     setFetchingSamples(true)
     setSampleNotice(null)
     try {
@@ -359,7 +377,7 @@ export function ExploreAiInsightContent({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          trackId,
+          trackId: reqTrackId,
           searchKeyword: [company, role].filter(Boolean).join(' '),
           candidates,
           maxSamples: 4,
@@ -367,26 +385,43 @@ export function ExploreAiInsightContent({
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success || !data.result) {
-        onNotice?.({ success: false, text: data.message || '抽样拉取完整 JD 失败' })
+        if (mountedRef.current) {
+          onNotice?.({ success: false, text: data.message || '抽样拉取完整 JD 失败' })
+        }
         return
       }
       const fetchResp = data.result as SampleJdFetchResponse
-      onJdsFetched(fetchResp)
+      onJdsFetched(fetchResp, reqTrackId, reqGeneratedAt)
+      if (!mountedRef.current) return
       setSampleNotice(`抽样补拉完成：成功获取 ${fetchResp.successCount} / ${fetchResp.attemptedCount} 条完整 JD。`)
 
-      const jdMap = new Map<string, string>()
+      const jdMap = new Map<string, SampleJdFetchItemResult>()
       for (const r of fetchResp.results || []) {
         if (r.fetched && r.jobDescription) {
-          jdMap.set(`${r.platform}|${r.jobKey}`, r.jobDescription)
+          jdMap.set(`${r.platform}|${r.jobKey}`, r)
         }
       }
       const mergedItems = items.map((it) => {
-        const fetchedJd = jdMap.get(`${it.platform}|${it.jobKey}`)
-        return fetchedJd ? { ...it, jobDescription: fetchedJd, hasFullJd: true } : it
+        const hit = jdMap.get(`${it.platform}|${it.jobKey}`)
+        return hit
+          ? {
+              ...it,
+              jobDescription: hit.jobDescription ?? it.jobDescription,
+              degree: hit.degree !== undefined ? hit.degree : it.degree,
+              hasFullJd: true,
+            }
+          : it
       })
+      const mergedAnalytics = analytics
+        ? {
+            ...analytics,
+            jdCoverageCount: mergedItems.filter((x) => x.hasFullJd).length,
+            degreeBuckets: rebuildDegreeBuckets(mergedItems),
+          }
+        : null
 
       if (aiConfigured) {
-        await runAnalyze('DEEP_JD', mergedItems)
+        await runAnalyze('DEEP_JD', mergedItems, mergedAnalytics)
       }
     } catch {
       onNotice?.({ success: false, text: '抽样补拉完整 JD 请求异常' })

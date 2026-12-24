@@ -21,6 +21,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 
 /**
  * 国聘网（央国企促就业专场 Subsite: cujiuye）纯 HTTP JSON 采集引擎。
@@ -38,6 +39,10 @@ public class IguopinSoeCollector implements SoeCollector {
     private static final int PAGE_SIZE = 20;
     private static final DateTimeFormatter SPACE_DT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Pattern RECRUITMENT_NOTICE_PATTERN = Pattern.compile(
+            "(?:招聘|招录|招考|招募|选调|选聘|竞聘|引才|录用|补录|纳贤|诚聘|校招|社招|人才引进|博士后招收).{0,16}(?:公告|启事|简章)");
+    private static final Pattern NON_NOTICE_ROLE_TITLE = Pattern.compile(
+            "公告披露|信息披露|公告管理|公告专员|公告岗|发布公告|撰写公告");
 
     private final HttpClient httpClient;
 
@@ -73,7 +78,7 @@ public class IguopinSoeCollector implements SoeCollector {
                 .engine(SoeModels.ENGINE_IGUOPIN)
                 .build();
         int max = Math.max(1, Math.min(PAGE_SIZE, limit > 0 ? limit : PAGE_SIZE));
-        fetchPages(virtualSource, districtCodes, query != null ? query.trim() : "", max, Set.of(), dedup, () -> false);
+        fetchPages(virtualSource, districtCodes, query != null ? query.trim() : "", max, Set.of(), dedup, () -> false, true);
         return new ArrayList<>(dedup.values());
     }
 
@@ -129,8 +134,22 @@ public class IguopinSoeCollector implements SoeCollector {
             Map<String, CollectedSoeItem> dedup,
             BooleanSupplier stopRequested
     ) throws Exception {
+        fetchPages(source, districtCodes, keyword, maxItems, allowedRecruitTypes, dedup, stopRequested, false);
+    }
+
+    private void fetchPages(
+            SourceItemView source,
+            List<String> districtCodes,
+            String keyword,
+            int maxItems,
+            Set<String> allowedRecruitTypes,
+            Map<String, CollectedSoeItem> dedup,
+            BooleanSupplier stopRequested,
+            boolean skipExpired
+    ) throws Exception {
         int maxPages = Math.max(1, (int) Math.ceil((double) maxItems / PAGE_SIZE));
         int fetched = 0;
+        LocalDateTime now = skipExpired ? LocalDateTime.now() : null;
         for (int page = 1; page <= maxPages; page++) {
             if (stopRequested.getAsBoolean()) break;
             if (page > 1) politeSleep();
@@ -163,12 +182,23 @@ public class IguopinSoeCollector implements SoeCollector {
             JsonNode rawItems = readList(resp.body());
             List<CollectedSoeItem> pageItems = parseListItems(rawItems, source, keyword, allowedRecruitTypes);
             for (CollectedSoeItem item : pageItems) {
-                dedup.putIfAbsent(item.getJobKey(), item);
-                fetched++;
-                if (fetched >= maxItems) return;
+                if (skipExpired && item.getDeadlineAt() != null && item.getDeadlineAt().isBefore(now)) {
+                    continue;
+                }
+                if (dedup.putIfAbsent(item.getJobKey(), item) == null) {
+                    fetched++;
+                    if (fetched >= maxItems) return;
+                }
             }
             if (rawItems.size() < PAGE_SIZE) break;
         }
+    }
+
+    public static boolean isRecruitmentNoticeTitle(String jobName) {
+        if (jobName == null || jobName.isBlank()) return false;
+        String t = jobName.trim();
+        if (NON_NOTICE_ROLE_TITLE.matcher(t).find()) return false;
+        return RECRUITMENT_NOTICE_PATTERN.matcher(t).find();
     }
 
     /**
@@ -236,13 +266,17 @@ public class IguopinSoeCollector implements SoeCollector {
                 }
             }
 
+            String jobDescription = textOrNull(node, "contents");
+            boolean isNotice = isRecruitmentNoticeTitle(jobName);
+            String entryType = isNotice ? SoeModels.ENTRY_NOTICE : SoeModels.ENTRY_JOB;
+
             out.add(CollectedSoeItem.builder()
                     .jobKey("iguopin:" + jobId)
                     .sourceId(sourceId)
                     .sourceEngine(SoeModels.ENGINE_IGUOPIN)
                     .sourceSubPlatform(subName)
                     .officialDomain("iguopin.com")
-                    .entryType(SoeModels.ENTRY_JOB)
+                    .entryType(entryType)
                     .companyName(companyName)
                     .groupName(textOrNull(node, "department_cn"))
                     .companyNature(companyNature)
@@ -254,7 +288,7 @@ public class IguopinSoeCollector implements SoeCollector {
                     .experience(textOrNull(node, "experience_cn"))
                     .degree(textOrNull(node, "education_cn"))
                     .majorRequirements(majors)
-                    .jobDescription(textOrNull(node, "contents"))
+                    .jobDescription(jobDescription)
                     .jobLabels(labels)
                     .jobUrl("https://www.iguopin.com/job/detail?id=" + jobId)
                     .industry(industry)

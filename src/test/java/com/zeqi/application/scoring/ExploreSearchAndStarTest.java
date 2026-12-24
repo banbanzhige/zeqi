@@ -788,6 +788,397 @@ class ExploreSearchAndStarTest {
                 "预览否决原因应明确包含正文黑名单词: " + item.getPreviewVetoReasons());
     }
 
+    @Test
+    void exploreRelevanceDemotesOldBodyOnlyJobsAndFlagsProxyHiringWithoutFalsePositives() {
+        LocalDateTime now = LocalDateTime.now();
+        ExploreJobItemDto freshTitleMatch = ExploreJobItemDto.builder()
+                .companyName("某科技集团")
+                .jobName("秩序维护员")
+                .jobDescription("负责园区日常秩序维护与值班。")
+                .publishedAt(now.minusDays(3))
+                .build();
+        ExploreJobItemDto oldBodyOnly = ExploreJobItemDto.builder()
+                .companyName("某行政单位")
+                .jobName("后勤综合管理")
+                .jobDescription("统筹园区绿化、保洁及秩序维护相关供应商对接。")
+                .publishedAt(now.minusDays(220))
+                .build();
+        ExploreJobItemDto proxyJob = ExploreJobItemDto.builder()
+                .companyName("某国有园区")
+                .jobName("秩序维护员（代招）")
+                .jobDescription("园区秩序维护。")
+                .publishedAt(now.minusDays(2))
+                .build();
+        ExploreJobItemDto benign招商 = ExploreJobItemDto.builder()
+                .companyName("宁德时代新能源科技股份有限公司")
+                .jobName("宁德时代招聘专员 / 新一代招聘平台运营")
+                .jobDescription("企业直招，非第三方代招，非代招，负责新一代招商与招聘。")
+                .publishedAt(now.minusDays(2))
+                .build();
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "applyRelevanceAndNoise", freshTitleMatch, "", "秩序维护");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "applyRelevanceAndNoise", oldBodyOnly, "", "秩序维护");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "applyRelevanceAndNoise", proxyJob, "", "秩序维护");
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "applyRelevanceAndNoise", benign招商, "", "招聘");
+
+        assertTrue(freshTitleMatch.getRelevanceRank() > oldBodyOnly.getRelevanceRank() + 50,
+                "标题直中且近期发布的岗位应显著高于仅正文提及的陈年旧岗");
+        assertTrue(proxyJob.isOutsourceSuspect(), "标题含「代招」应标记为疑似代理/外包提示");
+        assertTrue(proxyJob.getOutsourceHint() != null && proxyJob.getOutsourceHint().contains("代招"));
+        assertFalse(benign招商.isOutsourceSuspect(), "宁德时代招聘/新一代招聘/非第三方代招不得误报代招");
+    }
+
+    @Test
+    void starredSoeIngestPreservesDatesEntryTypeAndConsistentFreshnessScore() {
+        var soeMapper = mock(com.zeqi.application.soe.mapper.SoeJobMapper.class);
+        when(soeMapper.selectOne(any())).thenReturn(null);
+        ArgumentCaptor<com.zeqi.application.soe.entity.SoeJobEntity> entityCaptor =
+                ArgumentCaptor.forClass(com.zeqi.application.soe.entity.SoeJobEntity.class);
+        when(soeMapper.insert(entityCaptor.capture())).thenAnswer(inv -> {
+            com.zeqi.application.soe.entity.SoeJobEntity inserted = inv.getArgument(0);
+            inserted.setId(901L);
+            return 1;
+        });
+
+        StarredJobService starredJobService = new StarredJobService(null);
+        org.springframework.test.util.ReflectionTestUtils.setField(starredJobService, "soeJobMapper", soeMapper);
+
+        LocalDateTime now = LocalDateTime.of(2026, 12, 24, 15, 0);
+        LocalDateTime publishedAt = now.minusDays(210);
+        LocalDateTime deadlineAt = now.plusDays(4);
+        ExploreJobItemDto liveSoe = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_SOE)
+                .jobKey("iguopin:old-901")
+                .companyName("某国有集团")
+                .jobName("秩序维护员（代招）")
+                .degree("学历不限")
+                .jobDescription("负责园区秩序维护，周末双休，五险一金。")
+                .publishedAt(publishedAt)
+                .deadlineAt(deadlineAt)
+                .entryType("JOB")
+                .build();
+
+        StarredJobService.IngestResult res = starredJobService.ingestCandidate(IngestAndStarRequest.builder()
+                .candidate(liveSoe)
+                .star(false)
+                .build());
+        assertTrue(res.insertedNew());
+
+        com.zeqi.application.soe.entity.SoeJobEntity saved = entityCaptor.getValue();
+        assertEquals(publishedAt, saved.getPublishedAt(), "收录央国企岗位必须保留原发布日期");
+        assertEquals(deadlineAt, saved.getDeadlineAt(), "收录央国企岗位必须保留报名截止日期");
+        assertEquals("JOB", saved.getEntryType());
+        assertTrue(saved.getRiskFlagsJson() != null && saved.getRiskFlagsJson().contains("第三方代招"));
+
+        var preScreen = new com.zeqi.application.scoring.service.PreScreenScoringService(null, null);
+        ScoringModels.PreferenceProfileDto profile = ScoringModels.PreferenceProfileDto.builder()
+                .homeCity("北京")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .build();
+        BossJobDataEntity scoringView = com.zeqi.application.scoring.platform.SoePlatformJobAdapter.toCanonical(saved).toScoringView();
+        JobEvaluationEntity postIngestEval = preScreen.evaluateSingleJob(
+                ScoringModels.PLATFORM_SOE, scoringView, profile, BossService.BlacklistSnapshot.EMPTY, null, List.of(), now);
+        double freshnessScore = com.zeqi.application.scoring.service.PreScreenScoringService
+                .parseDimensions(postIngestEval.getDimensionScoresJson())
+                .get(ScoringModels.DIM_JOB_FRESHNESS).getScore();
+        assertEquals(20.0, freshnessScore, "收录后陈年旧岗新鲜度必须维持 20.0，不得飙升至 90.0");
+    }
+
+    @Test
+    void exploreMergeRefreshesExtendedDeadlineAndCountsHighSchoolDegreeBucket() throws Exception {
+        LocalDateTime now = LocalDateTime.now();
+        ExploreJobItemDto localDto = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_SOE)
+                .jobKey("iguopin:ext-1")
+                .companyName("某国企")
+                .jobName("运维专员")
+                .degree("学历不限")
+                .publishedAt(now.minusDays(10))
+                .deadlineAt(now.minusDays(2))
+                .build();
+        ExploreJobItemDto liveDto = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_SOE)
+                .jobKey("iguopin:ext-1")
+                .companyName("某国企")
+                .jobName("运维专员")
+                .degree("高中/中专")
+                .publishedAt(now.minusDays(1))
+                .deadlineAt(now.plusDays(15))
+                .build();
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "applyRelevanceAndNoise", localDto, "", "运维");
+        int staleRank = localDto.getRelevanceRank();
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "mergeLiveFieldsIntoLocalDto", localDto, liveDto);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "applyRelevanceAndNoise", localDto, "", "运维");
+
+        assertEquals(liveDto.getDeadlineAt(), localDto.getDeadlineAt(), "线上延期后必须同步最新截止时间");
+        assertEquals("高中/中专", localDto.getDegree(), "合并后应更新有效学历");
+        assertTrue(localDto.getRelevanceRank() >= staleRank + 40, "延期岗位不应继续承受已截止 -40 罚分");
+
+        ExploreSearchService service = new ExploreSearchService(null);
+        ExploreSearchAnalyticsDto analytics = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                service, "computeAnalytics", List.of(localDto));
+        assertNotNull(analytics);
+        assertTrue(analytics.getDegreeBuckets().stream().anyMatch(b -> "高中/中专".equals(b.getLabel()) && b.getCount() == 1),
+                "高中/中专学历必须归入独立分组而非未标注: " + analytics.getDegreeBuckets());
+
+        // 历史库原学历为 null、误标为 JOB，本地先推断为硕士，实时识别为 NOTICE -> 合并后必须清除硕士且保留空原始学历
+        CanonicalJob legacyNullDeg = CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_SOE)
+                .id(888L)
+                .jobKey("ncss:notice-null-deg-1")
+                .companyName("某大学")
+                .jobName("某大学2026年公开选聘公告")
+                .entryType("JOB")
+                .degree(null)
+                .jobDescription("行政岗要求本科学历，科研岗要求硕士学历。")
+                .build();
+        ExploreJobItemDto legacyLocalDto = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                service, "buildFromLocalJob", ScoringModels.PLATFORM_SOE, "ncss:notice-null-deg-1", legacyNullDeg, null, null);
+        assertNotNull(legacyLocalDto);
+        assertEquals("", legacyLocalDto.getRawDegree(), "源站学历为 null 时 rawDegree 应明确记为空字符串");
+        assertEquals("硕士", legacyLocalDto.getDegree());
+
+        ExploreJobItemDto liveNoticeNullDeg = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_SOE)
+                .jobKey("ncss:notice-null-deg-1")
+                .companyName("某大学")
+                .jobName("某大学2026年公开选聘公告")
+                .entryType("NOTICE")
+                .degree(null)
+                .rawDegree("")
+                .build();
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "mergeLiveFieldsIntoLocalDto", legacyLocalDto, liveNoticeNullDeg);
+        assertEquals("NOTICE", legacyLocalDto.getEntryType());
+        assertEquals("", legacyLocalDto.getRawDegree());
+        assertNull(legacyLocalDto.getDegree(), "原学历为 null 的历史记录被纠正为公告后不得残留推断出的硕士");
+
+        // 源站学历为 null + 完整正文推导为本科 -> 经 JSON 往返收录入库仍应落 null 而非本科
+        ExploreJobItemDto liveNullDegJob = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_SOE)
+                .jobKey("iguopin:null-deg-1")
+                .companyName("某国企")
+                .jobName("综合岗")
+                .degree(null)
+                .jobDescription("岗位要求：全日制本科及以上学历，熟悉办公软件与公文写作，能独立推进项目落地并配合跨部门协同工作。")
+                .hasFullJd(true)
+                .build();
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                service, "enrichLiveCandidateWithPreview", liveNullDegJob, null, null);
+        assertEquals("", liveNullDegJob.getRawDegree());
+        assertEquals("本科", liveNullDegJob.getDegree());
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        mapper.findAndRegisterModules();
+        ExploreJobItemDto roundTripped = mapper.readValue(mapper.writeValueAsString(liveNullDegJob), ExploreJobItemDto.class);
+        var soeMapper = mock(com.zeqi.application.soe.mapper.SoeJobMapper.class);
+        when(soeMapper.selectOne(any())).thenReturn(null);
+        ArgumentCaptor<com.zeqi.application.soe.entity.SoeJobEntity> soeCaptor =
+                ArgumentCaptor.forClass(com.zeqi.application.soe.entity.SoeJobEntity.class);
+        when(soeMapper.insert(soeCaptor.capture())).thenAnswer(inv -> {
+            com.zeqi.application.soe.entity.SoeJobEntity ins = inv.getArgument(0);
+            ins.setId(999L);
+            return 1;
+        });
+        StarredJobService soeStarSvc = new StarredJobService(null);
+        org.springframework.test.util.ReflectionTestUtils.setField(soeStarSvc, "soeJobMapper", soeMapper);
+        soeStarSvc.ingestCandidate(IngestAndStarRequest.builder().candidate(roundTripped).star(false).build());
+        assertNull(soeCaptor.getValue().getDegree(), "源站学历为 null 经 JSON 往返入库后不得被推断值「本科」污染");
+    }
+
+    @Test
+    void zhilianPreviewAndIngestPreserveRawDegreeSoFullJdEnrichmentHealsCorrectly() {
+        ExploreSearchService exploreService = new ExploreSearchService(null);
+        var preScreen = new com.zeqi.application.scoring.service.PreScreenScoringService(null, null);
+        org.springframework.test.util.ReflectionTestUtils.setField(exploreService, "preScreenScoringService", preScreen);
+
+        ScoringModels.HardVetoRules vetoRules = new ScoringModels.HardVetoRules();
+        vetoRules.setVetoDegreeMismatch(true);
+        ScoringModels.PreferenceProfileDto collegeProfile = ScoringModels.PreferenceProfileDto.builder()
+                .homeCity("北京")
+                .userDegree("大专")
+                .hardVetoRules(vetoRules)
+                .build();
+
+        // 0. 短摘要非完整正文（hasFullJd=false）时，展示与预览评分口径必须一致（都不凭未验证摘要否决）
+        ExploreJobItemDto shortSummary = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .jobKey("CC_SHORT_1")
+                .externalJobId("CC_SHORT_1")
+                .companyName("某企业")
+                .jobName("行政专员")
+                .degree("学历不限")
+                .jobDescription("要求本科及以上学历。")
+                .hasFullJd(false)
+                .build();
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                exploreService, "enrichLiveCandidateWithPreview", shortSummary, collegeProfile, null);
+        assertEquals("学历不限", shortSummary.getDegree());
+        assertFalse(shortSummary.isPreviewVetoed(), "非完整正文下展示为学历不限时，预览评分不得矛盾触发学历否决");
+
+        // 1. 智联实时搜索卡片：源站标「学历不限」，但摘要截断为「本科及以上学历…」（hasFullJd=false）
+        ExploreJobItemDto liveZhilian = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .jobKey("CC_TRUNC_1")
+                .externalJobId("CC_TRUNC_1")
+                .companyName("某企业")
+                .jobName("行政综合专员")
+                .degree("学历不限")
+                .jobDescription("本科及以上学历…")
+                .hasFullJd(false)
+                .build();
+
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                exploreService, "enrichLiveCandidateWithPreview", liveZhilian, collegeProfile, null);
+
+        assertEquals("学历不限", liveZhilian.getRawDegree(), "预览阶段不得破坏源站原始学历");
+        assertEquals("学历不限", liveZhilian.getDegree(), "残缺摘要不得在预览阶段覆盖学历");
+
+        // 2. 收录入库：持久化的 ZhilianJobDataEntity 必须保留原始「学历不限」
+        com.zeqi.application.service.ZhilianService zhilianService = mock(com.zeqi.application.service.ZhilianService.class);
+        when(zhilianService.findByJobId("CC_TRUNC_1")).thenReturn(null);
+        ArgumentCaptor<com.zeqi.application.entity.ZhilianJobDataEntity> savedCaptor =
+                ArgumentCaptor.forClass(com.zeqi.application.entity.ZhilianJobDataEntity.class);
+        when(zhilianService.upsertObservedJob(savedCaptor.capture(), any(), eq(false))).thenAnswer(inv -> {
+            com.zeqi.application.entity.ZhilianJobDataEntity e = inv.getArgument(0);
+            e.setId(777L);
+            return new com.zeqi.application.service.ZhilianService.UpsertObservationResult(e, true, false, null);
+        });
+
+        StarredJobService starredJobService = new StarredJobService(null);
+        org.springframework.test.util.ReflectionTestUtils.setField(starredJobService, "zhilianService", zhilianService);
+        starredJobService.ingestCandidate(IngestAndStarRequest.builder().candidate(liveZhilian).star(false).build());
+
+        com.zeqi.application.entity.ZhilianJobDataEntity persisted = savedCaptor.getValue();
+        assertEquals("学历不限", persisted.getDegree(), "收录入库必须保存源站原始学历而非推断值");
+        assertEquals(0, persisted.getJdComplete(), "摘要卡片收录入库必须保存 jdComplete=0");
+
+        // 2b. 未补抓完整正文前，即便摘要不含省略号（如「要求本科及以上学历。」），本地重评与本地搜索都不得将其当成完整正文强判否决
+        persisted.setJobDescription("要求本科及以上学历。");
+        var summaryCanon = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(persisted);
+        assertEquals(Boolean.FALSE, summaryCanon.getJdComplete(), "智联适配器必须透传 jdComplete=false");
+        JobEvaluationEntity summaryRescore = preScreen.evaluateSingleJob(
+                ScoringModels.PLATFORM_ZHILIAN, summaryCanon.toScoringView(), collegeProfile,
+                BossService.BlacklistSnapshot.EMPTY, null, List.of(), LocalDateTime.of(2026, 12, 24, 12, 0));
+        assertEquals(0, summaryRescore.getVetoTriggered(), "摘要收录后未补抓完整正文直接重评不得触发学历否决");
+        ExploreJobItemDto localSummaryDto = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                exploreService, "buildFromLocalJob", ScoringModels.PLATFORM_ZHILIAN, summaryCanon.getJobKey(), summaryCanon, summaryRescore, null);
+        assertNotNull(localSummaryDto);
+        assertFalse(localSummaryDto.isHasFullJd(), "jdComplete=0 的本地记录必须保持 hasFullJd=false");
+        assertEquals("学历不限", localSummaryDto.getDegree(), "jdComplete=0 的本地记录不得凭摘要覆写展示学历");
+
+        // 2c. 确认完整的短正文（jdComplete=1 且不足 60 字）：本地搜索保持 hasFullJd=true 与本科门槛，合并实时摘要不退回
+        persisted.setJdComplete(1);
+        var confirmedShortCanon = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter.toCanonical(persisted);
+        assertEquals(Boolean.TRUE, confirmedShortCanon.getJdComplete());
+        ExploreJobItemDto confirmedShortDto = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                exploreService, "buildFromLocalJob", ScoringModels.PLATFORM_ZHILIAN, confirmedShortCanon.getJobKey(), confirmedShortCanon, null, null);
+        assertNotNull(confirmedShortDto);
+        assertTrue(confirmedShortDto.isHasFullJd(), "jdComplete=1 的短正文必须识别为完整 JD");
+        assertEquals("本科", confirmedShortDto.getDegree());
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                ExploreSearchService.class, "mergeLiveFieldsIntoLocalDto", confirmedShortDto, shortSummary);
+        assertTrue(confirmedShortDto.isHasFullJd(), "合并实时摘要不得覆盖已确认完整的本地短正文");
+        assertEquals("本科", confirmedShortDto.getDegree(), "已确认完整短正文合并实时摘要后不得从本科退回学历不限");
+
+        // 3. 补抓完整正文后重判：完整正文为「本科及以上学历者优先，接受大专毕业生」-> 放行大专求职者
+        persisted.setJobDescription("本科及以上学历者优先，接受大专毕业生。");
+        BossJobDataEntity fullView = com.zeqi.application.scoring.platform.ZhilianPlatformJobAdapter
+                .toCanonical(persisted).toScoringView();
+        List<String> blocks = com.zeqi.application.scoring.service.PreScreenScoringService
+                .evaluateAutoDeliverBlockReasons(fullView, collegeProfile, BossService.BlacklistSnapshot.EMPTY, true);
+        assertTrue(blocks.isEmpty(), "补抓完整正文确认仅为本科优先后，不得拦截大专求职者: " + blocks);
+    }
+
+    @Test
+    void sampleJdFetchReuseBranchPreservesDegreeAndScore() {
+        ExploreSearchService service = new ExploreSearchService(null);
+        ExploreJobItemDto alreadyFull = ExploreJobItemDto.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .jobKey("z-full-1")
+                .localRowId(301L)
+                .companyName("示例企业")
+                .jobName("产品经理")
+                .degree("本科")
+                .jobDescription("岗位职责：负责核心产品需求梳理、方案设计与上线跟进；要求统招本科及以上学历，具备两年以上相关经验。")
+                .hasFullJd(true)
+                .localScore(82.5)
+                .localGrade("A")
+                .build();
+
+        SampleJdFetchResponse resp = service.fetchSampleJds(SampleJdFetchRequest.builder()
+                .maxSamples(2)
+                .candidates(List.of(alreadyFull))
+                .build());
+
+        assertEquals(1, resp.getSuccessCount());
+        assertEquals(1, resp.getResults().size());
+        SampleJdFetchItemResult reused = resp.getResults().get(0);
+        assertTrue(reused.isFetched());
+        assertEquals("本科", reused.getDegree(), "已有完整 JD 复用分支必须保留原有效学历，不得返回 null 清空前端学历");
+        assertEquals(82.5, reused.getLocalScore());
+        assertEquals("A", reused.getLocalGrade());
+    }
+
+    @Test
+    void aiInsightUsesHasFullJdFlagInsteadOfSixtyCharLengthThreshold() {
+        ExploreAiAdvisorService advisor = new ExploreAiAdvisorService(null, null);
+        advisor.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            String json = """
+                    {
+                      "headline": "短完整正文岗位深度拆解",
+                      "marketVerdict": "共 3 条已确认完整短正文。",
+                      "dailyWorkPlainText": "负责日常行政与文档支持。",
+                      "coreRequirements": ["本科及以上"],
+                      "bonusSkills": [],
+                      "hiddenRisks": [],
+                      "personalGapSummary": "满足基础门槛。",
+                      "prepActionPlan": ["准备基础材料"],
+                      "interviewTopics": ["沟通协作案例"],
+                      "sampleDisclaimer": "基于 3 条完整 JD 样本。"
+                    }
+                    """;
+            return new AiService.AiChatResult(json, "mock-model", "mock://api", 100, 100, 200, 30L);
+        });
+
+        List<ExploreJobItemDto> items = List.of(
+                ExploreJobItemDto.builder()
+                        .platform("zhilian").platformLabel("智联招聘").jobKey("z-short-1")
+                        .companyName("甲公司").jobName("行政专员").degree("本科")
+                        .jobDescription("要求本科及以上学历。").hasFullJd(true).build(),
+                ExploreJobItemDto.builder()
+                        .platform("zhilian").platformLabel("智联招聘").jobKey("z-short-2")
+                        .companyName("乙公司").jobName("行政专员").degree("本科")
+                        .jobDescription("负责档案整理，统招本科。").hasFullJd(true).build(),
+                ExploreJobItemDto.builder()
+                        .platform("zhilian").platformLabel("智联招聘").jobKey("z-short-3")
+                        .companyName("丙公司").jobName("行政专员").degree("本科")
+                        .jobDescription("协助人事行政，本科起。").hasFullJd(true).build(),
+                ExploreJobItemDto.builder()
+                        .platform("zhilian").platformLabel("智联招聘").jobKey("z-long-summary")
+                        .companyName("丁公司").jobName("行政专员").degree("学历不限")
+                        .jobDescription("这是一条超过六十个字但并未抓到完整详情页的列表截断摘要内容，用来验证摘要不会被 AI 服务误计入完整 JD 样本数量之中。")
+                        .hasFullJd(false).build()
+        );
+
+        ExploreAiInsightResponse resp = advisor.analyzeSearchResults(ExploreAiInsightRequest.builder()
+                .role("行政专员")
+                .mode("DEEP_JD")
+                .items(items)
+                .build());
+
+        assertEquals("DEEP_JD", resp.getMode(), "3 条已确认完整短正文不应被 60 字阈值降级为 OVERVIEW");
+        assertEquals(3, resp.getJdSampleCount(), "仅计入 hasFullJd=true 的条目，长摘要不得混入完整 JD 样本数");
+    }
+
     private static JobEvaluationEntity eval(String platform, String jobKey, Long trackId, String stage, double score, String grade) {
         JobEvaluationEntity e = new JobEvaluationEntity();
         e.setPlatform(platform);

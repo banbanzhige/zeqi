@@ -1650,7 +1650,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.2", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.3", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))
@@ -2025,6 +2025,52 @@ class ScoringPhase1ATest {
                 noJdJob, permissiveProfile, Set.of(), Set.of(), Set.of(), Set.of());
         assertTrue(allowedWhenNoJdRulesEnabled.isEmpty(),
                 "未配置正文黑名单且未开启正文红线时，不应误拦缺失正文的岗位");
+    }
+
+    @Test
+    void explicitTitleDegreeTriggersHardVetoEvenWithoutFullDescriptionWhileSummaryOnlyDefers() {
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        HardVetoRules vetoRules = new HardVetoRules();
+        vetoRules.setVetoDegreeMismatch(true);
+        PreferenceProfileDto collegeProfile = PreferenceProfileDto.builder()
+                .homeCity("北京")
+                .userDegree("大专")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(vetoRules)
+                .build();
+        LocalDateTime now = LocalDateTime.of(2026, 12, 24, 10, 0);
+
+        BossJobDataEntity explicitTitleJob = new BossJobDataEntity();
+        explicitTitleJob.setId(901L);
+        explicitTitleJob.setEncryptId("zl-title-deg");
+        explicitTitleJob.setCompanyName("示例科技");
+        explicitTitleJob.setJobName("行政助理（本科及以上）");
+        explicitTitleJob.setDegree("学历不限");
+        explicitTitleJob.setJobDescription("");
+        explicitTitleJob.setJdComplete(false);
+
+        JobEvaluationEntity titleEval = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_ZHILIAN, explicitTitleJob, collegeProfile,
+                BossService.BlacklistSnapshot.EMPTY, null, List.of(), now, false);
+        assertEquals(1, titleEval.getVetoTriggered(),
+                "标题已明确写明本科及以上时，未抓完整正文也应触发学历硬红线以与展示/扣分一致");
+        assertTrue(titleEval.getVetoReasonsJson() != null && titleEval.getVetoReasonsJson().contains("学历不达标"),
+                "红线原因应标明学历不达标: " + titleEval.getVetoReasonsJson());
+
+        BossJobDataEntity summaryOnlyJob = new BossJobDataEntity();
+        summaryOnlyJob.setId(902L);
+        summaryOnlyJob.setEncryptId("zl-summary-only");
+        summaryOnlyJob.setCompanyName("示例科技");
+        summaryOnlyJob.setJobName("行政助理");
+        summaryOnlyJob.setDegree("学历不限");
+        summaryOnlyJob.setJobDescription("要求本科及以上学历。");
+        summaryOnlyJob.setJdComplete(false);
+
+        JobEvaluationEntity summaryEval = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_ZHILIAN, summaryOnlyJob, collegeProfile,
+                BossService.BlacklistSnapshot.EMPTY, null, List.of(), now);
+        assertEquals(0, summaryEval.getVetoTriggered(),
+                "jdComplete=false 的摘要记录在默认本地重评时不得误触发学历硬红线");
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(

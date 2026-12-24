@@ -202,7 +202,7 @@ public class Ncss24365SoeCollector implements SoeCollector {
 
             String major = textOrNull(node, "major");
             String recType = mapRecruitType(textOrNull(node, "recruitType"), jobName);
-            boolean isNotice = jobName.contains("公告") || jobName.contains("启事");
+            boolean isNotice = IguopinSoeCollector.isRecruitmentNoticeTitle(jobName);
 
             List<String> labels = new ArrayList<>();
             if (prop != null) labels.add(prop);
@@ -216,13 +216,15 @@ public class Ncss24365SoeCollector implements SoeCollector {
             if (hc > 0) desc.append("招聘人数：").append(hc).append(" 人\n");
             desc.append("数据来自教育部 24365 国家大学生就业服务平台，点击直达官方详情页查看完整岗位说明与报名方式。");
 
+            String entryType = isNotice ? SoeModels.ENTRY_NOTICE : SoeModels.ENTRY_JOB;
+
             out.add(CollectedSoeItem.builder()
                     .jobKey("ncss:" + jobId)
                     .sourceId(sourceId)
                     .sourceEngine(SoeModels.ENGINE_NCSS_24365)
                     .sourceSubPlatform(subName)
                     .officialDomain("ncss.cn")
-                    .entryType(isNotice ? SoeModels.ENTRY_NOTICE : SoeModels.ENTRY_JOB)
+                    .entryType(entryType)
                     .companyName(recName)
                     .companyNature(prop != null ? prop : "公开单位")
                     .companyTier(inferTier(prop, recName))

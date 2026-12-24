@@ -203,6 +203,9 @@ public class ZhilianPlatformJobAdapter implements PlatformJobAdapter {
                 .userIgnored(e.getUserIgnored())
                 .userArchived(e.getUserArchived())
                 .isBaseline(e.getIsBaseline())
+                .jdComplete(e.getJdComplete() != null
+                        ? Boolean.valueOf(Integer.valueOf(1).equals(e.getJdComplete()))
+                        : (e.getLastDetailFetchedAt() != null ? Boolean.TRUE : null))
                 .lastDetailFetchedAt(e.getLastDetailFetchedAt())
                 .lastVerifiedActiveAt(e.getLastVerifiedActiveAt())
                 .closedAt(e.getClosedAt())

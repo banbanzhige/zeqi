@@ -267,6 +267,9 @@ public class GxrcPlatformJobAdapter implements PlatformJobAdapter {
                 .deliveryStatus(e.getDeliveryStatus() != null && !e.getDeliveryStatus().isBlank() ? e.getDeliveryStatus() : "未投递")
                 .firstSeenAt(e.getFirstSeenAt() != null ? e.getFirstSeenAt() : e.getCreatedAt())
                 .lastSeenAt(e.getLastSeenAt())
+                .jdComplete(e.getJdComplete() != null
+                        ? Boolean.valueOf(Integer.valueOf(1).equals(e.getJdComplete()))
+                        : (e.getLastDetailFetchedAt() != null ? Boolean.TRUE : null))
                 .lastDetailFetchedAt(e.getLastDetailFetchedAt())
                 .lastVerifiedActiveAt(e.getLastVerifiedActiveAt())
                 .seenCount(e.getSeenCount())

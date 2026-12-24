@@ -220,7 +220,7 @@ public class ExploreAiAdvisorService {
         List<ExploreJobItemDto> cardItems = new ArrayList<>();
         for (ExploreJobItemDto item : items) {
             if (item == null) continue;
-            if (isNonBlank(item.getJobDescription()) && item.getJobDescription().trim().length() >= 60) {
+            if (item.isHasFullJd() && isNonBlank(item.getJobDescription())) {
                 jdSampleCount++;
                 if (jdItems.size() < MAX_SAMPLE_JDS) jdItems.add(item);
             } else if (cardItems.size() < 12) {

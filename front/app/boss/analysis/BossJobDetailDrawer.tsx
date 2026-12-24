@@ -204,6 +204,9 @@ const RISK_HIGHLIGHT_TERMS = [
   "驻场",
   "劳务派遣",
   "派遣",
+  "代招",
+  "委托招聘",
+  "代理招聘",
   "大小周",
   "单休",
   "无双休",
@@ -1001,7 +1004,7 @@ export default function BossJobDetailDrawer({
             )}
           </div>
 
-          {/* 央国企 0-Key 用工风险警示（劳务派遣 / 第三方签约 / 外包 / 收费字样） */}
+          {/* 央国企 0-Key 用工风险警示（劳务派遣 / 第三方签约 / 第三方代招 / 外包 / 收费字样） */}
           {platform === "soe" && job.riskFlags && job.riskFlags.length > 0 && (
             <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300 flex items-start gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />

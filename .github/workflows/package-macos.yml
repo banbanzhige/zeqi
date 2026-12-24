@@ -426,7 +426,7 @@ jobs:
           sum_hint = "SHA256SUMS-mac-*.txt" if len(entries) > 1 else "SHA256SUMS-mac-arm64.txt"
           new_footer = (
               f"> 其余附件中，`zeqi-update-{tag}.zip` 与 `update-manifest.json(.sig)` 供 Windows 与 macOS 应用内一键在线更新使用，"
-              f"`{sum_hint}` 为 macOS 安装包校验文件，普通用户无需手动下载。"
+              f"`SHA256SUMS-win-x64.txt` 与 `{sum_hint}` 为安装包校验文件，普通用户无需手动下载。"
           )
           footer_re = re.compile(r"(?m)^> 其余[^\r\n]*普通用户无需手动下载。$")
           if footer_re.search(updated):

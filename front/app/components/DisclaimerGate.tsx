@@ -30,6 +30,7 @@ import {
 } from '@/lib/disclaimer'
 import {
   type PresenceUserMode,
+  buildPresenceSchemaExampleJson,
   describePresencePayload,
   fetchPresenceStatus,
   updatePresenceMode,
@@ -203,9 +204,8 @@ function DisclaimerModal({
   const [showFullTerms, setShowFullTerms] = useState(false)
   const [presenceEnabled, setPresenceEnabled] = useState(true)
   const [showPresenceJson, setShowPresenceJson] = useState(false)
-  const [presencePreviewJson, setPresencePreviewJson] = useState<string>(
-    '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.3","os":"win","arch":"x64","dist":"desktop"}'
-  )
+  const [presencePreviewJson, setPresencePreviewJson] = useState<string | null>(null)
+  const [presenceEndpointHost, setPresenceEndpointHost] = useState<string>('')
   const [submitting, setSubmitting] = useState(false)
   const [declinedNotice, setDeclinedNotice] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -219,6 +219,7 @@ function DisclaimerModal({
     void fetchPresenceStatus().then((snap) => {
       if (!active || !snap) return
       if (snap.previewPayloadJson) setPresencePreviewJson(snap.previewPayloadJson)
+      if (snap.endpointHost) setPresenceEndpointHost(snap.endpointHost)
       if (snap.mode === 'OFFLINE') setPresenceEnabled(false)
     })
     return () => {
@@ -488,7 +489,7 @@ function DisclaimerModal({
                         </div>
                         <p className="text-[11px] leading-[1.55] text-muted-foreground">
                           {presenceEnabled
-                            ? '开启后可同步看到正在一起用择栖找工作的小伙伴人数，随时可关闭；仅向公益服务器发送版本号、系统类型与临时随机编号，不含简历或任何个人求职信息。'
+                            ? '开启后可同步看到正在一起用择栖找工作的小伙伴人数，随时可关闭；仅向公益统计服务器发送临时随机编号、版本号、系统与架构、运行形态共 5 项环境字段，不含简历或任何个人求职信息。'
                             : '已关闭，不连接公益统计服务器；进入后随时可在左上角重新开启。'}
                         </p>
                       </div>
@@ -514,23 +515,52 @@ function DisclaimerModal({
                         />
                       </button>
                       {showPresenceJson && (
-                        <ul className="mt-1.5 rounded-lg bg-muted/50 dark:bg-white/[0.04] px-3 py-2 space-y-1 text-[11px] leading-4 text-muted-foreground">
-                          <li>
-                            <span className="font-medium text-foreground/90">临时随机编号：</span>
-                            每次打开随机生成，关闭即失效，不绑定账号或设备
-                          </li>
-                          <li>
-                            <span className="font-medium text-foreground/90">择栖版本：</span>
-                            {info.versionLabel}
-                          </li>
-                          <li>
-                            <span className="font-medium text-foreground/90">系统类型：</span>
-                            {info.systemLabel}
-                          </li>
-                          <li className="pt-0.5 text-[10.5px] text-primary/90">
-                            仅用于公益服务器统计在线人数，绝不上传简历、岗位、薪资等个人数据。
-                          </li>
-                        </ul>
+                        <div className="mt-1.5 rounded-lg bg-muted/50 dark:bg-white/[0.04] px-3 py-2 space-y-2 text-[11px] leading-4 text-muted-foreground">
+                          <ul className="space-y-1">
+                            <li>
+                              <span className="font-medium text-foreground/90">临时随机编号（sid）：</span>
+                              每次打开随机生成，关闭即失效，不绑定账号或设备
+                            </li>
+                            <li>
+                              <span className="font-medium text-foreground/90">择栖版本（v）：</span>
+                              {info.versionLabel}
+                            </li>
+                            <li>
+                              <span className="font-medium text-foreground/90">系统与架构（os / arch）：</span>
+                              {info.osLabel} · {info.archLabel}
+                            </li>
+                            <li>
+                              <span className="font-medium text-foreground/90">运行形态（dist）：</span>
+                              {info.distLabel}
+                            </li>
+                            {presenceEndpointHost && (
+                              <li>
+                                <span className="font-medium text-foreground/90">接收服务：</span>
+                                <span className="font-mono text-[10.5px]">{presenceEndpointHost}</span>
+                              </li>
+                            )}
+                            <li className="pt-0.5 text-[10.5px] text-primary/90">
+                              仅用于公益服务器统计在线人数，绝不上传简历、岗位、薪资等个人数据。
+                            </li>
+                          </ul>
+                          <details className="pt-1 border-t border-border/50">
+                            <summary className="text-[10.5px] text-muted-foreground hover:text-foreground cursor-pointer select-none">
+                              {info.isLive ? '技术明细（发送报文预览）' : '技术明细（报文格式示例）'}
+                            </summary>
+                            <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[10.5px] leading-4 text-foreground/80">
+                              {presencePreviewJson || buildPresenceSchemaExampleJson()}
+                            </pre>
+                            {!info.isLive ? (
+                              <p className="mt-1 text-[10px] text-muted-foreground">
+                                暂未读取到本机实时环境，以上为 5 字段格式示例（实际值按当前系统动态生成）。
+                              </p>
+                            ) : info.isPlaceholderSid ? (
+                              <p className="mt-1 text-[10px] text-muted-foreground">
+                                确认前尚未发送任何请求，sid 为占位预览，开启后将在本机内存动态生成随机编号。
+                              </p>
+                            ) : null}
+                          </details>
+                        </div>
                       )}
                     </div>
                   </div>

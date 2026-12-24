@@ -868,7 +868,7 @@ public class BossRecommendationService {
                     .location(job.getLocation())
                     .district(MarketInsightService.extractDistrict(job))
                     .experience(job.getExperience())
-                    .degree(job.getDegree())
+                    .degree(effectiveDisplayDegree(job))
                     .hrName(job.getHrName())
                     .hrPosition(job.getHrPosition())
                     .hrStatusObservedAt(job.getHrStatusObservedAt())
@@ -1167,7 +1167,7 @@ public class BossRecommendationService {
                 .location(job.getLocation())
                 .district(MarketInsightService.extractDistrict(job))
                 .experience(job.getExperience())
-                .degree(job.getDegree())
+                .degree(effectiveDisplayDegree(job))
                 .hrName(job.getHrName())
                 .hrPosition(job.getHrPosition())
                 .hrStatusObservedAt(job.getHrStatusObservedAt())
@@ -1693,6 +1693,11 @@ public class BossRecommendationService {
         return "ALL";
     }
 
+    private static String effectiveDisplayDegree(BossJobDataEntity job) {
+        String eff = PreScreenScoringService.effectiveJobDegree(job);
+        return eff.isBlank() ? null : eff;
+    }
+
     public static boolean matchesBaseFilters(
             BossJobDataEntity job,
             List<String> deliveryStatuses,
@@ -1728,7 +1733,7 @@ public class BossRecommendationService {
             }
         }
         if (degree != null && !degree.isBlank()) {
-            String degVal = job.getDegree() != null ? job.getDegree() : "";
+            String degVal = PreScreenScoringService.effectiveJobDegree(job);
             if (!degVal.contains(degree.trim())) return false;
         }
         if (keyword != null && !keyword.isBlank()) {

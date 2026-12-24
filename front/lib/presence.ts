@@ -1,4 +1,5 @@
 import { API_BASE } from '@/lib/api'
+import { BRAND } from '@/lib/brand'
 
 export type PresenceMode = 'UNSET' | 'ONLINE' | 'OFFLINE'
 export type PresenceUserMode = 'ONLINE' | 'OFFLINE'
@@ -60,32 +61,61 @@ export function isPresenceOnlineConnected(status: PresenceStatusDto | null): boo
   return Boolean(status && status.mode === 'ONLINE' && status.syncState === 'OK')
 }
 
+export function buildPresenceSchemaExampleJson(version: string = BRAND.version): string {
+  const safeVersion = (version || BRAND.version).replace(/^v/i, '').replace(/["\\]/g, '')
+  return `{"sid":"<临时随机UUID>","v":"${safeVersion}","os":"<win|mac|linux>","arch":"<x64|arm64>","dist":"<desktop|docker|server>"}`
+}
+
 export function describePresencePayload(previewJson?: string | null): {
   versionLabel: string
+  osLabel: string
+  archLabel: string
+  distLabel: string
   systemLabel: string
+  isLive: boolean
+  isPlaceholderSid: boolean
 } {
-  let v = '当前版本'
+  let v = `v${BRAND.version.replace(/^v/i, '')}`
   let osLabel = '当前系统'
-  let distLabel = ''
-  if (previewJson) {
+  let archLabel = '当前架构'
+  let distLabel = '当前运行形态'
+  let isLive = false
+  let isPlaceholderSid = false
+  if (previewJson && previewJson.trim()) {
     try {
       const parsed = JSON.parse(previewJson) as Record<string, unknown>
+      isLive = true
+      if (parsed.sid === '00000000-0000-4000-8000-000000000000') {
+        isPlaceholderSid = true
+      }
       if (typeof parsed.v === 'string' && parsed.v.trim()) {
         v = parsed.v.startsWith('v') ? parsed.v : `v${parsed.v}`
       }
       if (parsed.os === 'win') osLabel = 'Windows'
       else if (parsed.os === 'mac') osLabel = 'macOS'
       else if (parsed.os === 'linux') osLabel = 'Linux'
+      else if (typeof parsed.os === 'string' && parsed.os.trim()) osLabel = parsed.os
+
+      if (parsed.arch === 'x64') archLabel = 'x64'
+      else if (parsed.arch === 'arm64') archLabel = 'ARM64'
+      else if (typeof parsed.arch === 'string' && parsed.arch.trim()) archLabel = parsed.arch
+
       if (parsed.dist === 'desktop') distLabel = '桌面版'
       else if (parsed.dist === 'docker') distLabel = 'Docker 版'
       else if (parsed.dist === 'server') distLabel = '服务版'
+      else if (typeof parsed.dist === 'string' && parsed.dist.trim()) distLabel = '本地运行版'
     } catch {
       // 使用默认友好文案
     }
   }
   return {
     versionLabel: v,
-    systemLabel: distLabel ? `${osLabel} · ${distLabel}` : osLabel,
+    osLabel,
+    archLabel,
+    distLabel,
+    systemLabel: `${osLabel} · ${archLabel} · ${distLabel}`,
+    isLive,
+    isPlaceholderSid,
   }
 }
 

@@ -148,7 +148,13 @@ public class BossJobDataEntity {
     @TableField("is_platform_favorite")
     private Integer isPlatformFavorite; // 0 = 否, 1 = 当前在平台收藏/感兴趣列表中
 
-    // T-23：非持久化透传字段（仅由 CanonicalJob.toScoringView() 为央国企平台填充，不动 boss_data 物理表）
+    // T-23：非持久化透传字段（仅由 CanonicalJob.toScoringView() 填充，不动 boss_data 物理表）
+    @TableField(exist = false)
+    private Boolean jdComplete;
+
+    @TableField(exist = false)
+    private LocalDateTime publishedAt;
+
     @TableField(exist = false)
     private LocalDateTime deadlineAt;
 

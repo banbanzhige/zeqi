@@ -97,6 +97,7 @@ public final class ExploreSearchModels {
         private String district;
         private String experience;
         private String degree;
+        private String rawDegree;
         private String industry;
         private String companyScale;
         private String financingStage;
@@ -121,6 +122,9 @@ public final class ExploreSearchModels {
         private boolean localClosed;
         private LocalDateTime localFirstSeenAt;
         private LocalDateTime localLastSeenAt;
+        private LocalDateTime publishedAt;
+        private LocalDateTime deadlineAt;
+        private String entryType;
         private Double localScore;
         private String localGrade;
 
@@ -421,6 +425,9 @@ public final class ExploreSearchModels {
         private int jdLength;
         private String message;
         private String jobDescription;
+        private String degree;
+        private Double localScore;
+        private String localGrade;
     }
 
     @Data

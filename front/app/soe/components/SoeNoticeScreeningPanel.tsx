@@ -439,7 +439,14 @@ export default function SoeNoticeScreeningPanel({
                             <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-muted-foreground">
                               {row.positionCode && <span>岗位代码：{row.positionCode}</span>}
                               {row.location && <span>地点：{row.location}</span>}
-                              {row.degree && <span>学历：{row.degree}</span>}
+                              {(row.effectiveDegree || row.degree) && (
+                                <span>
+                                  学历：{row.effectiveDegree || row.degree}
+                                  {row.effectiveDegree && row.degree && row.effectiveDegree !== row.degree
+                                    ? `（原标：${row.degree}）`
+                                    : ''}
+                                </span>
+                              )}
                               {row.majorRequirements && <span>专业：{row.majorRequirements}</span>}
                               {row.headCount && <span>人数：{row.headCount}</span>}
                               {row.deadlineText && <span>截止：{row.deadlineText}</span>}

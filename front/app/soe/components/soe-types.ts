@@ -88,6 +88,7 @@ export interface ExtractedSoeRow {
   jobName?: string | null
   location?: string | null
   degree?: string | null
+  effectiveDegree?: string | null
   majorRequirements?: string | null
   experience?: string | null
   salary?: string | null

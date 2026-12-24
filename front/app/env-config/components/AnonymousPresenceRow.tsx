@@ -6,6 +6,7 @@ import {
   PRESENCE_STATUS_CHANGED_EVENT,
   type PresenceStatusDto,
   type PresenceUserMode,
+  buildPresenceSchemaExampleJson,
   describePresencePayload,
   fetchPresenceStatus,
   getPresenceBadgeDisplay,
@@ -322,29 +323,49 @@ export default function AnonymousPresenceRow({
           <div className="mt-2 rounded-xl bg-muted/50 dark:bg-white/[0.04] px-3 py-2.5 space-y-2">
             <ul className="space-y-1 text-[11.5px] leading-4 text-muted-foreground">
               <li>
-                <span className="font-medium text-foreground/90">临时随机编号：</span>
+                <span className="font-medium text-foreground/90">临时随机编号（sid）：</span>
                 每次打开随机生成，关闭即失效，不绑定账号或设备
               </li>
               <li>
-                <span className="font-medium text-foreground/90">择栖版本：</span>
+                <span className="font-medium text-foreground/90">择栖版本（v）：</span>
                 {payloadInfo.versionLabel}
               </li>
               <li>
-                <span className="font-medium text-foreground/90">系统类型：</span>
-                {payloadInfo.systemLabel}
+                <span className="font-medium text-foreground/90">系统与架构（os / arch）：</span>
+                {payloadInfo.osLabel} · {payloadInfo.archLabel}
               </li>
+              <li>
+                <span className="font-medium text-foreground/90">运行形态（dist）：</span>
+                {payloadInfo.distLabel}
+              </li>
+              {status?.endpointHost && (
+                <li>
+                  <span className="font-medium text-foreground/90">接收服务：</span>
+                  <span className="font-mono text-[10.5px]">{status.endpointHost}</span>
+                </li>
+              )}
               <li className="pt-0.5 text-[11px] text-primary/90">
                 仅向公益统计服务器统计在线人数，绝不包含简历、岗位、薪资或个人笔记。
               </li>
             </ul>
             <details className="pt-1 border-t border-border/50">
               <summary className="text-[10.5px] text-muted-foreground hover:text-foreground cursor-pointer select-none">
-                技术明细（原始数据格式）
+                {payloadInfo.isLive ? '技术明细（发送报文预览）' : '技术明细（报文格式示例）'}
               </summary>
               <pre className="mt-1.5 whitespace-pre-wrap break-all font-mono text-[10.5px] leading-4 text-foreground/80">
-                {status?.previewPayloadJson ||
-                  '{"sid":"00000000-0000-4000-8000-000000000000","v":"1.2.3","os":"win","arch":"x64","dist":"desktop"}'}
+                {status?.previewPayloadJson || buildPresenceSchemaExampleJson()}
               </pre>
+              {!payloadInfo.isLive ? (
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  暂未读取到本机实时环境，以上为 5 字段格式示例（实际值按当前系统动态生成）。
+                </p>
+              ) : payloadInfo.isPlaceholderSid ? (
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  {effectiveMode === 'ONLINE'
+                    ? '暂未建立本次在线会话，sid 为占位预览，连通后将在本机内存动态生成随机编号。'
+                    : '当前未开启在线状态，sid 为占位预览，开启后将在本机内存动态生成随机编号。'}
+                </p>
+              ) : null}
             </details>
           </div>
         )}

@@ -240,6 +240,7 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
                 .latitude(e.getLatitude())
                 .businessDistrict(e.getBusinessDistrict())
                 .geoSource(e.getGeoSource())
+                .publishedAt(e.getPublishedAt())
                 .deadlineAt(e.getDeadlineAt())
                 .recruitmentType(e.getRecruitmentType())
                 .majorRequirements(e.getMajorRequirements())

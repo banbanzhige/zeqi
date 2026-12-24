@@ -115,7 +115,10 @@ class SoeAttachmentAndImportM3Test {
                 ExtractedSoeRowDto.builder().rowIndex(3).companyName("广西投资").jobName("战略研究岗")
                         .location("南宁").degree("硕士").majorRequirements("计算机类").build(),
                 ExtractedSoeRowDto.builder().rowIndex(4).companyName("北部湾投资").jobName("法务专员")
-                        .location("南宁").degree("本科").majorRequirements("法学类").build()
+                        .location("南宁").degree("本科").majorRequirements("法学类").build(),
+                ExtractedSoeRowDto.builder().rowIndex(5).companyName("某研究院").jobName("研究员")
+                        .location("南宁").degree("学历不限").majorRequirements("计算机类")
+                        .notes("须具有全日制硕士及以上学历。").build()
         );
 
         SoeNoticeAttachmentService.UserScreeningContext ctx = new SoeNoticeAttachmentService.UserScreeningContext(
@@ -134,6 +137,10 @@ class SoeAttachmentAndImportM3Test {
                 "要求硕士但本人本科必须判定为不符合");
         assertEquals(SoeModels.ELIGIBILITY_INELIGIBLE, byJob.get("法务专员").getEligibility(),
                 "法学类与软件工程不匹配应判定为不符合");
+        assertEquals(SoeModels.ELIGIBILITY_INELIGIBLE, byJob.get("研究员").getEligibility(),
+                "原标不限但备注要求硕士应判为不符合");
+        assertEquals("学历不限", byJob.get("研究员").getDegree(), "附件行原始 degree 应保留");
+        assertEquals("硕士", byJob.get("研究员").getEffectiveDegree(), "附件行必须透出有效学历供界面展示一致");
         // 排序检查：ELIGIBLE 必须排在 INELIGIBLE 前面
         assertEquals(SoeModels.ELIGIBILITY_ELIGIBLE, screened.get(0).getEligibility());
         assertEquals(SoeModels.ELIGIBILITY_ELIGIBLE, screened.get(1).getEligibility());

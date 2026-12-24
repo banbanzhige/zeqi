@@ -52,7 +52,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.2";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.3";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -810,9 +810,24 @@ public class PreScreenScoringService {
             List<JobChangeItemDto> recentChanges,
             LocalDateTime now
     ) {
+        return evaluateSingleJob(platform, job, profile, blacklist, peerStats, recentChanges, now,
+                isFullDescriptionAvailable(job));
+    }
+
+    public JobEvaluationEntity evaluateSingleJob(
+            String platform,
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            BossService.BlacklistSnapshot blacklist,
+            CompanyPeerStats peerStats,
+            List<JobChangeItemDto> recentChanges,
+            LocalDateTime now,
+            boolean fullDescriptionAvailable
+    ) {
         BossService.BlacklistSnapshot snap = blacklist != null ? blacklist : BossService.BlacklistSnapshot.EMPTY;
         return evaluateSingleJob(platform, job, profile,
-                snap.companies(), snap.jobs(), snap.jobContents(), snap.recruiters(), peerStats, recentChanges, now);
+                snap.companies(), snap.jobs(), snap.jobContents(), snap.recruiters(),
+                peerStats, recentChanges, now, fullDescriptionAvailable);
     }
 
     public JobEvaluationEntity evaluateSingleJob(
@@ -841,20 +856,38 @@ public class PreScreenScoringService {
             List<JobChangeItemDto> recentChanges,
             LocalDateTime now
     ) {
+        return evaluateSingleJob(platform, job, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters,
+                peerStats, recentChanges, now, isFullDescriptionAvailable(job));
+    }
+
+    public JobEvaluationEntity evaluateSingleJob(
+            String platform,
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackCompanies,
+            Set<String> blackJobs,
+            Set<String> blackJobContents,
+            Set<String> blackRecruiters,
+            CompanyPeerStats peerStats,
+            List<JobChangeItemDto> recentChanges,
+            LocalDateTime now,
+            boolean fullDescriptionAvailable
+    ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         String jobKey = BossService.buildBossJobKey(job);
         List<String> labels = parseStringList(job.getJobLabels());
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
 
         // 1. 硬红线判定
-        List<String> vetoReasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters);
+        List<String> vetoReasons = evaluateHardVetos(
+                job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters, fullDescriptionAvailable);
         boolean vetoTriggered = !vetoReasons.isEmpty();
 
         // 2. 10 维本地打分（无依据诚实标 UNKNOWN）
         Map<String, DimensionScore> dims = new LinkedHashMap<>();
         List<String> reasons = new ArrayList<>();
 
-        DimensionScore dRole = scoreRoleSkillFit(job, labels, profile, reasons);
+        DimensionScore dRole = scoreRoleSkillFit(job, labels, profile, reasons, fullDescriptionAvailable);
         DimensionScore dGrowth = scorePersonalGrowthFit(job, labels, profile, reasons);
         DimensionScore dSalary = scoreSalaryFit(job, salaryInfo, profile, reasons);
         DimensionScore dLoc = scoreLocationFit(job, labels, normPlatform, profile, reasons);
@@ -884,7 +917,8 @@ public class PreScreenScoringService {
 
         // 3. 独立风险惩罚（与维度内部扣分严格互斥，杜绝双重扣分）
         List<String> riskNotes = new ArrayList<>();
-        double riskPenalty = evaluateIndependentRiskPenalty(job, labels, normPlatform, profile, now, riskNotes);
+        double riskPenalty = evaluateIndependentRiskPenalty(
+                job, labels, normPlatform, profile, now, riskNotes, fullDescriptionAvailable);
         String gradeCap = ScoringAggregator.inferGradeCapFromRiskNotes(riskNotes);
 
         // 4. 聚合总分与互斥等级（含学历硬门槛等级封顶）
@@ -999,6 +1033,25 @@ public class PreScreenScoringService {
     }
 
     /**
+     * 结合当前岗位字段判断是否依赖完整正文：当开启学历红线且源站结构化学历为空或占位标“不限”时，
+     * 同样必须等待完整正文后再做自动投递判定，防止截断摘要漏检硬门槛或误杀“优先”表述。
+     */
+    public static boolean requiresJobDescriptionForAutoDeliver(
+            BossJobDataEntity job,
+            PreferenceProfileDto profile,
+            Set<String> blackJobContents
+    ) {
+        if (requiresJobDescriptionForAutoDeliver(profile, blackJobContents)) {
+            return true;
+        }
+        return job != null
+                && profile != null
+                && profile.getHardVetoRules() != null
+                && profile.getHardVetoRules().isVetoDegreeMismatch()
+                && isBlankOrUnrestrictedDegree(job.getDegree());
+    }
+
+    /**
      * 自动投递 / 自动打招呼前统一拦截检查（全平台共享同一套口径）：
      * 1. 全局黑名单（公司名 / 岗位标题与标签 / 岗位正文严查 / 招聘者姓名与职位）无条件拦截；
      * 2. 若提供当前求职方向偏好，则用户在该方向主动开启的硬红线（外包/派遣、猎头/代招、底薪、单休、学历）同样自动跳过；
@@ -1009,7 +1062,7 @@ public class PreScreenScoringService {
             PreferenceProfileDto profile,
             BossService.BlacklistSnapshot blacklist
     ) {
-        return evaluateAutoDeliverBlockReasons(job, profile, blacklist, true);
+        return evaluateAutoDeliverBlockReasons(job, profile, blacklist, isFullDescriptionAvailable(job));
     }
 
     public static List<String> evaluateAutoDeliverBlockReasons(
@@ -1032,7 +1085,7 @@ public class PreScreenScoringService {
             Set<String> blackRecruiters
     ) {
         return evaluateAutoDeliverBlockReasons(job, profile,
-                blackCompanies, blackJobs, blackJobContents, blackRecruiters, true);
+                blackCompanies, blackJobs, blackJobContents, blackRecruiters, isFullDescriptionAvailable(job));
     }
 
     public static List<String> evaluateAutoDeliverBlockReasons(
@@ -1047,9 +1100,9 @@ public class PreScreenScoringService {
         if (job == null) return List.of();
         List<String> labels = parseStringList(job.getJobLabels());
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
-        List<String> reasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters);
+        List<String> reasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters, fullDescriptionAvailable);
         if (reasons.isEmpty()
-                && requiresJobDescriptionForAutoDeliver(profile, blackJobContents)
+                && requiresJobDescriptionForAutoDeliver(job, profile, blackJobContents)
                 && (!fullDescriptionAvailable || job.getJobDescription() == null || job.getJobDescription().isBlank())) {
             reasons.add("岗位正文尚未获取，已暂缓自动投递（避免漏检正文黑名单/红线）");
         }
@@ -1064,7 +1117,8 @@ public class PreScreenScoringService {
             Set<String> blackCompanies,
             Set<String> blackJobs,
             Set<String> blackJobContents,
-            Set<String> blackRecruiters
+            Set<String> blackRecruiters,
+            boolean fullDescriptionAvailable
     ) {
         List<String> reasons = new ArrayList<>();
         // 全局黑名单无条件强制生效
@@ -1105,7 +1159,8 @@ public class PreScreenScoringService {
             }
         }
         if (rules.isVetoDegreeMismatch()) {
-            String reqDeg = effectiveJobDegree(job);
+            // 未补全正文时 effectiveJobDegree 会跳过残缺摘要，仅信任结构化学历与标题明确门槛，与展示及扣分保持同一口径
+            String reqDeg = effectiveJobDegree(job, fullDescriptionAvailable);
             int degreeGap = compareJobDegreeToUserDegree(reqDeg, profile.getUserDegree());
             if (degreeGap > 0) {
                 reasons.add("学历不达标(要求" + reqDeg + " > 本人" + safe(profile.getUserDegree()) + ")");
@@ -1225,7 +1280,9 @@ public class PreScreenScoringService {
         String[] fields = { safe(company), safe(jobName), safe(labelsText), safe(jd) };
         for (String field : fields) {
             if (field.isBlank()) continue;
-            if (containsDirectEmploymentOutsource(field, "代招")) {
+            if (containsPositiveProxyHireTerm(field, "代招")
+                    || containsPositiveProxyHireTerm(field, "委托招聘")
+                    || containsPositiveProxyHireTerm(field, "代理招聘")) {
                 return true;
             }
             if (containsDirectAgencyTerm(field, "猎头")
@@ -1235,6 +1292,111 @@ public class PreScreenScoringService {
             }
         }
         return false;
+    }
+
+    private static final List<String> PROXY_HIRE_COMPOUND_MODIFIERS = List.of(
+            "第三方", "人力资源", "人力", "猎头", "机构", "中介", "外包", "劳务", "委托", "代理", "任何"
+    );
+    private static final List<String> PROXY_HIRE_NON_RECRUIT_ENDING_WITH_DAI = List.of(
+            "现代", "时代", "年代", "世代", "替代", "一代", "二代", "三代", "历代", "换代", "迭代", "当代", "跨代", "以商代"
+    );
+    private static final Pattern PROXY_HIRE_VENDOR_SUFFIX = Pattern.compile(
+            "^(?:供应商|厂商|服务商|合作方|渠道|机构管理|团队管理|公司管理|服务管理)");
+    private static final Pattern PROXY_HIRE_DIRECT_MGMT_PREFIX = Pattern.compile(
+            "(?:管理|对接|协调|统筹|评估|审核|引入|考核|采购|招采)$");
+    private static final Pattern PROXY_HIRE_EXTRA_NEGATION = Pattern.compile("(?:从未|并未|尚未|绝未|未)[\\s:：]*$");
+
+    /**
+     * 统一“代招 / 第三方代招 / 委托招聘 / 代理招聘”语义判定（供硬红线、央国企 0-Key 排雷与探索寻岗共用）：
+     * 1. 所有代招词统一前移复合修饰（第三方/任何/委托/猎头等）后再判否定（拦截“非第三方代招”“未委托任何第三方代招”“非第三方委托招聘”）；
+     * 2. 排除“宁德时代招聘”“新一代招聘”“现代招聘”“替代招标”“代招商”等非代招词误报；
+     * 3. 仅在明确“管理/对接代招供应商/渠道”语境下豁免，绝不把岗位标题中的“物业管理/采购专员（代招）”误判为供应商管理。
+     */
+    public static boolean containsPositiveProxyHireTerm(String text, String term) {
+        if (text == null || text.isBlank() || term == null || term.isBlank()) return false;
+        String lower = text.toLowerCase(Locale.ROOT);
+        String target = term.trim().toLowerCase(Locale.ROOT);
+        int idx = lower.indexOf(target);
+        while (idx >= 0) {
+            int end = idx + target.length();
+            if (!isFalsePositiveProxyHireOccurrence(lower, target, idx, end)) {
+                int phraseStart = expandProxyHirePhraseStart(lower, idx);
+                if (!isProxyHireNegated(lower, phraseStart)
+                        && !isProxyHireVendorManagement(lower, phraseStart, end)) {
+                    return true;
+                }
+            }
+            idx = lower.indexOf(target, end);
+        }
+        return false;
+    }
+
+    private static boolean isProxyHireNegated(String lower, int phraseStart) {
+        if (isPrecededByNegation(lower, phraseStart)) {
+            return true;
+        }
+        String prefix = lower.substring(Math.max(0, phraseStart - 6), phraseStart);
+        int sepIdx = Math.max(
+                Math.max(prefix.lastIndexOf('，'), prefix.lastIndexOf(',')),
+                Math.max(Math.max(prefix.lastIndexOf('。'), prefix.lastIndexOf('；')),
+                        Math.max(prefix.lastIndexOf(';'), prefix.lastIndexOf('\n')))
+        );
+        if (sepIdx >= 0) {
+            prefix = prefix.substring(sepIdx + 1);
+        }
+        return PROXY_HIRE_EXTRA_NEGATION.matcher(prefix).find();
+    }
+
+    private static boolean isProxyHireVendorManagement(String lower, int phraseStart, int matchEnd) {
+        if (phraseStart > 0) {
+            char prev = lower.charAt(phraseStart - 1);
+            if (prev == '(' || prev == '（' || prev == '[' || prev == '【') {
+                return false;
+            }
+        }
+        String suffix = lower.substring(matchEnd, Math.min(lower.length(), matchEnd + 8));
+        if (PROXY_HIRE_VENDOR_SUFFIX.matcher(suffix).find()) {
+            return true;
+        }
+        String immediatePrefix = lower.substring(Math.max(0, phraseStart - 4), phraseStart).trim();
+        return PROXY_HIRE_DIRECT_MGMT_PREFIX.matcher(immediatePrefix).find();
+    }
+
+    private static boolean isFalsePositiveProxyHireOccurrence(String lower, String target, int matchStart, int matchEnd) {
+        if (!"代招".equals(target)) {
+            return false;
+        }
+        if (matchEnd < lower.length()) {
+            char next = lower.charAt(matchEnd);
+            if (next == '商' || next == '标') {
+                return true;
+            }
+        }
+        // 包含当前 matchStart 处的「代」字本身，准确识别「宁德时代招聘」「新一代招聘」「替代招标」等跨词组合
+        String endingWithDai = lower.substring(Math.max(0, matchStart - 2), matchStart + 1);
+        for (String fp : PROXY_HIRE_NON_RECRUIT_ENDING_WITH_DAI) {
+            if (endingWithDai.endsWith(fp)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int expandProxyHirePhraseStart(String lower, int matchStart) {
+        int start = matchStart;
+        boolean expanded = true;
+        while (expanded && start > 0) {
+            expanded = false;
+            for (String mod : PROXY_HIRE_COMPOUND_MODIFIERS) {
+                int len = mod.length();
+                if (start >= len && lower.regionMatches(start - len, mod, 0, len)) {
+                    start -= len;
+                    expanded = true;
+                    break;
+                }
+            }
+        }
+        return start;
     }
 
     private static boolean containsDirectAgencyTerm(String text, String term) {
@@ -1421,7 +1583,8 @@ public class PreScreenScoringService {
             BossJobDataEntity job,
             List<String> labels,
             PreferenceProfileDto profile,
-            List<String> topReasons
+            List<String> topReasons,
+            boolean fullDescriptionAvailable
     ) {
         List<String> targetRoles = PreferenceProfileService.splitAndCleanTagList(profile.getTargetRoles());
         List<String> coreSkills = PreferenceProfileService.splitAndCleanTagList(profile.getCoreSkills());
@@ -1515,7 +1678,7 @@ public class PreScreenScoringService {
         }
 
         // 6. 本人实际学历门槛核查（独立阶梯罚分与等级封顶统一归口至 evaluateIndependentRiskPenalty，此处仅保留说明与标签，杜绝双重扣分）
-        String reqDegree = effectiveJobDegree(job);
+        String reqDegree = effectiveJobDegree(job, fullDescriptionAvailable);
         int degreeGap = compareJobDegreeToUserDegree(reqDegree, profile.getUserDegree());
         if (degreeGap > 0) {
             notes.add("学历门槛高于本人(" + reqDegree + " > " + safe(profile.getUserDegree()) + ")");
@@ -1887,8 +2050,11 @@ public class PreScreenScoringService {
         Long spanDays = discovered != null ? Math.max(1L, Duration.between(discovered, refNow).toDays() + 1L) : null;
         long observedDays = hasMultiObservation
                 ? Duration.between(job.getFirstSeenAt(), job.getLastSeenAt()).toDays() + 1L : 0L;
+        LocalDateTime published = job.getPublishedAt();
+        Long publishAgeDays = (published != null && !published.isAfter(refNow.plusDays(1)))
+                ? Math.max(1L, Duration.between(published, refNow).toDays() + 1L) : null;
 
-        if (spanDays == null && hrRank < 0 && (recentChanges == null || recentChanges.isEmpty())) {
+        if (spanDays == null && publishAgeDays == null && hrRank < 0 && (recentChanges == null || recentChanges.isEmpty())) {
             return unknownDimension(ScoringModels.DIM_JOB_FRESHNESS, "缺少发现时间与 HR 活跃度信息");
         }
 
@@ -1896,8 +2062,43 @@ public class PreScreenScoringService {
         double score = 72.0;
         boolean isBaseline = BossService.isBaselineJob(job);
         boolean platformFresh = BossService.isPlatformMarkedFresh(job);
+        // 直接比较真实时间戳而非截断天数，防止 publishAgeDays 与 spanDays 仅差数小时时在一天内来回跳分支
+        boolean usePublishDate = publishAgeDays != null && (discovered == null || !published.isAfter(discovered));
+        boolean oldByPublishDate = usePublishDate && publishAgeDays >= 30;
 
-        if (spanDays != null) {
+        if (usePublishDate) {
+            // 存在更早的原始发布时间（如国聘/24365/官网公开岗）：按原发布日如实计分，避免陈年旧岗刚采入就被误判为 90 分新岗
+            if (publishAgeDays <= 3) {
+                score = 90.0;
+                notes.add("原发布" + publishAgeDays + "天内");
+            } else if (publishAgeDays <= 7) {
+                score = 82.0;
+                notes.add("近期发布(" + publishAgeDays + "天前)");
+            } else if (publishAgeDays <= 14) {
+                score = 72.0;
+                notes.add("常规在招(发布" + publishAgeDays + "天前)");
+            } else if (publishAgeDays < 30) {
+                score = veryActiveHr ? 65.0 : 58.0;
+                notes.add("发布距今" + publishAgeDays + "天");
+            } else if (publishAgeDays < 90) {
+                if (warmHr) {
+                    score = 52.0;
+                    notes.add("原发布" + publishAgeDays + "天前但HR仍活跃(待甄别)");
+                } else if (coldHr) {
+                    score = 26.0;
+                    notes.add("原发布" + publishAgeDays + "天前且HR偏冷(疑似僵尸)");
+                } else {
+                    score = 46.0;
+                    notes.add("原发布距今" + publishAgeDays + "天(偏旧待核实)");
+                }
+            } else if (publishAgeDays < 180) {
+                score = warmHr ? 42.0 : (coldHr ? 22.0 : 34.0);
+                notes.add("原发布距今" + publishAgeDays + "天(较旧岗)");
+            } else {
+                score = warmHr ? 32.0 : 20.0;
+                notes.add("原发布距今" + publishAgeDays + "天(陈年旧岗)");
+            }
+        } else if (spanDays != null) {
             if (spanDays <= 3) {
                 if (!isBaseline) {
                     score = 90.0;
@@ -1995,12 +2196,16 @@ public class PreScreenScoringService {
         }
 
         double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 98.0));
-        if (finalScore >= 90.0 && spanDays != null && spanDays <= 7 && veryActiveHr && !coldHr && (!isBaseline || platformFresh)) {
+        if (finalScore >= 90.0 && !oldByPublishDate
+                && (publishAgeDays == null || publishAgeDays <= 7)
+                && spanDays != null && spanDays <= 7 && veryActiveHr && !coldHr && (!isBaseline || platformFresh)) {
             topReasons.add("新出热岗");
         }
-        String confidence = (isBaseline && !platformFresh && (spanDays == null || spanDays <= 7))
+        String confidence = usePublishDate
+                ? "HIGH"
+                : ((isBaseline && !platformFresh && (spanDays == null || spanDays <= 7))
                 ? "MEDIUM"
-                : (hasMultiObservation && hrRank >= 0 ? "HIGH" : "MEDIUM");
+                : (hasMultiObservation && hrRank >= 0 ? "HIGH" : "MEDIUM"));
         return scoredDimension(ScoringModels.DIM_JOB_FRESHNESS, finalScore, confidence,
                 notes.isEmpty() ? "综合挂牌时长与 HR 活跃度评估" : String.join("；", notes));
     }
@@ -2310,7 +2515,8 @@ public class PreScreenScoringService {
             String normPlatform,
             PreferenceProfileDto profile,
             LocalDateTime now,
-            List<String> riskNotes
+            List<String> riskNotes,
+            boolean fullDescriptionAvailable
     ) {
         double penalty = 0.0;
 
@@ -2319,7 +2525,7 @@ public class PreScreenScoringService {
         // - 跨 1 档且为央国企（网申系统铁门槛）：-18 分，封顶 C 级；
         // - 跨 1 档且为商业四平台（保留极少数经验破格空间）：-10 分，封顶 B 级（绝不进 S/A）。
         if (profile != null) {
-            String reqDeg = effectiveJobDegree(job);
+            String reqDeg = effectiveJobDegree(job, fullDescriptionAvailable);
             int degreeGap = compareJobDegreeToUserDegree(reqDeg, profile.getUserDegree());
             if (degreeGap >= 2) {
                 penalty += 24.0;
@@ -2404,18 +2610,205 @@ public class PreScreenScoringService {
         return Math.min(32.0, penalty);
     }
 
+    private static final Pattern DEGREE_CLAUSE_SPLIT = Pattern.compile("[\\r\\n。；;！？!?，,]+");
+    private static final Pattern EXEMPT_OR_PARTIAL_CLAUSE = Pattern.compile(
+            "学历不限|不限学历|学历无要求|无学历要求|不作要求|不要求学历|无需学历|放宽|除外"
+                    + "|也可报名|亦可报名|均可报名"
+                    + "|部分岗位|部分职位|部分专业|个别岗位|少数岗位|其他岗位|其余岗位|不同岗位"
+                    + "|服务对象|招收|指导.{0,6}(?:硕士|博士|研究生)");
+    private static final Pattern DEGREE_NEGATION_PREFIX = Pattern.compile(
+            "(?:不(?:(?:硬性|强制|严格|刻意)(?:要求|需要|限定|限制)?|(?:要求|需要|必|必须|限于|限|用|作|需|设))?"
+                    + "|无(?:需|须)?|免|未|并非|绝非|不是|非(?!全日制)|无需|无须|不必|不要|优先(?:考虑|招聘|录用|录取)?)"
+                    + "(?:具备|具有|取得|获得|拥有|要求|限定|限制|限制为|符合)?[\\s:：]*$");
+    private static final Pattern DEGREE_NEGATION_OR_SOFT_SUFFIX = Pattern.compile(
+            "^[\\s)）】]*(?:[(（\\[【]\\s*)?(?:(?:者|人员|毕业生|同学)?(?:优先|更佳|更好|加分)|非必须|并非必须|非硬性(?:要求)?|不作硬性(?:要求)?|不是必须|不强求|也可|亦可|均可|…|\\.\\.\\.)");
+    private static final Pattern DEGREE_SERVICE_OBJECT_PREFIX = Pattern.compile(
+            "(?:(?:负责|主要|专门|致力于|帮助|协助|从事|承担).{0,6}(?:为|给)|面向|针对|服务于?|辅导|指导|教授|培训|招收|对接)[^要求须需具取获]*$");
+    private static final Pattern DEGREE_SERVICE_OBJECT_SUFFIX = Pattern.compile(
+            "^(?:的)?(?:学生|学员|群体|人群|客户|求职者|用户|考生)");
+    private static final Pattern ALTERNATIVE_CLAUSE_PREFIX = Pattern.compile("^(?:或者|或|亦或)");
+    private static final Pattern INTRA_CLAUSE_ALTERNATIVE = Pattern.compile("(?:或者|或|/|、)");
+    private static final Pattern INTRA_CLAUSE_CONJUNCTIVE = Pattern.compile("(?:并且|且|并|同时|以及)");
+    private static final Pattern HARD_DEGREE_SUFFIX_PATTERN = Pattern.compile(
+            "(?:非全日制|全日制|统招|国民教育|国家承认|大学|普通高校)?\\s*"
+                    + "(博士(?:后|研究生)?|硕士(?:研究生)?|研究生|本科|大专|专科|高中|中专|中技)"
+                    + "(?:(?:或|及|/|、)(?:以上|及以上|博士(?:研究生)?|硕士(?:研究生)?|研究生|本科|大专|专科))*"
+                    + "(?:及以上学历|及以上学位|学历及以上|学历学位|以上学历|以上学位|及以上)");
+    private static final Pattern HARD_DEGREE_PREFIX_PATTERN = Pattern.compile(
+            "(?:(?:最低)?学历(?:要求)?\\s*[:：为须需]?\\s*"
+                    + "|(?:具有|具备|取得|获得|要求(?:为)?|须为|需为|限)\\s*(?:非全日制|全日制|统招|大学)?\\s*"
+                    + "|(?:非全日制|全日制|统招)(?:大学)?\\s*)"
+                    + "(博士(?:研究生)?|硕士(?:研究生)?|研究生|本科|大专|专科|高中|中专|中技)"
+                    + "(?:(?:或|及|/|、)(?:博士(?:研究生)?|硕士(?:研究生)?|研究生|本科|大专|专科))*"
+                    + "(?:及以上学历|及以上学位|学历及以上|学历学位|以上学历|以上学位|学历|学位|毕业生|及以上|以上|[）)】\\]]|$)");
+
+    private record DegreeSpan(int start, int end, int rank) {}
+
+    public static boolean isBlankOrUnrestrictedDegree(String rawDegree) {
+        String raw = safe(rawDegree);
+        return raw.isBlank() || raw.contains("不限");
+    }
+
     /**
-     * 解析岗位有效学历要求：优先读结构化 degree 字段；若留空且岗位名明示「博士后 / 博士生」，自动补全为「博士」。
+     * 当源站结构化学历留空或占位填“学历不限”时，从岗位标题/正文提取明确硬性学历门槛：
+     * 1. 短语级排除否定（“不硬性要求/不强制要求/无需具备/非必须/并非必须/未取得”等）、软偏好（“优先/也可”）与截断省略号（“…”）；
+     * 2. 按括号拆分，避免“必须具备本科及以上学历（有工作经验者优先）”被括号内“优先”误吞，并保留“非全日制”学历定语；
+     * 3. 同一短语或同句“或/或者”替代条件取低门槛，并列必要条件（“须取得本科学历，且具有博士学位”）取高门槛。
      */
-    static String effectiveJobDegree(BossJobDataEntity job) {
-        if (job == null) return "";
-        String raw = safe(job.getDegree());
-        if (!raw.isBlank()) return raw;
-        String title = safe(job.getJobName());
-        if (title.contains("博士后") || title.contains("博士生")) {
-            return "博士";
+    public static String extractExplicitHardDegreeFromText(String text) {
+        if (text == null || text.isBlank()) return null;
+        int effectiveRank = 0;
+        for (String rawClause : DEGREE_CLAUSE_SPLIT.split(text)) {
+            String clause = rawClause.trim();
+            if (clause.isEmpty() || EXEMPT_OR_PARTIAL_CLAUSE.matcher(clause).find()) {
+                continue;
+            }
+            int clauseRank = extractClauseHardDegreeRank(clause);
+            if (clauseRank <= 0) {
+                continue;
+            }
+            if (effectiveRank == 0) {
+                effectiveRank = clauseRank;
+            } else if (ALTERNATIVE_CLAUSE_PREFIX.matcher(clause).find()) {
+                effectiveRank = Math.min(effectiveRank, clauseRank);
+            } else {
+                effectiveRank = Math.max(effectiveRank, clauseRank);
+            }
+        }
+        return degreeLabelForRank(effectiveRank);
+    }
+
+    private static int extractClauseHardDegreeRank(String clause) {
+        List<DegreeSpan> rawSpans = new ArrayList<>();
+        collectPositiveDegreeSpans(HARD_DEGREE_SUFFIX_PATTERN, clause, rawSpans);
+        collectPositiveDegreeSpans(HARD_DEGREE_PREFIX_PATTERN, clause, rawSpans);
+        if (rawSpans.isEmpty()) return 0;
+
+        rawSpans.sort(Comparator.comparingInt(DegreeSpan::start)
+                .thenComparingInt(s -> -(s.end() - s.start())));
+        List<DegreeSpan> merged = new ArrayList<>();
+        for (DegreeSpan span : rawSpans) {
+            if (merged.isEmpty()) {
+                merged.add(span);
+                continue;
+            }
+            DegreeSpan last = merged.get(merged.size() - 1);
+            if (span.start() < last.end()) {
+                // 两套正则命中同一学历短语时合并为更长跨度，取同短语较低起点（保留“本科或硕士”语义）
+                merged.set(merged.size() - 1, new DegreeSpan(
+                        Math.min(last.start(), span.start()),
+                        Math.max(last.end(), span.end()),
+                        Math.min(last.rank(), span.rank())));
+            } else {
+                merged.add(span);
+            }
+        }
+
+        int acc = merged.get(0).rank();
+        for (int i = 1; i < merged.size(); i++) {
+            DegreeSpan prev = merged.get(i - 1);
+            DegreeSpan curr = merged.get(i);
+            String gap = clause.substring(prev.end(), curr.start());
+            boolean isAlternative = INTRA_CLAUSE_ALTERNATIVE.matcher(gap).find()
+                    && !INTRA_CLAUSE_CONJUNCTIVE.matcher(gap).find();
+            acc = isAlternative ? Math.min(acc, curr.rank()) : Math.max(acc, curr.rank());
+        }
+        return acc;
+    }
+
+    private static void collectPositiveDegreeSpans(Pattern pattern, String clause, List<DegreeSpan> out) {
+        var matcher = pattern.matcher(clause);
+        while (matcher.find()) {
+            if (isNegatedOrNonApplicantDegreeMatch(clause, matcher.start(), matcher.end())) {
+                continue;
+            }
+            int rank = minimumJobDegreeRank(matcher.group());
+            if (rank > 0) {
+                out.add(new DegreeSpan(matcher.start(), matcher.end(), rank));
+            }
+        }
+    }
+
+    private static boolean isNegatedOrNonApplicantDegreeMatch(String clause, int matchStart, int matchEnd) {
+        String prefix = clause.substring(0, matchStart);
+        String suffix = clause.substring(matchEnd);
+        if (DEGREE_NEGATION_PREFIX.matcher(prefix).find()
+                || DEGREE_NEGATION_OR_SOFT_SUFFIX.matcher(suffix).find()) {
+            return true;
+        }
+        if (isPrecededByNegation(clause, matchStart)
+                && !clause.startsWith("全日制", matchStart)
+                && !prefix.endsWith("非全日制")) {
+            return true;
+        }
+        return DEGREE_SERVICE_OBJECT_PREFIX.matcher(prefix).find()
+                || DEGREE_SERVICE_OBJECT_SUFFIX.matcher(suffix).find();
+    }
+
+    private static String degreeLabelForRank(int rank) {
+        return switch (rank) {
+            case 5 -> "博士";
+            case 4 -> "硕士";
+            case 3 -> "本科";
+            case 2 -> "大专";
+            case 1 -> "高中/中专";
+            default -> null;
+        };
+    }
+
+    private static boolean isPostdocRoleTitle(String title) {
+        if (title == null || title.isBlank()) return false;
+        if (!title.contains("博士后") && !title.contains("博士生")) return false;
+        return !title.contains("管理") && !title.contains("专员") && !title.contains("助理")
+                && !title.contains("秘书") && !title.contains("行政") && !title.contains("服务");
+    }
+
+    /**
+     * 解析岗位有效学历要求（纯读取层动态推导，绝不覆写数据库原始学历）：
+     * 1. 源站已给出明确学历（非空且非“不限”）时直接采用；
+     * 2. 汇总型招考公告（NOTICE）若源站留空或填占位“学历不限”，统一留空不从长正文硬猜单一门槛（多岗拆筛交由公告附件 0-Key 拆岗）；
+     * 3. 普通单岗若源站留空或标“不限”，结合正文与标题提取明确硬性学历门槛，纠偏“挂不限、实高门槛”。
+     */
+    public static String resolveEffectiveDegree(String rawDegree, String jobName, String jobDescription, String entryType) {
+        String raw = safe(rawDegree);
+        boolean rawBlank = raw.isBlank();
+        boolean rawUnrestricted = !rawBlank && raw.contains("不限");
+        if (!rawBlank && !rawUnrestricted) {
+            return raw;
+        }
+        if ("NOTICE".equalsIgnoreCase(safe(entryType))) {
+            return "";
+        }
+        String fromJd = extractExplicitHardDegreeFromText(jobDescription);
+        String fromTitle = extractExplicitHardDegreeFromText(jobName);
+        int resolvedRank = Math.max(degreeRank(fromJd), degreeRank(fromTitle));
+        if (rawBlank && isPostdocRoleTitle(safe(jobName))) {
+            resolvedRank = Math.max(resolvedRank, 5);
+        }
+        if (resolvedRank > 0) {
+            return degreeLabelForRank(resolvedRank);
         }
         return raw;
+    }
+
+    static boolean isFullDescriptionAvailable(BossJobDataEntity job) {
+        return job == null || !Boolean.FALSE.equals(job.getJdComplete());
+    }
+
+    /**
+     * 解析岗位有效学历要求：优先读明确结构化 degree 字段；留空或标“不限”时结合正文/标题硬门槛纠偏。
+     */
+    static String effectiveJobDegree(BossJobDataEntity job) {
+        return effectiveJobDegree(job, isFullDescriptionAvailable(job));
+    }
+
+    static String effectiveJobDegree(BossJobDataEntity job, boolean fullDescriptionAvailable) {
+        if (job == null) return "";
+        return resolveEffectiveDegree(
+                job.getDegree(),
+                job.getJobName(),
+                fullDescriptionAvailable ? job.getJobDescription() : null,
+                job.getEntryType());
     }
 
     /**

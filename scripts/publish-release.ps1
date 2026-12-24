@@ -13,7 +13,7 @@
     本地全量预检，包括 Release Notes 内容生成。
 .EXAMPLE
     .\scripts\publish-release.ps1
-    推送 main 与 vX.Y.Z Tag，创建 Draft 草稿 Release 上传 Windows 4 项标准资产，并自动触发云端 package-macos.yml 将 macOS .dmg 直传补齐至同一草稿。
+    推送 main 与 vX.Y.Z Tag，创建 Draft 草稿 Release 上传 Windows 5 项标准资产，并自动触发云端 package-macos.yml 将 macOS .dmg 直传补齐至同一草稿。
 .EXAMPLE
     .\scripts\publish-release.ps1 -SkipMacOS
     仅上传 Windows 资产并创建 Draft 草稿 Release，不触发云端 macOS 打包。
@@ -330,7 +330,7 @@ $UploadAssets.Add($BundleAssetPath)
 $UploadAssets.Add($ManifestPath)
 $UploadAssets.Add($ManifestSigPath)
 
-# 校验本地 SHA256SUMS 内容严格等于本次主包 + 热更新单包 + 模板库（不上传杂项文件，保持 GitHub 附件精简为 4 个）
+# 校验本地 SHA256SUMS 内容严格等于本次主包 + 热更新单包 + 模板库；同步准备面向用户的 Windows 主包单文件校验清单 SHA256SUMS-win-x64.txt
 $ExpectedSums = [ordered]@{
     $TemplateName       = (Get-FileHash -LiteralPath $TemplatePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $FullZipName        = (Get-FileHash -LiteralPath $FullZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -357,6 +357,10 @@ foreach ($k in $ExpectedSums.Keys) {
         throw "$ChecksumName 中 $k 哈希不匹配"
     }
 }
+$WinReleaseChecksumName = 'SHA256SUMS-win-x64.txt'
+$WinReleaseChecksumPath = Resolve-PackageOutputPath (Join-Path $AssetsDir $WinReleaseChecksumName) $DistRoot
+$WinReleaseChecksumLine = "$($ExpectedSums[$FullZipName])  $FullZipName"
+$UploadAssets.Add($WinReleaseChecksumPath)
 
 # 同时检查主包与热更新包，包括 DryRun。诊断模式的默认值由 DiagnosticModeTest 覆盖。
 & $JavaExe (Join-Path $RepoRoot 'scripts\CheckReleaseDiagnostics.java') $AppVersion $FullZipPath $BundleAssetPath
@@ -364,8 +368,12 @@ if ($LASTEXITCODE -ne 0) { throw '发布包诊断隔离检查失败，请检查�
 
 Write-Host "  ✓ 全部 $($UploadAssets.Count) 个发布资产完整性、SHA256SUMS 与 Ed25519 签名校验通过：" -ForegroundColor Green
 foreach ($f in $UploadAssets) {
-    $mb = [math]::Round(((Get-Item -LiteralPath $f).Length / 1MB), 2)
-    Write-Host ("    - {0,-44} ({1,7:N2} MB)" -f (Split-Path -Leaf $f), $mb) -ForegroundColor DarkGray
+    if (Test-Path -LiteralPath $f -PathType Leaf) {
+        $mb = [math]::Round(((Get-Item -LiteralPath $f).Length / 1MB), 2)
+        Write-Host ("    - {0,-44} ({1,7:N2} MB)" -f (Split-Path -Leaf $f), $mb) -ForegroundColor DarkGray
+    } else {
+        Write-Host ("    - {0,-44} (发布时生成 · {1} B)" -f (Split-Path -Leaf $f), ([System.Text.Encoding]::UTF8.GetByteCount($WinReleaseChecksumLine + "`n"))) -ForegroundColor DarkGray
+    }
 }
 
 # 4. 生成标准化 Release Notes（极简用户视角：置顶直链 + 分组更新日志 + 版本差异链接，零系统 Emoji）
@@ -385,7 +393,7 @@ $NotesContent = @"
 
 $($Changelog.Body)$compareBlock
 
-> 其余 3 个附件（热更新包与签名清单）供应用内一键在线更新使用，普通用户无需手动下载。
+> 其余附件中，``$expectedBundleName`` 与 ``update-manifest.json(.sig)`` 供应用内一键在线更新使用，``$WinReleaseChecksumName`` 为 Windows 安装包校验文件，普通用户无需手动下载。
 "@
 if ([string]::IsNullOrWhiteSpace($NotesContent)) { throw '生成的 Release Notes 为空' }
 Write-Host '  Release Notes 内容和目标路径校验通过' -ForegroundColor Green
@@ -430,6 +438,10 @@ if ($SkipPush -and -not $remoteTagExists) { throw "启用 -SkipPush 时，远端
 Assert-NoReparsePoint $NotesPath
 [System.IO.File]::WriteAllText($NotesPath, $NotesContent + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
 Write-Host "  已生成 Release Notes：$NotesPath" -ForegroundColor Green
+
+Assert-NoReparsePoint $WinReleaseChecksumPath
+[System.IO.File]::WriteAllText($WinReleaseChecksumPath, $WinReleaseChecksumLine + "`n", [System.Text.UTF8Encoding]::new($false))
+Write-Host "  已生成 Windows 校验文件：$WinReleaseChecksumPath" -ForegroundColor Green
 
 if (-not $SkipPush) {
     $refspecs = @("${headFullSha}:refs/heads/$branch")

@@ -116,6 +116,7 @@ public class CanonicalJob {
     private Integer userIgnored;
     private Integer userArchived;
     private Integer isBaseline;
+    private Boolean jdComplete;
     private LocalDateTime lastDetailFetchedAt;
     private LocalDateTime lastVerifiedActiveAt;
     private LocalDateTime closedAt;
@@ -141,6 +142,7 @@ public class CanonicalJob {
     private String encryptUserId;
 
     // T-23：央国企招聘专属扩展字段（前 4 商业平台为空）
+    private LocalDateTime publishedAt;
     private LocalDateTime deadlineAt;
     private String recruitmentType;
     private String majorRequirements;
@@ -249,6 +251,7 @@ public class CanonicalJob {
         v.setLatitude(this.latitude);
         v.setBusinessDistrict(this.businessDistrict);
         v.setGeoSource(this.geoSource);
+        v.setJdComplete(this.jdComplete);
         v.setLastDetailFetchedAt(this.lastDetailFetchedAt);
         v.setLastVerifiedActiveAt(this.lastVerifiedActiveAt);
         v.setClosedAt(this.closedAt);
@@ -259,6 +262,7 @@ public class CanonicalJob {
         v.setSourceExpectId(this.sourceExpectId);
         v.setSourceExpectLabel(this.sourceExpectLabel);
         v.setIsPlatformFavorite(this.isPlatformFavorite);
+        v.setPublishedAt(this.publishedAt);
         v.setDeadlineAt(this.deadlineAt);
         v.setRecruitmentType(this.recruitmentType);
         v.setMajorRequirements(this.majorRequirements);

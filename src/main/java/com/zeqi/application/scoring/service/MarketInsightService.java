@@ -1280,6 +1280,8 @@ public class MarketInsightService {
         c.setFinancingStage(src.getFinancingStage());
         c.setCompanyScale(src.getCompanyScale());
         c.setJobDescription(src.getJobDescription());
+        c.setJdComplete(src.getJdComplete());
+        c.setLastDetailFetchedAt(src.getLastDetailFetchedAt());
         c.setJobLabels(src.getJobLabels());
         c.setJobUrl(src.getJobUrl());
         c.setFirstSeenAt(src.getFirstSeenAt());
@@ -1302,6 +1304,7 @@ public class MarketInsightService {
         c.setLatitude(src.getLatitude());
         c.setGeoSource(src.getGeoSource());
         c.setEntryType(src.getEntryType());
+        c.setPublishedAt(src.getPublishedAt());
         c.setDeadlineAt(src.getDeadlineAt());
         c.setRecruitmentType(src.getRecruitmentType());
         c.setMajorRequirements(src.getMajorRequirements());
@@ -1327,6 +1330,18 @@ public class MarketInsightService {
         if ((target.getJobDescription() == null || target.getJobDescription().isBlank())
                 && donor.getJobDescription() != null && !donor.getJobDescription().isBlank()) {
             target.setJobDescription(donor.getJobDescription());
+            target.setJdComplete(donor.getJdComplete());
+            if (target.getLastDetailFetchedAt() == null) {
+                target.setLastDetailFetchedAt(donor.getLastDetailFetchedAt());
+            }
+        } else if (Boolean.FALSE.equals(target.getJdComplete())
+                && Boolean.TRUE.equals(donor.getJdComplete())
+                && donor.getJobDescription() != null && !donor.getJobDescription().isBlank()) {
+            target.setJobDescription(donor.getJobDescription());
+            target.setJdComplete(Boolean.TRUE);
+            if (donor.getLastDetailFetchedAt() != null) {
+                target.setLastDetailFetchedAt(donor.getLastDetailFetchedAt());
+            }
         }
         if ((target.getJobLabels() == null || target.getJobLabels().isBlank())
                 && donor.getJobLabels() != null && !donor.getJobLabels().isBlank()) {
@@ -1371,6 +1386,9 @@ public class MarketInsightService {
                 && donor.getHrActiveStatus() != null && !donor.getHrActiveStatus().isBlank()) {
             target.setHrActiveStatus(donor.getHrActiveStatus());
             target.setHrStatusObservedAt(donor.getHrStatusObservedAt());
+        }
+        if (target.getPublishedAt() == null || (donor.getPublishedAt() != null && donor.getPublishedAt().isBefore(target.getPublishedAt()))) {
+            target.setPublishedAt(donor.getPublishedAt());
         }
         if (target.getFirstSeenAt() == null || (donor.getFirstSeenAt() != null && donor.getFirstSeenAt().isBefore(target.getFirstSeenAt()))) {
             target.setFirstSeenAt(donor.getFirstSeenAt());
@@ -1667,7 +1685,8 @@ public class MarketInsightService {
             else if ("已过滤".equals(ds)) filtered++;
             else if ("投递失败".equals(ds)) failed++;
 
-            degreeMap.merge(nonBlankOr(job.getDegree(), "未标注"), 1, Integer::sum);
+            String effectiveDeg = PreScreenScoringService.effectiveJobDegree(job);
+            degreeMap.merge(nonBlankOr(effectiveDeg, "未标注"), 1, Integer::sum);
             scaleMap.merge(normalizeCompanyScale(job.getCompanyScale()), 1, Integer::sum);
 
             // 无循环污染职级分层（严格不触碰薪资）
@@ -2307,7 +2326,7 @@ public class MarketInsightService {
                         .companyScale(job.getCompanyScale())
                         .financingStage(job.getFinancingStage())
                         .experience(job.getExperience())
-                        .degree(job.getDegree())
+                        .degree(nonBlankOr(PreScreenScoringService.effectiveJobDegree(job), null))
                         .jobUrl(job.getJobUrl())
                         .preferredDistrict(preferred)
                         .build());

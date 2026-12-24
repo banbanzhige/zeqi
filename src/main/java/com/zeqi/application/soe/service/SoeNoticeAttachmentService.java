@@ -317,8 +317,10 @@ public class SoeNoticeAttachmentService {
             boolean hardFail = false;
             boolean uncertain = false;
 
-            // 1. 学历门槛核查
-            String jobDeg = safe(row.getDegree());
+            // 1. 学历门槛核查（若结构化留空或标“不限”，同步核查岗位名与备注中的明确硬门槛；有效学历单独透出不覆写原值）
+            String jobDeg = PreScreenScoringService.resolveEffectiveDegree(
+                    row.getDegree(), row.getJobName(), row.getNotes(), SoeModels.ENTRY_JOB);
+            row.setEffectiveDegree(jobDeg.isBlank() ? null : jobDeg);
             if (jobDeg.isBlank() || jobDeg.contains("不限")) {
                 matchReasons.add("学历不限");
                 score += 6;

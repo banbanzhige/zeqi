@@ -9,6 +9,7 @@ import {
   PRESENCE_STATUS_CHANGED_EVENT,
   type PresenceStatusDto,
   type PresenceUserMode,
+  buildPresenceSchemaExampleJson,
   describePresencePayload,
   fetchPresenceStatus,
   getPresenceBadgeDisplay,
@@ -397,27 +398,58 @@ export default function PresenceStatusBadge({ collapsed = false }: { collapsed?:
               </button>
 
               {showPayload && (
-                <ul className="rounded-lg bg-muted/55 dark:bg-white/[0.05] p-2 space-y-1 text-[10.5px] leading-4 text-muted-foreground">
-                  <li>
-                    <span className="font-medium text-foreground/90">临时随机编号：</span>
-                    本次打开随机生成，关闭失效
-                  </li>
-                  <li>
-                    <span className="font-medium text-foreground/90">择栖版本：</span>
-                    {payloadInfo.versionLabel}
-                  </li>
-                  <li>
-                    <span className="font-medium text-foreground/90">系统类型：</span>
-                    {payloadInfo.systemLabel}
-                  </li>
-                  <li className="pt-0.5 text-[10px] text-primary/90">
-                    {isUnknown
-                      ? '暂未读取到当前开关状态；上方为开启在线状态后会发送的内容。'
-                      : isOnlineSelected
-                      ? '仅向公益服务器统计在线人数，不含任何简历或个人求职数据。'
-                      : '当前已关闭，不连接公益统计服务器；上方为开启后发送的内容。'}
-                  </li>
-                </ul>
+                <div className="rounded-lg bg-muted/55 dark:bg-white/[0.05] p-2 space-y-1.5 text-[10.5px] leading-4 text-muted-foreground">
+                  <ul className="space-y-1">
+                    <li>
+                      <span className="font-medium text-foreground/90">临时随机编号（sid）：</span>
+                      本次打开随机生成，关闭失效
+                    </li>
+                    <li>
+                      <span className="font-medium text-foreground/90">择栖版本（v）：</span>
+                      {payloadInfo.versionLabel}
+                    </li>
+                    <li>
+                      <span className="font-medium text-foreground/90">系统与架构（os / arch）：</span>
+                      {payloadInfo.osLabel} · {payloadInfo.archLabel}
+                    </li>
+                    <li>
+                      <span className="font-medium text-foreground/90">运行形态（dist）：</span>
+                      {payloadInfo.distLabel}
+                    </li>
+                    {status?.endpointHost && (
+                      <li>
+                        <span className="font-medium text-foreground/90">接收服务：</span>
+                        <span className="font-mono text-[10px]">{status.endpointHost}</span>
+                      </li>
+                    )}
+                    <li className="pt-0.5 text-[10px] text-primary/90">
+                      {isUnknown
+                        ? '暂未读取到当前开关状态；上方为开启在线状态后会发送的内容。'
+                        : isOnlineSelected
+                        ? '仅向公益服务器统计在线人数，不含任何简历或个人求职数据。'
+                        : '当前已关闭，不连接公益统计服务器；上方为开启后发送的内容。'}
+                    </li>
+                  </ul>
+                  <details className="pt-1 border-t border-border/50">
+                    <summary className="text-[10px] text-muted-foreground hover:text-foreground cursor-pointer select-none">
+                      {payloadInfo.isLive ? '技术明细（发送报文预览）' : '技术明细（报文格式示例）'}
+                    </summary>
+                    <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-[10px] leading-4 text-foreground/80">
+                      {status?.previewPayloadJson || buildPresenceSchemaExampleJson()}
+                    </pre>
+                    {!payloadInfo.isLive ? (
+                      <p className="mt-1 text-[9.5px] text-muted-foreground">
+                        暂未读取到本机实时环境，以上为 5 字段格式示例。
+                      </p>
+                    ) : payloadInfo.isPlaceholderSid ? (
+                      <p className="mt-1 text-[9.5px] text-muted-foreground">
+                        {isOnlineSelected
+                          ? '暂未建立本次在线会话，sid 为占位预览，连通后将在本机内存动态生成随机编号。'
+                          : '当前离线，sid 为占位预览，开启后将动态生成随机编号。'}
+                      </p>
+                    ) : null}
+                  </details>
+                </div>
               )}
 
               <div className="flex items-center justify-between pt-0.5 text-[10.5px] text-muted-foreground">

@@ -475,4 +475,70 @@ class JobFreshnessAndRescanTest {
         jdbc.update("UPDATE boss_data SET longitude=108, latitude=22, geo_source='BOSS_RAW' WHERE id=1");
         assertFalse(restarted.updateBossJobGeoById(1L, "Office", 108.3, 22.5, "", "AMAP_GEOCODE"));
     }
+
+    @Test
+    void oldPublishedAtDemotesFreshnessEvenWhenNewlyDiscovered() {
+        PreScreenScoringService scoring = new PreScreenScoringService(null, null);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 24, 15, 0);
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .homeCity("北京")
+                .targetRoles(List.of("综合行政"))
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .build();
+
+        BossJobDataEntity oldSoe = new BossJobDataEntity();
+        oldSoe.setEncryptId("iguopin:old-1");
+        oldSoe.setCompanyName("某国有企业");
+        oldSoe.setJobName("综合行政专员");
+        oldSoe.setLocation("北京");
+        oldSoe.setJobDescription("负责日常行政管理与文档整理，周末双休，五险一金。");
+        oldSoe.setFirstSeenAt(now);
+        oldSoe.setLastSeenAt(now);
+        oldSoe.setPublishedAt(now.minusDays(210));
+
+        BossJobDataEntity freshSoe = new BossJobDataEntity();
+        freshSoe.setEncryptId("iguopin:new-1");
+        freshSoe.setCompanyName("某国有企业");
+        freshSoe.setJobName("综合行政专员");
+        freshSoe.setLocation("北京");
+        freshSoe.setJobDescription("负责日常行政管理与文档整理，周末双休，五险一金。");
+        freshSoe.setFirstSeenAt(now);
+        freshSoe.setLastSeenAt(now);
+        freshSoe.setPublishedAt(now.minusDays(2));
+
+        JobEvaluationEntity evalOld = scoring.evaluateSingleJob(
+                ScoringModels.PLATFORM_SOE, oldSoe, profile, BossService.BlacklistSnapshot.EMPTY, null, List.of(), now);
+        JobEvaluationEntity evalFresh = scoring.evaluateSingleJob(
+                ScoringModels.PLATFORM_SOE, freshSoe, profile, BossService.BlacklistSnapshot.EMPTY, null, List.of(), now);
+
+        DimensionScore oldDim = PreScreenScoringService.parseDimensions(evalOld.getDimensionScoresJson())
+                .get(ScoringModels.DIM_JOB_FRESHNESS);
+        DimensionScore freshDim = PreScreenScoringService.parseDimensions(evalFresh.getDimensionScoresJson())
+                .get(ScoringModels.DIM_JOB_FRESHNESS);
+
+        assertEquals(20.0, oldDim.getScore(), "发布 210 天的陈年旧岗不得被当成 90 分新岗");
+        assertTrue(oldDim.getReason().contains("陈年旧岗"), "应标明原发布时间过久: " + oldDim.getReason());
+        assertEquals(90.0, freshDim.getScore(), "2 天内新发布岗位应保持高新鲜度");
+        assertTrue(evalFresh.getTotalScore() > evalOld.getTotalScore());
+
+        // 发布时间早于发现时间 2 小时，同一天 9 点/11 点/13 点必须稳定一致，不得随整天截断反复跳变
+        LocalDateTime publishedAt = LocalDateTime.of(2026, 5, 28, 10, 0);
+        BossJobDataEntity sameDayDiscovered = new BossJobDataEntity();
+        sameDayDiscovered.setEncryptId("iguopin:stable-1");
+        sameDayDiscovered.setCompanyName("某国有企业");
+        sameDayDiscovered.setJobName("综合行政专员");
+        sameDayDiscovered.setLocation("北京");
+        sameDayDiscovered.setJobDescription("负责日常行政管理与文档整理，周末双休，五险一金。");
+        sameDayDiscovered.setPublishedAt(publishedAt);
+        sameDayDiscovered.setFirstSeenAt(publishedAt.plusHours(2));
+        sameDayDiscovered.setLastSeenAt(publishedAt.plusHours(2));
+        for (int hour : List.of(9, 11, 13)) {
+            LocalDateTime ref = LocalDateTime.of(2026, 12, 24, hour, 0);
+            JobEvaluationEntity eval = scoring.evaluateSingleJob(
+                    ScoringModels.PLATFORM_SOE, sameDayDiscovered, profile, BossService.BlacklistSnapshot.EMPTY, null, List.of(), ref);
+            double score = PreScreenScoringService.parseDimensions(eval.getDimensionScoresJson())
+                    .get(ScoringModels.DIM_JOB_FRESHNESS).getScore();
+            assertEquals(20.0, score, "同一天 " + hour + " 点的新鲜度评分应稳定为 20.0");
+        }
+    }
 }

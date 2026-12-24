@@ -23,8 +23,11 @@ import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
 import com.zeqi.application.service.LiepinService;
 import com.zeqi.application.service.ZhilianService;
+import com.zeqi.application.soe.dto.SoeModels;
 import com.zeqi.application.soe.entity.SoeJobEntity;
 import com.zeqi.application.soe.mapper.SoeJobMapper;
+import com.zeqi.application.soe.service.SoeRiskTagDetector;
+import com.zeqi.application.soe.service.SoeService;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.service.WpinService;
 import lombok.RequiredArgsConstructor;
@@ -600,7 +603,7 @@ public class StarredJobService {
                 entity.setLocation(c.getLocation());
                 entity.setBusinessDistrict(c.getDistrict());
                 entity.setExperience(c.getExperience());
-                entity.setDegree(c.getDegree());
+                entity.setDegree(resolveSourceDegreeForPersist(c));
                 entity.setIndustry(c.getIndustry());
                 entity.setCompanyScale(c.getCompanyScale());
                 entity.setFinancingStage(c.getFinancingStage());
@@ -648,7 +651,7 @@ public class StarredJobService {
                 e.setLocation(c.getLocation());
                 e.setBusinessDistrict(c.getDistrict());
                 e.setExperience(c.getExperience());
-                e.setDegree(c.getDegree());
+                e.setDegree(resolveSourceDegreeForPersist(c));
                 e.setIndustry(c.getIndustry());
                 e.setCompanyScale(c.getCompanyScale());
                 e.setFinancingStage(c.getFinancingStage());
@@ -657,6 +660,7 @@ public class StarredJobService {
                 e.setHrTitle(c.getHrPosition());
                 e.setHrActiveStatus(c.getHrActiveStatus());
                 e.setJobDescription(c.getJobDescription());
+                e.setJdComplete(c.isHasFullJd() ? 1 : 0);
                 e.setJobLabels(labelsJson);
                 e.setJobLink(isNonBlank(c.getJobUrl()) ? c.getJobUrl().trim()
                         : ("https://www.zhaopin.com/jobdetail/" + jobId + ".htm"));
@@ -690,7 +694,7 @@ public class StarredJobService {
                 e.setJobArea(c.getLocation());
                 e.setBusinessDistrict(c.getDistrict());
                 e.setJobExpReq(c.getExperience());
-                e.setJobEduReq(c.getDegree());
+                e.setJobEduReq(resolveSourceDegreeForPersist(c));
                 e.setCompIndustry(c.getIndustry());
                 e.setCompScale(c.getCompanyScale());
                 e.setFinancingStage(c.getFinancingStage());
@@ -725,7 +729,7 @@ public class StarredJobService {
                 e.setJobArea(c.getLocation());
                 e.setBusinessDistrict(c.getDistrict());
                 e.setJobExpReq(c.getExperience());
-                e.setJobEduReq(c.getDegree());
+                e.setJobEduReq(resolveSourceDegreeForPersist(c));
                 e.setCompIndustry(c.getIndustry());
                 e.setCompScale(c.getCompanyScale());
                 e.setFinancingStage(c.getFinancingStage());
@@ -764,7 +768,7 @@ public class StarredJobService {
                 e.setLocation(c.getLocation());
                 e.setCountryRegion(c.getLocation());
                 e.setExperience(c.getExperience());
-                e.setDegree(c.getDegree());
+                e.setDegree(resolveSourceDegreeForPersist(c));
                 e.setIndustry(c.getIndustry());
                 e.setCompanyScale(c.getCompanyScale());
                 e.setCompanyAddress(c.getCompanyAddress());
@@ -803,16 +807,17 @@ public class StarredJobService {
                 e.setSalary(c.getSalary());
                 e.setLocation(c.getLocation());
                 e.setExperience(c.getExperience());
-                e.setDegree(c.getDegree());
+                e.setDegree(resolveSourceDegreeForPersist(c));
                 e.setIndustry(c.getIndustry());
                 e.setCompanyScale(c.getCompanyScale());
                 e.setCompanyAddress(c.getCompanyAddress());
                 e.setJobDescription(c.getJobDescription());
+                e.setJdComplete(c.isHasFullJd() ? 1 : 0);
                 e.setJobLabels(labelsJson);
                 e.setSourceUrl(com.zeqi.application.gxrc.GxrcJobKey.canonicalDetailUrl(guidHex));
                 e.setDeliveryStatus("未投递");
                 e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
-                boolean hasJd = isNonBlank(c.getJobDescription()) && c.getJobDescription().trim().length() >= 40;
+                boolean hasJd = c.isHasFullJd() && isNonBlank(c.getJobDescription());
                 List<Long> gxrcTrackIds = (requestedTrackId != null && requestedTrackId > 0)
                         ? List.of(requestedTrackId) : Collections.emptyList();
                 var outcome = gxrcService.upsertJob(e, hasJd, gxrcTrackIds, searchKeyword);
@@ -835,19 +840,26 @@ public class StarredJobService {
                 e.setSourceId(jobKey.startsWith("ncss:") ? "ncss_24365" : "iguopin_cujiuye");
                 e.setSourceEngine(jobKey.startsWith("ncss:") ? "NCSS_24365" : "IGUOPIN");
                 e.setSourceSubPlatform(jobKey.startsWith("ncss:") ? "24365 国家大学生就业服务平台" : "国聘网 · 央国企专场");
-                e.setEntryType("JOB");
+                String entryType = isNonBlank(c.getEntryType()) ? c.getEntryType().trim() : SoeModels.ENTRY_JOB;
+                e.setEntryType(entryType);
                 e.setCompanyName(c.getCompanyName());
                 e.setJobName(c.getJobName());
                 e.setSalary(c.getSalary());
                 e.setLocation(c.getLocation());
                 e.setExperience(c.getExperience());
-                e.setDegree(c.getDegree());
+                e.setDegree(resolveSourceDegreeForPersist(c));
                 e.setIndustry(c.getIndustry());
                 e.setCompanyScale(c.getCompanyScale());
                 e.setCompanyAddress(c.getCompanyAddress());
                 e.setJobDescription(c.getJobDescription());
                 e.setJobLabels(labelsJson);
+                List<String> riskFlags = SoeRiskTagDetector.detect(
+                        c.getJobName(), c.getJobDescription(),
+                        c.getJobLabels() != null ? String.join(" ", c.getJobLabels()) : null);
+                e.setRiskFlagsJson(!riskFlags.isEmpty() ? SoeService.toJson(riskFlags) : "[]");
                 e.setJobUrl(c.getJobUrl());
+                e.setPublishedAt(c.getPublishedAt());
+                e.setDeadlineAt(c.getDeadlineAt());
                 e.setDeliveryStatus("未投递");
                 e.setObservationStatus(BossService.OBS_ACTIVE);
                 e.setSourceType(CanonicalJob.SOURCE_TARGETED_SEARCH);
@@ -866,6 +878,23 @@ public class StarredJobService {
             }
             default -> throw new IllegalArgumentException("暂不支持收录该平台的临时卡片: " + platform);
         }
+    }
+
+    private static String effectiveStarredDisplayDegree(CanonicalJob job) {
+        if (job == null) return null;
+        String jdForDegree = Boolean.FALSE.equals(job.getJdComplete()) ? null : job.getJobDescription();
+        String eff = PreScreenScoringService.resolveEffectiveDegree(
+                job.getDegree(), job.getJobName(), jdForDegree, job.getEntryType());
+        return eff.isBlank() ? null : eff;
+    }
+
+    private static String resolveSourceDegreeForPersist(ExploreJobItemDto c) {
+        if (c == null) return null;
+        if (c.getRawDegree() != null) {
+            String raw = c.getRawDegree().trim();
+            return raw.isEmpty() ? null : raw;
+        }
+        return c.getDegree();
     }
 
     private void attachTrackIdToPlatformRow(String normPlatform, Long rowId, Long trackId) {
@@ -1158,7 +1187,7 @@ public class StarredJobService {
                 .parsedSalaryMedianK(salaryInfo != null ? salaryInfo.medianK : null)
                 .location(job != null && isNonBlank(job.getLocation()) ? job.getLocation() : row.getLocation())
                 .experience(job != null ? job.getExperience() : null)
-                .degree(job != null ? job.getDegree() : null)
+                .degree(job != null ? effectiveStarredDisplayDegree(job) : null)
                 .jobUrl(job != null && isNonBlank(job.getJobUrl()) ? job.getJobUrl() : row.getJobUrl())
                 .deliveryStatus(job != null && isNonBlank(job.getDeliveryStatus()) ? job.getDeliveryStatus() : "未投递")
                 .observationStatus(job != null ? job.getObservationStatus() : null)

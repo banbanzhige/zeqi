@@ -82,6 +82,31 @@ class SoeCollectorRegressionTest {
     }
 
     @Test
+    void iguopinSearchFirstPageFiltersExpiredBeforeApplyingLimit() throws Exception {
+        HttpClient iguopin = mock(HttpClient.class);
+        var expired = Map.of(
+                "job_id", "ig-exp-1",
+                "job_name", "过期岗位",
+                "company_name", "示例单位",
+                "end_time", "2020-01-01 00:00:00"
+        );
+        var active = Map.of(
+                "job_id", "ig-ok-2",
+                "job_name", "在招岗位",
+                "company_name", "示例单位",
+                "end_time", "2099-12-31 23:59:59"
+        );
+        var response = jsonResponse(Map.of("code", 200, "data", Map.of("list", List.of(expired, active))));
+        try (var transport = mockStatic(SoeSourceValidator.class)) {
+            transport.when(() -> SoeSourceValidator.sendPublic(eq(iguopin), any(HttpRequest.class)))
+                    .thenReturn(response);
+            List<CollectedSoeItem> items = new IguopinSoeCollector(iguopin).searchFirstPage("岗位", "", 1);
+            assertEquals(List.of("iguopin:ig-ok-2"), items.stream().map(CollectedSoeItem::getJobKey).toList(),
+                    "limit=1 且首条过期时，必须跳过过期项并返回第二条有效岗位");
+        }
+    }
+
+    @Test
     void unrecognizedCityMakesNoOutboundRequest() {
         HttpClient http = mock(HttpClient.class);
         var source = SourceItemView.builder().id("local-test").build();

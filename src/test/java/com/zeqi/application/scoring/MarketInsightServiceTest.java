@@ -37,9 +37,11 @@ class MarketInsightServiceTest {
         var notice = job(1L, "notice", "notice-url", "公告单位", "官方招聘公告", "", "",
                 "来自「示例源」的官方招聘公告。点击下方链接可查看公告原文与附件岗位表，或在抽屉中上传官方 Excel/Word 岗位表按简历一键筛岗。");
         notice.setEntryType("NOTICE");
+        notice.setDegree("学历不限");
         notice.setLastSeenAt(now);
         notice.setDeadlineAt(now.minusMinutes(1));
-        var job = job(2L, "active", "active-url", "招聘单位", "会计岗位", "", "", "熟悉财务报表与会计核算。");
+        var job = job(2L, "active", "active-url", "招聘单位", "会计岗位", "", "", "熟悉财务报表与会计核算，要求全日制本科及以上学历。");
+        job.setDegree("学历不限");
         job.setLastSeenAt(now);
         job.setDeadlineAt(now.plusDays(2));
         var result = service.analyzeJobs(List.of(notice, job), null, null, null, null, null, null,
@@ -47,6 +49,11 @@ class MarketInsightServiceTest {
         assertEquals(1, result.getKpi().getActiveJobs());
         assertEquals(1, result.getMeta().getJdValidCount());
         assertTrue(result.getTopSkills().stream().noneMatch(skill -> skill.getSkill().contains("Excel")));
+        Map<String, Integer> degCounts = result.getDegreeBreakdown().stream()
+                .collect(Collectors.toMap(NameCount::getName, NameCount::getCount));
+        assertEquals(1, degCounts.getOrDefault("本科", 0), "行情学历分布应采用正文纠偏后的有效学历");
+        assertEquals(1, degCounts.getOrDefault("未标注", 0), "汇总公告的占位学历不限应归入未标注而非学历不限");
+        assertEquals(0, degCounts.getOrDefault("学历不限", 0));
     }
 
     @Test
@@ -772,6 +779,31 @@ class MarketInsightServiceTest {
         Map<String, String> grades = (Map<String, String>) org.springframework.test.util.ReflectionTestUtils.invokeMethod(lookup, "gradesByJobKey");
         assertNotNull(grades);
         assertEquals("D", grades.get(jobKey), "市场行情实时分级必须命中正文黑名单并降为 D 级");
+    }
+
+    @Test
+    void crossPlatformAggregationPreservesJdCompleteFalseSoDegreeBreakdownMatchesSinglePlatform() {
+        MarketInsightService insightService = new MarketInsightService(null, null);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 24, 17, 0);
+
+        BossJobDataEntity zhilianSummary = job(911L, "zl-summary-1", null, "星云科技", "运营专员",
+                "10-15K", "1-3年", "要求本科及以上学历。");
+        zhilianSummary.setDegree("学历不限");
+        zhilianSummary.setJdComplete(false);
+        zhilianSummary.setFirstSeenAt(now.minusDays(1));
+        zhilianSummary.setLastSeenAt(now);
+
+        MarketInsightResponse single = insightService.analyzeJobs(
+                List.of(zhilianSummary), null, null, null, null, null, null, null, null,
+                false, 0, false, now, Map.of(), Map.of(), null, null, false);
+        MarketInsightResponse cross = aggregate(
+                insightService, Map.of(ScoringModels.PLATFORM_ZHILIAN, List.of(zhilianSummary)), now, false);
+
+        assertEquals(1, single.getDegreeBreakdown().size());
+        assertEquals("学历不限", single.getDegreeBreakdown().get(0).getName());
+        assertEquals(1, cross.getDegreeBreakdown().size());
+        assertEquals("学历不限", cross.getDegreeBreakdown().get(0).getName(),
+                "跨平台聚合必须保留 jdComplete=false，不得将摘要误当完整正文判为本科");
     }
 
     private static MarketInsightResponse aggregate(

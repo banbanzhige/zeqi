@@ -183,6 +183,7 @@ public final class SoeModels {
         private String jobName;
         private String location;
         private String degree;
+        private String effectiveDegree;
         private String majorRequirements;
         private String experience;
         private String salary;

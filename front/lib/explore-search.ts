@@ -77,6 +77,7 @@ export interface ExploreJobItemDto {
   district?: string | null
   experience?: string | null
   degree?: string | null
+  rawDegree?: string | null
   industry?: string | null
   companyScale?: string | null
   financingStage?: string | null
@@ -274,6 +275,9 @@ export interface SampleJdFetchItemResult {
   jdLength: number
   message: string
   jobDescription?: string | null
+  degree?: string | null
+  localScore?: number | null
+  localGrade?: string | null
 }
 
 export interface SampleJdFetchResponse {
@@ -281,4 +285,38 @@ export interface SampleJdFetchResponse {
   successCount: number
   closedCount: number
   results: SampleJdFetchItemResult[]
+}
+
+export function normalizeDegBucket(raw?: string | null): string {
+  const s = (raw || '').trim()
+  if (!s) return '未标注'
+  if (s.includes('不限')) return '学历不限'
+  if (s.includes('博士')) return '博士'
+  if (s.includes('硕士') || s.includes('研究生')) return '硕士'
+  if (s.includes('本科') || s.includes('统招')) return '本科'
+  if (s.includes('大专') || s.includes('专科')) return '大专'
+  if (s.includes('高中') || s.includes('中专') || s.includes('中技') || s.includes('初中')) return '高中/中专'
+  return '未标注'
+}
+
+export const DEGREE_BUCKET_ORDER = ['学历不限', '高中/中专', '大专', '本科', '硕士', '博士', '未标注'] as const
+
+export function rebuildDegreeBuckets(items: Pick<ExploreJobItemDto, 'degree'>[]): BucketCountDto[] {
+  const total = items.length
+  const counts = new Map<string, number>()
+  for (const label of DEGREE_BUCKET_ORDER) counts.set(label, 0)
+  for (const item of items) {
+    const label = normalizeDegBucket(item.degree)
+    counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  return DEGREE_BUCKET_ORDER
+    .map((label) => {
+      const count = counts.get(label) ?? 0
+      return {
+        label,
+        count,
+        ratio: total > 0 ? Math.round((count * 1000) / total) / 10 : 0,
+      }
+    })
+    .filter((b) => b.count > 0)
 }
