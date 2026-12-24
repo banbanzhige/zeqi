@@ -74,6 +74,7 @@ public class ScoringSchemaInitializer {
             ensureSkillCatalogTable(stmt);
             ensureSoeTables(stmt);
             ensureJobFeedbackTable(stmt);
+            ensurePendingSuggestionTable(stmt);
             ensureWpinTables(stmt);
             ensureGxrcTables(stmt);
             ensureExploreAndStarTables(stmt);
@@ -1606,6 +1607,30 @@ public class ScoringSchemaInitializer {
                 """);
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_job_feedback_created ON job_feedback_log (created_at DESC)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_job_feedback_reason ON job_feedback_log (reason_code, created_at DESC)");
+    }
+
+    /**
+     * 待确认建议表（安全增量）：系统只生成建议，用户确认才生效，可撤销。
+     * 个人业务表，绝不入 BuildCleanTemplateDb 保留白名单。
+     */
+    private void ensurePendingSuggestionTable(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS pending_suggestion (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    platform TEXT,
+                    company_name TEXT,
+                    job_key TEXT,
+                    job_name TEXT,
+                    reason TEXT,
+                    status TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL UNIQUE,
+                    blacklist_created INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_pending_suggestion_status ON pending_suggestion (status, created_at DESC)");
     }
 
     /**

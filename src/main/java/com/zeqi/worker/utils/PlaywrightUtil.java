@@ -2,6 +2,7 @@ package com.zeqi.worker.utils;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -31,6 +32,22 @@ public class PlaywrightUtil {
     /**
      * 等待指定时间（毫秒）
      */
+    /**
+     * 把固定停顿改为随机区间 [base, base*1.5]：只会比原固定值更慢、不会更快，
+     * 目的是降低自动化采集的固定节奏、保护账号；每日上限与熔断逻辑不受影响。
+     * random01 为 [0,1] 随机数，抽成纯函数便于单测断言区间。
+     */
+    public static long jitteredPauseMs(long baseMillis, double random01) {
+        if (baseMillis <= 0) return 0;
+        double clamped = Math.max(0.0, Math.min(1.0, random01));
+        return baseMillis + Math.round(baseMillis * 0.5 * clamped);
+    }
+
+    /** 固定停顿的随机化版本，见 {@link #jitteredPauseMs}。 */
+    public static long randomPauseMs(long baseMillis) {
+        return jitteredPauseMs(baseMillis, ThreadLocalRandom.current().nextDouble());
+    }
+
     public static void sleepMs(long millis) {
         if (millis <= 0) return;
         try {

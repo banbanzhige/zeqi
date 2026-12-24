@@ -200,6 +200,9 @@ public class PlatformCommSyncService {
     @Autowired(required = false)
     private CommReplyDraftMapper commReplyDraftMapper;
 
+    @Autowired(required = false)
+    private PendingSuggestionService pendingSuggestionService;
+
     public void setGxrcServiceForTesting(GxrcService gxrcService) {
         this.gxrcService = gxrcService;
     }
@@ -865,6 +868,16 @@ public class PlatformCommSyncService {
         upsertSnapshot(existing, platform, threadKey, externalJobKey, item, matchedKey, matchedRowId,
                 company, title, salary, previousStatus, commStatus, statusLabel, unread, nextClaim,
                 allowInterviewHeal, olderActivity, now);
+        // 安全增量：HR 回复「不合适」类状态只生成「建议加入黑名单」待确认项，
+        // 用户确认才写入黑名单，绝不自动拉黑；生成失败不影响沟通同步本身。
+        if (pendingSuggestionService != null && COMM_REJECTED.equals(commStatus) && !isBlank(company)) {
+            try {
+                pendingSuggestionService.suggestBlacklistFromRejection(
+                        platform, company, matchedKey, title, statusLabel);
+            } catch (RuntimeException e) {
+                log.debug("生成黑名单待确认建议失败（不影响同步）company={}: {}", company, e.getMessage());
+            }
+        }
         boolean advanced = outcome == ApplicationTrackerService.OneWayAdvanceOutcome.CREATED
                 || outcome == ApplicationTrackerService.OneWayAdvanceOutcome.ADVANCED;
         return new IngestedItem(advanced, CLAIM_PENDING.equals(nextClaim) && !CLAIM_PENDING.equals(previousClaim),

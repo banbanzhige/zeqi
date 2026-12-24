@@ -1289,8 +1289,10 @@ public class Liepin {
     }
 
     private void pauseScan(int millis) {
-        if (BackgroundReads.active()) BackgroundReads.pause(page, millis);
-        else PlaywrightUtil.sleepMs(millis);
+        // 固定停顿改随机区间 [millis, millis*1.5]，只慢不快，降频率护账号
+        long pause = PlaywrightUtil.randomPauseMs(millis);
+        if (BackgroundReads.active()) BackgroundReads.pause(page, (int) pause);
+        else PlaywrightUtil.sleepMs(pause);
     }
 
     /** 仅在控制线程做一次即时查询，等待留给当前巡检线程。 */
