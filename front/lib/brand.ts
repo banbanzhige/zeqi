@@ -18,6 +18,9 @@ export const BRAND = {
   bilibiliVideoUrl: 'https://www.bilibili.com/video/BV1L3CVzsEFK/',
   afdianUrl: 'https://ifdian.net/a/banbanzhige',
   wechatSponsorNickname: 'QB',
+  qqGroupName: '择栖内测交流群',
+  qqGroupNumber: '869274616',
+  qqGroupPasscode: '大肥鱼',
   licenseName: 'PolyForm Noncommercial 1.0.0',
 } as const
 

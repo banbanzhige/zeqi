@@ -3,11 +3,14 @@
     择栖 ZeQi 标准化 GitHub Release 一键校验与发布脚本（支持 Dry-Run 与 Draft 草稿防呆）。
 .DESCRIPTION
     自动执行五道发版门禁：
-      1. 单源版本号 8 处一致性核验（Gradle / YAML / 前端 / 桌面壳 / 更新日志）
-      2. Git 分支、干净工作区与 Tag 状态校验
+      1. 单源版本号全量一致性核验（Gradle / YAML / Java / 前端 / 桌面壳 / 更新日志）
+      2. Git 分支、工作区洁净度、仓库卫生合规与 Tag 状态校验
       3. 全内置便携包、模板库、SHA256SUMS、update-manifest.json 与 Ed25519 签名全量核验
       4. 从 doc/更新日志.md 自动生成规范 Release Notes（零 Emoji）
       5. 自动定位本机 gh CLI 并创建 GitHub Release（默认 --draft 草稿，人工确认后再点 Publish）
+.EXAMPLE
+    .\scripts\publish-release.ps1 -HygieneOnly
+    仅执行只读仓库合规卫生与单源版本号快速体检（无需构建产物或登录 gh）。
 .EXAMPLE
     .\scripts\publish-release.ps1 -DryRun
     本地全量预检，包括 Release Notes 内容生成。
@@ -30,6 +33,7 @@ param(
     [string]$DistRoot = '',
     [string]$Repo = 'banbanzhige/zeqi',
     [switch]$DryRun,
+    [switch]$HygieneOnly,
     [switch]$Publish,
     [switch]$SkipPush,
     [switch]$SkipMacOS,
@@ -103,20 +107,23 @@ function Resolve-UpdatePublicKey {
     throw '无法从 scripts/package-desktop.ps1 读取内置 Ed25519 公钥'
 }
 
-function Assert-VersionSync([string]$Expected) {
+function Assert-VersionSync([string]$Expected, [switch]$SkipChangelog) {
     $checks = [ordered]@{
         'build.gradle.kts'                = @{ Path = 'build.gradle.kts'; Regex = '(?m)^version\s*=\s*"([^"]+)"' }
         'application.yaml'                = @{ Path = 'src\main\resources\application.yaml'; Regex = '(?m)^\s+version:\s*([^\s#]+)' }
         'HealthController.java'           = @{ Path = 'src\main\java\com\zeqi\application\controller\HealthController.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
         'UpdateService.java'              = @{ Path = 'src\main\java\com\zeqi\application\update\UpdateService.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
         'DiagnosticsController.java'      = @{ Path = 'src\main\java\com\zeqi\application\diagnostics\DiagnosticsController.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
+        'PresenceService.java'            = @{ Path = 'src\main\java\com\zeqi\application\presence\PresenceService.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
         'front/package.json'              = @{ Path = 'front\package.json'; Regex = '"version"\s*:\s*"([^"]+)"' }
         'front/server.config.js'          = @{ Path = 'front\server.config.js'; Regex = "(?m)^\s*version\s*:\s*['""]([^'""]+)['""]" }
         'front/lib/brand.ts (version)'    = @{ Path = 'front\lib\brand.ts'; Regex = "APP_VERSION\s*\|\|\s*'([^']+)'" }
-        'front/lib/brand.ts (CHANGELOG)'  = @{ Path = 'front\lib\brand.ts'; Regex = "CHANGELOG\s*:[^=]+=\s*\[\s*\{\s*version\s*:\s*'([^']+)'" }
         'desktop/tauri.conf.json'         = @{ Path = 'desktop\src-tauri\tauri.conf.json'; Regex = '"version"\s*:\s*"([^"]+)"' }
         'desktop/Cargo.toml'              = @{ Path = 'desktop\src-tauri\Cargo.toml'; Regex = '(?m)^version\s*=\s*"([^"]+)"' }
         'desktop/Cargo.lock'              = @{ Path = 'desktop\src-tauri\Cargo.lock'; Regex = '(?ms)name\s*=\s*"zeqi-desktop"\r?\nversion\s*=\s*"([^"]+)"' }
+    }
+    if (-not $SkipChangelog) {
+        $checks['front/lib/brand.ts (CHANGELOG)'] = @{ Path = 'front\lib\brand.ts'; Regex = "CHANGELOG\s*:[^=]+=\s*\[\s*\{\s*version\s*:\s*'([^']+)'" }
     }
     $mismatches = @()
     foreach ($label in $checks.Keys) {
@@ -138,6 +145,92 @@ function Assert-VersionSync([string]$Expected) {
     }
     if ($mismatches.Count -gt 0) {
         throw ("单源版本号校验未通过：`n  - " + ($mismatches -join "`n  - "))
+    }
+    return $checks.Count
+}
+
+function Assert-RepoHygiene {
+    $issues = New-Object System.Collections.Generic.List[string]
+
+    # 1. 敏感文件/目录零跟踪
+    $trackedFiles = @(git -C $RepoRoot ls-files)
+    if ($LASTEXITCODE -ne 0) {
+        throw '无法读取 git ls-files 以执行仓库卫生扫描'
+    }
+    $sensitivePattern = '(^|/)(data|db|plans|dist-desktop|browser-data[^/]*|cookies|zeqi-data)/|\.(db|db-wal|db-shm|db-journal|sqlite|sqlite3|pem|key)$|(^|/)\.env($|\.(?!example$))'
+    foreach ($file in $trackedFiles) {
+        if ($file -match $sensitivePattern) {
+            $issues.Add("敏感路径被 Git 跟踪：$file")
+        }
+    }
+
+    # 2. 非测试源码/文档零本机绝对路径泄露
+    $grepArgs = @(
+        '-C', $RepoRoot, 'grep', '-I', '-n', '-E',
+        'file:///|[A-Za-z]:[\\/]{1,2}Users[\\/]|[A-Za-z]:[\\/]{1,2}project[\\/]',
+        '--', '.',
+        ':!src/test/**',
+        ':!AGENTS.md',
+        ':!CONTRIBUTING.md',
+        ':!.agents/**',
+        ':!scripts/publish-release.ps1',
+        ':!*.lock',
+        ':!pnpm-lock.yaml'
+    )
+    $pathHits = @(& git @grepArgs)
+    if ($LASTEXITCODE -eq 0 -and $pathHits.Count -gt 0) {
+        $preview = ($pathHits | Select-Object -First 10) -join "`n    "
+        $extra = if ($pathHits.Count -gt 10) { "`n    ... 共 $($pathHits.Count) 处" } else { '' }
+        $issues.Add("已跟踪文本包含本机绝对路径：`n    $preview$extra")
+    } elseif ($LASTEXITCODE -gt 1) {
+        throw "git grep 扫描本机路径失败（exit=$LASTEXITCODE）"
+    }
+
+    # 3. gradle.properties 禁止写死未注释代理
+    $gradlePropsPath = Join-Path $RepoRoot 'gradle.properties'
+    if (Test-Path -LiteralPath $gradlePropsPath -PathType Leaf) {
+        $lineNo = 0
+        foreach ($line in (Get-Content -LiteralPath $gradlePropsPath -Encoding UTF8)) {
+            $lineNo++
+            if ($line -match '^\s*#') { continue }
+            if ($line -match '(?i)^\s*systemProp\.https?\.proxy(Host|Port)\s*=') {
+                $issues.Add("gradle.properties:$lineNo 包含未注释的本机代理配置：$($line.Trim())")
+            }
+        }
+    }
+
+    # 4. 公开文档零系统 Emoji（README.md 与 doc/**/*.md）
+    $publicDocs = @(git -C $RepoRoot ls-files 'README.md' 'doc/*.md')
+    if ($LASTEXITCODE -ne 0) {
+        throw '无法读取公开文档列表'
+    }
+    $emojiRegex = '[\uD83C-\uDBFF][\uDC00-\uDFFF]|[\u2600-\u27BF]|\uFE0F'
+    foreach ($docRel in $publicDocs) {
+        $docFull = Join-Path $RepoRoot $docRel
+        if (-not (Test-Path -LiteralPath $docFull -PathType Leaf)) { continue }
+        $docRaw = Get-Content -LiteralPath $docFull -Raw -Encoding UTF8
+        $emojiMatches = [regex]::Matches($docRaw, $emojiRegex)
+        if ($emojiMatches.Count -gt 0) {
+            $sample = (($emojiMatches | ForEach-Object { $_.Value } | Select-Object -Unique) | Select-Object -First 5) -join ' '
+            $issues.Add("公开文档包含系统 Emoji/装饰符号：$docRel（共 $($emojiMatches.Count) 处，示例：$sample）")
+        }
+    }
+
+    # 5. gradlew 保持 100755 可执行权限与 LF 换行
+    $gradlewPath = Join-Path $RepoRoot 'gradlew'
+    if (Test-Path -LiteralPath $gradlewPath -PathType Leaf) {
+        $stageLine = @(git -C $RepoRoot ls-files --stage gradlew)
+        if ($LASTEXITCODE -ne 0 -or $stageLine.Count -eq 0 -or $stageLine[0] -notmatch '^100755\s+') {
+            $issues.Add("gradlew Git 索引权限非 100755（当前：$($stageLine -join ' ')）")
+        }
+        $gradlewBytes = [System.IO.File]::ReadAllBytes($gradlewPath)
+        if ([Array]::IndexOf($gradlewBytes, [byte]13) -ge 0) {
+            $issues.Add('gradlew 包含 CRLF 换行，请转换为 LF')
+        }
+    }
+
+    if ($issues.Count -gt 0) {
+        throw ("仓库合规与卫生校验未通过：`n  - " + ($issues -join "`n  - "))
     }
 }
 
@@ -196,6 +289,40 @@ if ($AppVersion -cnotmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]
 if ($Repo -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'GitHub 仓库应采用 owner/repo 格式' }
 $TagName = "v$AppVersion"
 $TagRef = "refs/tags/$TagName"
+
+if ($HygieneOnly) {
+    $isPreRelease = ($AppVersion -match '-')
+    Write-Host '============================================================' -ForegroundColor Cyan
+    Write-Host "  择栖 ZeQi $TagName 仓库合规与卫生快速体检（只读）" -ForegroundColor Cyan
+    Write-Host '============================================================' -ForegroundColor Cyan
+
+    Write-Host "`n[1/2] 核验单源版本号一致性..." -ForegroundColor Yellow
+    $versionCheckCount = Assert-VersionSync -Expected $AppVersion -SkipChangelog:$isPreRelease
+    if ($isPreRelease) {
+        Write-Host "  ✓ $versionCheckCount 处代码/配置版本号均为 $AppVersion（预发布版本，已跳过公开更新日志章节校验）" -ForegroundColor Green
+    } else {
+        $Changelog = Extract-ChangelogSection -ExpectedVersion $AppVersion
+        Write-Host "  ✓ $versionCheckCount 处版本号均为 $AppVersion，已匹配更新日志：$($Changelog.Header)" -ForegroundColor Green
+    }
+
+    Write-Host "`n[2/2] 执行仓库合规与卫生扫描..." -ForegroundColor Yellow
+    Assert-RepoHygiene
+    Write-Host '  ✓ 敏感文件、本机路径、gradle.properties 代理、公开文档零 Emoji 与 gradlew 权限/换行全部通过' -ForegroundColor Green
+
+    $statusLines = @(git -C $RepoRoot status --porcelain)
+    if ($LASTEXITCODE -eq 0 -and $statusLines.Count -gt 0) {
+        Write-Host "`n[提示] 当前工作区有 $($statusLines.Count) 项未提交变更（HygieneOnly 仅作提示，不阻断）：" -ForegroundColor DarkYellow
+        foreach ($st in ($statusLines | Select-Object -First 12)) {
+            Write-Host "  $st" -ForegroundColor DarkGray
+        }
+        if ($statusLines.Count -gt 12) {
+            Write-Host "  ... 共 $($statusLines.Count) 项" -ForegroundColor DarkGray
+        }
+    }
+    Write-Host "`n[HygieneOnly 完成] 全部确定性体检项通过。" -ForegroundColor Green
+    exit 0
+}
+
 $ResolvedMacTplVersion = if ($MacOSTemplateVersion -and $MacOSTemplateVersion.Trim()) {
     ($MacOSTemplateVersion.Trim() -replace '^[vV]', '')
 } else { '' }
@@ -227,13 +354,13 @@ Write-Host "  macOS  : $(if ($WillTriggerMacOS) { "自动触发云端打包 ($Ma
 Write-Host '============================================================' -ForegroundColor Cyan
 
 # 1. 单源版本号全量核验
-Write-Host "`n[1/5] 核验 8 处单源版本号与更新日志..." -ForegroundColor Yellow
-Assert-VersionSync -Expected $AppVersion
+Write-Host "`n[1/5] 核验单源版本号与更新日志..." -ForegroundColor Yellow
+$versionCheckCount = Assert-VersionSync -Expected $AppVersion
 $Changelog = Extract-ChangelogSection -ExpectedVersion $AppVersion
-Write-Host "  ✓ 8 处版本号均为 $AppVersion，已匹配更新日志：$($Changelog.Header)" -ForegroundColor Green
+Write-Host "  ✓ $versionCheckCount 处版本号均为 $AppVersion，已匹配更新日志：$($Changelog.Header)" -ForegroundColor Green
 
-# 2. Git 洁净度、目标仓库与本地标签
-Write-Host "`n[2/5] 核验 Git 分支、工作区、仓库和本地标签..." -ForegroundColor Yellow
+# 2. Git 洁净度、仓库合规卫生、目标仓库与本地标签
+Write-Host "`n[2/5] 核验 Git 分支、工作区、仓库卫生与本地标签..." -ForegroundColor Yellow
 $branch = git -C $RepoRoot rev-parse --abbrev-ref HEAD
 if ($LASTEXITCODE -ne 0 -or -not $branch -or $branch -eq 'HEAD') { throw '请在 Git 分支上执行发布预检' }
 if (-not $AllowNonMain -and $branch -cne 'main') { throw "当前分支为 $branch，请在 main 分支执行发版" }
@@ -245,9 +372,10 @@ if ($dirty) { Write-Warning '当前预检包含未提交改动，签名产物只
 $headFullSha = git -C $RepoRoot rev-parse --verify HEAD
 if ($LASTEXITCODE -ne 0 -or $headFullSha -cnotmatch '^[0-9a-f]{40}$') { throw '无法确定当前 Git 提交' }
 Assert-OriginRepo $Repo
+Assert-RepoHygiene
 $localTagExists = Test-LocalTag $TagRef $headFullSha
 $localTagStatus = if ($localTagExists) { '已核验本地标签' } else { '本地标签尚未创建' }
-Write-Host "  $branch @ $headFullSha · $localTagStatus" -ForegroundColor Green
+Write-Host "  $branch @ $headFullSha · $localTagStatus · 仓库卫生通过" -ForegroundColor Green
 
 # 3. 产物完整性、SHA256SUMS 与 Ed25519 验签
 Write-Host "`n[3/5] 核验全内置便携包、SHA256 与 Ed25519 签名..." -ForegroundColor Yellow

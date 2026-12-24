@@ -26,6 +26,7 @@
   <a href="#quick-start">90 秒上手</a> &nbsp;·&nbsp;
   <a href="#faq">常见问题</a> &nbsp;·&nbsp;
   <a href="doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md">更新日志</a> &nbsp;·&nbsp;
+  <a href="#community">反馈交流群</a> &nbsp;·&nbsp;
   <a href="#dev-guide">参与共建</a> &nbsp;·&nbsp;
   <a href="#sponsor">支持择栖</a>
 </p>
@@ -342,6 +343,44 @@
 - **版本升级**：Windows 与 macOS 启动检测到新版本时均会在右下角弹出提醒浮卡与侧栏提示条；Windows 便携版内置 Ed25519 验签差量热更新（升级前自动热备数据库、异常自动回滚），macOS 可一键直达 Releases 下载最新 `.dmg`；手动升级只需保留数据目录即可无损迁移。
 
 </details>
+
+<p align="center">
+  <img src="doc/assets/divider-celadon.png" alt="" width="640" />
+</p>
+
+<a id="community"></a>
+
+## <img src="doc/assets/icons/faq.svg" width="22" height="22" alt="" />&nbsp;&nbsp;问题反馈与交流群
+
+使用过程中遇到报错、招聘平台页面改版，或有新功能想法与求职配置心得，欢迎通过以下两种免费方式反馈交流：
+
+<table>
+  <thead>
+    <tr>
+      <th width="42%" align="center">QQ 内测交流群（免费 · 扫码或搜群号）</th>
+      <th width="58%" align="left">双轨反馈与加群说明</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center" valign="middle">
+        <img src="doc/assets/qq-group-qr.png" alt="择栖内测交流群 QQ 二维码（群号：869274616）" width="188" /><br/>
+        <sub>QQ 群号：<code>869274616</code> · 入群暗号：<b>大肥鱼</b></sub>
+      </td>
+      <td valign="middle">
+        <ul>
+          <li><b>推荐方式一（GitHub Issues）</b>：有条件访问 GitHub 的朋友，优先前往 <a href="https://github.com/banbanzhige/zeqi/issues">Issues 页面</a> 按模板提交，便于公开追踪与排期。</li>
+          <li><b>推荐方式二（QQ 内测交流群）</b>：不便访问 GitHub 或想日常交流配置与内测尝鲜，欢迎扫码或搜索群号 <code>869274616</code> 进群（暗号：<b>大肥鱼</b>）。在群内 <code>@大肥鱼</code> 说明现象，前后 10 分钟附带的脱敏截图与「设置 → 关于与更新」导出的脱敏 <code>.zip</code> 诊断包会自动汇总收进反馈小本本；发 <code>/我的反馈</code> 可随时查进度，发 <code>/反馈指南</code> 查看完整说明。</li>
+          <li><b>隐私与免费红线</b>：进群与软件本身面向个人求职<b>永久免费</b>，严禁广告、倒卖与代投；群内截图前请务必先按 <code>Alt + P</code> 开启隐私遮蔽，切勿发送未打码简历、手机号、Cookie 或大模型 API Key。</li>
+        </ul>
+      </td>
+    </tr>
+  </tbody>
+</table>
+
+<p align="center">
+  <img src="doc/assets/divider-celadon.png" alt="" width="640" />
+</p>
 
 <a id="dev-guide"></a>
 

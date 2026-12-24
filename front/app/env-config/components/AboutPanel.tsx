@@ -18,6 +18,7 @@ import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
 import AnonymousPresenceRow from './AnonymousPresenceRow'
 import DiagnosticsModal, { type DiagnosticsModalTab } from './DiagnosticsModal'
+import FeedbackModal from './FeedbackModal'
 import SponsorModal from './SponsorModal'
 import { API_BASE } from '@/lib/api'
 import { copyFreshText } from '@/lib/copy-fresh-text'
@@ -297,6 +298,7 @@ export default function AboutPanel() {
   const [copyError, setCopyError] = useState<string | null>(null)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
   const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsModalTab>('self-check')
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [sponsorOpen, setSponsorOpen] = useState(false)
   const [presenceStatus, setPresenceStatus] = useState<PresenceStatusDto | null>(null)
 
@@ -588,16 +590,15 @@ export default function AboutPanel() {
           <span className="text-xs text-slate-500 dark:text-slate-400">B 站项目介绍视频</span>
         </a>
 
-        <a
-          href={`${BRAND.repoUrl}/issues`}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={`${cardSurface} group flex flex-col items-center justify-center gap-1.5 px-6 py-7 text-center hover:border-primary/35 hover:shadow-sm transition-all`}
+        <button
+          type="button"
+          onClick={() => setFeedbackOpen(true)}
+          className={`${cardSurface} group flex flex-col items-center justify-center gap-1.5 px-6 py-7 text-center hover:border-primary/35 hover:shadow-sm transition-all cursor-pointer`}
         >
           <MessageSquare className="h-5 w-5 text-sky-600 dark:text-sky-400 transition-transform group-hover:scale-105" />
           <span className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">意见反馈</span>
-          <span className="text-xs text-slate-500 dark:text-slate-400">报告问题或提交建议</span>
-        </a>
+          <span className="text-xs text-slate-500 dark:text-slate-400">QQ 交流群 · GitHub Issues</span>
+        </button>
       </section>
 
       <ChangelogModal
@@ -617,6 +618,11 @@ export default function AboutPanel() {
         open={diagnosticsOpen}
         initialTab={diagnosticsTab}
         onClose={() => setDiagnosticsOpen(false)}
+      />
+
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
       />
 
       <SponsorModal
