@@ -50,6 +50,7 @@ import DuplicateJobTrackModal, { type DuplicateJobTrackPayload } from './compone
 import TrackBindingBar, { type TrackMetaDraft } from './components/TrackBindingBar'
 import PersonalBaselineCard, { type SavePersonalBaselinePayload } from './components/PersonalBaselineCard'
 import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
+import PendingSuggestionsPanel from './components/PendingSuggestionsPanel'
 import FeedbackInsightsCard, { type FeedbackTuningSuggestion } from './components/FeedbackInsightsCard'
 import {
   INDUSTRY_SKILL_GROUPS,
@@ -2854,6 +2855,9 @@ export default function PreferencesPage() {
         <div className="space-y-4">
           {/* 1. 全局黑名单（所有方向共享 · 硬屏蔽） */}
           <GlobalBlacklistPanel />
+
+          {/* 1.5 待确认建议（纯本地手动触发，确认才生效，可撤销） */}
+          <PendingSuggestionsPanel />
 
           {/* 2. 一票否决硬红线（仅当前方向 · 判 D 级且自动投递跳过） */}
           <Card>
