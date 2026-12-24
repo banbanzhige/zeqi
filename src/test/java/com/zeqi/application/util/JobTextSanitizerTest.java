@@ -53,9 +53,12 @@ class JobTextSanitizerTest {
         ZhiLian.ZhilianDetailDraft draft = ZhiLian.parseDetailInitialState(initialStateJson);
         assertNotNull(draft);
 
+        String zhilianJobNumber = "CC123456789J90000000001";
+        String zhilianDetailUrl = "https://www.zhaopin.com/jobdetail/" + zhilianJobNumber + ".htm";
+
         ZhilianJobDataEntity stored = new ZhilianJobDataEntity();
         stored.setId(9L);
-        stored.setJobId("CC123456");
+        stored.setJobId(zhilianJobNumber);
         stored.setJobTitle("前端开发工程师");
         stored.setCompanyName("测试科技");
         stored.setJobDescription(draft.jobDescription());
@@ -69,21 +72,22 @@ class JobTextSanitizerTest {
         var emptyHtmlDetail = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom(
                 ScoringModels.PLATFORM_ZHILIAN,
                 Map.of("jobName", "运维工程师", "jobDescription", "<div> &nbsp; < /div>"),
-                "https://www.zhaopin.com/jobdetail/CC123456.htm",
-                "CC123456"
+                zhilianDetailUrl,
+                zhilianJobNumber
         );
         assertNotEquals("SUCCESS", emptyHtmlDetail.status());
+        assertTrue(emptyHtmlDetail.message().contains("有效的 JD 正文"), emptyHtmlDetail.message());
 
         var validDetail = PlaywrightPlatformCommFetcher.parseSingleJobDetailDom(
                 ScoringModels.PLATFORM_ZHILIAN,
                 Map.of("jobName", "运维工程师", "jobDescription", "<div> 熟悉 &lt;div&gt; 排查。< /div>"),
-                "https://www.zhaopin.com/jobdetail/CC123456.htm",
-                "CC123456"
+                zhilianDetailUrl,
+                zhilianJobNumber
         );
         assertEquals("SUCCESS", validDetail.status());
         ZhilianJobDataEntity fetchedRow = new ZhilianJobDataEntity();
         fetchedRow.setId(10L);
-        fetchedRow.setJobId("CC123456");
+        fetchedRow.setJobId(zhilianJobNumber);
         fetchedRow.setJobDescription(validDetail.jobDescription());
         assertEquals("熟悉 <div> 排查。", ZhilianPlatformJobAdapter.toCanonical(fetchedRow).getJobDescription());
     }
