@@ -10,7 +10,9 @@ import com.zeqi.application.toolfacade.ZeQiToolFacade;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.info.BuildProperties;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
@@ -31,6 +33,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Map;
+import java.util.Properties;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -75,7 +78,7 @@ class McpSecurityAndProtocolTest {
         when(authLockService.isTrustProxyEnabled()).thenReturn(false);
 
         McpProtocolHandler handler = new McpProtocolHandler(
-                configStore, sessionRegistry, auditRingBuffer, toolCatalog, toolFacade, "1.2.8-beta.1"
+                configStore, sessionRegistry, auditRingBuffer, toolCatalog, toolFacade, "1.2.8-beta.4"
         );
         handler.wireRateLimiter();
 
@@ -477,6 +480,39 @@ class McpSecurityAndProtocolTest {
             assertThat(auditRes.statusCode()).isEqualTo(200);
             assertThat(MAPPER.readTree(auditRes.body()).path("total").asInt()).isGreaterThanOrEqualTo(3);
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void initializePrefersBuildPropertiesVersionOverFallback() {
+        Properties props = new Properties();
+        props.setProperty("version", "9.9.9-build");
+        ObjectProvider<BuildProperties> provider = mock(ObjectProvider.class);
+        when(provider.getIfAvailable()).thenReturn(new BuildProperties(props));
+
+        McpProtocolHandler withBuildInfo = new McpProtocolHandler(
+                configStore, sessionRegistry, auditRingBuffer, toolCatalog, toolFacade, provider, "1.2.8-fallback"
+        );
+        McpProtocolHandler.HandleResult buildRes = withBuildInfo.handle(
+                Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize", "params", Map.of("protocolVersion", "2025-06-18")),
+                null,
+                null
+        );
+        Map<?, ?> buildServerInfo = (Map<?, ?>) ((Map<?, ?>) buildRes.responseBody().get("result")).get("serverInfo");
+        assertThat(buildServerInfo.get("version")).isEqualTo("9.9.9-build");
+
+        ObjectProvider<BuildProperties> emptyProvider = mock(ObjectProvider.class);
+        when(emptyProvider.getIfAvailable()).thenReturn(null);
+        McpProtocolHandler fallbackOnly = new McpProtocolHandler(
+                configStore, sessionRegistry, auditRingBuffer, toolCatalog, toolFacade, emptyProvider, "1.2.8-fallback"
+        );
+        McpProtocolHandler.HandleResult fallbackRes = fallbackOnly.handle(
+                Map.of("jsonrpc", "2.0", "id", 2, "method", "initialize", "params", Map.of("protocolVersion", "2025-06-18")),
+                null,
+                null
+        );
+        Map<?, ?> fallbackServerInfo = (Map<?, ?>) ((Map<?, ?>) fallbackRes.responseBody().get("result")).get("serverInfo");
+        assertThat(fallbackServerInfo.get("version")).isEqualTo("1.2.8-fallback");
     }
 
     private String enableAndGetToken(boolean allowWrite) {

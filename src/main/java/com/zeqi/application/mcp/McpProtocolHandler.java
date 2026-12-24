@@ -9,8 +9,10 @@ import com.zeqi.application.toolfacade.ZeQiToolFacade;
 import com.zeqi.application.toolfacade.ZeQiToolModels;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.info.BuildProperties;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -44,6 +46,17 @@ public class McpProtocolHandler {
     private final ZeQiToolFacade toolFacade;
     private final String appVersion;
 
+    public McpProtocolHandler(
+            McpConfigStore configStore,
+            McpSessionRegistry sessionRegistry,
+            McpAuditRingBuffer auditRingBuffer,
+            McpToolCatalog toolCatalog,
+            ZeQiToolFacade toolFacade,
+            String fallbackVersion
+    ) {
+        this(configStore, sessionRegistry, auditRingBuffer, toolCatalog, toolFacade, null, fallbackVersion);
+    }
+
     @Autowired
     public McpProtocolHandler(
             McpConfigStore configStore,
@@ -51,14 +64,23 @@ public class McpProtocolHandler {
             McpAuditRingBuffer auditRingBuffer,
             McpToolCatalog toolCatalog,
             ZeQiToolFacade toolFacade,
-            @Value("${spring.info.app.version:1.2.8-beta.1}") String appVersion
+            ObjectProvider<BuildProperties> buildPropertiesProvider,
+            @Value("${spring.info.app.version:1.2.8-beta.4}") String fallbackVersion
     ) {
         this.configStore = configStore;
         this.sessionRegistry = sessionRegistry;
         this.auditRingBuffer = auditRingBuffer;
         this.toolCatalog = toolCatalog;
         this.toolFacade = toolFacade;
-        this.appVersion = appVersion;
+        this.appVersion = resolveVersion(buildPropertiesProvider, fallbackVersion);
+    }
+
+    private static String resolveVersion(ObjectProvider<BuildProperties> provider, String fallback) {
+        BuildProperties bp = provider != null ? provider.getIfAvailable() : null;
+        if (bp != null && bp.getVersion() != null && !bp.getVersion().isBlank()) {
+            return bp.getVersion().trim();
+        }
+        return fallback != null && !fallback.isBlank() ? fallback.trim() : "0.0.0";
     }
 
     @PostConstruct

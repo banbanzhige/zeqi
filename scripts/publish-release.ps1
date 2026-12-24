@@ -75,10 +75,15 @@ function Resolve-GhExe {
 function Resolve-JavaExe {
     $candidates = New-Object System.Collections.Generic.List[string]
     if ($env:JAVA_HOME) { $candidates.Add((Join-Path $env:JAVA_HOME 'bin\java.exe')) }
-    $toolsRoot = Join-Path (Split-Path -Parent $RepoRoot) '.tools\jdk21'
-    if (Test-Path -LiteralPath $toolsRoot) {
-        Get-ChildItem -LiteralPath $toolsRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            $candidates.Add((Join-Path $_.FullName 'bin\java.exe'))
+    foreach ($toolsRoot in @(
+        (Join-Path $RepoRoot '.tools\jdk21'),
+        (Join-Path (Split-Path -Parent $RepoRoot) '.tools\jdk21')
+    )) {
+        if (Test-Path -LiteralPath $toolsRoot) {
+            $candidates.Add((Join-Path $toolsRoot 'bin\java.exe'))
+            Get-ChildItem -LiteralPath $toolsRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates.Add((Join-Path $_.FullName 'bin\java.exe'))
+            }
         }
     }
     foreach ($baseDir in @('C:\Program Files\Eclipse Adoptium', 'C:\Program Files\Java')) {
@@ -115,6 +120,7 @@ function Assert-VersionSync([string]$Expected, [switch]$SkipChangelog) {
         'UpdateService.java'              = @{ Path = 'src\main\java\com\zeqi\application\update\UpdateService.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
         'DiagnosticsController.java'      = @{ Path = 'src\main\java\com\zeqi\application\diagnostics\DiagnosticsController.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
         'PresenceService.java'            = @{ Path = 'src\main\java\com\zeqi\application\presence\PresenceService.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
+        'McpProtocolHandler.java'         = @{ Path = 'src\main\java\com\zeqi\application\mcp\McpProtocolHandler.java'; Regex = 'spring\.info\.app\.version:([^}"]+)' }
         'front/package.json'              = @{ Path = 'front\package.json'; Regex = '"version"\s*:\s*"([^"]+)"' }
         'front/server.config.js'          = @{ Path = 'front\server.config.js'; Regex = "(?m)^\s*version\s*:\s*['""]([^'""]+)['""]" }
         'front/lib/brand.ts (version)'    = @{ Path = 'front\lib\brand.ts'; Regex = "APP_VERSION\s*\|\|\s*'([^']+)'" }

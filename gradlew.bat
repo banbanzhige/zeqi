@@ -43,6 +43,22 @@ set JAVA_EXE=java.exe
 %JAVA_EXE% -version >NUL 2>&1
 if %ERRORLEVEL% equ 0 goto execute
 
+@rem Fallback to local portable JDK 21 (.tools\jdk21 or ..\.tools\jdk21) without requiring system PATH
+for %%d in ("%APP_HOME%\.tools\jdk21" "%APP_HOME%\..\.tools\jdk21") do (
+    if exist "%%~fd\bin\java.exe" (
+        set "JAVA_HOME=%%~fd"
+        goto findJavaFromJavaHome
+    )
+    if exist "%%~fd" (
+        for /d %%j in ("%%~fd\*") do (
+            if exist "%%~fj\bin\java.exe" (
+                set "JAVA_HOME=%%~fj"
+                goto findJavaFromJavaHome
+            )
+        )
+    )
+)
+
 echo.
 echo ERROR: JAVA_HOME is not set and no 'java' command could be found in your PATH.
 echo.

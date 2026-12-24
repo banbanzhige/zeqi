@@ -60,18 +60,20 @@ function Resolve-Jdk21Home {
         return $env:JAVA_HOME
     }
     $candidates = @(
+        (Join-Path $RepoRoot '.tools\jdk21'),
         (Join-Path $RepoRoot '..\.tools\jdk21'),
         "$env:USERPROFILE\.gradle\jdks"
     )
     foreach ($dir in $candidates) {
         if (Test-Path $dir) {
+            if (Test-Path (Join-Path $dir 'bin\jlink.exe')) { return (Resolve-Path $dir).Path }
             $found = Get-ChildItem $dir -Directory -ErrorAction SilentlyContinue |
                 Where-Object { Test-Path (Join-Path $_.FullName 'bin\jlink.exe') } |
                 Select-Object -First 1
             if ($found) { return $found.FullName }
         }
     }
-    throw '未找到包含 jlink.exe 的 JDK 21，请设置 JAVA_HOME 或将 JDK 21 放于 ..\.tools\jdk21'
+    throw '未找到包含 jlink.exe 的 JDK 21，请设置 JAVA_HOME 或将 JDK 21 放于 .tools\jdk21 或 ..\.tools\jdk21'
 }
 
 function Resolve-NodeExe {

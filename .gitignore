@@ -96,6 +96,8 @@ desktop/src-tauri/gen/schemas/macOS-schema.json
 
 # 本地内部规划与研发设计稿（不公开）
 plans/
+# 本机便携工具目录（如可选放置的仓库内便携 JDK 21，绝不入库）
+.tools/
 
 # 允许入库的跨平台脚本
 !scripts/start-local.sh
