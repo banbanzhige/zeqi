@@ -99,14 +99,22 @@ class BossRepeatChatTest {
             assertEquals(block, result.block());
             assertEquals(missingReceipt || block == DeliveryBlock.VERIFICATION_REQUIRED || block == DeliveryBlock.LOGIN_REQUIRED,
                     result.unconfirmed());
-            verify(navigators.constructed().getFirst()).close();
+            BossChatNavigator navigator = navigators.constructed().getFirst();
+            if (missingReceipt || block == DeliveryBlock.VERIFICATION_REQUIRED || block == DeliveryBlock.LOGIN_REQUIRED) {
+                verify(navigator).preservePage(detail);
+            }
+            verify(navigator).close();
         }
         verify(button, times(clicksSend ? 1 : 0)).click();
         verify(input, times(clicksSend ? 1 : 0)).fill("继续沟通".equals(text) ? "自定义跟进消息" : config.getSayHi());
         verify(send, times(clicksSend ? 1 : 0)).click();
         verify(service, times(clicksSend && !missingReceipt && block == DeliveryBlock.NONE ? 1 : 0))
                 .updateDeliveryStatus(eq("test"), isNull(), eq("已投递"));
-        if (block == DeliveryBlock.NONE) verify(detail).close();
+        if (block == DeliveryBlock.NONE && !missingReceipt) {
+            verify(detail).close();
+        } else if (missingReceipt) {
+            verify(detail, never()).close();
+        }
     }
 
     @Test

@@ -482,7 +482,7 @@ class JobLifecycleCleanupTest {
                 "失败的详情拉取尝试（仅更新 last_detail_fetched_at）绝不可把老岗位误续鲜为 ACTIVE");
 
         // refreshObservationStaleness 也应仅依据 max(last_seen_at, last_verified_active_at) 判定新鲜度
-        bossService.refreshObservationStaleness(7);
+        bossService.refreshObservationStaleness(7, now);
         assertEquals(BossService.OBS_ACTIVE, jdbc.queryForObject("SELECT observation_status FROM boss_data WHERE id=1", String.class));
         assertEquals(BossService.OBS_UNSEEN_RECENTLY, jdbc.queryForObject("SELECT observation_status FROM boss_data WHERE id=2", String.class));
 
