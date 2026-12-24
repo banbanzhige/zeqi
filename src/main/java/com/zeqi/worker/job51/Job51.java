@@ -2128,10 +2128,8 @@ public class Job51 {
     }
 
     private void pauseBetweenReads(int millis) {
-        // 固定停顿改随机区间 [millis, millis*1.5]，只慢不快，降频率护账号
-        long pause = PlaywrightUtil.randomPauseMs(millis);
-        if (BackgroundReads.active()) BackgroundReads.pause(page, (int) pause);
-        else PlaywrightUtil.sleepMs(pause);
+        if (BackgroundReads.active()) BackgroundReads.pause(page, millis);
+        else PlaywrightUtil.sleepMs(millis);
     }
 
     private boolean clickSortOption(Runnable guard) {

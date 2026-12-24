@@ -5,10 +5,10 @@ import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.zeqi.application.mapper.BlacklistMapper;
 import com.zeqi.application.scoring.entity.PendingSuggestionEntity;
 import com.zeqi.application.scoring.mapper.PendingSuggestionMapper;
+import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.service.PendingSuggestionService;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
 import com.zeqi.application.service.BossService;
-import com.zeqi.worker.utils.PlaywrightUtil;
 import org.apache.ibatis.mapping.Environment;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +41,7 @@ class PendingSuggestionServiceTest {
                 new Environment("test", new SpringManagedTransactionFactory(), dataSource));
         configuration.addMapper(PendingSuggestionMapper.class);
         configuration.addMapper(BlacklistMapper.class);
+        configuration.addMapper(PlatformCommSnapshotMapper.class);
         SqlSessionTemplate sql = new SqlSessionTemplate(
                 new MybatisSqlSessionFactoryBuilder().build(configuration));
         jdbc = new JdbcTemplate(dataSource);
@@ -51,7 +52,8 @@ class PendingSuggestionServiceTest {
                 )""");
         new ScoringSchemaInitializer(dataSource).ensureSchema();
         bossService = new BossService(null, null, null, sql.getMapper(BlacklistMapper.class), null, dataSource);
-        service = new PendingSuggestionService(sql.getMapper(PendingSuggestionMapper.class), bossService);
+        service = new PendingSuggestionService(sql.getMapper(PendingSuggestionMapper.class), bossService,
+                sql.getMapper(PlatformCommSnapshotMapper.class));
     }
 
     private boolean blacklisted(String company) {
@@ -117,14 +119,14 @@ class PendingSuggestionServiceTest {
     }
 
     @Test
-    void aiSkipOnlyMarksSuggestionAndConfirmDoesNotBlacklist() {
-        PendingSuggestionEntity suggestion = service.suggestAiSkip(
-                "boss", "合成科技有限公司", "https://example.invalid/job/1", "合成岗位");
+    void manualSkipOnlyMarksSuggestionAndConfirmDoesNotBlacklist() {
+        PendingSuggestionEntity suggestion = service.suggestSkipManually(
+                "boss", "合成科技有限公司", "job-key-1", "合成岗位", "方向不对口");
         assertNotNull(suggestion);
-        assertEquals(PendingSuggestionService.KIND_AI_SKIP, suggestion.getKind());
+        assertEquals(PendingSuggestionService.KIND_SKIP_JOB, suggestion.getKind());
         assertTrue(suggestion.getReason().contains("仍可手动投递"));
-        assertNull(service.suggestAiSkip(
-                "boss", "合成科技有限公司", "https://example.invalid/job/1", "合成岗位"),
+        assertNull(service.suggestSkipManually(
+                "boss", "合成科技有限公司", "job-key-1", "合成岗位", null),
                 "同一岗位不重复标记");
 
         PendingSuggestionEntity confirmed = service.confirm(suggestion.getId());
@@ -149,16 +151,24 @@ class PendingSuggestionServiceTest {
     }
 
     @Test
-    void jitteredPauseNeverShorterThanFixedBase() {
-        assertEquals(2000, PlaywrightUtil.jitteredPauseMs(2000, 0.0));
-        assertEquals(3000, PlaywrightUtil.jitteredPauseMs(2000, 1.0));
-        long mid = PlaywrightUtil.jitteredPauseMs(2000, 0.5);
-        assertTrue(mid >= 2000 && mid <= 3000);
-        assertEquals(0, PlaywrightUtil.jitteredPauseMs(0, 0.5));
-        for (int i = 0; i < 200; i++) {
-            long pause = PlaywrightUtil.randomPauseMs(1000);
-            assertTrue(pause >= 1000 && pause <= 1500, "随机停顿只慢不快: " + pause);
-        }
+    void scanLocalRejectionsOnlyReadsLocalSnapshotAndDedupes() {
+        jdbc.update("INSERT INTO platform_comm_snapshot(platform, external_thread_key, company_name, job_name,"
+                + " comm_status, comm_status_label, last_synced_at, created_at, updated_at)"
+                + " VALUES('boss','t1','本地拒绝公司','合成岗位','REJECTED','不合适','t','t','t')");
+        jdbc.update("INSERT INTO platform_comm_snapshot(platform, external_thread_key, company_name, job_name,"
+                + " comm_status, comm_status_label, last_synced_at, created_at, updated_at)"
+                + " VALUES('boss','t2','本地拒绝公司','另一岗位','REJECTED','不合适','t','t','t')");
+        jdbc.update("INSERT INTO platform_comm_snapshot(platform, external_thread_key, company_name, job_name,"
+                + " comm_status, comm_status_label, last_synced_at, created_at, updated_at)"
+                + " VALUES('boss','t3','正常沟通公司','合成岗位','REPLIED','已回复','t','t','t')");
+        jdbc.update("INSERT INTO platform_comm_snapshot(platform, external_thread_key, company_name, job_name,"
+                + " comm_status, comm_status_label, last_synced_at, created_at, updated_at)"
+                + " VALUES('boss','t4',NULL,'无公司岗位','REJECTED','不合适','t','t','t')");
+
+        assertEquals(1, service.scanLocalRejections(),
+                "只读本地快照：同公司去重、非拒绝不生成、缺公司名跳过");
+        assertFalse(blacklisted("本地拒绝公司"), "扫描只生成建议，确认前不拉黑");
+        assertEquals(0, service.scanLocalRejections(), "重复扫描不重复生成");
     }
 
     @Test

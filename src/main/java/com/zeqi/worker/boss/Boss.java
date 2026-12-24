@@ -126,9 +126,6 @@ public class Boss {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @Setter
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    @Setter
-    private com.zeqi.application.scoring.service.PendingSuggestionService pendingSuggestionService;
     private BossService.BlacklistSnapshot blacklistSnapshot = BossService.BlacklistSnapshot.EMPTY;
     private long loadedBlacklistVersion = -1L;
     private boolean blacklistUnavailable = false;
@@ -3758,15 +3755,6 @@ public class Boss {
             if (greetingDecision.skipCurrentJob()) {
                 log.info("AI返回false，跳过当前岗位投递 | 公司：{} | 岗位：{}",
                         job.getCompanyName(), job.getJobName());
-                // 安全增量：只生成「建议跳过」待确认标记带理由，不删岗、不影响手动投递
-                if (pendingSuggestionService != null) {
-                    try {
-                        pendingSuggestionService.suggestAiSkip(
-                                "boss", job.getCompanyName(), job.getHref(), job.getJobName());
-                    } catch (RuntimeException e) {
-                        log.debug("生成 AI 建议跳过标记失败（不影响投递流程）: {}", e.getMessage());
-                    }
-                }
                 if (progressCallback != null) {
                     progressCallback.accept("AI判断不匹配，跳过当前岗位：" + job.getJobName(), 0, 0);
                 }

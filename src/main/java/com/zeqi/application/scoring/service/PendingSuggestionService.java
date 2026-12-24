@@ -3,7 +3,9 @@ package com.zeqi.application.scoring.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.zeqi.application.entity.BlacklistEntity;
 import com.zeqi.application.scoring.entity.PendingSuggestionEntity;
+import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
 import com.zeqi.application.scoring.mapper.PendingSuggestionMapper;
+import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.service.BossService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -17,14 +19,16 @@ import java.util.regex.Pattern;
 /**
  * 待确认建议服务（安全增量，摘思路自写，不复制任何第三方代码）。
  * <p>
- * 两条规则都只「建议」、不自动执行：
+ * 两条规则都只「建议」、不自动执行，且生成入口全部纯本地：
  * <ul>
- *   <li>HR 回复「不合适」类状态 → 生成「建议加入黑名单」待确认项；
- *       用户确认才写入现有黑名单，撤销只移除本次确认新建的条目，
- *       绝不误删用户手动添加的黑名单。</li>
- *   <li>AI 判定完全不匹配（返回 false）→ 生成「建议跳过」标记带理由；
+ *   <li>用户手动触发扫描本地已同步沟通快照（comm_status=REJECTED），或手动标记
+ *       「已拒绝」→ 生成「建议加入黑名单」待确认项；用户确认才写入现有黑名单，
+ *       撤销只移除本次确认新建的条目，绝不误删用户手动添加的黑名单。</li>
+ *   <li>用户手动标记「建议跳过」→ 生成带理由的待确认标记；
  *       确认只是已知悉，不删岗、不影响手动投递。</li>
  * </ul>
+ * 保守边界：不挂投递/打招呼/沟通同步/采集任何平台路径，不新增平台请求；
+ * 扫描只读本地 platform_comm_snapshot 表，是否同步、何时同步仍由原有流程决定。
  * 去重：同一 dedupe_key 只生成一条；用户忽略（dismiss）后不再重复生成，
  * 但可通过 undo 恢复为待确认。
  */
@@ -33,7 +37,7 @@ import java.util.regex.Pattern;
 public class PendingSuggestionService {
 
     public static final String KIND_BLACKLIST_COMPANY = "BLACKLIST_COMPANY";
-    public static final String KIND_AI_SKIP = "AI_SKIP";
+    public static final String KIND_SKIP_JOB = "SKIP_JOB";
 
     public static final String STATUS_PENDING = "PENDING";
     public static final String STATUS_CONFIRMED = "CONFIRMED";
@@ -41,13 +45,16 @@ public class PendingSuggestionService {
 
     private final PendingSuggestionMapper mapper;
     private final BossService bossService;
+    private final PlatformCommSnapshotMapper snapshotMapper;
 
     @Autowired
     public PendingSuggestionService(
             @Autowired(required = false) PendingSuggestionMapper mapper,
-            @Autowired(required = false) BossService bossService) {
+            @Autowired(required = false) BossService bossService,
+            @Autowired(required = false) PlatformCommSnapshotMapper snapshotMapper) {
         this.mapper = mapper;
         this.bossService = bossService;
+        this.snapshotMapper = snapshotMapper;
     }
 
     // ---------- 生成建议（只生成，绝不直接生效） ----------
@@ -62,7 +69,7 @@ public class PendingSuggestionService {
         String company = trimToNull(companyName);
         if (mapper == null || company == null) return null;
         if (isAlreadyBlacklisted(company)) return null;
-        String reason = "HR 已回复不合适类状态"
+        String reason = "本地记录显示 HR 已回复不合适类状态"
                 + (trimToNull(jobName) != null ? "（岗位：" + jobName.trim() + "）" : "")
                 + "，建议加入黑名单，后续筛岗自动跳过该公司。确认前不会生效。";
         return insertIfAbsent(KIND_BLACKLIST_COMPANY, platform, company, jobKey, jobName, reason,
@@ -70,22 +77,50 @@ public class PendingSuggestionService {
     }
 
     /**
-     * AI 判定完全不匹配后建议跳过该岗位。只标记，不删岗、不挡手动投递。
+     * 用户手动标记「建议跳过」该岗位。纯本地入口：不进入打招呼/投递流程，
+     * 不新增平台请求；只标记，不删岗、不挡手动投递。
+     * （本地筛岗的 veto 是硬红线规则判定、并非 AI 返回 false，故不拿它冒充
+     * AI 不匹配信号自动生成，只保留手动标记。）
      *
      * @return 新生成的建议；未生成返回 null
      */
-    public PendingSuggestionEntity suggestAiSkip(
-            String platform, String companyName, String jobKey, String jobName) {
+    public PendingSuggestionEntity suggestSkipManually(
+            String platform, String companyName, String jobKey, String jobName, String note) {
         if (mapper == null) return null;
         String company = trimToNull(companyName);
         String job = trimToNull(jobName);
         if (company == null && job == null) return null;
-        String reason = "AI 判定该岗位与你的背景完全不匹配（返回 false），已跳过本次自动打招呼。"
-                + "岗位未删除，仍可手动投递；确认只是标记已知悉。";
+        String reason = "你手动标记建议跳过该岗位"
+                + (trimToNull(note) != null ? "（备注：" + note.trim() + "）" : "")
+                + "。岗位未删除，仍可手动投递；确认只是标记已知悉。";
         String keyBasis = trimToNull(jobKey) != null ? jobKey.trim()
                 : (company == null ? "" : company) + "|" + (job == null ? "" : job);
-        return insertIfAbsent(KIND_AI_SKIP, platform, company, jobKey, jobName, reason,
-                dedupeKey(KIND_AI_SKIP, keyBasis));
+        return insertIfAbsent(KIND_SKIP_JOB, platform, company, jobKey, jobName, reason,
+                dedupeKey(KIND_SKIP_JOB, keyBasis));
+    }
+
+    /**
+     * 用户手动触发：只读本地已同步沟通快照，把 comm_status=REJECTED 的公司
+     * 生成「建议加入黑名单」待确认项。不触发同步、不新增任何平台请求；
+     * 快照缺公司名的记录跳过，同公司靠 dedupe_key 去重，已拉黑/已忽略不重复生成。
+     *
+     * @return 本次新生成的建议条数
+     */
+    public int scanLocalRejections() {
+        if (mapper == null || snapshotMapper == null) return 0;
+        LambdaQueryWrapper<PlatformCommSnapshotEntity> query = new LambdaQueryWrapper<>();
+        query.eq(PlatformCommSnapshotEntity::getCommStatus, "REJECTED")
+                .isNotNull(PlatformCommSnapshotEntity::getCompanyName);
+        int created = 0;
+        for (PlatformCommSnapshotEntity row : snapshotMapper.selectList(query)) {
+            if (row == null || trimToNull(row.getCompanyName()) == null) continue;
+            PendingSuggestionEntity suggestion = suggestBlacklistFromRejection(
+                    row.getPlatform(), row.getCompanyName(),
+                    trimToNull(row.getMatchedJobKey()) != null ? row.getMatchedJobKey() : row.getExternalJobKey(),
+                    row.getJobName(), row.getCommStatusLabel());
+            if (suggestion != null) created++;
+        }
+        return created;
     }
 
     private PendingSuggestionEntity insertIfAbsent(
@@ -128,7 +163,7 @@ public class PendingSuggestionService {
 
     /**
      * 确认建议。黑名单类：此时才写入现有黑名单，并记录条目是否为本次新建，
-     * 供撤销时只删自己创建的。AI 跳过类：只标记已知悉。
+     * 供撤销时只删自己创建的。建议跳过类：只标记已知悉。
      */
     public PendingSuggestionEntity confirm(Long id) {
         PendingSuggestionEntity entity = requirePending(id);
@@ -136,6 +171,9 @@ public class PendingSuggestionService {
             if (bossService == null) throw new IllegalStateException("黑名单服务不可用，未确认");
             boolean alreadyThere = isAlreadyBlacklisted(entity.getCompanyName());
             boolean created = !alreadyThere && bossService.addBlacklist("company", entity.getCompanyName());
+            if (!alreadyThere && !created) {
+                throw new IllegalStateException("写入黑名单失败，未确认，请重试");
+            }
             entity.setBlacklistCreated(created ? 1 : 0);
         }
         entity.setStatus(STATUS_CONFIRMED);
