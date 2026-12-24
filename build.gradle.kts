@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "com.zeqi"
-version = "1.2.8-beta.3"
+version = "1.2.8-beta.4"
 
 java {
     toolchain { languageVersion.set(JavaLanguageVersion.of(21)) }
