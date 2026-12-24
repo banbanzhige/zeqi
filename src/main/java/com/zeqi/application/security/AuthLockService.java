@@ -110,6 +110,7 @@ public class AuthLockService {
     private final Map<String, FailureTracker> ipFailures = new LinkedHashMap<>();
     private FailureTracker globalFailures = new FailureTracker();
     private final ConcurrentHashMap<String, Set<AsyncContext>> activeAsyncStreams = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Set<AutoCloseable>> activeSessionCloseables = new ConcurrentHashMap<>();
     private volatile boolean initialized;
 
     @Autowired
@@ -318,7 +319,17 @@ public class AuthLockService {
     }
 
     public AuthRequestOutcome authenticateRequestWithDetails(HttpServletRequest request, boolean allowSlidingRefresh) {
-        String rawToken = extractSessionToken(request);
+        return authenticateRawTokenWithDetails(extractSessionToken(request), allowSlidingRefresh);
+    }
+
+    /**
+     * 基于原始 Cookie 请求头校验当前会话（供 WebSocket 握手复用密码锁鉴权）。
+     */
+    public AuthRequestOutcome authenticateCookieHeader(String cookieHeader) {
+        return authenticateRawTokenWithDetails(extractSessionTokenFromHeader(cookieHeader), false);
+    }
+
+    private AuthRequestOutcome authenticateRawTokenWithDetails(String rawToken, boolean allowSlidingRefresh) {
         List<String> revoked = new ArrayList<>();
         AuthRequestOutcome outcome;
         synchronized (stateLock) {
@@ -339,6 +350,27 @@ public class AuthLockService {
         }
         revokeAsyncStreamsForSessions(revoked);
         return outcome;
+    }
+
+    static String extractSessionTokenFromHeader(String cookieHeader) {
+        if (cookieHeader == null || cookieHeader.isBlank()) {
+            return null;
+        }
+        String[] parts = cookieHeader.split(";");
+        for (String part : parts) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            String name = part.substring(0, eq).trim();
+            if (SESSION_COOKIE_NAME.equals(name)) {
+                String value = part.substring(eq + 1).trim();
+                if (!value.isEmpty()) {
+                    return value;
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -467,16 +499,65 @@ public class AuthLockService {
         }
     }
 
+    /**
+     * 登记与当前会话绑定的可关闭长连接（如远程浏览器 WebSocket 隧道），
+     * 在锁屏、改密、下线全部设备、会话过期或超上限踢出时立即关闭。
+     *
+     * @return 取消登记句柄（连接自然关闭时调用以释放引用）
+     */
+    public AutoCloseable registerSessionCloseable(String sessionTokenHash, AutoCloseable resource) {
+        if (resource == null) {
+            return () -> {};
+        }
+        String key = (sessionTokenHash != null && !sessionTokenHash.isBlank())
+                ? sessionTokenHash
+                : UNLOCKED_STREAM_KEY;
+        Set<AutoCloseable> bucket = activeSessionCloseables.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
+        bucket.add(resource);
+
+        if (!isStreamKeyStillAuthorized(key)) {
+            removeSessionCloseable(key, resource);
+            closeQuietly(resource);
+            return () -> {};
+        }
+        return () -> removeSessionCloseable(key, resource);
+    }
+
+    private void removeSessionCloseable(String key, AutoCloseable resource) {
+        Set<AutoCloseable> bucket = activeSessionCloseables.get(key);
+        if (bucket != null) {
+            bucket.remove(resource);
+            if (bucket.isEmpty()) {
+                activeSessionCloseables.remove(key, bucket);
+            }
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable resource) {
+        if (resource == null) {
+            return;
+        }
+        try {
+            resource.close();
+        } catch (Exception ignored) {
+        }
+    }
+
     private void revokeAsyncStreamsForSession(String sessionTokenHash) {
         if (sessionTokenHash == null || sessionTokenHash.isBlank()) {
             return;
         }
         Set<AsyncContext> contexts = activeAsyncStreams.remove(sessionTokenHash);
-        if (contexts == null || contexts.isEmpty()) {
-            return;
+        if (contexts != null && !contexts.isEmpty()) {
+            for (AsyncContext ctx : contexts) {
+                completeAsyncQuietly(ctx);
+            }
         }
-        for (AsyncContext ctx : contexts) {
-            completeAsyncQuietly(ctx);
+        Set<AutoCloseable> closeables = activeSessionCloseables.remove(sessionTokenHash);
+        if (closeables != null && !closeables.isEmpty()) {
+            for (AutoCloseable resource : closeables) {
+                closeQuietly(resource);
+            }
         }
     }
 
@@ -490,6 +571,16 @@ public class AuthLockService {
         }
         for (AsyncContext ctx : toClose) {
             completeAsyncQuietly(ctx);
+        }
+        List<AutoCloseable> resourcesToClose = new ArrayList<>();
+        for (String key : List.copyOf(activeSessionCloseables.keySet())) {
+            Set<AutoCloseable> closeables = activeSessionCloseables.remove(key);
+            if (closeables != null) {
+                resourcesToClose.addAll(closeables);
+            }
+        }
+        for (AutoCloseable resource : resourcesToClose) {
+            closeQuietly(resource);
         }
     }
 

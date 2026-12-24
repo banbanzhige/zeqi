@@ -294,6 +294,7 @@ export default function AboutPanel() {
   const [health, setHealth] = useState<'up' | 'degraded' | 'down' | 'unknown'>('unknown')
   const [backendVersion, setBackendVersion] = useState<string | null>(null)
   const [backendBuildTime, setBackendBuildTime] = useState<string | null>(null)
+  const [backendRunMode, setBackendRunMode] = useState<string | null>(null)
   const [copiedDiag, setCopiedDiag] = useState(false)
   const [copyError, setCopyError] = useState<string | null>(null)
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
@@ -329,6 +330,7 @@ export default function AboutPanel() {
         setHealth(s === 'UP' || s === 'HEALTHY' ? 'up' : s === 'DEGRADED' || s === 'WARN' ? 'degraded' : 'down')
         if (typeof data.version === 'string' && data.version.trim()) setBackendVersion(data.version.trim())
         if (typeof data.buildTime === 'string' && data.buildTime.trim()) setBackendBuildTime(data.buildTime.trim())
+        if (typeof data.runMode === 'string' && data.runMode.trim()) setBackendRunMode(data.runMode.trim().toUpperCase())
       })
       .catch(() => {
         if (!controller.signal.aborted) setHealth('unknown')
@@ -345,9 +347,13 @@ export default function AboutPanel() {
   const backendTag = backendVersion ? formatVersionTag(backendVersion) : null
   const formattedBuildTime = formatBuildTime(backendBuildTime)
 
+  const isServerMode = backendRunMode === 'SERVER'
+
   const healthLabel =
     health === 'up'
-      ? '本机服务运行正常'
+      ? isServerMode
+        ? '容器服务运行正常'
+        : '本机服务运行正常'
       : health === 'degraded'
       ? '服务部分降级'
       : health === 'down'
@@ -429,15 +435,17 @@ export default function AboutPanel() {
             {displayVersion}
           </span>
 
-          <button
-            type="button"
-            disabled={checkingUpdate}
-            onClick={() => void handleQuickCheckUpdate()}
-            className="inline-flex h-7 items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/12 bg-white/85 dark:bg-white/[0.06] px-3 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-primary/45 hover:text-primary disabled:opacity-60 transition-colors shadow-2xs cursor-pointer"
-          >
-            <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
-            <span>{checkingUpdate ? '检查中…' : '检查更新'}</span>
-          </button>
+          {!isServerMode && (
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={() => void handleQuickCheckUpdate()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/12 bg-white/85 dark:bg-white/[0.06] px-3 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-primary/45 hover:text-primary disabled:opacity-60 transition-colors shadow-2xs cursor-pointer"
+            >
+              <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
+              <span>{checkingUpdate ? '检查中…' : '检查更新'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -467,7 +475,9 @@ export default function AboutPanel() {
       <section className={`${cardSurface} divide-y divide-slate-200/70 dark:divide-white/[0.08] overflow-hidden`}>
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
           <div className="min-w-0 space-y-0.5">
-            <div className="text-sm font-medium text-slate-900 dark:text-slate-100">本机运行状态</div>
+            <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+              {isServerMode ? '容器运行状态' : '本机运行状态'}
+            </div>
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
               <span className="inline-flex items-center gap-1.5">
                 <span
@@ -486,7 +496,7 @@ export default function AboutPanel() {
               {formattedBuildTime && (
                 <span className="font-mono text-[11.5px] tabular-nums">构建 {formattedBuildTime}</span>
               )}
-              <span>127.0.0.1 本地存储</span>
+              <span>{isServerMode ? '/data 单卷存储 · 访问密码锁保护' : '127.0.0.1 本地存储'}</span>
             </div>
           </div>
 
@@ -520,6 +530,21 @@ export default function AboutPanel() {
             {copyError && <p role="alert" className="basis-full text-xs text-rose-700 dark:text-rose-300">{copyError}</p>}
           </div>
         </div>
+
+        {isServerMode && (
+          <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
+            <div className="min-w-0 space-y-1">
+              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">Docker 镜像版本升级</div>
+              <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
+                容器形态不走桌面端应用内热更新，升级请执行{' '}
+                <code className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                  docker compose pull &amp;&amp; docker compose up -d
+                </code>
+                （源码自构建请先 <code className="font-mono text-[11px]">git pull &amp;&amp; docker compose build</code>），挂载卷 <code className="font-mono text-[11px]">/data</code> 内数据自动保留。
+              </p>
+            </div>
+          </div>
+        )}
 
         <DiagnosticModeRow />
 
