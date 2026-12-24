@@ -2236,6 +2236,83 @@ class ResumeCenterTest {
                 "无法保证完整性时严禁静默覆盖写库");
     }
 
+    @Test
+    void autoResumeResolutionNeverSelectsAnotherJobsTailoredResumeInSameTrack() throws Exception {
+        Path dbFile = tempDir.resolve("resume_tailored_isolation.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+        new ScoringSchemaInitializer(ds).ensureSchema();
+
+        MybatisConfiguration cfg = new MybatisConfiguration();
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(UserPreferenceProfileMapper.class);
+        cfg.addMapper(UserResumeMapper.class);
+        cfg.addMapper(com.zeqi.application.scoring.mapper.JobTrackMapper.class);
+        cfg.setEnvironment(new Environment("test", new SpringManagedTransactionFactory(), ds));
+        SqlSessionTemplate sql = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(cfg));
+
+        UserResumeMapper resumeMapper = sql.getMapper(UserResumeMapper.class);
+        UserPreferenceProfileMapper profileMapper = sql.getMapper(UserPreferenceProfileMapper.class);
+        var trackMapper = sql.getMapper(com.zeqi.application.scoring.mapper.JobTrackMapper.class);
+
+        PreferenceProfileService profileService = new PreferenceProfileService(profileMapper, null, null);
+        ReflectionTestUtils.setField(profileService, "userResumeMapper", resumeMapper);
+        ZeQiRuntimeProperties runtimeProps = new ZeQiRuntimeProperties();
+        runtimeProps.setDataDir(tempDir.resolve("data_iso").toString());
+        UserResumeService resumeService = new UserResumeService(
+                resumeMapper, profileMapper, extractor, new ResumeParserService(null, null), runtimeProps);
+
+        var master = resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("Boss直聘在线简历")
+                .build());
+        Long masterId = master.resume().getId();
+
+        var track = new com.zeqi.application.scoring.entity.JobTrackEntity();
+        track.setName("运维方向");
+        track.setProfileId(1L);
+        track.setResumeId(masterId);
+        track.setEnabled(1);
+        track.setPriority(1);
+        track.setCreatedAt(java.time.LocalDateTime.now());
+        track.setUpdatedAt(java.time.LocalDateTime.now());
+        trackMapper.insert(track);
+
+        UserResumeEntity otherJobTailored = new UserResumeEntity();
+        otherJobTailored.setTitle("中软国际·运维工程师（长期夜班+可居家办公）（优化建议）");
+        otherJobTailored.setFileName("tailored_438.md");
+        otherJobTailored.setFileExt("md");
+        otherJobTailored.setFileSize(20L);
+        otherJobTailored.setFileSha256("sha-438");
+        otherJobTailored.setRelativePath("tailored/438.md");
+        otherJobTailored.setResumeKind(ResumeModels.KIND_TAILORED);
+        otherJobTailored.setParentResumeId(masterId);
+        otherJobTailored.setTargetPlatform("boss");
+        otherJobTailored.setTargetJobId(438L);
+        otherJobTailored.setTargetTrackId(track.getId());
+        otherJobTailored.setTargetCompanyName("中软国际");
+        otherJobTailored.setExtractionStatus(ResumeModels.EXTRACT_OK);
+        otherJobTailored.setParseMode(ResumeModels.PARSE_AI_STRUCTURED);
+        otherJobTailored.setStructuredMarkdown("# 针对中软国际的定制简历");
+        otherJobTailored.setCreatedAt(java.time.LocalDateTime.now());
+        otherJobTailored.setUpdatedAt(java.time.LocalDateTime.now());
+        resumeMapper.insert(otherJobTailored);
+
+        ResumeResolutionService resolver = new ResumeResolutionService(resumeMapper, resumeService, profileService);
+        resolver.setJobTrackMapperForTesting(trackMapper);
+
+        // 同轨道另一 Boss 岗位（id=1691）自动匹配：绝不可命中 438 的定制版，必须命中轨道母版
+        var otherJobResolved = resolver.resolve(
+                ResumeResolutionService.ResumeContext.forJobAndTrack("boss", 1691L, track.getId(), null, "云网络运维工程师"));
+        assertEquals(masterId, otherJobResolved.resumeId(), "自动匹配绝不可把其他公司的定制简历分配给当前岗位");
+        assertEquals(ResumeResolutionService.SOURCE_TRACK_BOUND, otherJobResolved.source());
+
+        // 对应本岗（id=438）自动匹配：正常命中本岗定制版
+        var ownJobResolved = resolver.resolve(
+                ResumeResolutionService.ResumeContext.forJobAndTrack("boss", 438L, track.getId(), null, "运维工程师"));
+        assertEquals(otherJobTailored.getId(), ownJobResolved.resumeId());
+        assertEquals(ResumeResolutionService.SOURCE_JOB_TAILORED, ownJobResolved.source());
+    }
+
     private static boolean importSuggestion(UserResumeService service, Long parent, ResumeModels.SaveTailoredResumeRequest req) {
         try {
             return service.importJobSuggestion(parent, req);

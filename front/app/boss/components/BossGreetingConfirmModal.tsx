@@ -29,6 +29,9 @@ interface ModalResumeOption {
   fileName: string
   imagePredatesSuggestion?: boolean
   resumeKind?: string
+  targetPlatform?: string | null
+  targetJobId?: number | null
+  targetTrackId?: number | null
 }
 
 export interface GreetingTargetJob {
@@ -389,6 +392,23 @@ export default function BossGreetingConfirmModal({
   const resumeImgExists = Boolean(resumePreview?.hasImage)
   const imageVersion = resumes.find((r) => r.id === resumePreview?.resumeId)
 
+  // 仅展示本岗专属定制版 + 通用母版，彻底隐藏其他公司/其他岗位的单岗定制版，防止误发
+  const currentJobTailoredResumes = resumes
+    .filter(
+      (r) =>
+        (r.resumeKind || "MASTER").toUpperCase() === "TAILORED" &&
+        (r.targetPlatform || "").trim().toLowerCase() === "boss" &&
+        r.targetJobId != null &&
+        Number(r.targetJobId) === Number(job.id)
+    )
+    .sort((a, b) => {
+      const aTrackMatch = resolvedTrackId != null && a.targetTrackId != null && Number(a.targetTrackId) === Number(resolvedTrackId) ? 0 : 1
+      const bTrackMatch = resolvedTrackId != null && b.targetTrackId != null && Number(b.targetTrackId) === Number(resolvedTrackId) ? 0 : 1
+      return aTrackMatch - bTrackMatch
+    })
+  const generalResumes = resumes.filter((r) => (r.resumeKind || "MASTER").toUpperCase() !== "TAILORED")
+  const selectableResumes = [...currentJobTailoredResumes, ...generalResumes]
+
   return createPortal(
     <div
       className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-950/45 dark:bg-black/65 backdrop-blur-[2px] p-4 animate-in fade-in duration-150"
@@ -604,7 +624,7 @@ export default function BossGreetingConfirmModal({
 
           {/* 本次发送行为微调 */}
           <div className="rounded-xl border border-[#d7e0ec]/80 dark:border-white/10 bg-[#f8fafc] dark:bg-[#0d111a]/70 p-3 space-y-2.5 text-xs">
-            {resumes.length > 0 && (
+            {selectableResumes.length > 0 && (
               <div className="space-y-1.5 pb-2 border-b border-slate-200/70 dark:border-white/10">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="flex items-center gap-2 text-foreground font-medium">
@@ -629,9 +649,9 @@ export default function BossGreetingConfirmModal({
                     className="h-7 max-w-[260px] rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-[#141a26] px-2 text-xs text-foreground outline-none focus:border-teal-500 privacy-mask-strong"
                   >
                     <option value="">自动匹配本岗或默认简历</option>
-                    {resumes.map((r) => (
+                    {selectableResumes.map((r) => (
                       <option key={r.id} value={r.id}>
-                        {r.resumeKind === "TAILORED" ? "[定制] " : ""}
+                        {(r.resumeKind || "MASTER").toUpperCase() === "TAILORED" ? "[本岗定制] " : ""}
                         {r.title || r.fileName}
                       </option>
                     ))}

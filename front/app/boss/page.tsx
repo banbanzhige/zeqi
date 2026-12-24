@@ -113,6 +113,7 @@ interface BossResumeOption {
   title: string
   fileName: string
   fileExt: string
+  resumeKind?: string
   hasImageResume?: boolean
   imageUrl?: string | null
   imageSize?: number | null
@@ -2764,12 +2765,22 @@ export default function BossPage() {
                           <option value="">
                             自动跟随「简历中心」全局默认
                           </option>
-                          {bossResumes.map((r) => (
-                            <option key={r.id} value={String(r.id)}>
-                              {r.title || r.fileName}（{r.fileExt.toUpperCase()}
-                              {r.active ? ' · 全局默认' : ''}）
-                            </option>
-                          ))}
+                          {bossResumes
+                            .filter(
+                              (r) =>
+                                (r.resumeKind || 'MASTER').toUpperCase() !== 'TAILORED' ||
+                                (config.defaultResumeId != null && Number(config.defaultResumeId) === Number(r.id))
+                            )
+                            .map((r) => {
+                              const isLegacyTailored = (r.resumeKind || 'MASTER').toUpperCase() === 'TAILORED'
+                              return (
+                                <option key={r.id} value={String(r.id)}>
+                                  {isLegacyTailored ? '[历史单岗定制 · 建议改选母版] ' : ''}
+                                  {r.title || r.fileName}（{r.fileExt.toUpperCase()}
+                                  {r.active ? ' · 全局默认' : ''}）
+                                </option>
+                              )
+                            })}
                         </Select>
                         <p className="text-[11px] text-muted-foreground">
                           选择不同版本会独立隔离其打招呼简介与图片简历，保存配置后对自动投递生效。
