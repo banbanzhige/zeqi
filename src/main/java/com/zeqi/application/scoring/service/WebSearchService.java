@@ -163,26 +163,42 @@ public class WebSearchService {
             }
             long startMs = System.currentTimeMillis();
             try {
-                String systemPrompt = "请使用联网搜索简要回答用户问题，并在回复中引用公开来源。";
-                String userPrompt = "请联网检索并简要说明：中国 AI 大模型招聘市场趋势（限 80 字以内）。";
+                int currentYear = LocalDate.now().getYear();
+                String systemPrompt = "你必须先执行实时联网搜索，再基于最新公开网页简短回答问题，并保留网页来源引用。";
+                String userPrompt = String.format(
+                        "请立即联网检索 %d 年最新公开新闻：中国人工智能大模型行业近期动态或招聘趋势（限 80 字以内）。",
+                        currentYear
+                );
+                String targetBaseUrl = null;
                 AiService.AiChatResult res;
                 if (draft == null) {
-                    res = aiService.sendWebSearchCompletion(systemPrompt, userPrompt, 35);
+                    targetBaseUrl = configService != null ? configService.getConfigValue("BASE_URL") : null;
+                    res = aiService.sendWebSearchCompletion(systemPrompt, userPrompt, 45);
                 } else {
                     if (safeTrim(draft.baseUrl()).isEmpty() || safeTrim(draft.apiKey()).isEmpty() || safeTrim(draft.model()).isEmpty()) {
                         throw new IllegalArgumentException("请先填写当前表单的大模型网关地址、API Key 和模型");
                     }
                     AiService.GatewayConfig gateway = AiService.resolveGateway(configService.getAiGatewaySettings(),
                             draft.baseUrl(), draft.apiKey(), draft.model());
+                    targetBaseUrl = gateway.baseUrl();
                     res = aiService.sendWebSearchCompletionWithConfig(gateway.baseUrl(), gateway.apiKey(), gateway.model(),
-                            draft.proxy(), draft.reasoningEffort(), systemPrompt, userPrompt, 35);
+                            draft.proxy(), draft.reasoningEffort(), systemPrompt, userPrompt, 45);
                 }
                 long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
                 if (!res.webSearchApplied()) {
+                    AiService.NativeWebSearchFailure failure = res.webSearchFailure();
                     resp.put("success", false);
                     resp.put("provider", provider);
                     resp.put("elapsedMs", elapsedMs);
-                    resp.put("message", "当前大模型网关暂不支持模型原生联网协议（已适配 Responses、阿里云百炼通义、智谱 GLM、火山豆包、腾讯混元、百度千帆与 OpenRouter；深度研判时会自动退回纯本地分析，不影响评分，报告内仍支持一键检索知乎/小红书/脉脉/企查查并补充人工背调备注）");
+                    if (failure != null) {
+                        resp.put("failureKind", failure.failureKind());
+                        if (failure.httpStatus() > 0) resp.put("httpStatus", failure.httpStatus());
+                        if (failure.providerErrorCode() != null && !failure.providerErrorCode().isBlank()) {
+                            resp.put("providerErrorCode", failure.providerErrorCode());
+                        }
+                        if (failure.dialect() != null) resp.put("dialect", failure.dialect().name());
+                    }
+                    resp.put("message", buildNativeSearchFailureMessage(failure, targetBaseUrl, elapsedMs));
                     return resp;
                 }
                 List<AiService.WebCitation> usable = res.citations().stream()
@@ -191,6 +207,7 @@ public class WebSearchService {
                     resp.put("success", false);
                     resp.put("provider", provider);
                     resp.put("elapsedMs", elapsedMs);
+                    resp.put("failureKind", AiService.NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED);
                     resp.put("message", "原生联网返回 0 条有效网页引用（为防止编造来源，深度研判时将退回纯本地分析，请检查当前模型与网关是否支持返回溯源链接）");
                     return resp;
                 }
@@ -449,6 +466,245 @@ public class WebSearchService {
             case PROVIDER_LLM_NATIVE -> "模型原生联网";
             default -> "未启用";
         };
+    }
+
+    /**
+     * 将原生联网底层失败信息转译为面向普通用户的简短原因（供公司背调降级提示复用）。
+     */
+    public static String formatNativeSearchFailureBrief(AiService.NativeWebSearchFailure failure) {
+        if (failure == null) return null;
+        if (isZhipuCodingPlanEndpoint(failure.endpoint(), null)
+                && failure.httpStatus() != 401 && failure.httpStatus() != 403) {
+            return "智谱 Coding Plan 接口暂不支持标准对话联网";
+        }
+        String kind = safeTrim(failure.failureKind());
+        if (AiService.NativeWebSearchFailure.KIND_TIMEOUT.equals(kind)
+                || AiService.NativeWebSearchFailure.KIND_BUDGET_EXHAUSTED.equals(kind)) {
+            return "原生联网请求超时";
+        }
+        if (AiService.NativeWebSearchFailure.KIND_NETWORK_ERROR.equals(kind)) {
+            return "大模型网关网络连接异常";
+        }
+        if (AiService.NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED.equals(kind)) {
+            return "模型未触发联网搜索（返回 0 条有效网页引用）";
+        }
+        if (AiService.NativeWebSearchFailure.KIND_EMPTY_RESPONSE.equals(kind)) {
+            return "模型返回空正文";
+        }
+        if (AiService.NativeWebSearchFailure.KIND_HTTP_ERROR.equals(kind)) {
+            int status = failure.httpStatus();
+            String code = safeTrim(failure.providerErrorCode());
+            if (status == 401 || status == 403) {
+                return "API Key 无效或无权限（HTTP " + status + "）";
+            }
+            if ("1309".equals(code)) return "智谱 Coding Plan 套餐已到期";
+            if ("1315".equals(code)) return "智谱 Key 仅限编程套餐，不可直接调用标准联网";
+            if (isQuotaOrBalanceError(failure)) return "账户余额或可用资源包不足";
+            if (status == 429 || "1302".equals(code) || "1308".equals(code)) {
+                return "触发接口频率或并发限流（HTTP 429）";
+            }
+            if (status == 400 || status == 422) {
+                return "网关拒绝联网请求参数（HTTP " + status + "）";
+            }
+            if (status == 404 || status == 405 || status == 501) {
+                return "当前模型网关暂不支持原生联网协议";
+            }
+            if (status >= 500) {
+                return "大模型服务端临时异常（HTTP " + status + "）";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 将原生联网测试失败诊断转译为面向用户的排查建议，同时保留脱敏后的简短网关返回信息方便定位修复。
+     */
+    public static String buildNativeSearchFailureMessage(
+            AiService.NativeWebSearchFailure failure,
+            String targetBaseUrl,
+            long elapsedMs
+    ) {
+        String fallbackUnsupported = "当前大模型网关暂不支持模型原生联网协议（已适配 Responses、阿里云百炼通义、智谱 GLM、火山豆包、腾讯混元、百度千帆与 OpenRouter；深度研判时会自动退回纯本地分析，不影响评分，报告内仍支持一键检索知乎/小红书/脉脉/企查查并补充人工背调备注）";
+        if (failure == null) {
+            return fallbackUnsupported;
+        }
+
+        boolean isZhipu = isZhipuFailure(failure, targetBaseUrl);
+        boolean isZhipuCoding = isZhipuCodingPlanEndpoint(failure.endpoint(), targetBaseUrl);
+        String detail = formatFailureDetail(failure);
+        String detailSuffix = detail.isBlank() ? "" : "（诊断信息：" + detail + "）";
+        String kind = safeTrim(failure.failureKind());
+        int status = failure.httpStatus();
+        String code = safeTrim(failure.providerErrorCode());
+
+        if (AiService.NativeWebSearchFailure.KIND_HTTP_ERROR.equals(kind) && (status == 401 || status == 403)) {
+            if (isZhipu) {
+                return "智谱 API Key 无效、已过期或无当前接口/模型权限（HTTP " + status
+                        + "）。请先点「测试 LLM 连接」核对 Key，并确认没有把开放平台标准 Key 与 Coding Plan 套餐 Key 混用。" + detailSuffix;
+            }
+            return "大模型 API Key 无效、已过期或无当前模型/联网接口权限（HTTP " + status
+                    + "），请先点「测试 LLM 连接」核对 Key 与服务商控制台权限。" + detailSuffix;
+        }
+
+        if (isZhipuCoding && (AiService.NativeWebSearchFailure.KIND_HTTP_ERROR.equals(kind)
+                || AiService.NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED.equals(kind))) {
+            return "检测到当前使用的是智谱 Coding Plan 编程套餐接口（/api/coding/...）。该套餐与开放平台标准按量 API 隔离，通常不支持在对话接口中直接开启标准原生联网；如需使用智谱原生联网，请改用开放平台标准地址 https://open.bigmodel.cn/api/paas/v4 及对应的按量 API Key，否则关闭联网背调开关即可（深度研判会自动退回纯本地分析，不影响评分）。"
+                    + detailSuffix;
+        }
+
+        if (AiService.NativeWebSearchFailure.KIND_TIMEOUT.equals(kind)
+                || AiService.NativeWebSearchFailure.KIND_BUDGET_EXHAUSTED.equals(kind)) {
+            double sec = Math.max(1L, elapsedMs) / 1000.0;
+            return String.format(Locale.ROOT,
+                    "模型原生联网请求超时（已等待 %.1f 秒）。带深度思考的模型（如 GLM-4.5/5 等）叠加联网搜索耗时较长，或当前网络/AI 代理较慢；请稍后重试、切换响应更快的模型，或检查「AI 请求代理」设置（深度研判会自动退回纯本地分析，不影响评分）。",
+                    sec) + detailSuffix;
+        }
+
+        if (AiService.NativeWebSearchFailure.KIND_NETWORK_ERROR.equals(kind)) {
+            return "无法连接到大模型网关，请检查本机网络或「AI 请求代理」设置（国内模型直连一般留空即可）。" + detailSuffix;
+        }
+
+        if (AiService.NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED.equals(kind)) {
+            if (isZhipu) {
+                return "模型已正常响应，但本次返回 0 条有效网页引用（模型未触发搜索或网关未返回网页来源）。请确认当前模型与套餐支持对话联网（部分中转站、Coding Plan 或未开通搜索权限的模型会忽略 web_search 参数）；深度研判时将自动退回纯本地分析，不影响评分。"
+                        + detailSuffix;
+            }
+            return "模型已正常响应，但本次返回 0 条有效网页引用（当前模型或中转网关可能忽略了原生联网参数，或未返回结构化网页来源）。为防编造来源，深度研判时将自动退回纯本地分析，不影响评分。"
+                    + detailSuffix;
+        }
+
+        if (AiService.NativeWebSearchFailure.KIND_EMPTY_RESPONSE.equals(kind)) {
+            return "大模型返回了空正文，原生联网测试未通过（部分深度思考模型可能因思考过程占满输出长度导致正文为空）。请稍后重试或切换其他模型，若持续出现可将此提示截图反馈给我们排查。"
+                    + detailSuffix;
+        }
+
+        if (AiService.NativeWebSearchFailure.KIND_HTTP_ERROR.equals(kind)) {
+            if (isZhipu && "1309".equals(code)) {
+                return "智谱 Coding Plan 套餐已到期或暂不可用，无法执行原生联网测试；请前往智谱控制台续期或改用标准按量 API（深度研判会自动退回纯本地分析，不影响评分）。"
+                        + detailSuffix;
+            }
+            if (isZhipu && "1315".equals(code)) {
+                return "当前智谱 API Key 仅限编程套餐场景，无法直接调用标准原生联网接口；请改用开放平台标准按量 API Key，或关闭联网背调开关（不影响纯本地评分与深度分析）。"
+                        + detailSuffix;
+            }
+            if (isQuotaOrBalanceError(failure)) {
+                if (isZhipu) {
+                    return "智谱账户余额或可用资源包不足，原生联网测试失败。注意：glm-4-flash 等免费模型仅对话免费，原生联网搜索（web_search）需单独按次计费；若你使用的是 Coding Plan 套餐，其额度也与标准按量账户隔离。请检查智谱控制台通用余额，或关闭联网背调（不影响纯本地深度分析）。"
+                            + detailSuffix;
+                }
+                return "大模型账户余额不足或额度已用尽，原生联网测试失败，请检查服务商控制台余额或资源包（深度研判会自动退回纯本地分析，不影响评分）。"
+                        + detailSuffix;
+            }
+            if (status == 429 || "1302".equals(code) || "1308".equals(code)) {
+                return "大模型接口触发频率或并发限制（HTTP 429），请稍等片刻后重试，或检查当前账号的并发与用量上限。" + detailSuffix;
+            }
+            if (status == 400 || status == 422) {
+                return "大模型网关拒绝了原生联网请求参数（HTTP " + status
+                        + "），当前模型版本、套餐或中转站可能不支持该联网参数格式。可尝试切换同服务商的标准联网模型，若确认官方支持请将此提示截图反馈给我们修复（深度研判会自动退回纯本地分析，不影响评分）。"
+                        + detailSuffix;
+            }
+            if (status == 404 || status == 405 || status == 501) {
+                return fallbackUnsupported + (detail.isBlank() ? "" : "（诊断信息：" + detail + "）");
+            }
+            if (status >= 500) {
+                return "大模型服务端暂时异常（HTTP " + status + "），属于上游服务临时波动，请稍后重试。" + detailSuffix;
+            }
+            return "模型原生联网接口返回异常（HTTP " + status + "），请检查模型配置或将此提示截图反馈给我们排查（深度研判会自动退回纯本地分析，不影响评分）。"
+                    + detailSuffix;
+        }
+
+        return "模型原生联网测试未通过，响应异常或当前网关暂不兼容；请检查接口地址与模型名，或将此提示截图反馈给我们排查（深度研判会自动退回纯本地分析，不影响评分）。"
+                + detailSuffix;
+    }
+
+    private static boolean isZhipuFailure(AiService.NativeWebSearchFailure failure, String targetBaseUrl) {
+        if (failure != null && failure.dialect() == AiService.NativeWebSearchDialect.ZHIPU_CHAT) {
+            return true;
+        }
+        return isZhipuHost(failure != null ? failure.endpoint() : null) || isZhipuHost(targetBaseUrl);
+    }
+
+    private static boolean isZhipuHost(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return false;
+        try {
+            String host = URI.create(rawUrl.trim()).getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.ROOT);
+            return lower.equals("bigmodel.cn") || lower.endsWith(".bigmodel.cn")
+                    || lower.equals("z.ai") || lower.endsWith(".z.ai");
+        } catch (Exception ignore) {
+            return false;
+        }
+    }
+
+    private static boolean isZhipuCodingPlanEndpoint(String endpoint, String baseUrl) {
+        return hasCodingPathOnZhipu(endpoint) || hasCodingPathOnZhipu(baseUrl);
+    }
+
+    private static boolean hasCodingPathOnZhipu(String rawUrl) {
+        if (!isZhipuHost(rawUrl)) return false;
+        try {
+            String path = URI.create(rawUrl.trim()).getPath();
+            if (path == null) return false;
+            String lower = path.toLowerCase(Locale.ROOT);
+            return lower.contains("/coding/") || lower.endsWith("/coding");
+        } catch (Exception ignore) {
+            return false;
+        }
+    }
+
+    private static boolean isQuotaOrBalanceError(AiService.NativeWebSearchFailure failure) {
+        if (failure == null) return false;
+        if (failure.httpStatus() == 402) return true;
+        String code = safeTrim(failure.providerErrorCode()).toLowerCase(Locale.ROOT);
+        if ("1113".equals(code) || "insufficient_quota".equals(code) || "arrearage".equals(code)) {
+            return true;
+        }
+        String msg = safeTrim(failure.providerErrorMessage()).toLowerCase(Locale.ROOT);
+        return msg.contains("余额不足")
+                || msg.contains("已欠费")
+                || msg.contains("欠费")
+                || msg.contains("无可用资源包")
+                || msg.contains("insufficient_quota")
+                || msg.contains("insufficient balance")
+                || msg.contains("insufficient credit")
+                || msg.contains("out of credits");
+    }
+
+    private static String dialectDisplayName(AiService.NativeWebSearchDialect dialect) {
+        if (dialect == null) return "";
+        return switch (dialect) {
+            case OPENAI_RESPONSES -> "Responses 联网";
+            case DASHSCOPE_NATIVE -> "阿里云百炼";
+            case ZHIPU_CHAT -> "智谱 GLM";
+            case HUNYUAN_CHAT -> "腾讯混元";
+            case QIANFAN_CHAT -> "百度千帆";
+            case OPENROUTER_CHAT -> "OpenRouter";
+        };
+    }
+
+    private static String formatFailureDetail(AiService.NativeWebSearchFailure failure) {
+        if (failure == null) return "";
+        List<String> parts = new ArrayList<>();
+        String dialectLabel = dialectDisplayName(failure.dialect());
+        if (!dialectLabel.isBlank()) {
+            parts.add(dialectLabel);
+        }
+        if (failure.httpStatus() > 0 && AiService.NativeWebSearchFailure.KIND_HTTP_ERROR.equals(failure.failureKind())) {
+            StringBuilder statusPart = new StringBuilder("HTTP ").append(failure.httpStatus());
+            String code = safeTrim(failure.providerErrorCode());
+            if (!code.isBlank()) {
+                statusPart.append(" / 错误码 ").append(code);
+            }
+            parts.add(statusPart.toString());
+        }
+        String msg = safeTrim(failure.providerErrorMessage());
+        String header = String.join(" · ", parts);
+        if (msg.isBlank()) {
+            return header;
+        }
+        String shortMsg = truncate(msg, 120);
+        return header.isBlank() ? shortMsg : (header + "：" + shortMsg);
     }
 
     private static String safeTrim(String s) {

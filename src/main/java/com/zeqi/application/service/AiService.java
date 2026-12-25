@@ -13,13 +13,19 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.IOException;
+import java.net.ConnectException;
 import java.net.InetSocketAddress;
+import java.net.NoRouteToHostException;
 import java.net.ProxySelector;
+import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import javax.net.ssl.SSLHandshakeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -58,6 +64,9 @@ public class AiService {
     private static final Pattern API_VERSION_SEGMENT_PATTERN = Pattern.compile("(?i)(?:^|/)v\\d+(?:[a-z0-9._-]*)?(?:/|$)");
     private static final Pattern CODE_FENCE_START = Pattern.compile("(?is)^\\s*```(?:json)?\\s*");
     private static final Pattern CODE_FENCE_END = Pattern.compile("(?is)\\s*```\\s*$");
+    private static final Pattern ZHIPU_PARAM_ERROR_CODE_PATTERN = Pattern.compile("\"code\"\\s*:\\s*\"?(?:1210|1214)\"?");
+    private static final Pattern SECRET_REDACT_PATTERN = Pattern.compile("(?i)(bearer\\s+\\S+|\\bsk-[a-z0-9_-]{8,}|(?:api[_-]?key|token|secret)\\s*[=:]\\s*[^\\s,;\"'}]+)");
+    private static final Pattern HTML_TAG_PATTERN = Pattern.compile("<[^>]+>");
 
     private final ConfigService configService;
     private final AiMapper aiMapper;
@@ -105,6 +114,39 @@ public class AiService {
         }
     }
 
+    public record NativeWebSearchFailure(
+            NativeWebSearchDialect dialect,
+            String endpoint,
+            int httpStatus,
+            String providerErrorCode,
+            String providerErrorMessage,
+            String failureKind
+    ) {
+        public static final String KIND_HTTP_ERROR = "HTTP_ERROR";
+        public static final String KIND_NO_SEARCH_TRIGGERED = "NO_SEARCH_TRIGGERED";
+        public static final String KIND_TIMEOUT = "TIMEOUT";
+        public static final String KIND_NETWORK_ERROR = "NETWORK_ERROR";
+        public static final String KIND_EMPTY_RESPONSE = "EMPTY_RESPONSE";
+        public static final String KIND_PARSE_ERROR = "PARSE_ERROR";
+        public static final String KIND_BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED";
+        public static final String KIND_INTERRUPTED = "INTERRUPTED";
+        public static final String KIND_UNKNOWN = "UNKNOWN";
+
+        public static NativeWebSearchFailure budgetExhausted(NativeWebSearchDialect dialect, String endpoint) {
+            return new NativeWebSearchFailure(dialect, endpoint, -1, "", "", KIND_BUDGET_EXHAUSTED);
+        }
+    }
+
+    private record DialectAttempt(AiChatResult result, NativeWebSearchFailure failure, String endpoint) {
+        static DialectAttempt succeeded(AiChatResult result) {
+            return new DialectAttempt(result, null, result != null ? result.endpointUsed() : "");
+        }
+
+        static DialectAttempt failed(NativeWebSearchFailure failure) {
+            return new DialectAttempt(null, failure, failure != null ? failure.endpoint() : "");
+        }
+    }
+
     public record AiChatResult(
             String content,
             String modelUsed,
@@ -115,7 +157,8 @@ public class AiService {
             long elapsedMs,
             String reasoningEffortApplied,
             boolean webSearchApplied,
-            List<WebCitation> citations
+            List<WebCitation> citations,
+            NativeWebSearchFailure webSearchFailure
     ) {
         public AiChatResult(
                 String content,
@@ -126,7 +169,7 @@ public class AiService {
                 int totalTokens,
                 long elapsedMs
         ) {
-            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, null, false, List.of());
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, null, false, List.of(), null);
         }
 
         public AiChatResult(
@@ -139,7 +182,23 @@ public class AiService {
                 long elapsedMs,
                 String reasoningEffortApplied
         ) {
-            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, reasoningEffortApplied, false, List.of());
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, reasoningEffortApplied, false, List.of(), null);
+        }
+
+        public AiChatResult(
+                String content,
+                String modelUsed,
+                String endpointUsed,
+                int promptTokens,
+                int completionTokens,
+                int totalTokens,
+                long elapsedMs,
+                String reasoningEffortApplied,
+                boolean webSearchApplied,
+                List<WebCitation> citations
+        ) {
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens,
+                    elapsedMs, reasoningEffortApplied, webSearchApplied, citations, null);
         }
     }
 
@@ -190,51 +249,68 @@ public class AiService {
 
         List<NativeWebSearchDialect> plan = resolveNativeWebSearchPlan(baseUrl, trimmedModel);
         AiChatResult bestNoCitationResult = null;
+        List<NativeWebSearchFailure> failures = new ArrayList<>();
         String lastEndpoint = buildResponsesEndpoint(baseUrl);
 
         for (NativeWebSearchDialect dialect : plan) {
             if (Thread.currentThread().isInterrupted()) {
                 log.warn("模型原生联网线程已中断，停止尝试后续协议: model={}", trimmedModel);
+                failures.add(new NativeWebSearchFailure(dialect, lastEndpoint, -1, "", "", NativeWebSearchFailure.KIND_INTERRUPTED));
                 break;
             }
             if (remainingTimeoutSeconds(deadlineNanos, effectiveTimeout) <= 0) {
                 log.warn("模型原生联网总超时预算已耗尽，停止尝试后续协议: dialect={}, model={}", dialect, trimmedModel);
+                failures.add(NativeWebSearchFailure.budgetExhausted(dialect, lastEndpoint));
                 break;
             }
+            String dialectEndpoint = endpointForDialect(dialect, baseUrl);
+            if (dialectEndpoint != null && !dialectEndpoint.isBlank()) {
+                lastEndpoint = dialectEndpoint;
+            }
             try {
-                AiChatResult attempt = executeNativeWebSearchDialect(
+                DialectAttempt attempt = executeNativeWebSearchDialect(
                         dialect, baseUrl, trimmedKey, trimmedModel, overrideProxy, normalizedEffort,
                         systemPrompt, userPrompt, effectiveTimeout, startMs, deadlineNanos
                 );
-                if (attempt != null && attempt.endpointUsed() != null && !attempt.endpointUsed().isBlank()) {
-                    lastEndpoint = attempt.endpointUsed();
+                if (attempt != null && attempt.endpoint() != null && !attempt.endpoint().isBlank()) {
+                    lastEndpoint = attempt.endpoint();
                 }
-                if (attempt != null && attempt.webSearchApplied()) {
-                    if (!attempt.citations().isEmpty()) {
-                        return attempt;
+                AiChatResult result = attempt != null ? attempt.result() : null;
+                if (result != null && result.webSearchApplied()) {
+                    if (!result.citations().isEmpty()) {
+                        return result;
                     }
                     if (bestNoCitationResult == null) {
-                        bestNoCitationResult = attempt;
+                        bestNoCitationResult = result;
                     }
+                } else if (attempt != null && attempt.failure() != null) {
+                    failures.add(attempt.failure());
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 log.warn("模型原生联网调用被中断，立即终止后续协议尝试: dialect={}, model={}", dialect, trimmedModel);
+                failures.add(new NativeWebSearchFailure(dialect, lastEndpoint, -1, "", "", NativeWebSearchFailure.KIND_INTERRUPTED));
                 break;
             } catch (Exception e) {
                 if (Thread.currentThread().isInterrupted()) {
                     log.warn("模型原生联网调用期间线程被中断，立即终止后续协议尝试: dialect={}, model={}", dialect, trimmedModel);
+                    failures.add(new NativeWebSearchFailure(dialect, lastEndpoint, -1, "", "", NativeWebSearchFailure.KIND_INTERRUPTED));
                     break;
                 }
                 log.warn("模型原生联网协议调用异常 (dialect={}, model={}): {}", dialect, trimmedModel, e.getMessage());
+                failures.add(classifyNativeSearchException(dialect, lastEndpoint, trimmedKey, e));
             }
         }
 
         if (bestNoCitationResult != null) {
             return bestNoCitationResult;
         }
-        return new AiChatResult("", trimmedModel, lastEndpoint, -1, -1, -1,
-                Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of());
+        NativeWebSearchFailure primaryFailure = selectPrimaryFailure(failures);
+        String finalEndpoint = primaryFailure != null && primaryFailure.endpoint() != null && !primaryFailure.endpoint().isBlank()
+                ? primaryFailure.endpoint()
+                : lastEndpoint;
+        return new AiChatResult("", trimmedModel, finalEndpoint, -1, -1, -1,
+                Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of(), primaryFailure);
     }
 
     /**
@@ -325,7 +401,7 @@ public class AiService {
         return new RawJsonResponse(resp.statusCode(), resp.body());
     }
 
-    private AiChatResult executeNativeWebSearchDialect(
+    private DialectAttempt executeNativeWebSearchDialect(
             NativeWebSearchDialect dialect,
             String baseUrl,
             String apiKey,
@@ -354,7 +430,42 @@ public class AiService {
         };
     }
 
-    private AiChatResult executeOpenAiResponsesWebSearch(
+    private String endpointForDialect(NativeWebSearchDialect dialect, String baseUrl) {
+        return switch (dialect) {
+            case OPENAI_RESPONSES -> buildResponsesEndpoint(baseUrl);
+            case DASHSCOPE_NATIVE -> buildDashScopeNativeEndpoint(baseUrl);
+            case ZHIPU_CHAT, HUNYUAN_CHAT, QIANFAN_CHAT, OPENROUTER_CHAT -> buildChatCompletionsEndpoint(baseUrl);
+        };
+    }
+
+    private DialectAttempt finalizeNativeSearchAttempt(
+            NativeWebSearchDialect dialect,
+            String endpoint,
+            String apiKey,
+            RawJsonResponse resp,
+            boolean isResponses,
+            String model,
+            long startMs,
+            String appliedEffort,
+            String logLabel
+    ) {
+        if (resp == null) {
+            return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(dialect, endpoint));
+        }
+        if (resp.statusCode() == 200) {
+            AiChatResult parsed = parseSuccessResponse(resp.body(), endpoint, isResponses, model, startMs, appliedEffort, true);
+            if (parsed.webSearchApplied()) {
+                return DialectAttempt.succeeded(parsed);
+            }
+            return DialectAttempt.failed(new NativeWebSearchFailure(
+                    dialect, endpoint, 200, "", "", NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED));
+        }
+        log.warn("{}返回非 200 (status={}, endpoint={}): {}",
+                logLabel, resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return DialectAttempt.failed(buildHttpFailure(dialect, endpoint, apiKey, resp.statusCode(), resp.body()));
+    }
+
+    private DialectAttempt executeOpenAiResponsesWebSearch(
             String baseUrl,
             String apiKey,
             String model,
@@ -369,23 +480,21 @@ public class AiService {
         String endpoint = buildResponsesEndpoint(baseUrl);
         JSONObject payload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, reasoningEffort);
         RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
-        if (resp == null) return null;
+        if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.OPENAI_RESPONSES, endpoint));
         String appliedEffort = reasoningEffort;
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
             JSONObject plainPayload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, null);
-            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, plainPayload, deadlineNanos, maxTimeoutSeconds);
-            if (resp == null) return null;
-            appliedEffort = null;
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, plainPayload, deadlineNanos, maxTimeoutSeconds);
+            if (retryResp != null) {
+                resp = retryResp;
+                appliedEffort = null;
+            }
         }
-        if (resp.statusCode() == 200) {
-            return parseSuccessResponse(resp.body(), endpoint, true, model, startMs, appliedEffort, true);
-        }
-        log.warn("Responses 原生联网接口未启用或返回非 200 (status={}, endpoint={}): {}",
-                resp.statusCode(), endpoint, truncate(resp.body(), 320));
-        return null;
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.OPENAI_RESPONSES, endpoint, apiKey, resp,
+                true, model, startMs, appliedEffort, "Responses 原生联网接口未启用或");
     }
 
-    private AiChatResult executeDashScopeNativeWebSearch(
+    private DialectAttempt executeDashScopeNativeWebSearch(
             String baseUrl,
             String apiKey,
             String model,
@@ -398,27 +507,26 @@ public class AiService {
     ) throws Exception {
         String endpoint = buildDashScopeNativeEndpoint(baseUrl);
         if (endpoint == null) {
-            return null;
+            return DialectAttempt.failed(new NativeWebSearchFailure(
+                    NativeWebSearchDialect.DASHSCOPE_NATIVE, "", -1, "", "无法构建百炼原生联网接口地址", NativeWebSearchFailure.KIND_UNKNOWN));
         }
         boolean disableThinking = isQwenThinkingSensitiveModel(model);
         JSONObject payload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, true, disableThinking);
         RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
-        if (resp == null) return null;
+        if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.DASHSCOPE_NATIVE, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isDashScopeRetryableParamError(resp.body())) {
             boolean needDisableThinking = disableThinking || mentionsEnableThinkingError(resp.body());
             JSONObject retryPayload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, false, needDisableThinking);
-            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
-            if (resp == null) return null;
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (retryResp != null) {
+                resp = retryResp;
+            }
         }
-        if (resp.statusCode() == 200) {
-            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
-        }
-        log.warn("阿里云百炼原生联网接口返回非 200 (status={}, endpoint={}): {}",
-                resp.statusCode(), endpoint, truncate(resp.body(), 320));
-        return null;
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.DASHSCOPE_NATIVE, endpoint, apiKey, resp,
+                false, model, startMs, null, "阿里云百炼原生联网接口");
     }
 
-    private AiChatResult executeZhipuWebSearch(
+    private DialectAttempt executeZhipuWebSearch(
             String baseUrl,
             String apiKey,
             String model,
@@ -432,21 +540,19 @@ public class AiService {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, true);
         RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
-        if (resp == null) return null;
-        if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
+        if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.ZHIPU_CHAT, endpoint));
+        if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isZhipuRetryableSearchParamError(resp.body())) {
             JSONObject retryPayload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, false);
-            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
-            if (resp == null) return null;
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (retryResp != null) {
+                resp = retryResp;
+            }
         }
-        if (resp.statusCode() == 200) {
-            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
-        }
-        log.warn("智谱 GLM 原生联网接口返回非 200 (status={}, endpoint={}): {}",
-                resp.statusCode(), endpoint, truncate(resp.body(), 320));
-        return null;
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.ZHIPU_CHAT, endpoint, apiKey, resp,
+                false, model, startMs, null, "智谱 GLM 原生联网接口");
     }
 
-    private AiChatResult executeHunyuanWebSearch(
+    private DialectAttempt executeHunyuanWebSearch(
             String baseUrl,
             String apiKey,
             String model,
@@ -460,21 +566,19 @@ public class AiService {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, true);
         RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
-        if (resp == null) return null;
+        if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.HUNYUAN_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
             JSONObject retryPayload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, false);
-            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
-            if (resp == null) return null;
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (retryResp != null) {
+                resp = retryResp;
+            }
         }
-        if (resp.statusCode() == 200) {
-            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
-        }
-        log.warn("腾讯混元原生联网接口返回非 200 (status={}, endpoint={}): {}",
-                resp.statusCode(), endpoint, truncate(resp.body(), 320));
-        return null;
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.HUNYUAN_CHAT, endpoint, apiKey, resp,
+                false, model, startMs, null, "腾讯混元原生联网接口");
     }
 
-    private AiChatResult executeQianfanWebSearch(
+    private DialectAttempt executeQianfanWebSearch(
             String baseUrl,
             String apiKey,
             String model,
@@ -488,21 +592,19 @@ public class AiService {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, true);
         RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
-        if (resp == null) return null;
+        if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.QIANFAN_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
             JSONObject retryPayload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, false);
-            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
-            if (resp == null) return null;
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            if (retryResp != null) {
+                resp = retryResp;
+            }
         }
-        if (resp.statusCode() == 200) {
-            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
-        }
-        log.warn("百度千帆原生联网接口返回非 200 (status={}, endpoint={}): {}",
-                resp.statusCode(), endpoint, truncate(resp.body(), 320));
-        return null;
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.QIANFAN_CHAT, endpoint, apiKey, resp,
+                false, model, startMs, null, "百度千帆原生联网接口");
     }
 
-    private AiChatResult executeOpenRouterWebSearch(
+    private DialectAttempt executeOpenRouterWebSearch(
             String baseUrl,
             String apiKey,
             String model,
@@ -516,18 +618,174 @@ public class AiService {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, false);
         RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
-        if (resp == null) return null;
+        if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.OPENROUTER_CHAT, endpoint));
         if (resp.statusCode() == 400 || resp.statusCode() == 422) {
             JSONObject legacyPayload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, true);
-            resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, legacyPayload, deadlineNanos, maxTimeoutSeconds);
-            if (resp == null) return null;
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, legacyPayload, deadlineNanos, maxTimeoutSeconds);
+            if (retryResp != null) {
+                resp = retryResp;
+            }
         }
-        if (resp.statusCode() == 200) {
-            return parseSuccessResponse(resp.body(), endpoint, false, model, startMs, null, true);
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.OPENROUTER_CHAT, endpoint, apiKey, resp,
+                false, model, startMs, null, "OpenRouter 原生联网接口");
+    }
+
+    private static boolean isZhipuRetryableSearchParamError(String body) {
+        if (body == null) return false;
+        return isParameterCompatibilityError(body) || body.toLowerCase(Locale.ROOT).contains("search_engine");
+    }
+
+    private static NativeWebSearchFailure buildHttpFailure(
+            NativeWebSearchDialect dialect,
+            String endpoint,
+            String apiKey,
+            int statusCode,
+            String rawBody
+    ) {
+        String errorCode = "";
+        String errorMessage = "";
+        if (rawBody != null && !rawBody.isBlank()) {
+            String trimmed = rawBody.trim();
+            if (trimmed.startsWith("{")) {
+                try {
+                    JSONObject root = new JSONObject(trimmed);
+                    JSONObject errObj = root.optJSONObject("error");
+                    if (errObj != null) {
+                        errorCode = firstNonBlank(optScalarString(errObj, "code"), optScalarString(errObj, "type"));
+                        errorMessage = firstNonBlank(optScalarString(errObj, "message"), optScalarString(errObj, "msg"));
+                    } else if (root.opt("error") instanceof String errStr && !errStr.isBlank()) {
+                        errorMessage = errStr;
+                    }
+                    if (errorCode == null || errorCode.isBlank()) {
+                        errorCode = firstNonBlank(optScalarString(root, "code"), optScalarString(root, "error_code"));
+                    }
+                    if (errorMessage == null || errorMessage.isBlank()) {
+                        errorMessage = firstNonBlank(
+                                optScalarString(root, "message"),
+                                firstNonBlank(optScalarString(root, "error_msg"),
+                                        firstNonBlank(optScalarString(root, "msg"), optScalarString(root, "detail")))
+                        );
+                    }
+                } catch (Exception ignore) {
+                    errorMessage = trimmed;
+                }
+            } else {
+                errorMessage = trimmed;
+            }
         }
-        log.warn("OpenRouter 原生联网接口返回非 200 (status={}, endpoint={}): {}",
-                resp.statusCode(), endpoint, truncate(resp.body(), 320));
+        return new NativeWebSearchFailure(
+                dialect,
+                endpoint != null ? endpoint : "",
+                statusCode,
+                sanitizeDiagnosticText(errorCode, apiKey, 40),
+                sanitizeDiagnosticText(errorMessage, apiKey, 160),
+                NativeWebSearchFailure.KIND_HTTP_ERROR
+        );
+    }
+
+    private static NativeWebSearchFailure classifyNativeSearchException(
+            NativeWebSearchDialect dialect,
+            String endpoint,
+            String apiKey,
+            Exception e
+    ) {
+        String kind;
+        String msg = e != null ? e.getMessage() : "";
+        if (hasCauseOfType(e, HttpTimeoutException.class, SocketTimeoutException.class, TimeoutException.class)) {
+            kind = NativeWebSearchFailure.KIND_TIMEOUT;
+        } else if (hasCauseOfType(e, UnknownHostException.class, ConnectException.class, NoRouteToHostException.class,
+                SSLHandshakeException.class, IOException.class)) {
+            kind = NativeWebSearchFailure.KIND_NETWORK_ERROR;
+        } else if (msg != null && msg.contains("AI 返回内容为空")) {
+            kind = NativeWebSearchFailure.KIND_EMPTY_RESPONSE;
+        } else if (e instanceof org.json.JSONException) {
+            kind = NativeWebSearchFailure.KIND_PARSE_ERROR;
+        } else {
+            kind = NativeWebSearchFailure.KIND_UNKNOWN;
+        }
+        return new NativeWebSearchFailure(
+                dialect,
+                endpoint != null ? endpoint : "",
+                -1,
+                "",
+                sanitizeDiagnosticText(msg, apiKey, 160),
+                kind
+        );
+    }
+
+    private static NativeWebSearchFailure selectPrimaryFailure(List<NativeWebSearchFailure> failures) {
+        if (failures == null || failures.isEmpty()) return null;
+        NativeWebSearchFailure best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (NativeWebSearchFailure candidate : failures) {
+            if (candidate == null) continue;
+            int score = failurePriority(candidate);
+            if (score > bestScore) {
+                bestScore = score;
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
+    private static int failurePriority(NativeWebSearchFailure f) {
+        if (f == null) return Integer.MIN_VALUE;
+        if (NativeWebSearchFailure.KIND_HTTP_ERROR.equals(f.failureKind())) {
+            int status = f.httpStatus();
+            if (status == 401 || status == 402 || status == 403 || status == 429) return 100;
+            if (status == 400 || status == 422) return 80;
+            if (status >= 500 && status != 501) return 70;
+            if (status == 404 || status == 405 || status == 501) return 20;
+            return 60;
+        }
+        return switch (f.failureKind()) {
+            case NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED -> 90;
+            case NativeWebSearchFailure.KIND_EMPTY_RESPONSE -> 85;
+            case NativeWebSearchFailure.KIND_TIMEOUT -> 65;
+            case NativeWebSearchFailure.KIND_NETWORK_ERROR -> 60;
+            case NativeWebSearchFailure.KIND_PARSE_ERROR, NativeWebSearchFailure.KIND_UNKNOWN -> 50;
+            case NativeWebSearchFailure.KIND_BUDGET_EXHAUSTED, NativeWebSearchFailure.KIND_INTERRUPTED -> 10;
+            default -> 40;
+        };
+    }
+
+    private static String optScalarString(JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null;
+        Object val = obj.opt(key);
+        if (val instanceof String s) {
+            return s.isBlank() ? null : s.trim();
+        }
+        if (val instanceof Number || val instanceof Boolean) {
+            return String.valueOf(val);
+        }
         return null;
+    }
+
+    private static String sanitizeDiagnosticText(String raw, String apiKey, int maxLen) {
+        if (raw == null || raw.isBlank()) return "";
+        String cleaned = raw.trim();
+        if (cleaned.startsWith("<")) {
+            cleaned = HTML_TAG_PATTERN.matcher(cleaned).replaceAll(" ");
+        }
+        if (apiKey != null && apiKey.trim().length() >= 6) {
+            cleaned = cleaned.replace(apiKey.trim(), "[已隐藏密钥]");
+        }
+        cleaned = SECRET_REDACT_PATTERN.matcher(cleaned).replaceAll("[已隐藏密钥]");
+        cleaned = cleaned.replaceAll("\\s+", " ").trim();
+        return truncate(cleaned, maxLen);
+    }
+
+    @SafeVarargs
+    private static boolean hasCauseOfType(Throwable t, Class<? extends Throwable>... types) {
+        Throwable cursor = t;
+        int depth = 0;
+        while (cursor != null && depth++ < 8) {
+            for (Class<? extends Throwable> type : types) {
+                if (type.isInstance(cursor)) return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     public static JSONObject buildWebSearchResponsesPayload(
@@ -2110,9 +2368,12 @@ public class AiService {
                 || s.contains("无效参数")
                 || s.contains("参数无效")
                 || s.contains("参数错误")
+                || s.contains("参数有误")
                 || s.contains("非法参数")
+                || s.contains("参数非法")
                 || s.contains("未知参数")
-                || s.contains("不允许的参数");
+                || s.contains("不允许的参数")
+                || ZHIPU_PARAM_ERROR_CODE_PATTERN.matcher(body).find();
     }
 
     private static boolean shouldTryFallbackEndpoint(int status, String body) {

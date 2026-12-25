@@ -7,8 +7,10 @@ import com.zeqi.application.service.ConfigService;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
+import java.net.http.HttpTimeoutException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -542,12 +544,152 @@ class DomesticNativeWebSearchTest {
         assertEquals(1, orRes.citations().size());
         assertEquals("这是 OpenRouter 返回的正文摘录", orRes.citations().get(0).snippet());
 
-        // 3. 纯对话接口（如 DeepSeek）：404 安全降级为 webSearchApplied=false，不抛异常
+        // 3. 纯对话接口（如 DeepSeek）：404 安全降级为 webSearchApplied=false，不抛异常，并保留诊断详情
         ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) ->
                 new AiService.RawJsonResponse(404, "{\"error\":\"responses endpoint unsupported\"}"));
         AiService.AiChatResult unsupported = ai.sendWebSearchCompletionWithConfig(
                 "https://api.deepseek.com/v1", "sk-ds", "deepseek-chat", null, null, "sys", "usr", 30);
         assertFalse(unsupported.webSearchApplied());
         assertTrue(unsupported.citations().isEmpty());
+        assertNotNull(unsupported.webSearchFailure());
+        assertEquals(404, unsupported.webSearchFailure().httpStatus());
+    }
+
+    @Test
+    void zhipuChineseParamErrors1210And1214TriggerSearchEngineFallbackRetry() {
+        AiService ai = new AiService(mock(ConfigService.class), null);
+
+        // 1. 智谱 1210：「API 调用参数有误，请检查文档。」应触发去掉 search_engine 的重试
+        AtomicInteger calls1210 = new AtomicInteger();
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) -> {
+            int n = calls1210.incrementAndGet();
+            JSONObject wsCfg = payload.getJSONArray("tools").getJSONObject(0).getJSONObject("web_search");
+            if (n == 1) {
+                assertEquals("search_std", wsCfg.getString("search_engine"));
+                return new AiService.RawJsonResponse(400, "{\"error\":{\"code\":\"1210\",\"message\":\"API 调用参数有误，请检查文档。\"}}");
+            }
+            assertFalse(wsCfg.has("search_engine"));
+            return new AiService.RawJsonResponse(200, """
+                    {
+                      "choices": [{"message": {"role": "assistant", "content": "已联网回答"}}],
+                      "web_search": [{"title": "来源1210", "link": "https://example.com/1210", "content": "摘要"}]
+                    }
+                    """);
+        });
+        AiService.AiChatResult res1210 = ai.sendWebSearchCompletionWithConfig(
+                "https://open.bigmodel.cn/api/paas/v4", "sk-zhipu", "glm-4.5", null, null, "sys", "usr", 30);
+        assertTrue(res1210.webSearchApplied());
+        assertEquals(2, calls1210.get());
+        assertEquals(1, res1210.citations().size());
+
+        // 2. 智谱 1214：「search_engine 参数非法。请检查文档。」同样应触发降级重试
+        AtomicInteger calls1214 = new AtomicInteger();
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) -> {
+            int n = calls1214.incrementAndGet();
+            JSONObject wsCfg = payload.getJSONArray("tools").getJSONObject(0).getJSONObject("web_search");
+            if (n == 1) {
+                assertEquals("search_std", wsCfg.getString("search_engine"));
+                return new AiService.RawJsonResponse(400, "{\"error\":{\"code\":\"1214\",\"message\":\"search_engine 参数非法。请检查文档。\"}}");
+            }
+            assertFalse(wsCfg.has("search_engine"));
+            return new AiService.RawJsonResponse(200, """
+                    {
+                      "choices": [{"message": {"role": "assistant", "content": "已联网回答"}}],
+                      "web_search": [{"title": "来源1214", "link": "https://example.com/1214", "content": "摘要"}]
+                    }
+                    """);
+        });
+        AiService.AiChatResult res1214 = ai.sendWebSearchCompletionWithConfig(
+                "https://open.bigmodel.cn/api/paas/v4", "sk-zhipu", "glm-4.7", null, null, "sys", "usr", 30);
+        assertTrue(res1214.webSearchApplied());
+        assertEquals(2, calls1214.get());
+        assertEquals(1, res1214.citations().size());
+    }
+
+    @Test
+    void testSearchSurfacesActionableDiagnosticsForGlmCodingPlanBalanceAuthTimeoutAndNoCitations() {
+        ConfigService configService = mock(ConfigService.class);
+        AiService ai = new AiService(configService, null);
+        WebSearchService ws = new WebSearchService(configService);
+        ws.setAiServiceForTesting(ai);
+
+        // 1. 智谱 Coding Plan 专属地址：明确告知与标准按量 API 隔离
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) ->
+                new AiService.RawJsonResponse(400, "{\"error\":{\"code\":\"1210\",\"message\":\"API 调用参数有误，请检查文档。\"}}"));
+        Map<String, Object> codingRes = ws.testSearch(WebSearchService.PROVIDER_LLM_NATIVE, null,
+                new WebSearchService.NativeSearchConfig("https://open.bigmodel.cn/api/coding/paas/v4", "zhipu-coding-key", "glm-4.7", "", "auto"));
+        assertEquals(false, codingRes.get("success"));
+        assertEquals(400, codingRes.get("httpStatus"));
+        assertEquals("1210", codingRes.get("providerErrorCode"));
+        String codingMsg = String.valueOf(codingRes.get("message"));
+        assertTrue(codingMsg.contains("Coding Plan"), codingMsg);
+        assertTrue(codingMsg.contains("open.bigmodel.cn/api/paas/v4"), codingMsg);
+        assertTrue(codingMsg.contains("1210"), codingMsg);
+
+        // 2. 智谱免费 Flash 零余额触发 1113：提示联网搜索单独计费与余额排查
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) ->
+                new AiService.RawJsonResponse(429, "{\"error\":{\"code\":\"1113\",\"message\":\"余额不足或无可用资源包，请充值。\"}}"));
+        Map<String, Object> balanceRes = ws.testSearch(WebSearchService.PROVIDER_LLM_NATIVE, null,
+                new WebSearchService.NativeSearchConfig("https://open.bigmodel.cn/api/paas/v4", "zhipu-std-key", "glm-4-flash", "", "auto"));
+        assertEquals(false, balanceRes.get("success"));
+        assertEquals(429, balanceRes.get("httpStatus"));
+        assertEquals("1113", balanceRes.get("providerErrorCode"));
+        String balanceMsg = String.valueOf(balanceRes.get("message"));
+        assertTrue(balanceMsg.contains("余额"), balanceMsg);
+        assertTrue(balanceMsg.contains("按次计费"), balanceMsg);
+        assertTrue(balanceMsg.contains("1113"), balanceMsg);
+
+        // 3. 智谱 HTTP 200 但模型未触发搜索返回空引用：给出 0 条有效网页引用说明而非笼统“不支持”
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) ->
+                new AiService.RawJsonResponse(200, """
+                        {"choices": [{"message": {"role": "assistant", "content": "直接回答但没联网"}}]}
+                        """));
+        Map<String, Object> noSearchRes = ws.testSearch(WebSearchService.PROVIDER_LLM_NATIVE, null,
+                new WebSearchService.NativeSearchConfig("https://open.bigmodel.cn/api/paas/v4", "zhipu-std-key", "glm-4.5", "", "auto"));
+        assertEquals(false, noSearchRes.get("success"));
+        assertEquals(AiService.NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED, noSearchRes.get("failureKind"));
+        String noSearchMsg = String.valueOf(noSearchRes.get("message"));
+        assertTrue(noSearchMsg.contains("0 条有效网页引用"), noSearchMsg);
+        assertTrue(noSearchMsg.contains("智谱 GLM"), noSearchMsg);
+
+        // 4. 鉴权失败（HTTP 401）且上游原文回显密钥：必须自动脱敏，严禁泄漏 API Key
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) ->
+                new AiService.RawJsonResponse(401, "{\"error\":{\"code\":\"401\",\"message\":\"invalid Bearer sk-live-secret-999999 token\"}}"));
+        Map<String, Object> authRes = ws.testSearch(WebSearchService.PROVIDER_LLM_NATIVE, null,
+                new WebSearchService.NativeSearchConfig("https://open.bigmodel.cn/api/paas/v4", "sk-live-secret-999999", "glm-4-plus", "", "auto"));
+        assertEquals(false, authRes.get("success"));
+        assertEquals(401, authRes.get("httpStatus"));
+        String authMsg = String.valueOf(authRes.get("message"));
+        assertTrue(authMsg.contains("API Key 无效"), authMsg);
+        assertFalse(authMsg.contains("sk-live-secret-999999"), "报错信息不得回显用户 API Key: " + authMsg);
+        assertTrue(authMsg.contains("[已隐藏密钥]"), authMsg);
+
+        // 5. 请求超时（如思考模型叠加联网）：明确提示超时与代理/模型排查建议
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) -> {
+            throw new HttpTimeoutException("request timed out");
+        });
+        Map<String, Object> timeoutRes = ws.testSearch(WebSearchService.PROVIDER_LLM_NATIVE, null,
+                new WebSearchService.NativeSearchConfig("https://open.bigmodel.cn/api/paas/v4", "zhipu-std-key", "glm-5", "", "auto"));
+        assertEquals(false, timeoutRes.get("success"));
+        assertEquals(AiService.NativeWebSearchFailure.KIND_TIMEOUT, timeoutRes.get("failureKind"));
+        String timeoutMsg = String.valueOf(timeoutRes.get("message"));
+        assertTrue(timeoutMsg.contains("超时"), timeoutMsg);
+        assertTrue(timeoutMsg.contains("AI 请求代理"), timeoutMsg);
+
+        // 6. 中转站 + glm 模型：Responses 404 后回退 ZHIPU_CHAT 报 400 参数拒绝，应优先展示 400 而非无关的 404
+        ai.setRawJsonTransportForTesting((endpoint, apiKey, proxy, payload, timeout) -> {
+            if (endpoint.endsWith("/responses")) {
+                return new AiService.RawJsonResponse(404, "{\"error\":\"not found\"}");
+            }
+            return new AiService.RawJsonResponse(400, "{\"error\":{\"message\":\"unsupported tool type: web_search\"}}");
+        });
+        Map<String, Object> relayFailRes = ws.testSearch(WebSearchService.PROVIDER_LLM_NATIVE, null,
+                new WebSearchService.NativeSearchConfig("https://relay.example.com/v1", "sk-relay-key", "glm-4.5", "", "auto"));
+        assertEquals(false, relayFailRes.get("success"));
+        assertEquals(400, relayFailRes.get("httpStatus"));
+        assertEquals("ZHIPU_CHAT", relayFailRes.get("dialect"));
+        String relayMsg = String.valueOf(relayFailRes.get("message"));
+        assertTrue(relayMsg.contains("拒绝了原生联网请求参数"), relayMsg);
+        assertTrue(relayMsg.contains("unsupported tool type: web_search"), relayMsg);
     }
 }

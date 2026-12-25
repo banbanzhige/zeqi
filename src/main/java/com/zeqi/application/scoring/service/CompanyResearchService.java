@@ -899,17 +899,23 @@ public class CompanyResearchService {
 
         AiService.AiChatResult res = aiService.sendWebSearchCompletion(sysPrompt, userPrompt, 60);
         if (res == null || !res.webSearchApplied()) {
+            String briefReason = res != null ? WebSearchService.formatNativeSearchFailureBrief(res.webSearchFailure()) : null;
             if (zhilianCard != null && zhilianCard.hasData()) {
                 CompanySnapshotDto cardSnap = buildSnapshotFromPlatformCardOnly(companyName, industry, cityHint, zhilianCard);
-                return persistCache(cardSnap, zhilianCard.evidences(), zhilianCard.redFlags(),
-                        List.of("当前模型网关未启用或暂不支持原生联网搜索，已自动采用智联公开企业名片与职Q口碑资料"));
+                String warn = (briefReason != null && !briefReason.isBlank())
+                        ? "原生联网背调未生效（" + briefReason + "），已自动采用智联公开企业名片与职Q口碑资料"
+                        : "当前模型网关未启用或暂不支持原生联网搜索，已自动采用智联公开企业名片与职Q口碑资料";
+                return persistCache(cardSnap, zhilianCard.evidences(), zhilianCard.redFlags(), List.of(warn));
             }
+            String warn = (briefReason != null && !briefReason.isBlank())
+                    ? "原生联网背调未生效（" + briefReason + "），已自动降级为纯本地深度评估"
+                    : "当前模型网关未启用或暂不支持原生联网搜索，已自动降级为纯本地深度评估";
             return buildLocalFallbackContext(
                     companyName,
                     industry,
                     cityHint,
                     oldVer,
-                    List.of("当前模型网关未启用或暂不支持原生联网搜索，已自动降级为纯本地深度评估"),
+                    List.of(warn),
                     existingNotes,
                     existingNotesAt
             );
