@@ -720,6 +720,153 @@ class Job51WorkbenchP5B3Test {
         assertEquals(List.of("五险一金", "周末双休"), labels, "与独立经验/学历字段重复的标签应自动去重");
     }
 
+    @Test
+    void dirtyJob51AreaVariantsParseRecoverExpEduAndSelfHealWithoutTouchingUpdateTime() {
+        // 1) 逐一覆盖 beta.5 真机反馈全部 5 类 `.msg.ltype` / 脏 `job_area` 样本
+        Job51.DetailMsgMeta singleYear = Job51.parseDetailMsgMeta("杭州-滨江区\n1年\n大专");
+        assertEquals("杭州-滨江区", singleYear.area());
+        assertEquals("1年", singleYear.experience());
+        assertEquals("大专", singleYear.degree());
+
+        Job51.DetailMsgMeta multiLine = Job51.parseDetailMsgMeta("杭州-萧山区\n无需经验\n大专\n英语良好");
+        assertEquals("杭州-萧山区", multiLine.area());
+        assertEquals("无需经验", multiLine.experience());
+        assertEquals("大专", multiLine.degree());
+
+        Job51.DetailMsgMeta glued = Job51.parseDetailMsgMeta("杭州-钱塘区2年及以上本科招1人");
+        assertEquals("杭州-钱塘区", glued.area());
+        assertEquals("2年及以上", glued.experience());
+        assertEquals("本科", glued.degree());
+
+        Job51.DetailMsgMeta rangeHeadcount = Job51.parseDetailMsgMeta("杭州-滨江区\n2-3年\n大专\n招1人");
+        assertEquals("杭州-滨江区", rangeHeadcount.area());
+        assertEquals("2-3年", rangeHeadcount.experience());
+        assertEquals("大专", rangeHeadcount.degree());
+
+        Job51.DetailMsgMeta techEdu = Job51.parseDetailMsgMeta("杭州 | 无需经验 | 中技/中专 | 招10人");
+        assertEquals("杭州", techEdu.area());
+        assertEquals("无需经验", techEdu.experience());
+        assertEquals("中技/中专", techEdu.degree());
+
+        // RPO/代招详情页前置「客户公司：...」节点（2026-12-25 173621838 实机实证）
+        Job51.DetailMsgMeta rpoClient = Job51.parseDetailMsgMeta("客户公司：云南众协运维风电电力科技有限公司 | 杭州 | 无需经验 | 中技/中专 | 招20人");
+        assertEquals("杭州", rpoClient.area());
+        assertEquals("无需经验", rpoClient.experience());
+        assertEquals("中技/中专", rpoClient.degree());
+
+        Job51.DetailMsgMeta rpoOnlyClient = Job51.parseDetailMsgMeta("客户公司：云南众协运维风电电力科技有限公司");
+        assertNull(rpoOnlyClient.area(), "纯客户公司前缀不得误判为地区");
+        assertTrue(Job51.isDirtyJobArea("客户公司：云南众协运维风电电力科技有限公司"));
+
+        // 无地区仅含经验/学历/语言要求时，不得把尾随「英语良好」误判为地区
+        Job51.DetailMsgMeta noCityLang = Job51.parseDetailMsgMeta("无需经验 | 大专 | 英语良好");
+        assertNull(noCityLang.area());
+        assertEquals("无需经验", noCityLang.experience());
+        assertEquals("大专", noCityLang.degree());
+
+        assertFalse(Job51.isDirtyJobArea("烟台-招远市"), "正常含「招」字地名绝不可被误判为招人尾缀脏串");
+        assertFalse(Job51.isDirtyJobArea("杭州-滨江区"));
+
+        // 2) 历史库启动幂等自愈：直接插入脏历史行再跑 migrate()，确认零污染 update_time 且原地拆分回填地区/商圈/经验/学历/去重标签
+        String oldTs = "2026-12-24T00:12:00";
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_area, job_exp_req, job_edu_req, job_labels, update_time)
+                VALUES (150406946, '调试工程师', '浙江诺盾消防科技', ?, NULL, NULL, '["1年","大专","五险一金"]', ?)
+                """, "杭州-滨江区\n1年\n大专", oldTs);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_area, job_exp_req, job_edu_req, job_labels, update_time)
+                VALUES (174427499, 'IT工程师', '杭州远大生物制药', ?, NULL, NULL, NULL, ?)
+                """, "杭州-钱塘区2年及以上本科招1人", oldTs);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_area, job_exp_req, job_edu_req, job_labels, update_time)
+                VALUES (173621899, '代招运维', '河北中聘', ?, '无需经验', '中技/中专', NULL, ?)
+                """, "客户公司：云南众协运维风电电力科技有限公司", oldTs);
+
+        migrate();
+
+        Job51Service svc = service();
+        Job51Entity r1 = svc.getJob51ById(150406946L);
+        assertEquals("杭州-滨江区", r1.getJobArea());
+        assertEquals("滨江区", r1.getBusinessDistrict());
+        assertEquals("1年", r1.getJobExpReq());
+        assertEquals("大专", r1.getJobEduReq());
+        assertEquals(List.of("五险一金"), PreScreenScoringService.parseStringList(r1.getJobLabels()));
+        assertEquals(oldTs, r1.getUpdateTime(), "历史脏地区启动自愈绝不可修改 update_time");
+
+        Job51Entity r2 = svc.getJob51ById(174427499L);
+        assertEquals("杭州-钱塘区", r2.getJobArea());
+        assertEquals("钱塘区", r2.getBusinessDistrict());
+        assertEquals("2年及以上", r2.getJobExpReq());
+        assertEquals("本科", r2.getJobEduReq());
+        assertEquals(oldTs, r2.getUpdateTime());
+
+        Job51Entity rRpo = svc.getJob51ById(173621899L);
+        assertNull(rRpo.getJobArea(), "历史残留的「客户公司：...」脏地区应自动清零而非保留");
+        assertEquals(oldTs, rRpo.getUpdateTime());
+
+        // 3) 详情补抓 updateDetailFields 同步回写缺失的地区/经验/学历/HR 且不篡改 update_time
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_area, job_exp_req, job_edu_req, hr_name, update_time)
+                VALUES (173621838, '急聘新能源运维人员', '河北中聘人力资源服务', NULL, NULL, NULL, NULL, ?)
+                """, oldTs);
+        svc.updateDetailFields(173621838L, "负责光伏电站日常巡检维护。", "杭州市西湖区", null,
+                "[\"无需经验\",\"中技/中专\",\"包住\"]", "https://jobs.51job.com/hangzhou/173621838.html",
+                "6-8千", "杭州", "张女士", "招聘主管", "今日活跃", "无需经验", "中技/中专");
+
+        Job51Entity r3 = svc.getJob51ById(173621838L);
+        assertEquals("杭州", r3.getJobArea());
+        assertEquals("无需经验", r3.getJobExpReq());
+        assertEquals("中技/中专", r3.getJobEduReq());
+        assertEquals("张女士", r3.getHrName());
+        assertEquals("招聘主管", r3.getHrTitle());
+        assertEquals(List.of("包住"), PreScreenScoringService.parseStringList(r3.getJobLabels()));
+        assertEquals(oldTs, r3.getUpdateTime(), "51job 详情补抓写回学历/经验/HR 绝不可篡改 update_time");
+
+        // 4) 脏 business_district（"|" / "无需经验"）全链路收口：extractDistrictFromArea / 启动自愈 / 适配器读取 / 实时入库与详情更新
+        assertNull(Job51.extractDistrictFromArea("杭州 | 无需经验 | 中技/中专"));
+        assertNull(Job51.extractDistrictFromArea("杭州 无需经验 大专"));
+        assertTrue(Job51.isDirtyBusinessDistrict("|"));
+        assertTrue(Job51.isDirtyBusinessDistrict("无需经验"));
+        assertTrue(Job51.isDirtyBusinessDistrict("钱塘区2年及以上本科招1人"));
+        assertFalse(Job51.isDirtyBusinessDistrict("滨江区"));
+
+        // 4a) 即使 job_area 已经干净，脏 business_district 仍须被启动自愈与适配器独立清掉，且不碰 update_time
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_area, business_district, job_exp_req, job_edu_req, update_time)
+                VALUES (173621901, '运维', '测试A', '杭州', '|', '无需经验', '大专', ?)
+                """, oldTs);
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_area, business_district, job_exp_req, job_edu_req, update_time)
+                VALUES (173621902, '运维', '测试B', '杭州-滨江区', '无需经验', '1年', '大专', ?)
+                """, oldTs);
+        Job51Entity dirtyDistInMemory = svc.getJob51ById(173621901L);
+        assertNull(Job51PlatformJobAdapter.toCanonical(dirtyDistInMemory).getBusinessDistrict(),
+                "适配器读取干净 job_area + 脏 business_district 时必须过滤脏商圈");
+        migrate();
+        Job51Entity healedDist1 = svc.getJob51ById(173621901L);
+        assertEquals("杭州", healedDist1.getJobArea());
+        assertNull(healedDist1.getBusinessDistrict(), "无区县城市的脏商圈「|」启动自愈应清空为 NULL");
+        assertEquals(oldTs, healedDist1.getUpdateTime());
+        Job51Entity healedDist2 = svc.getJob51ById(173621902L);
+        assertEquals("滨江区", healedDist2.getBusinessDistrict(), "含区县城市的脏商圈应由干净地区重新派生");
+        assertEquals(oldTs, healedDist2.getUpdateTime());
+
+        // 4b) updateDetailFields 传入 jobLabels=null 时同样应去重库内既有重复经验/学历标签并清空纯脏 job_area，且不改 update_time
+        jdbc.update("""
+                INSERT INTO job51_data (job_id, job_title, comp_name, job_area, business_district, job_exp_req, job_edu_req, job_labels, update_time)
+                VALUES (173621903, '代招运维', '测试C', '客户公司：某风电有限公司', '无需经验', NULL, NULL, '["无需经验","中技/中专"]', ?)
+                """, oldTs);
+        svc.updateDetailFields(173621903L, "负责风电设备巡检。", null, null, null,
+                null, "6-8千", null, "张女士", "招聘主管", null, "无需经验", "中技/中专");
+        Job51Entity r4 = svc.getJob51ById(173621903L);
+        assertNull(r4.getJobArea(), "纯客户公司脏地区在详情更新无新地区时应清为 NULL");
+        assertNull(r4.getBusinessDistrict(), "脏商圈应一并清为 NULL");
+        assertNull(r4.getJobLabels(), "全部与经验/学历重复的既有标签在 jobLabels=null 路径也应去重清空为 NULL");
+        assertEquals("无需经验", r4.getJobExpReq());
+        assertEquals("中技/中专", r4.getJobEduReq());
+        assertEquals(oldTs, r4.getUpdateTime());
+    }
+
     private void migrate() {
         new ScoringSchemaInitializer(dataSource).ensureSchema();
     }

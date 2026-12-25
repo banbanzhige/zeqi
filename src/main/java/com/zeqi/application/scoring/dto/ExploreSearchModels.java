@@ -120,6 +120,10 @@ public final class ExploreSearchModels {
         private String localObservationStatus;
         private boolean localIgnored;
         private boolean localClosed;
+        private boolean linkInvalid;
+        private String linkInvalidNote;
+        private boolean linkFallback;
+        private String fallbackExternalUrl;
         private LocalDateTime localFirstSeenAt;
         private LocalDateTime localLastSeenAt;
         private LocalDateTime publishedAt;
@@ -290,6 +294,10 @@ public final class ExploreSearchModels {
         private boolean userIgnored;
         private boolean userArchived;
         private boolean staleArchived;
+        private boolean linkInvalid;
+        private String linkInvalidNote;
+        private boolean linkFallback;
+        private String fallbackExternalUrl;
         private boolean hasFullJd;
         private boolean hasRecentChanges;
         private int recentChangeCount;

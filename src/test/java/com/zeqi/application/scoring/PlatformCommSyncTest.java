@@ -4303,7 +4303,8 @@ class PlatformCommSyncTest {
                 ScoringModels.PLATFORM_JOB51, 174563375L, "174563375", detail);
         verify(job51Service).updateDetailFields(
                 174563375L, "完整 JD 正文", "杭州市余杭区", null, "[\"OSS\"]",
-                "https://jobs.51job.com/hangzhou/174563375.html", "3-5万", "杭州-余杭区", "王女士", "招聘经理", "今日活跃");
+                "https://jobs.51job.com/hangzhou/174563375.html", "3-5万", "杭州-余杭区", "王女士", "招聘经理", "今日活跃",
+                "5年", "本科");
     }
 
     @Test
@@ -4688,7 +4689,8 @@ class PlatformCommSyncTest {
         h.syncService.enrichSnapshotJobDetail(j51SnapId, true);
         verify(job51Service).updateDetailFields(eq(174563999L), eq("更新后的 51job 完整 JD"), eq("杭州市萧山区"),
                 isNull(), eq("[\"Java\"]"), eq("https://jobs.51job.com/hangzhou/174563999.html"),
-                eq("1.5-2万"), eq("杭州-萧山区"), eq("李HR"), eq("HRBP"), eq("今日活跃"));
+                eq("1.5-2万"), eq("杭州-萧山区"), eq("李HR"), eq("HRBP"), eq("今日活跃"),
+                eq("3-4年"), eq("本科"));
         verify(job51Service, never()).upsertObservedJob(any(), any(), anyBoolean());
 
         h.detailFetcher = () -> new FetchedJobDetail(
@@ -4870,6 +4872,160 @@ class PlatformCommSyncTest {
         } finally {
             ReflectionTestUtils.invokeMethod(dualScheduler, "shutdown");
         }
+    }
+
+    @Test
+    void localZhilian404PersistsAcrossArchiveUnarchiveAndListAndDrawerFallback(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        String keyApplied = "CCL1416523550J40890683611";
+        String keyUnapplied = "CCL1416523550J40890683699";
+
+        BossJobDataEntity appliedJob = sampleJob(112L, "zhilian", keyApplied, "四川聚优测试科技", "运维工程师", "6000-8000元");
+        appliedJob.setJobUrl("https://www.zhaopin.com/jobdetail/" + keyApplied + ".htm");
+        appliedJob.setJobDescription("负责系统日常运维管理。");
+        BossJobDataEntity unappliedJob = sampleJob(113L, "zhilian", keyUnapplied, "未投测试科技", "系统运维", "7000-9000元");
+        unappliedJob.setJobUrl("https://www.zhaopin.com/jobdetail/" + keyUnapplied + ".htm");
+        unappliedJob.setJobDescription("负责服务器维护。");
+        unappliedJob.setDeliveryStatus("未投递");
+        h.registerPlatformJobs("zhilian", appliedJob, unappliedJob);
+
+        // 构造真实 DataSource 驱动的 BossRecommendationService，验证岗位列表与单岗抽屉全出口
+        SQLiteDataSource ds = (SQLiteDataSource) ((DataSourceTransactionManager)
+                ReflectionTestUtils.getField(h.syncService, "transactionManager")).getDataSource();
+        PreferenceProfileService prefSvc = mock(PreferenceProfileService.class);
+        when(prefSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder().build());
+        PreScreenScoringService preSvc = mock(PreScreenScoringService.class);
+        JobEvaluationMapper evalMapper = mock(JobEvaluationMapper.class);
+        when(evalMapper.selectList(any())).thenReturn(List.of());
+        BossRecommendationService recSvc = new BossRecommendationService(null, prefSvc, preSvc, evalMapper);
+        recSvc.setAdapterRegistry((PlatformJobAdapterRegistry) ReflectionTestUtils.getField(h.syncService, "adapterRegistry"));
+        recSvc.setDataSourceForTesting(ds);
+        ReflectionTestUtils.setField(h.syncService, "bossRecommendationService", recSvc);
+
+        // 1) 已投递带沟通快照的智联岗：在岗位列表抽屉点「核验原页」命中 404 -> 返回 linkInvalid=true 且落库 job_link_status + snapshot
+        LocalDateTime now = LocalDateTime.now().minusMinutes(5);
+        ingest(h, new FetchedCommItem("zhilian", keyApplied, keyApplied, "四川聚优测试科技", "运维工程师", "6000-8000元",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + keyApplied + ".htm", "ZHILIAN_FEEDBACK"), now);
+
+        h.detailFetcher = () -> FetchedJobDetail.linkInvalid("原平台链接返回 404（页面不存在），未能确认停招，请前往智联核对");
+        var resApplied = h.syncService.fetchLocalJobOriginalJd("zhilian", 112L, null, false);
+        assertTrue(resApplied.linkInvalid(), "fetchLocalJobOriginalJd 命中 404 应返回结构化 linkInvalid=true 而非仅抛临时异常");
+        assertNotNull(resApplied.item());
+        assertTrue(resApplied.item().isLinkInvalid());
+        assertTrue(resApplied.item().isLinkFallback());
+        assertEquals("https://i.zhaopin.com/schedule", resApplied.item().getFallbackExternalUrl());
+
+        // 2) 执行「标记已停招归档」→「取消手动归档」：重开抽屉与岗位列表仍持久保持 404 失效提示与回退链接，绝不暴露 404 原岗页
+        appliedJob.setUserArchived(BossService.ARCHIVE_MANUAL_CLOSED);
+        h.syncService.markSnapshotsManualClosedForLocalJob("zhilian", 112L, "手动停招");
+        appliedJob.setUserArchived(BossService.ARCHIVE_NONE);
+        h.syncService.clearManualClosedAvailabilityForLocalJob("zhilian", 112L);
+
+        var reopened = recSvc.getRecommendationById("zhilian", 112L, null);
+        assertNotNull(reopened);
+        assertTrue(reopened.isLinkInvalid(), "取消手动归档后重开抽屉仍必须持久展示 404 失效状态");
+        assertTrue(reopened.getLinkInvalidNote().contains("404"));
+        assertTrue(reopened.isLinkFallback(), "取消手动归档后重开抽屉外链仍必须走回退态");
+        assertEquals("https://i.zhaopin.com/schedule", reopened.getFallbackExternalUrl());
+
+        var listItems = recSvc.listPlatformRecommendations("zhilian", null, null, null, null, null, null, null,
+                false, null, "ALL", false, false, false, false, "score", 1, 20, null, null, null).getItems();
+        var row112 = listItems.stream().filter(i -> Long.valueOf(112L).equals(i.getId())).findFirst().orElseThrow();
+        assertTrue(row112.isLinkInvalid());
+        assertTrue(row112.isLinkFallback());
+        assertEquals("https://i.zhaopin.com/schedule", row112.getFallbackExternalUrl());
+
+        // 3) 无 platform_comm_snapshot 的未投递智联岗：核验 404 同样独立落库 job_link_status 并持久生效
+        var resUnapplied = h.syncService.fetchLocalJobOriginalJd("zhilian", 113L, null, false);
+        assertTrue(resUnapplied.linkInvalid());
+        var reopened113 = recSvc.getRecommendationById("zhilian", 113L, null);
+        assertTrue(reopened113.isLinkInvalid());
+        assertTrue(reopened113.isLinkFallback());
+        assertEquals("https://i.zhaopin.com/schedule", reopened113.getFallbackExternalUrl());
+
+        // 4) 自动补拉收藏 JD（autoTriggered=true）必须跳过已落库 LINK_INVALID 的岗位，不发起真浏览器请求
+        java.util.concurrent.atomic.AtomicInteger autoFetchCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        h.detailFetcher = () -> {
+            autoFetchCalls.incrementAndGet();
+            return FetchedJobDetail.linkInvalid("should not be called");
+        };
+        var autoSkip = h.syncService.fetchLocalJobOriginalJd("zhilian", 113L, null, true);
+        assertTrue(autoSkip.autoSkipped());
+        assertEquals("LINK_INVALID", autoSkip.skipReason());
+        assertEquals(0, autoFetchCalls.get(), "已持久化 404 的岗位在自动补拉时绝不应重复调用浏览器");
+
+        // 5) 先核验 404 后新同步入库的沟通快照（以及历史 ZHILIAN_IM_DELIVERED / /im 聊天回退）必须继承 job_link_status
+        ingest(h, new FetchedCommItem("zhilian", keyUnapplied, keyUnapplied, "未投测试科技", "系统运维", "7000-9000元",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now.plusMinutes(2), "刚刚", "https://i.zhaopin.com/im?job=" + keyUnapplied, "ZHILIAN_IM_DELIVERED"), now.plusMinutes(2));
+        var snap113 = h.syncService.loadLatestCommByCompositeKey().values().stream()
+                .filter(s -> Long.valueOf(113L).equals(s.getMatchedSourceRowId())).findFirst().orElseThrow();
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, snap113.getJobAvailabilityStatus(),
+                "先核验 404 后新同步入库的沟通快照必须继承既有 job_link_status");
+        assertEquals("https://i.zhaopin.com/im", snap113.getExternalUrl());
+        assertFalse(snap113.isHasDirectDetailUrl());
+        var reopened113WithIm = recSvc.getRecommendationById("zhilian", 113L, null);
+        assertEquals("https://i.zhaopin.com/im", reopened113WithIm.getFallbackExternalUrl(),
+                "ZHILIAN_IM_DELIVERED / /im 历史快照在岗位列表与抽屉同样应回退至智联聊天页");
+
+        // 6) LINK_INVALID 岗位后续确认客观停招（STATUS_CLOSED）：必须清理 job_link_status，不再残留矛盾的「原链失效(404)」态
+        com.zeqi.application.service.ZhilianService mockZlSvc = mock(com.zeqi.application.service.ZhilianService.class);
+        when(mockZlSvc.markZhilianJobClosedWithoutTouchingUpdatedAt(112L)).thenReturn(true);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", mockZlSvc);
+        h.detailFetcher = () -> FetchedJobDetail.closed("原平台确认已停招");
+        var closedRes = h.syncService.fetchLocalJobOriginalJd("zhilian", 112L, null, false);
+        assertTrue(closedRes.closed());
+        appliedJob.setObservationStatus(BossService.OBS_CLOSED_CONFIRMED);
+        h.registerPlatformJobs("zhilian", appliedJob, unappliedJob);
+        recSvc.setAdapterRegistry((PlatformJobAdapterRegistry) ReflectionTestUtils.getField(h.syncService, "adapterRegistry"));
+        var afterClosed112 = recSvc.getRecommendationById("zhilian", 112L, null);
+        assertFalse(afterClosed112.isLinkInvalid(), "确认停招后应清除 404 失效态，避免与已关闭文案矛盾");
+        assertNull(afterClosed112.getLinkInvalidNote());
+        assertTrue(afterClosed112.isLinkFallback(), "客观停招智联岗仍应保持回退外链");
+        assertEquals("https://i.zhaopin.com/schedule", afterClosed112.getFallbackExternalUrl());
+
+        // 7) 仅快照侧残缺纯数字键不应污染本地完好直链岗位；智联快照链接补齐自愈在写事务内同步清理 job_link_status 无自锁
+        String keyHealthy = "CCL1416523550J40890683777";
+        BossJobDataEntity healthyJob = sampleJob(114L, "zhilian", keyHealthy, "完好测试科技", "研发工程师", "10000-15000元");
+        healthyJob.setJobUrl("https://www.zhaopin.com/jobdetail/" + keyHealthy + ".htm");
+        healthyJob.setJobDescription(null);
+        h.registerPlatformJobs("zhilian", appliedJob, unappliedJob, healthyJob);
+        recSvc.setAdapterRegistry((PlatformJobAdapterRegistry) ReflectionTestUtils.getField(h.syncService, "adapterRegistry"));
+        PlatformCommSnapshotMapper snapMapper = (PlatformCommSnapshotMapper) ReflectionTestUtils.getField(h.syncService, "snapshotMapper");
+        assertNotNull(snapMapper);
+        PlatformCommSnapshotEntity brokenSnap = new PlatformCommSnapshotEntity();
+        brokenSnap.setPlatform("zhilian");
+        brokenSnap.setExternalThreadKey("40890683777");
+        brokenSnap.setExternalJobKey("40890683777");
+        brokenSnap.setExternalUrl("https://www.zhaopin.com/jobdetail/40890683777.htm");
+        brokenSnap.setMatchedSourceRowId(114L);
+        brokenSnap.setMatchedJobKey(keyHealthy);
+        brokenSnap.setCompanyName("完好测试科技");
+        brokenSnap.setJobName("研发工程师");
+        brokenSnap.setSalaryText("10000-15000元");
+        brokenSnap.setCommStatus(PlatformCommSyncService.COMM_APPLIED);
+        brokenSnap.setCommStatusLabel("已投递");
+        brokenSnap.setClaimStatus(PlatformCommSyncService.CLAIM_AUTO_LINKED);
+        brokenSnap.setRawSource("ZHILIAN_FEEDBACK");
+        brokenSnap.setLastSyncedAt(now.plusMinutes(3));
+        brokenSnap.setCreatedAt(now.plusMinutes(3));
+        brokenSnap.setUpdatedAt(now.plusMinutes(3));
+        snapMapper.insert(brokenSnap);
+        h.detailFetcher = () -> FetchedJobDetail.linkInvalid("该智联记录缺少完整职位编号");
+        var enrichBroken = h.syncService.enrichSnapshotJobDetail(brokenSnap.getId(), true);
+        assertTrue(enrichBroken.linkInvalid());
+        var healthyDto = recSvc.getRecommendationById("zhilian", 114L, null);
+        assertFalse(healthyDto.isLinkInvalid(), "仅快照侧残缺纯数字键触发的 LINK_INVALID 绝不能污染拥有合法详情链的本地岗位");
+
+        // 模拟历史迁移把 114 写入了 job_link_status，随后沟通同步拿到完整 CC...J... 编号在写事务内升级 -> 必须无死锁清掉 job_link_status
+        com.zeqi.application.scoring.platform.SqlPlatformTableHelper.upsertJobLinkInvalid(ds, "zhilian", 114L, "历史纯数字编号不可打开");
+        assertTrue(com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusForJob(ds, "zhilian", 114L).linkInvalid());
+        ingest(h, new FetchedCommItem("zhilian", "40890683777", keyHealthy, "完好测试科技", "研发工程师", "10000-15000元",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now.plusMinutes(4), "刚刚", "https://www.zhaopin.com/jobdetail/" + keyHealthy + ".htm", "ZHILIAN_FEEDBACK"), now.plusMinutes(4));
+        assertFalse(com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusForJob(ds, "zhilian", 114L).linkInvalid(),
+                "智联快照在写事务内补齐完整编号自愈时应同步清理 job_link_status 且不发生 SQLite 跨连接自锁");
     }
 
     @Test

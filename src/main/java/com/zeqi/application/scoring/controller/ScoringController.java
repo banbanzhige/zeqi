@@ -1050,6 +1050,7 @@ public class ScoringController {
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", true);
             resp.put("closed", res.closed());
+            resp.put("linkInvalid", res.linkInvalid());
             resp.put("fetched", res.fetched());
             resp.put("autoSkipped", res.autoSkipped());
             if (res.skipReason() != null) resp.put("skipReason", res.skipReason());

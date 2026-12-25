@@ -50,7 +50,8 @@ import java.util.regex.Pattern;
  * <p>
  * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 张列表卡 + 3 类独立详情页交叉核验：
  * https://we.51job.com/pc/search 与 https://jobs.51job.com/all/*.html）；
- * 2026-12-24 补充实测详情页「职位招聘官」卡片 DOM（.hr-card .ict .iname / .itag span.at，兼容旧 .hr-name/.hr-title/.hr-active）。
+ * 2026-12-24 补充实测详情页「职位招聘官」卡片 DOM（.hr-card .ict .iname / .itag span.at，兼容旧 .hr-name/.hr-title/.hr-active）；
+ * 2026-12-25 登录态实测常规/大厂/RPO 代招 3 类详情页 .msg.ltype（叶子文本节点按 ` | ` 拼接防粘连，跳过 RPO 前置「客户公司：...」节点，回填地区/经验/学历/HR 严禁修改 update_time）。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击申请按钮）：
  * - 拦截 /api/job/search-pc JSON 提取富元数据（JSON 数组标签、公司性质/融资、商圈、经纬度与 HR 信息）；
@@ -2249,37 +2250,144 @@ public class Job51 {
         return raw.replace('\u00A0', ' ').replaceAll("\\s+", "").trim().toLowerCase(Locale.ROOT);
     }
 
+    private static final Pattern INLINE_EXP_PATTERN = Pattern.compile(
+            "(?:无需经验|无工作经验|经验不限|在校生/应届生|在校/应届|应届毕业生|应届生|在校生|"
+                    + "[0-9]+\\s*[-~～至]\\s*[0-9]+\\s*年(?:工作)?(?:经验)?|"
+                    + "[0-9]+\\s*年(?:及以上|以上|以下|以内|工作经验|经验)?)"
+    );
+    private static final Pattern INLINE_EDU_PATTERN = Pattern.compile(
+            "(?:中技/中专|中专/中技|中专/高中|高中/中专|"
+                    + "大专(?:及以上|以上)?|本科(?:及以上|以上)?|硕士(?:及以上|以上)?|博士(?:及以上|以上)?|"
+                    + "中专(?:及以上|以上)?|中技(?:及以上|以上)?|高中(?:及以上|以上)?|初中(?:及以上|以上)?|学历不限)"
+    );
+    private static final Pattern INLINE_NOISE_PATTERN = Pattern.compile(
+            "(?:招(?:若干|[0-9]+)人|(?:[0-9]{2,4}-)?[0-9]{1,2}-[0-9]{1,2}发布|今日发布|刚刚发布)"
+    );
+    private static final Pattern PURE_EXP_PATTERN = Pattern.compile("^" + INLINE_EXP_PATTERN.pattern() + "$");
+    private static final Pattern PURE_EDU_PATTERN = Pattern.compile("^" + INLINE_EDU_PATTERN.pattern() + "$");
+    private static final Pattern PURE_NOISE_PATTERN = Pattern.compile("^" + INLINE_NOISE_PATTERN.pattern() + "$");
+    // [PIT-11] 51job RPO/代招详情页 .msg.ltype 可能前置「客户公司：XXX」节点，不得误判为工作地点（2026-12-25 真机实证）
+    private static final Pattern NON_AREA_META_PATTERN = Pattern.compile(
+            "^(?:(?:客户公司|客户企业|入职公司|用工单位|代招企业|代招公司|招聘企业|合作企业|所属公司|公司名称|工作性质|职位类型)\\s*[:：].*"
+                    + "|.*[:：].*"
+                    + "|.{4,}(?:有限公司|有限责任公司|股份有限公司|集团有限公司)"
+                    + "|全职|兼职|实习|校园招聘|社会招聘)$"
+    );
+
     public record DetailMsgMeta(String area, String experience, String degree) {
         public static final DetailMsgMeta EMPTY = new DetailMsgMeta(null, null, null);
     }
 
     private static boolean isDegreeToken(String t) {
-        return t != null && (t.contains("博士") || t.contains("硕士") || t.contains("本科") || t.contains("大专")
-                || t.contains("中专") || t.contains("中技") || t.contains("高中") || t.contains("初中")
-                || t.contains("学历不限"));
+        return t != null && PURE_EDU_PATTERN.matcher(t.trim()).matches();
     }
 
     private static boolean isExperienceToken(String t) {
-        return t != null && (t.contains("年经验") || t.contains("年以上") || t.contains("经验不限")
-                || t.contains("无需经验") || t.contains("在校") || t.contains("应届")
-                || t.matches("^[0-9]+[-~～至][0-9]+年$"));
+        return t != null && PURE_EXP_PATTERN.matcher(t.trim()).matches();
+    }
+
+    public static boolean isNonAreaMetaToken(String t) {
+        if (isBlank(t)) return false;
+        String trimmed = t.trim();
+        return PURE_NOISE_PATTERN.matcher(trimmed).matches()
+                || NON_AREA_META_PATTERN.matcher(trimmed).matches();
+    }
+
+    /** 判断 51job 商圈/区县字段是否混入了竖线、经验/学历、客户公司前缀或其他非地区脏串。 */
+    public static boolean isDirtyBusinessDistrict(String rawDistrict) {
+        if (isBlank(rawDistrict)) return false;
+        String normalized = rawDistrict.replace('\u00A0', ' ').trim();
+        if (normalized.matches("^[|｜·•・\\-/,.:：]+$")) return true;
+        return isDirtyJobArea(normalized) || isNonAreaMetaToken(normalized);
+    }
+
+    /** 判断 51job 地区字段是否混入了换行、竖线、客户公司前缀或拼接的经验/学历/招人元信息。 */
+    public static boolean isDirtyJobArea(String rawArea) {
+        if (isBlank(rawArea)) return false;
+        String normalized = rawArea.replace('\u00A0', ' ').trim();
+        if (normalized.contains("\n") || normalized.contains("\r")
+                || normalized.contains("|") || normalized.contains("｜")) {
+            return true;
+        }
+        if (NON_AREA_META_PATTERN.matcher(normalized).matches()) {
+            return true;
+        }
+        if (INLINE_EXP_PATTERN.matcher(normalized).find()
+                || INLINE_EDU_PATTERN.matcher(normalized).find()
+                || INLINE_NOISE_PATTERN.matcher(normalized).find()) {
+            return true;
+        }
+        return false;
+    }
+
+    /** 快速预判 JSON 数组标签字符串是否可能包含待过滤的经验/学历词条，避免启动自愈对干净行做无谓 JSON 解析。 */
+    public static boolean mayContainRedundantMetaLabel(String rawLabelsJson, String expReq, String eduReq) {
+        if (isBlank(rawLabelsJson) || (isBlank(expReq) && isBlank(eduReq))) return false;
+        String trimmed = rawLabelsJson.trim();
+        if (!trimmed.startsWith("[")) return false;
+        if (trimmed.contains("\\u") || trimmed.contains("\\U")) return true;
+        String compact = trimmed.replace('\u00A0', ' ').replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+        if (!isBlank(expReq)) {
+            String normExp = expReq.replace('\u00A0', ' ').replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+            if (!normExp.isEmpty() && compact.contains(normExp)) return true;
+        }
+        if (!isBlank(eduReq)) {
+            String normEdu = eduReq.replace('\u00A0', ' ').replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+            if (!normEdu.isEmpty() && compact.contains(normEdu)) return true;
+        }
+        return false;
+    }
+
+    /** 过滤 JSON 数组格式岗位标签中与独立经验/学历字段重复的项，返回清洗后的 JSON 数组或原值。 */
+    public static String stripRedundantMetaLabelsJson(String rawLabelsJson, String expReq, String eduReq) {
+        if (isBlank(rawLabelsJson) || (isBlank(expReq) && isBlank(eduReq))) return rawLabelsJson;
+        String trimmed = rawLabelsJson.trim();
+        if (!trimmed.startsWith("[")) return rawLabelsJson;
+        try {
+            JsonNode arr = OBJECT_MAPPER.readTree(trimmed);
+            if (!arr.isArray()) return rawLabelsJson;
+            LinkedHashSet<String> kept = new LinkedHashSet<>();
+            int originalCount = 0;
+            for (JsonNode n : arr) {
+                if (n != null && n.isTextual()) {
+                    String s = n.asText().trim();
+                    if (!s.isEmpty()) {
+                        originalCount++;
+                        kept.add(s);
+                    }
+                }
+            }
+            removeRedundantMetaLabels(kept, expReq, eduReq);
+            if (kept.size() == originalCount) return rawLabelsJson;
+            return kept.isEmpty() ? null : OBJECT_MAPPER.writeValueAsString(new ArrayList<>(kept));
+        } catch (Exception ignored) {
+            return rawLabelsJson;
+        }
     }
 
     /**
-     * 解析 51job 详情页 `.msg.ltype` 或卡片区域元信息（兼容 ASCII `|`、全角 `｜` 与现网无竖线空格分隔），
-     * 避免把「无需经验 大专 英语良好」整体混入 `job_area` 导致前端标签重复。
+     * 解析 51job 详情页 `.msg.ltype` 或卡片区域元信息：
+     * 1. 兼容 ASCII `|`、全角 `｜`、换行 `\n`、空白分隔；
+     * 2. 兼容单年经验（如 `1年`）、`中技/中专`、`招1人` 尾缀；
+     * 3. 兼容旧版 `.textContent` 无空格无缝粘连串（如 `杭州-钱塘区2年及以上本科招1人`）。
      */
     public static DetailMsgMeta parseDetailMsgMeta(String rawMsgLine) {
         if (isBlank(rawMsgLine)) return DetailMsgMeta.EMPTY;
         String normalized = rawMsgLine.replace('\u00A0', ' ').trim();
         if (normalized.isEmpty()) return DetailMsgMeta.EMPTY;
-        String[] rawParts = (normalized.contains("|") || normalized.contains("｜"))
-                ? normalized.split("[|｜]")
-                : normalized.split("\\s+");
+        String[] primarySegments = normalized.split("[|｜\\r\\n]+");
         List<String> tokens = new ArrayList<>();
-        for (String part : rawParts) {
-            String clean = part == null ? "" : part.trim();
-            if (!clean.isEmpty()) tokens.add(clean);
+        for (String seg : primarySegments) {
+            if (seg == null) continue;
+            String trimmedSeg = seg.trim();
+            if (trimmedSeg.isEmpty()) continue;
+            if (normalized.contains("|") || normalized.contains("｜")) {
+                tokens.add(trimmedSeg);
+            } else {
+                for (String sub : trimmedSeg.split("\\s+")) {
+                    if (!sub.isEmpty()) tokens.add(sub);
+                }
+            }
         }
         if (tokens.isEmpty()) return DetailMsgMeta.EMPTY;
 
@@ -2287,16 +2395,47 @@ public class Job51 {
         String experience = null;
         String degree = null;
         for (int i = 0; i < tokens.size(); i++) {
-            String token = tokens.get(i);
-            if (degree == null && isDegreeToken(token)) {
-                degree = token;
+            String token = tokens.get(i).trim();
+            if (token.isEmpty() || isNonAreaMetaToken(token)) {
                 continue;
             }
-            if (experience == null && isExperienceToken(token)) {
-                experience = token;
+            if (isDegreeToken(token)) {
+                if (degree == null) degree = token;
                 continue;
             }
-            if (area == null && i == 0 && token.length() <= 32) {
+            if (isExperienceToken(token)) {
+                if (experience == null) experience = token;
+                continue;
+            }
+            Matcher expM = INLINE_EXP_PATTERN.matcher(token);
+            Matcher eduM = INLINE_EDU_PATTERN.matcher(token);
+            Matcher noiseM = INLINE_NOISE_PATTERN.matcher(token);
+            boolean hasExp = expM.find();
+            boolean hasEdu = eduM.find();
+            boolean hasNoise = noiseM.find();
+            if (hasExp || hasEdu || hasNoise) {
+                int cutAt = token.length();
+                if (hasExp) {
+                    if (experience == null) experience = expM.group().replaceAll("\\s+", "");
+                    cutAt = Math.min(cutAt, expM.start());
+                }
+                if (hasEdu) {
+                    if (degree == null) degree = eduM.group().replaceAll("\\s+", "");
+                    cutAt = Math.min(cutAt, eduM.start());
+                }
+                if (hasNoise) {
+                    cutAt = Math.min(cutAt, noiseM.start());
+                }
+                if (area == null && cutAt > 0) {
+                    String prefix = token.substring(0, cutAt).replaceAll("[\\s·•・|/,:：]+$", "").trim();
+                    if (!prefix.isEmpty() && prefix.length() <= 32 && !isNonAreaMetaToken(prefix)) {
+                        area = prefix;
+                    }
+                }
+                continue;
+            }
+            // 51job .msg.ltype 中工作地点恒位于经验/学历之前；跳过前置「客户公司：...」后取首个有效地点片段，避免把尾随语言要求（如英语良好）误认作地点
+            if (area == null && experience == null && degree == null && token.length() <= 32) {
                 area = token;
             }
         }
@@ -2307,16 +2446,11 @@ public class Job51 {
         if (isBlank(tag)) return;
         String t = tag.trim();
         if (t.length() > 24) return;
-        if (isBlank(entity.getJobEduReq())
-                && (t.contains("博士") || t.contains("硕士") || t.contains("本科") || t.contains("大专")
-                || t.contains("中专") || t.contains("高中") || t.contains("学历不限"))) {
+        if (isBlank(entity.getJobEduReq()) && isDegreeToken(t)) {
             entity.setJobEduReq(t);
             return;
         }
-        if (isBlank(entity.getJobExpReq())
-                && (t.contains("年经验") || t.contains("年以上") || t.contains("经验不限")
-                || t.contains("无需经验") || t.contains("在校") || t.contains("应届")
-                || t.matches("^[0-9]+[-~～至][0-9]+年$"))) {
+        if (isBlank(entity.getJobExpReq()) && isExperienceToken(t)) {
             entity.setJobExpReq(t);
         }
     }
@@ -3059,9 +3193,11 @@ public class Job51 {
                 "[class*='company-intro']",
                 ".company-introduction");
         String salary = extractFirstText(detailPage, ".cn strong");
-        String msgLine = extractFirstText(detailPage, ".msg.ltype");
+        String msgLine = extractDetailMsgLine(detailPage);
         DetailMsgMeta msgMeta = parseDetailMsgMeta(msgLine);
         String area = msgMeta.area();
+        String experience = msgMeta.experience();
+        String degree = msgMeta.degree();
         DetailHrInfo hrInfo = extractDetailHrInfo(detailPage);
         String hrName = hrInfo.hrName();
         String hrTitle = hrInfo.hrTitle();
@@ -3083,16 +3219,54 @@ public class Job51 {
                 enrichedTarget.setJobLink(verifiedUrl);
             }
             if (!isBlank(salary) && isBlank(enrichedTarget.getJobSalaryText())) enrichedTarget.setJobSalaryText(salary);
-            if (!isBlank(area) && isBlank(enrichedTarget.getJobArea())) enrichedTarget.setJobArea(area);
+            if (!isBlank(area) && (isBlank(enrichedTarget.getJobArea()) || isDirtyJobArea(enrichedTarget.getJobArea()))) {
+                enrichedTarget.setJobArea(area);
+            }
+            if (!isBlank(experience) && isBlank(enrichedTarget.getJobExpReq())) enrichedTarget.setJobExpReq(experience);
+            if (!isBlank(degree) && isBlank(enrichedTarget.getJobEduReq())) enrichedTarget.setJobEduReq(degree);
             if (!isBlank(hrName) && isBlank(enrichedTarget.getHrName())) enrichedTarget.setHrName(hrName);
             if (!isBlank(hrTitle) && isBlank(enrichedTarget.getHrTitle())) enrichedTarget.setHrTitle(hrTitle);
             if (!isBlank(hrActiveStatus)) enrichedTarget.setHrActiveStatus(hrActiveStatus);
         }
         if (jobId != null && job51Service != null) {
             job51Service.updateDetailFields(jobId, jd, address, introduce, null,
-                    verifiedUrl, salary, area, hrName, hrTitle, hrActiveStatus);
+                    verifiedUrl, salary, area, hrName, hrTitle, hrActiveStatus, experience, degree);
         }
         return !isBlank(jd);
+    }
+
+    /** 按叶子文本节点以 ` | ` 拼接读取 `.msg.ltype`（兼容嵌套元素与 RPO 多段），防止相邻 `<span>` 用 `.textContent` 无缝粘连。 */
+    private String extractDetailMsgLine(Page detailPage) {
+        if (detailPage == null) return null;
+        String script = """
+                () => {
+                  const els = Array.from(document.querySelectorAll('.msg.ltype'));
+                  if (!els.length) return '';
+                  const parts = [];
+                  const titles = [];
+                  for (const el of els) {
+                    const titleAttr = (el.getAttribute('title') || '').replace(/\\u00a0/g, ' ').trim();
+                    if (titleAttr) titles.push(titleAttr);
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    let node;
+                    while ((node = walker.nextNode())) {
+                      const t = (node.nodeValue || '').replace(/\\u00a0/g, ' ').trim();
+                      if (t && !/^[|｜·•・]+$/.test(t)) parts.push(t);
+                    }
+                  }
+                  if (parts.length > 1) return parts.join(' | ');
+                  if (titles.length) return titles.join(' | ');
+                  return (els[0].innerText || els[0].textContent || '').replace(/\\u00a0/g, ' ').trim();
+                }
+                """;
+        try {
+            Object raw = BackgroundReads.active()
+                    ? BackgroundReads.read(() -> detailPage.evaluate(script))
+                    : detailPage.evaluate(script);
+            if (raw instanceof String s && !s.isBlank()) return s.trim();
+        } catch (Exception ignored) {
+        }
+        return extractFirstText(detailPage, ".msg.ltype");
     }
 
     public record DetailHrInfo(String hrName, String hrTitle, String hrActiveStatus) {
@@ -4096,9 +4270,15 @@ public class Job51 {
 
     public static String extractDistrictFromArea(String area) {
         if (isBlank(area)) return null;
-        String[] parts = area.trim().split("[-·\\s]+");
+        String effectiveArea = area.trim();
+        if (isDirtyJobArea(effectiveArea)) {
+            effectiveArea = parseDetailMsgMeta(effectiveArea).area();
+            if (isBlank(effectiveArea)) return null;
+        }
+        String[] parts = effectiveArea.split("[-·\\s]+");
         if (parts.length >= 2 && !parts[1].isBlank()) {
-            return parts[1].trim();
+            String candidate = parts[1].trim();
+            return isDirtyBusinessDistrict(candidate) ? null : candidate;
         }
         return null;
     }

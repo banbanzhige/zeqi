@@ -6,7 +6,7 @@ import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
-import { filterRedundantJobLabels, formatJobLocationDisplay } from "@/lib/job-meta-display"
+import { extractCleanJobMeta, filterRedundantJobLabels } from "@/lib/job-meta-display"
 import {
   Activity,
   AlertTriangle,
@@ -160,6 +160,10 @@ export type BossJob = {
   baseline?: boolean
   observedDays?: number | null
   demotedByUnseen?: boolean
+  linkInvalid?: boolean
+  linkInvalidNote?: string | null
+  linkFallback?: boolean
+  fallbackExternalUrl?: string | null
   companyActiveJobCount?: number
   responseHeat?: "HOT" | "WARM" | "NORMAL" | "COLD"
   responseHeatLabel?: string
@@ -651,6 +655,11 @@ export default function BossJobDetailDrawer({
   const grade = pre?.grade || "-"
   const isIgnored = Boolean(job.userIgnored) || job.observationStatus === "IGNORED"
   const isClosed = Boolean(job.platformClosed) || job.observationStatus === "CLOSED_CONFIRMED"
+  const explicitFallbackHref = originalJobUrlFallback && originalJobUrl ? originalJobUrl : null
+  const jobFallbackHref = job.linkFallback && job.fallbackExternalUrl ? job.fallbackExternalUrl : null
+  const effectiveLinkFallback = Boolean(explicitFallbackHref || jobFallbackHref)
+  const effectiveExternalHref = explicitFallbackHref || jobFallbackHref || originalJobUrl || job.jobUrl || null
+  const effectiveFallbackHref = explicitFallbackHref || jobFallbackHref || null
   const dimensionList = pre?.dimensions ? Object.values(pre.dimensions) : []
   const trackScores = job.trackScores && job.trackScores.length > 0 ? job.trackScores : (activeJob.trackScores ?? [])
 
@@ -733,22 +742,26 @@ export default function BossJobDetailDrawer({
                 <span>找同岗</span>
               </Link>
             </Tooltip>
-            {originalJobUrl && (
+            {effectiveExternalHref && (
               <Tooltip
                 content={
-                  originalJobUrlFallback
+                  effectiveLinkFallback
                     ? `原岗链接已失效或已停招，将在择栖专用窗口打开${platformDesc.shortLabel}求职进展/聊天页核对`
                     : `在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`
                 }
               >
                 <a
-                  href={originalJobUrl}
+                  href={effectiveExternalHref}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 text-xs text-muted-foreground hover:border-blue-400 hover:text-blue-600 transition-colors"
+                  onClick={(e) => handleControlledJobLinkClick(e, effectiveExternalHref, platform)}
+                  className={`inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs transition-colors ${
+                    effectiveLinkFallback
+                      ? "border-amber-400/60 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20"
+                      : "border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection text-muted-foreground hover:border-blue-400 hover:text-blue-600"
+                  }`}
                 >
-                  <span>{originalJobUrlFallback ? "去平台核对" : "原页"}</span>
+                  <span>{effectiveLinkFallback ? "去平台核对" : "原页"}</span>
                   <ExternalLink className="h-3 w-3" />
                 </a>
               </Tooltip>
@@ -876,6 +889,14 @@ export default function BossJobDetailDrawer({
                     ? `在招 ${job.observedDays} 天`
                     : "首次采集"}
                 </span>
+                {job.linkInvalid && (
+                  <Tooltip content={job.linkInvalidNote || "实测原平台岗位链接返回 404（页面不存在），未能确认停招，原页入口已自动回退到平台进展页"}>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-400/40 px-2 py-0.5 text-[11px] font-medium shrink-0">
+                      <AlertTriangle className="h-3 w-3" />
+                      原链失效(404)
+                    </span>
+                  </Tooltip>
+                )}
                 {job.hasRecentChanges && (job.recentChanges?.length ?? 0) > 0 && (
                   <button
                     type="button"
@@ -932,20 +953,27 @@ export default function BossJobDetailDrawer({
 
           {/* 关键元信息徽章行（商业平台展示地点/经验/学历/HR；央国企展示官网域名/招考类型/专业/截止倒计时） */}
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
-              <MapPin className="h-3 w-3 text-blue-500" />
-              {formatJobLocationDisplay(job.location, job.district, job.experience, job.degree)}
-            </span>
-            {job.experience && (
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
-                {job.experience}
-              </span>
-            )}
-            {job.degree && (
-              <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
-                {job.degree}
-              </span>
-            )}
+            {(() => {
+              const cleanMeta = extractCleanJobMeta(job.location, job.district, job.experience, job.degree)
+              return (
+                <>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
+                    <MapPin className="h-3 w-3 text-blue-500" />
+                    {cleanMeta.location}
+                  </span>
+                  {cleanMeta.experience && (
+                    <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
+                      {cleanMeta.experience}
+                    </span>
+                  )}
+                  {cleanMeta.degree && (
+                    <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
+                      {cleanMeta.degree}
+                    </span>
+                  )}
+                </>
+              )
+            })()}
             {platform === "soe" ? (
               <>
                 {job.entryType === "NOTICE" && (
@@ -1278,11 +1306,36 @@ export default function BossJobDetailDrawer({
                     </button>
                   </div>
                 </div>
-                {jdRendered && originalJdError && (
-                  <p role="status" className="text-xs text-amber-700 dark:text-amber-300">
-                    {originalJdError}
-                  </p>
-                )}
+                {(() => {
+                  const persistentInvalidText = job.linkInvalid
+                    ? job.linkInvalidNote || "原平台链接返回 404（页面不存在），未能确认停招，请前往原平台核对"
+                    : null
+                  const alertText = originalJdError || persistentInvalidText
+                  if (!alertText) return null
+                  return (
+                    <div
+                      role="status"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{alertText}</span>
+                      </span>
+                      {effectiveFallbackHref && (
+                        <a
+                          href={effectiveFallbackHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => handleControlledJobLinkClick(e, effectiveFallbackHref, platform)}
+                          className="inline-flex items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80 shrink-0"
+                        >
+                          <span>去平台核对</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+                  )
+                })()}
                 {jdRendered ? (
                   jdRendered
                 ) : (
@@ -1292,13 +1345,15 @@ export default function BossJobDetailDrawer({
                         ? "正在拉取原岗完整 JD 正文并重算规则评分..."
                         : job.observationStatus === "CLOSED_CONFIRMED"
                         ? "原平台已确认该岗位停招或下线，暂无法拉取完整 JD 正文"
+                        : job.linkInvalid
+                        ? "原平台链接已失效（404），未能确认停招，可前往原平台核对或重新核验原页"
                         : job.userArchived && !job.staleArchived
                         ? "该岗位已手动标记为停招，暂未抓取到完整 JD 正文"
                         : (job.starred || (job.platformFavorite ?? (job.sourceType === "PLATFORM_FAVORITE")))
                         ? "该收藏/关注岗位暂未拉取到完整 JD 正文"
                         : "该岗位暂无抓取到完整 JD 正文"}
                     </p>
-                    {!fetchingOriginalJd && autoFetchSkipHint && !originalJdError && job.observationStatus !== "CLOSED_CONFIRMED" && (
+                    {!fetchingOriginalJd && autoFetchSkipHint && !originalJdError && !job.linkInvalid && job.observationStatus !== "CLOSED_CONFIRMED" && (
                       <p role="status" className="text-[11px] text-amber-700/90 dark:text-amber-300/90 max-w-sm">
                         {autoFetchSkipHint}
                       </p>
@@ -1307,19 +1362,18 @@ export default function BossJobDetailDrawer({
                       <Button
                         type="button"
                         size="sm"
-                        variant={job.observationStatus === "CLOSED_CONFIRMED" ? "outline" : "default"}
+                        variant={job.observationStatus === "CLOSED_CONFIRMED" || job.linkInvalid ? "outline" : "default"}
                         onClick={onFetchOriginalJd}
                         disabled={fetchingOriginalJd}
                       >
                         {fetchingOriginalJd && <Loader2 aria-hidden="true" className="mr-1 h-3.5 w-3.5 animate-spin" />}
                         {fetchingOriginalJd
                           ? "正在拉取原岗 JD..."
-                          : job.observationStatus === "CLOSED_CONFIRMED"
+                          : job.observationStatus === "CLOSED_CONFIRMED" || job.linkInvalid
                           ? "重新核验原页"
                           : "拉取原岗 JD"}
                       </Button>
                     )}
-                    {originalJdError && <p role="status" className="text-rose-700 dark:text-rose-300">{originalJdError}</p>}
                   </div>
                 )}
               </div>
@@ -1840,15 +1894,15 @@ export default function BossJobDetailDrawer({
                         </Button>
                       )
                     )}
-                    {(originalJobUrlFallback ? originalJobUrl : (originalJobUrl || job.jobUrl)) && (
+                    {effectiveExternalHref && (
                       <Button asChild size="sm" className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0">
                         <a
-                          href={(originalJobUrlFallback ? originalJobUrl : (originalJobUrl || job.jobUrl)) || undefined}
+                          href={effectiveExternalHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          onClick={(e) => handleControlledJobLinkClick(e, originalJobUrlFallback ? originalJobUrl : (originalJobUrl || job.jobUrl), platform)}
+                          onClick={(e) => handleControlledJobLinkClick(e, effectiveExternalHref, platform)}
                         >
-                          {originalJobUrlFallback ? "去平台核对" : platformDesc.externalLinkFallbackLabel} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                          {effectiveLinkFallback ? "去平台核对" : platformDesc.externalLinkFallbackLabel} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
                         </a>
                       </Button>
                     )}
@@ -1986,7 +2040,7 @@ export default function BossJobDetailDrawer({
                       ? `一键${platformDesc.deliverActionLabel}`
                       : platformDesc.externalLinkFallbackLabel}
                   </Button>
-                ) : onMarkDelivered || originalJobUrl ? (
+                ) : onMarkDelivered || effectiveExternalHref ? (
                   <>
                     {onMarkDelivered && !isClosed && (
                       <Button
@@ -2001,20 +2055,20 @@ export default function BossJobDetailDrawer({
                         {deliveringId === job.id ? "标记中..." : isDelivered ? "✓ 已投递" : "标记已投递"}
                       </Button>
                     )}
-                    {originalJobUrl && (
+                    {effectiveExternalHref && (
                       <Button asChild size="sm" className="h-8 px-3 text-xs shrink-0">
                         <a
-                          href={originalJobUrl}
+                          href={effectiveExternalHref}
                           target="_blank"
                           rel="noopener noreferrer"
-                          onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
+                          onClick={(e) => handleControlledJobLinkClick(e, effectiveExternalHref, platform)}
                           title={
-                            originalJobUrlFallback
+                            effectiveLinkFallback
                               ? `原岗链接已失效或已停招，将在择栖专用窗口打开${platformDesc.shortLabel}求职进展/聊天页核对`
                               : `在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`
                           }
                         >
-                          {originalJobUrlFallback ? "去平台核对" : "去原平台查看"} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                          {effectiveLinkFallback ? "去平台核对" : "去原平台查看"} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
                         </a>
                       </Button>
                     )}

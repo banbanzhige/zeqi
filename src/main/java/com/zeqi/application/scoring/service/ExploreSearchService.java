@@ -96,6 +96,17 @@ public class ExploreSearchService {
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
 
+    @Autowired(required = false)
+    private javax.sql.DataSource dataSource;
+
+    private javax.sql.DataSource resolveDataSource() {
+        if (dataSource != null) return dataSource;
+        if (transactionManager instanceof org.springframework.jdbc.datasource.DataSourceTransactionManager dtm) {
+            return dtm.getDataSource();
+        }
+        return null;
+    }
+
     public void setSearchClientForTesting(TargetedPlatformSearchClient client) {
         this.searchClient = client;
     }
@@ -182,18 +193,30 @@ public class ExploreSearchService {
             }
         }
 
-        // 预加载本机已有预筛评分
+        // 预加载本机已有预筛评分与链接失效态（仅查实际命中本地岗位的平台，跳过 0 命中与免登录央国企平台）
         Map<String, JobEvaluationEntity> localPreEvalMap = loadPreScreenEvalMap(trackId);
+        Map<String, Map<Long, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView>> linkStatusByPlatform = new LinkedHashMap<>();
+        javax.sql.DataSource ds = resolveDataSource();
+        if (ds != null && !localHitsByPlatform.isEmpty()) {
+            for (Map.Entry<String, List<CanonicalJob>> entry : localHitsByPlatform.entrySet()) {
+                String p = entry.getKey();
+                if (entry.getValue() == null || entry.getValue().isEmpty() || ScoringModels.PLATFORM_SOE.equals(p)) {
+                    continue;
+                }
+                linkStatusByPlatform.put(p, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusMap(ds, p));
+            }
+        }
 
         // 2. 放入本机命中集合
         Map<String, ExploreJobItemDto> mergedByKey = new LinkedHashMap<>();
         int totalLocalHits = 0;
         for (Map.Entry<String, List<CanonicalJob>> entry : localHitsByPlatform.entrySet()) {
             String p = entry.getKey();
+            var platformLinkMap = linkStatusByPlatform.getOrDefault(p, Map.of());
             for (CanonicalJob job : entry.getValue()) {
                 String key = isNonBlank(job.getJobKey()) ? job.getJobKey().trim() : "row:" + job.getId();
                 String ck = StarredJobService.compositeKey(p, key);
-                ExploreJobItemDto dto = buildFromLocalJob(p, key, job, localPreEvalMap.get(ck), starredMap.get(ck));
+                ExploreJobItemDto dto = buildFromLocalJob(p, key, job, localPreEvalMap.get(ck), starredMap.get(ck), platformLinkMap);
                 applyRelevanceAndNoise(dto, company, role);
                 mergedByKey.putIfAbsent(ck, dto);
                 totalLocalHits++;
@@ -257,9 +280,14 @@ public class ExploreSearchService {
                         mergeLiveFieldsIntoLocalDto(merged, liveItem);
                         applyRelevanceAndNoise(merged, company, role);
                     } else if (localExisting != null) {
-                        // 本机存在该记录（可能因城市或词未命中本地过滤），补齐熟人徽章并标 BOTH
+                        // 本机存在该记录（可能因城市或词未命中本地过滤），补齐熟人徽章并标 BOTH（按需懒加载该平台链接失效态）
+                        var lazyLinkMap = linkStatusByPlatform.computeIfAbsent(normP, plat ->
+                                ds != null && !ScoringModels.PLATFORM_SOE.equals(plat)
+                                        ? com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusMap(ds, plat)
+                                        : Map.of());
                         ExploreJobItemDto hydrated = buildFromLocalJob(
-                                normP, liveItem.getJobKey(), localExisting, localPreEvalMap.get(ck), starredMap.get(ck));
+                                normP, liveItem.getJobKey(), localExisting, localPreEvalMap.get(ck), starredMap.get(ck),
+                                lazyLinkMap);
                         hydrated.setSourceOrigin(ExploreSearchModels.ORIGIN_BOTH);
                         platformLiveOverlap++;
                         mergeLiveFieldsIntoLocalDto(hydrated, liveItem);
@@ -754,9 +782,28 @@ public class ExploreSearchService {
             JobEvaluationEntity eval,
             UserStarredJobEntity star
     ) {
+        return buildFromLocalJob(platform, jobKey, job, eval, star, Map.of());
+    }
+
+    private ExploreJobItemDto buildFromLocalJob(
+            String platform,
+            String jobKey,
+            CanonicalJob job,
+            JobEvaluationEntity eval,
+            UserStarredJobEntity star,
+            Map<Long, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView> linkStatusMap
+    ) {
         BossService.SalaryInfo sInfo = BossService.parseSalary(job.getSalary());
-        boolean closed = BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
+        boolean objectiveClosed = BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
                 || BossService.isClosedRecruitmentStatus(job.getRecruitmentStatus());
+        boolean hardManualClosed = Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(job.getUserArchived());
+        boolean closed = objectiveClosed || hardManualClosed;
+        var linkView = (linkStatusMap != null && job.getId() != null)
+                ? linkStatusMap.getOrDefault(job.getId(), com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE)
+                : com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE;
+        boolean linkInvalid = !objectiveClosed && linkView.linkInvalid();
+        String fallbackUrl = com.zeqi.application.scoring.platform.SqlPlatformTableHelper.resolveFallbackExternalUrl(
+                platform, job.getJobUrl(), linkInvalid, objectiveClosed, hardManualClosed, linkView.zhilianHasImChat());
         boolean ignored = Integer.valueOf(1).equals(job.getUserIgnored())
                 || BossService.OBS_IGNORED.equals(job.getObservationStatus());
         boolean hasJd;
@@ -806,6 +853,10 @@ public class ExploreSearchService {
                 .localObservationStatus(job.getObservationStatus())
                 .localIgnored(ignored)
                 .localClosed(closed)
+                .linkInvalid(linkInvalid)
+                .linkInvalidNote(linkInvalid ? linkView.note() : null)
+                .linkFallback(fallbackUrl != null)
+                .fallbackExternalUrl(fallbackUrl)
                 .localFirstSeenAt(job.getFirstSeenAt())
                 .localLastSeenAt(job.getLastSeenAt())
                 .publishedAt(job.getPublishedAt())

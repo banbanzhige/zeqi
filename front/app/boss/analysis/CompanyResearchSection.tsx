@@ -138,7 +138,7 @@ export default function CompanyResearchSection({
     quickCheckHintTimerRef.current = window.setTimeout(() => {
       quickCheckHintTimerRef.current = null
       setQuickCheckHint(null)
-    }, 6500)
+    }, 20000)
   }
 
   const handleToggleCheckBrowserMode = (mode: ResearchCheckBrowserMode) => {
@@ -637,9 +637,23 @@ export default function CompanyResearchSection({
           {quickCheckHint && (
             <div
               role="status"
-              className="rounded-md border border-violet-400/30 bg-violet-500/[0.07] px-2 py-1 text-[10.5px] leading-4 text-violet-900 dark:text-violet-200"
+              className="flex items-start justify-between gap-2 rounded-md border border-violet-400/35 bg-violet-500/[0.08] px-2.5 py-1.5 text-[10.5px] leading-4 text-violet-900 dark:text-violet-200"
             >
-              {quickCheckHint}
+              <span>{quickCheckHint}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (quickCheckHintTimerRef.current != null) {
+                    window.clearTimeout(quickCheckHintTimerRef.current)
+                    quickCheckHintTimerRef.current = null
+                  }
+                  setQuickCheckHint(null)
+                }}
+                aria-label="关闭复制提示"
+                className="shrink-0 rounded px-1 text-violet-700/80 hover:bg-violet-500/15 hover:text-violet-900 dark:text-violet-300 cursor-pointer"
+              >
+                ×
+              </button>
             </div>
           )}
         </div>

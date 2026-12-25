@@ -427,7 +427,130 @@ public class ScoringSchemaInitializer {
             if (repairedLinks > 0) {
                 log.info("已自动修复 {} 条 51job 历史占位详情链接并解除空 JD 冷却", repairedLinks);
             }
+            sanitizeLegacyJob51AreaAndMeta(stmt);
         }
+    }
+
+    /**
+     * 幂等自愈：清洗历史 51job 脏 `job_area` / 脏 `business_district`（含换行、竖线、空白拼接、RPO 客户公司前缀及 `.textContent` 无缝粘连串），
+     * 拆分回填干净地区、商圈、经验、学历并去除重复标签；流式筛选变更行后单事务批提交，绝不修改 `update_time` 或投递状态。
+     */
+    private static void sanitizeLegacyJob51AreaAndMeta(Statement stmt) throws SQLException {
+        Set<String> cols = loadTableColumns(stmt, "job51_data");
+        if (!cols.contains("job_id") || !cols.contains("job_area")
+                || !cols.contains("job_exp_req") || !cols.contains("job_edu_req")) {
+            return;
+        }
+        boolean hasDistrict = cols.contains("business_district");
+        boolean hasLabels = cols.contains("job_labels");
+        record CleanUpdate(long jobId, String area, String district, String exp, String edu, String labels) {}
+        List<CleanUpdate> updates = new ArrayList<>();
+        String sql = "SELECT job_id, job_area, "
+                + (hasDistrict ? "business_district" : "NULL") + ", "
+                + "job_exp_req, job_edu_req, "
+                + (hasLabels ? "job_labels" : "NULL")
+                + " FROM job51_data WHERE job_id IS NOT NULL";
+        try (ResultSet rs = stmt.executeQuery(sql)) {
+            while (rs.next()) {
+                long jobId = rs.getLong(1);
+                String area = rs.getString(2);
+                String district = rs.getString(3);
+                String exp = rs.getString(4);
+                String edu = rs.getString(5);
+                String labels = rs.getString(6);
+
+                boolean dirtyArea = com.zeqi.worker.job51.Job51.isDirtyJobArea(area);
+                boolean dirtyDistrict = hasDistrict && com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(district);
+                String nextArea = area;
+                String nextDist = district;
+                String nextExp = exp;
+                String nextEdu = edu;
+                boolean changed = false;
+
+                if (dirtyArea) {
+                    var parsed = com.zeqi.worker.job51.Job51.parseDetailMsgMeta(area);
+                    if (!java.util.Objects.equals(parsed.area(), area)) {
+                        nextArea = parsed.area();
+                        changed = true;
+                    }
+                    if ((nextExp == null || nextExp.isBlank()) && parsed.experience() != null) {
+                        nextExp = parsed.experience();
+                        changed = true;
+                    }
+                    if ((nextEdu == null || nextEdu.isBlank()) && parsed.degree() != null) {
+                        nextEdu = parsed.degree();
+                        changed = true;
+                    }
+                }
+                if (hasDistrict) {
+                    if (dirtyDistrict) {
+                        String derived = (nextArea != null && !nextArea.isBlank())
+                                ? com.zeqi.worker.job51.Job51.extractDistrictFromArea(nextArea)
+                                : null;
+                        if (!java.util.Objects.equals(derived, nextDist)) {
+                            nextDist = derived;
+                            changed = true;
+                        }
+                    } else if (dirtyArea && nextArea != null && !nextArea.isBlank()
+                            && (nextDist == null || nextDist.isBlank())) {
+                        String derived = com.zeqi.worker.job51.Job51.extractDistrictFromArea(nextArea);
+                        if (derived != null && !derived.equals(nextDist)) {
+                            nextDist = derived;
+                            changed = true;
+                        }
+                    }
+                }
+                String nextLabels = labels;
+                if (hasLabels && com.zeqi.worker.job51.Job51.mayContainRedundantMetaLabel(labels, nextExp, nextEdu)) {
+                    String cleanedLabels = com.zeqi.worker.job51.Job51.stripRedundantMetaLabelsJson(
+                            labels, nextExp, nextEdu);
+                    if (!java.util.Objects.equals(cleanedLabels, labels)) {
+                        nextLabels = cleanedLabels;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    updates.add(new CleanUpdate(jobId, nextArea, nextDist, nextExp, nextEdu, nextLabels));
+                }
+            }
+        }
+        if (updates.isEmpty()) return;
+
+        Connection conn = stmt.getConnection();
+        String updateSql = "UPDATE job51_data SET job_area = ?, job_exp_req = ?, job_edu_req = ?"
+                + (hasDistrict ? ", business_district = ?" : "")
+                + (hasLabels ? ", job_labels = ?" : "")
+                + " WHERE job_id = ?";
+        boolean prevAutoCommit = conn.getAutoCommit();
+        if (prevAutoCommit) {
+            conn.setAutoCommit(false);
+        }
+        try (java.sql.PreparedStatement ps = conn.prepareStatement(updateSql)) {
+            for (CleanUpdate u : updates) {
+                int idx = 1;
+                ps.setString(idx++, u.area());
+                ps.setString(idx++, u.exp());
+                ps.setString(idx++, u.edu());
+                if (hasDistrict) ps.setString(idx++, u.district());
+                if (hasLabels) ps.setString(idx++, u.labels());
+                ps.setLong(idx, u.jobId());
+                ps.addBatch();
+            }
+            ps.executeBatch();
+            if (prevAutoCommit) {
+                conn.commit();
+            }
+        } catch (SQLException ex) {
+            if (prevAutoCommit) {
+                try { conn.rollback(); } catch (SQLException ignored) {}
+            }
+            throw ex;
+        } finally {
+            if (prevAutoCommit) {
+                try { conn.setAutoCommit(true); } catch (SQLException ignored) {}
+            }
+        }
+        log.info("已自动清洗 {} 条 51job 历史脏地区/商圈/经验/学历/重复标签元信息（未修改 update_time）", updates.size());
     }
 
     private static void ensurePlatformConfigExtensionColumns(Statement stmt, String table) throws SQLException {
@@ -1344,7 +1467,33 @@ public class ScoringSchemaInitializer {
 
         stmt.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS uk_platform_comm_thread ON platform_comm_snapshot (platform, external_thread_key)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_comm_match ON platform_comm_snapshot (platform, matched_job_key, last_synced_at DESC)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_comm_row ON platform_comm_snapshot (platform, matched_source_row_id)");
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_platform_comm_claim ON platform_comm_snapshot (claim_status, updated_at DESC)");
+
+        // 平台无关的本地岗位原链失效状态表（绝不修改各平台主表 updated_at/update_time，也不受手动归档/取消归档影响）
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS job_link_status (
+                    platform TEXT NOT NULL,
+                    source_row_id INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    note TEXT,
+                    checked_at TEXT,
+                    PRIMARY KEY (platform, source_row_id)
+                )
+                """);
+        stmt.executeUpdate("""
+                INSERT OR IGNORE INTO job_link_status (platform, source_row_id, status, note, checked_at)
+                SELECT LOWER(TRIM(platform)), matched_source_row_id, 'LINK_INVALID',
+                       job_availability_note, COALESCE(job_availability_checked_at, updated_at)
+                FROM platform_comm_snapshot
+                WHERE matched_source_row_id IS NOT NULL
+                  AND UPPER(TRIM(COALESCE(job_availability_status, ''))) = 'LINK_INVALID'
+                  AND (
+                      LOWER(TRIM(platform)) <> 'zhilian'
+                      OR UPPER(COALESCE(external_job_key, '')) LIKE 'CC%J%'
+                      OR UPPER(COALESCE(external_url, '')) LIKE '%/JOBDETAIL/CC%J%'
+                  )
+                """);
 
         // M4（Issue #2A）：AI 沟通回复草稿本地表（纯个人业务表，绝不入 BuildCleanTemplateDb 保留白名单）
         stmt.executeUpdate("""

@@ -114,8 +114,23 @@ public class StarredJobService {
     private PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
+    private javax.sql.DataSource dataSource;
+
+    @Autowired(required = false)
     @Lazy
     private BossRecommendationService bossRecommendationService;
+
+    public void setDataSourceForTesting(javax.sql.DataSource dataSource) {
+        this.dataSource = dataSource;
+    }
+
+    private javax.sql.DataSource resolveDataSource() {
+        if (dataSource != null) return dataSource;
+        if (transactionManager instanceof org.springframework.jdbc.datasource.DataSourceTransactionManager dtm) {
+            return dtm.getDataSource();
+        }
+        return null;
+    }
 
     public record IngestResult(
             String platform,
@@ -515,11 +530,19 @@ public class StarredJobService {
             }
         }
 
-        // 批量加载近 30 天跨平台复扫异动（按平台一次查询，避免 N+1）
+        // 批量加载近 30 天跨平台复扫异动与原链失效/回退态（按实际命中的平台一次查询，避免 N+1）
         Map<String, Map<String, List<ScoringModels.JobChangeItemDto>>> changesByPlatform = new HashMap<>();
         if (jobChangeLogService != null && !neededPlatforms.isEmpty()) {
             for (String p : neededPlatforms) {
                 changesByPlatform.put(p, jobChangeLogService.loadRecentChangesByJobKey(p, 30));
+            }
+        }
+        Map<String, Map<Long, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView>> linkStatusByPlatform = new HashMap<>();
+        javax.sql.DataSource ds = resolveDataSource();
+        if (ds != null && !neededPlatforms.isEmpty()) {
+            for (String p : neededPlatforms) {
+                if (ScoringModels.PLATFORM_SOE.equals(p)) continue;
+                linkStatusByPlatform.put(p, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusMap(ds, p));
             }
         }
 
@@ -544,7 +567,12 @@ public class StarredJobService {
             List<ScoringModels.JobChangeItemDto> itemChanges = changesByPlatform
                     .getOrDefault(p, Collections.emptyMap())
                     .getOrDefault(resolvedKey, Collections.emptyList());
-            StarredJobItemDto dto = buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId(), itemChanges);
+            Long rowIdForLink = job != null && job.getId() != null ? job.getId() : row.getSourceRowId();
+            var linkView = rowIdForLink != null
+                    ? linkStatusByPlatform.getOrDefault(p, Map.of()).getOrDefault(
+                            rowIdForLink, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE)
+                    : com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE;
+            StarredJobItemDto dto = buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId(), itemChanges, linkView);
             if (!kw.isEmpty() && !matchesKeyword(dto, kw)) {
                 continue;
             }
@@ -1068,7 +1096,12 @@ public class StarredJobService {
             itemChanges = jobChangeLogService.loadRecentChangesForJob(
                     ScoringModels.normalizePlatform(row.getPlatform()), row.getJobKey().trim(), 30);
         }
-        return buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId(), itemChanges);
+        Long rowIdForLink = job != null && job.getId() != null ? job.getId() : (row != null ? row.getSourceRowId() : null);
+        var linkView = (row != null && rowIdForLink != null && !ScoringModels.PLATFORM_SOE.equals(ScoringModels.normalizePlatform(row.getPlatform())))
+                ? com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusForJob(
+                        resolveDataSource(), row.getPlatform(), rowIdForLink)
+                : com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE;
+        return buildStarItem(row, job, resolved.preScreen(), resolved.aiDeep(), resolved.trackId(), itemChanges, linkView);
     }
 
     private ResolvedTrackScores resolveConsistentTrackScores(
@@ -1159,19 +1192,28 @@ public class StarredJobService {
             JobEvaluationEntity pre,
             JobEvaluationEntity deep,
             Long resolvedTrackId,
-            List<ScoringModels.JobChangeItemDto> recentChanges
+            List<ScoringModels.JobChangeItemDto> recentChanges,
+            com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView linkView
     ) {
         String p = ScoringModels.normalizePlatform(row.getPlatform());
         String salary = job != null && isNonBlank(job.getSalary()) ? job.getSalary() : row.getSalary();
         BossService.SalaryInfo salaryInfo = BossService.parseSalary(salary);
         boolean userArchived = job != null && job.getUserArchived() != null && job.getUserArchived() > BossService.ARCHIVE_NONE;
         boolean staleArchived = job != null && Integer.valueOf(BossService.ARCHIVE_STALE_FOLDED).equals(job.getUserArchived());
+        boolean hardManualClosed = job != null && Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(job.getUserArchived());
         boolean objectiveClosed = job != null && (BossService.OBS_CLOSED_CONFIRMED.equals(job.getObservationStatus())
                 || BossService.isClosedRecruitmentStatus(job.getRecruitmentStatus()));
         boolean closed = objectiveClosed || userArchived;
         boolean ignored = job != null && (Integer.valueOf(1).equals(job.getUserIgnored())
                 || BossService.OBS_IGNORED.equals(job.getObservationStatus()));
         boolean hasJd = job != null && isNonBlank(job.getJobDescription()) && job.getJobDescription().trim().length() >= 50;
+        String resolvedUrl = job != null && isNonBlank(job.getJobUrl()) ? job.getJobUrl() : row.getJobUrl();
+        var effectiveLinkView = linkView != null
+                ? linkView
+                : com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE;
+        boolean linkInvalid = !objectiveClosed && effectiveLinkView.linkInvalid();
+        String fallbackUrl = com.zeqi.application.scoring.platform.SqlPlatformTableHelper.resolveFallbackExternalUrl(
+                p, resolvedUrl, linkInvalid, objectiveClosed, hardManualClosed, effectiveLinkView.zhilianHasImChat());
         int totalRecentChanges = recentChanges == null ? 0 : recentChanges.size();
         List<ScoringModels.JobChangeItemDto> limitedChanges = totalRecentChanges == 0
                 ? Collections.emptyList()
@@ -1190,13 +1232,21 @@ public class StarredJobService {
                 .location(job != null && isNonBlank(job.getLocation()) ? job.getLocation() : row.getLocation())
                 .experience(job != null ? job.getExperience() : null)
                 .degree(job != null ? effectiveStarredDisplayDegree(job) : null)
-                .jobUrl(job != null && isNonBlank(job.getJobUrl()) ? job.getJobUrl() : row.getJobUrl())
+                .jobUrl(resolvedUrl)
                 .deliveryStatus(job != null && isNonBlank(job.getDeliveryStatus()) ? job.getDeliveryStatus() : "未投递")
                 .observationStatus(job != null ? job.getObservationStatus() : null)
                 .platformClosed(closed)
                 .userIgnored(ignored)
                 .userArchived(userArchived)
                 .staleArchived(staleArchived && !objectiveClosed)
+                .linkInvalid(linkInvalid)
+                .linkInvalidNote(linkInvalid
+                        ? (isNonBlank(effectiveLinkView.note())
+                        ? effectiveLinkView.note().trim()
+                        : "原平台岗位链接返回 404（页面不存在），未能确认停招，请前往原平台核对")
+                        : null)
+                .linkFallback(fallbackUrl != null)
+                .fallbackExternalUrl(fallbackUrl)
                 .hasFullJd(hasJd)
                 .hasRecentChanges(totalRecentChanges > 0)
                 .recentChangeCount(totalRecentChanges)

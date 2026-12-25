@@ -98,6 +98,10 @@ export interface ExploreJobItemDto {
   localObservationStatus?: string | null
   localIgnored: boolean
   localClosed: boolean
+  linkInvalid?: boolean
+  linkInvalidNote?: string | null
+  linkFallback?: boolean
+  fallbackExternalUrl?: string | null
   localFirstSeenAt?: string | null
   localLastSeenAt?: string | null
   localScore?: number | null
@@ -211,6 +215,10 @@ export interface StarredJobItemDto {
   userIgnored: boolean
   userArchived?: boolean
   staleArchived?: boolean
+  linkInvalid?: boolean
+  linkInvalidNote?: string | null
+  linkFallback?: boolean
+  fallbackExternalUrl?: string | null
   hasFullJd: boolean
   hasRecentChanges?: boolean
   recentChangeCount?: number

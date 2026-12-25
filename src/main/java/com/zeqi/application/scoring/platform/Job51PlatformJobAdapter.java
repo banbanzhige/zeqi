@@ -170,6 +170,29 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
         if (e == null) return null;
         LocalDateTime createdAt = SqlPlatformTableHelper.parseFlexibleDateTime(e.getCreateTime());
         LocalDateTime updatedAt = SqlPlatformTableHelper.parseFlexibleDateTime(e.getUpdateTime());
+        String rawArea = JobTextSanitizer.decodeHtmlEntities(e.getJobArea());
+        String exp = JobTextSanitizer.decodeHtmlEntities(e.getJobExpReq());
+        String deg = JobTextSanitizer.decodeHtmlEntities(e.getJobEduReq());
+        String district = e.getBusinessDistrict();
+        String location = rawArea;
+        if (rawArea != null && com.zeqi.worker.job51.Job51.isDirtyJobArea(rawArea)) {
+            var parsed = com.zeqi.worker.job51.Job51.parseDetailMsgMeta(rawArea);
+            if (parsed.area() != null && !parsed.area().isBlank()) {
+                location = parsed.area();
+                if (district == null || district.isBlank() || com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(district)) {
+                    district = com.zeqi.worker.job51.Job51.extractDistrictFromArea(parsed.area());
+                }
+            } else {
+                location = null;
+            }
+            if ((exp == null || exp.isBlank()) && parsed.experience() != null) exp = parsed.experience();
+            if ((deg == null || deg.isBlank()) && parsed.degree() != null) deg = parsed.degree();
+        }
+        if (district != null && com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(district)) {
+            district = (location != null && !location.isBlank())
+                    ? com.zeqi.worker.job51.Job51.extractDistrictFromArea(location)
+                    : null;
+        }
         return CanonicalJob.builder()
                 .platform(ScoringModels.PLATFORM_JOB51)
                 .id(e.getJobId())
@@ -177,9 +200,9 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
                 .companyName(JobTextSanitizer.decodeHtmlEntities(e.getCompName()))
                 .jobName(JobTextSanitizer.decodeHtmlEntities(e.getJobTitle()))
                 .salary(JobTextSanitizer.decodeHtmlEntities(e.getJobSalaryText()))
-                .location(JobTextSanitizer.decodeHtmlEntities(e.getJobArea()))
-                .experience(JobTextSanitizer.decodeHtmlEntities(e.getJobExpReq()))
-                .degree(JobTextSanitizer.decodeHtmlEntities(e.getJobEduReq()))
+                .location(location)
+                .experience(exp)
+                .degree(deg)
                 .jobUrl(com.zeqi.worker.job51.Job51.normalizeJobLink(e.getJobLink(), e.getJobId()))
                 .industry(JobTextSanitizer.decodeHtmlEntities(e.getCompIndustry()))
                 .companyScale(e.getCompScale())
@@ -212,7 +235,7 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
                 .isPlatformFavorite(e.getIsPlatformFavorite())
                 .longitude(e.getLongitude())
                 .latitude(e.getLatitude())
-                .businessDistrict(e.getBusinessDistrict())
+                .businessDistrict(district)
                 .geoSource(e.getGeoSource())
                 .createdAt(createdAt)
                 .updatedAt(updatedAt)

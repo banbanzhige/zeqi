@@ -164,6 +164,32 @@ public class PlatformCommSyncService {
     private PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
+    private javax.sql.DataSource dataSource;
+
+    private javax.sql.DataSource resolveDataSource() {
+        if (dataSource != null) return dataSource;
+        if (transactionManager instanceof org.springframework.jdbc.datasource.DataSourceTransactionManager dtm) {
+            return dtm.getDataSource();
+        }
+        return null;
+    }
+
+    public void recordLocalJobLinkInvalid(String rawPlatform, Long sourceRowId, String note) {
+        if (sourceRowId == null || isBlank(rawPlatform)) return;
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        com.zeqi.application.scoring.platform.SqlPlatformTableHelper.upsertJobLinkInvalid(
+                resolveDataSource(), platform, sourceRowId, note);
+        syncSnapshotsAvailabilityForLocalJob(platform, sourceRowId, AVAIL_LINK_INVALID, note);
+    }
+
+    public void clearLocalJobLinkInvalid(String rawPlatform, Long sourceRowId) {
+        if (sourceRowId == null || isBlank(rawPlatform)) return;
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        com.zeqi.application.scoring.platform.SqlPlatformTableHelper.clearJobLinkInvalid(
+                resolveDataSource(), platform, sourceRowId);
+    }
+
+    @Autowired(required = false)
     private ZhilianService zhilianService;
 
     @Autowired(required = false)
@@ -1389,6 +1415,7 @@ public class PlatformCommSyncService {
                                         firstNonBlank(numeric.getCompanyName(), matched.getCompanyName(), "未知公司"),
                                         firstNonBlank(numeric.getJobName(), matched.getJobName(), "平台沟通岗位"));
                             }
+                            boolean wasNumericInvalid = AVAIL_LINK_INVALID.equals(numeric.getJobAvailabilityStatus());
                             snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
                                     .eq("id", numeric.getId())
                                     .set("external_thread_key", fullKey)
@@ -1400,11 +1427,14 @@ public class PlatformCommSyncService {
                                             "company_name", clamp(matched.getCompanyName(), 160))
                                     .set(isBlank(numeric.getSalaryText()) && !isBlank(matched.getSalary()),
                                             "salary_text", clamp(matched.getSalary(), 60))
-                                    .set(AVAIL_LINK_INVALID.equals(numeric.getJobAvailabilityStatus()),
+                                    .set(wasNumericInvalid,
                                             "job_availability_status", AVAIL_UNKNOWN)
-                                    .set(AVAIL_LINK_INVALID.equals(numeric.getJobAvailabilityStatus()),
+                                    .set(wasNumericInvalid,
                                             "job_availability_note", null)
                                     .set("updated_at", now));
+                            if (wasNumericInvalid && matched.getId() != null) {
+                                clearLocalJobLinkInvalid(ScoringModels.PLATFORM_ZHILIAN, matched.getId());
+                            }
                             fullBySuffix.computeIfAbsent(digits, k -> new ArrayList<>()).add(
                                     snapshotMapper.selectById(numeric.getId()));
                             continue;
@@ -1757,6 +1787,8 @@ public class PlatformCommSyncService {
                     BossJobDataEntity existingLocal = loadLocalJob(platform, snap.getMatchedSourceRowId());
                     if (existingLocal != null && matchesSnapshotIdentity(platform, snap, existingLocal)) {
                         markExistingLocalJobClosed(platform, snap.getMatchedSourceRowId());
+                        syncSnapshotsAvailabilityForLocalJob(platform, snap.getMatchedSourceRowId(), AVAIL_CLOSED_CONFIRMED, closedMsg);
+                        clearLocalJobLinkInvalid(platform, snap.getMatchedSourceRowId());
                     }
                 }
                 PlatformCommSnapshotEntity refreshed = snapshotMapper.selectById(snapshotId);
@@ -1770,6 +1802,19 @@ public class PlatformCommSyncService {
                 String invalidMsg = firstNonBlank(detail.message(),
                         "原平台岗位链接已失效或页面不存在（404），请前往原平台投递记录核对");
                 updateSnapshotAvailability(snapshotId, AVAIL_LINK_INVALID, invalidMsg, LocalDateTime.now());
+                if (snap.getMatchedSourceRowId() != null) {
+                    BossJobDataEntity existingLocal = loadLocalJob(platform, snap.getMatchedSourceRowId());
+                    if (existingLocal != null && matchesSnapshotIdentity(platform, snap, existingLocal)) {
+                        // 仅当本次确实核验了与本地岗位一致的有效详情链（而非快照独有的残缺数字键）时，才向 job_link_status 与兄弟快照写入失效态
+                        boolean snapshotOnlyBrokenZhilian = ScoringModels.PLATFORM_ZHILIAN.equals(platform)
+                                && ZhilianJobKey.extractDetailNumberFromUrl(snap.getExternalUrl()) == null
+                                && !ZhilianJobKey.isValidDetailJobNumber(snap.getExternalJobKey())
+                                && ZhilianJobKey.extractDetailNumberFromUrl(existingLocal.getJobUrl()) != null;
+                        if (!snapshotOnlyBrokenZhilian) {
+                            recordLocalJobLinkInvalid(platform, snap.getMatchedSourceRowId(), invalidMsg);
+                        }
+                    }
+                }
                 PlatformCommSnapshotEntity refreshed = snapshotMapper.selectById(snapshotId);
                 BossJobDataEntity refreshedLocal = refreshed != null && refreshed.getMatchedSourceRowId() != null
                         ? loadLocalJob(platform, refreshed.getMatchedSourceRowId()) : null;
@@ -1826,6 +1871,7 @@ public class PlatformCommSyncService {
                     detail.salary(), detail.jobUrl());
             updateSnapshotAvailability(snapshotId, AVAIL_ACTIVE, null, LocalDateTime.now());
             syncSnapshotsAvailabilityForLocalJob(platform, persisted.rowId(), AVAIL_ACTIVE, null);
+            clearLocalJobLinkInvalid(platform, persisted.rowId());
 
             int rescoredCount = 0;
             if (preScreenScoringService != null && preferenceProfileService != null) {
@@ -2149,7 +2195,8 @@ public class PlatformCommSyncService {
             String message,
             ScoringModels.RecommendationItemDto item,
             boolean autoSkipped,
-            String skipReason
+            String skipReason,
+            boolean linkInvalid
     ) {
         public LocalJobJdFetchResult(
                 boolean closed,
@@ -2158,11 +2205,27 @@ public class PlatformCommSyncService {
                 String message,
                 ScoringModels.RecommendationItemDto item
         ) {
-            this(closed, fetched, rescoredCount, message, item, false, null);
+            this(closed, fetched, rescoredCount, message, item, false, null, false);
+        }
+
+        public LocalJobJdFetchResult(
+                boolean closed,
+                boolean fetched,
+                int rescoredCount,
+                String message,
+                ScoringModels.RecommendationItemDto item,
+                boolean autoSkipped,
+                String skipReason
+        ) {
+            this(closed, fetched, rescoredCount, message, item, autoSkipped, skipReason, false);
         }
 
         public static LocalJobJdFetchResult skippedAuto(String reason, String message) {
-            return new LocalJobJdFetchResult(false, false, 0, message, null, true, reason);
+            return new LocalJobJdFetchResult(false, false, 0, message, null, true, reason, false);
+        }
+
+        public static LocalJobJdFetchResult linkInvalid(String message, ScoringModels.RecommendationItemDto item) {
+            return new LocalJobJdFetchResult(false, false, 0, message, item, false, null, true);
         }
     }
 
@@ -2195,6 +2258,13 @@ public class PlatformCommSyncService {
             throw new IllegalStateException("未注册跨平台只读拉取器");
         }
         if (autoTriggered) {
+            var priorLink = com.zeqi.application.scoring.platform.SqlPlatformTableHelper
+                    .loadJobLinkStatusForJob(resolveDataSource(), platform, rowId);
+            if (priorLink.linkInvalid()) {
+                recordFavoriteJdAutoSkip(platform, "LINK_INVALID");
+                return LocalJobJdFetchResult.skippedAuto("LINK_INVALID",
+                        firstNonBlank(priorLink.note(), "该岗位原链接已记录失效（404），已自动跳过补拉"));
+            }
             if (platformRiskCooldown != null && platformRiskCooldown.isActive(platform, Instant.now())) {
                 recordFavoriteJdAutoSkip(platform, "RISK_COOLDOWN");
                 return LocalJobJdFetchResult.skippedAuto("RISK_COOLDOWN", "平台正处于风控冷却保护期，已自动跳过补拉");
@@ -2257,6 +2327,7 @@ public class PlatformCommSyncService {
                 }
                 String closedMsg = firstNonBlank(detail.message(), "原平台显示该岗位已暂停或下线，已为您标记为已下线");
                 syncSnapshotsAvailabilityForLocalJob(platform, rowId, AVAIL_CLOSED_CONFIRMED, closedMsg);
+                clearLocalJobLinkInvalid(platform, rowId);
                 ScoringModels.RecommendationItemDto closedItem = bossRecommendationService != null
                         ? bossRecommendationService.getRecommendationById(platform, rowId, trackId) : null;
                 return new LocalJobJdFetchResult(
@@ -2270,8 +2341,10 @@ public class PlatformCommSyncService {
             if (PlatformCommFetcher.STATUS_LINK_INVALID.equals(detail.status())) {
                 String invalidMsg = firstNonBlank(detail.message(),
                         "原平台链接已失效或页面不存在（404），未能确认停招，请前往原平台核对");
-                syncSnapshotsAvailabilityForLocalJob(platform, rowId, AVAIL_LINK_INVALID, invalidMsg);
-                throw new IllegalArgumentException(invalidMsg);
+                recordLocalJobLinkInvalid(platform, rowId, invalidMsg);
+                ScoringModels.RecommendationItemDto invalidItem = bossRecommendationService != null
+                        ? bossRecommendationService.getRecommendationById(platform, rowId, trackId) : null;
+                return LocalJobJdFetchResult.linkInvalid(invalidMsg, invalidItem);
             }
             if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(detail.status())) {
                 if (platformRiskCooldown != null) {
@@ -2302,6 +2375,7 @@ public class PlatformCommSyncService {
 
             applyDetailToExistingLocalJob(platform, rowId, externalKey, detail);
             syncSnapshotsAvailabilityForLocalJob(platform, rowId, AVAIL_ACTIVE, null);
+            clearLocalJobLinkInvalid(platform, rowId);
 
             int rescoredCount = 0;
             if (preScreenScoringService != null && preferenceProfileService != null) {
@@ -2369,7 +2443,8 @@ public class PlatformCommSyncService {
         if (ScoringModels.PLATFORM_JOB51.equals(platform) && job51Service != null) {
             job51Service.updateDetailFields(rowId, detail.jobDescription(), detail.companyAddress(), null,
                     detail.jobLabels(), detail.jobUrl(), detail.salary(), detail.location(),
-                    detail.hrName(), detail.hrPosition(), detail.hrActiveStatus());
+                    detail.hrName(), detail.hrPosition(), detail.hrActiveStatus(),
+                    detail.experience(), detail.degree());
             return;
         }
         if (ScoringModels.PLATFORM_WPIN.equals(platform) && wpinService != null) {
@@ -3238,6 +3313,9 @@ public class PlatformCommSyncService {
                 .set(clearInvalidAfterUpgrade, "job_availability_note", null)
                 .set("last_synced_at", now)
                 .set("updated_at", now));
+        if (clearInvalidAfterUpgrade && matchedRowId != null) {
+            clearLocalJobLinkInvalid(platform, matchedRowId);
+        }
     }
 
     private static String resolveUpsertExternalUrl(
@@ -3912,7 +3990,9 @@ public class PlatformCommSyncService {
             boolean hasJd,
             boolean objectiveClosed,
             boolean manualClosed,
-            String jobUrl
+            String jobUrl,
+            boolean linkInvalid,
+            String linkInvalidNote
     ) {}
 
     private Map<String, LocalJobVisualMeta> loadLocalJobVisualMeta(List<PlatformCommSnapshotEntity> rows) {
@@ -3924,26 +4004,36 @@ public class PlatformCommSyncService {
             rowIdsByPlatform.computeIfAbsent(p, k -> new HashSet<>()).add(row.getMatchedSourceRowId());
         }
         if (rowIdsByPlatform.isEmpty()) return Collections.emptyMap();
+        javax.sql.DataSource ds = resolveDataSource();
         Map<String, LocalJobVisualMeta> out = new HashMap<>();
         for (Map.Entry<String, Set<Long>> entry : rowIdsByPlatform.entrySet()) {
             String p = entry.getKey();
             Set<Long> wantedIds = entry.getValue();
+            Map<Long, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView> linkMap =
+                    ds != null ? com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusMap(ds, p) : Map.of();
             List<BossJobDataEntity> platformJobs = loadPlatformJobs(p);
             for (BossJobDataEntity job : platformJobs) {
                 if (job == null || job.getId() == null || !wantedIds.contains(job.getId())) continue;
-                out.put(p + ":" + job.getId(), buildLocalJobVisualMeta(job));
+                var linkView = linkMap.getOrDefault(job.getId(),
+                        com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE);
+                out.put(p + ":" + job.getId(), buildLocalJobVisualMeta(job, linkView));
             }
         }
         return out;
     }
 
-    private static LocalJobVisualMeta buildLocalJobVisualMeta(BossJobDataEntity job) {
+    private static LocalJobVisualMeta buildLocalJobVisualMeta(
+            BossJobDataEntity job,
+            com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView linkView
+    ) {
         if (job == null) return null;
         boolean hasJd = !isBlank(com.zeqi.application.util.JobTextSanitizer.cleanRichText(job.getJobDescription()));
         boolean objectiveClosed = BossService.isObjectivePlatformClosed(job);
         // 严格仅将 user_archived == 1 视作手动标停招，绝不把 user_archived == 2（近期未见暂收起）误判为停招
         boolean manualClosed = !objectiveClosed && Integer.valueOf(BossService.ARCHIVE_MANUAL_CLOSED).equals(job.getUserArchived());
-        return new LocalJobVisualMeta(hasJd, objectiveClosed, manualClosed, trimNullable(job.getJobUrl()));
+        boolean linkInvalid = !objectiveClosed && linkView != null && linkView.linkInvalid();
+        String linkNote = linkInvalid ? linkView.note() : null;
+        return new LocalJobVisualMeta(hasJd, objectiveClosed, manualClosed, trimNullable(job.getJobUrl()), linkInvalid, linkNote);
     }
 
     private static LocalJobVisualMeta resolveLocalMetaForRow(
@@ -3954,8 +4044,14 @@ public class PlatformCommSyncService {
         return map.get(ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getMatchedSourceRowId());
     }
 
-    private static PlatformCommSnapshotDto toDtoWithLocalMeta(PlatformCommSnapshotEntity e, BossJobDataEntity localJob) {
-        return toDto(e, buildLocalJobVisualMeta(localJob));
+    private PlatformCommSnapshotDto toDtoWithLocalMeta(PlatformCommSnapshotEntity e, BossJobDataEntity localJob) {
+        com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView linkView =
+                com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE;
+        if (e != null && localJob != null && localJob.getId() != null) {
+            linkView = com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusForJob(
+                    resolveDataSource(), e.getPlatform(), localJob.getId());
+        }
+        return toDto(e, buildLocalJobVisualMeta(localJob, linkView));
     }
 
     private static PlatformCommSnapshotDto toDto(PlatformCommSnapshotEntity e) {
@@ -4052,9 +4148,11 @@ public class PlatformCommSyncService {
         }
         String normPlatform = ScoringModels.normalizePlatform(e.getPlatform());
         String storedAvail = normalizeAvailabilityStatus(e.getJobAvailabilityStatus());
+        boolean localLinkInvalid = localMeta != null && localMeta.linkInvalid();
         String resolvedUrl = resolvePreferredExternalUrl(e);
         if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)
                 && !AVAIL_LINK_INVALID.equals(storedAvail)
+                && !localLinkInvalid
                 && ZhilianJobKey.extractDetailNumberFromUrl(resolvedUrl) == null
                 && localMeta != null && ZhilianJobKey.extractDetailNumberFromUrl(localMeta.jobUrl()) != null) {
             resolvedUrl = localMeta.jobUrl();
@@ -4073,11 +4171,15 @@ public class PlatformCommSyncService {
             availStatus = AVAIL_MANUAL_CLOSED;
             availNote = "您已手动将该岗位标记为停招（如需重投可在岗位列表恢复）";
         } else if (AVAIL_LINK_INVALID.equals(storedAvail)
+                || localLinkInvalid
                 || (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform) && !hasDirectDetailUrl && !hasLocalJd
                 && (ZhilianJobKey.isNumericOnlyJobId(e.getExternalJobKey())
                 || ZhilianJobKey.isBrokenDetailUrl(e.getExternalUrl())
                 || (!isBlank(e.getExternalJobKey()) && !ZhilianJobKey.isValidDetailJobNumber(e.getExternalJobKey()))))) {
             availStatus = AVAIL_LINK_INVALID;
+            if (isBlank(availNote) && localMeta != null && !isBlank(localMeta.linkInvalidNote())) {
+                availNote = localMeta.linkInvalidNote();
+            }
             if (isBlank(availNote)) {
                 availNote = hasRealZhilianImChat(e)
                         ? "该智联原岗链接暂不可访问，已回退到智联聊天页核对（也可点「同步进展」尝试刷新）"
@@ -4091,6 +4193,7 @@ public class PlatformCommSyncService {
 
         if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)
                 && (AVAIL_LINK_INVALID.equals(storedAvail)
+                || localLinkInvalid
                 || AVAIL_LINK_INVALID.equals(availStatus)
                 || AVAIL_CLOSED_CONFIRMED.equals(availStatus)
                 || AVAIL_MANUAL_CLOSED.equals(availStatus))) {

@@ -709,6 +709,245 @@ public final class SqlPlatformTableHelper {
         return "未投递";
     }
 
+    public record JobLinkStatusView(boolean linkInvalid, String note, boolean zhilianHasImChat) {
+        public static final JobLinkStatusView NONE = new JobLinkStatusView(false, null, false);
+    }
+
+    /**
+     * 持久化本地岗位原链接失效（如 404）证据；通过 JdbcTemplate 参与当前 Spring 事务（避免 SQLite 跨连接自锁），
+     * 仅写入独立轻量表，绝不修改各平台主表 updated_at/update_time 或用户归档状态。
+     */
+    public static void upsertJobLinkInvalid(DataSource dataSource, String rawPlatform, Long sourceRowId, String note) {
+        if (dataSource == null || sourceRowId == null || rawPlatform == null || rawPlatform.isBlank()) return;
+        String platform = com.zeqi.application.scoring.dto.ScoringModels.normalizePlatform(rawPlatform);
+        String cleanNote = note != null && !note.isBlank()
+                ? (note.trim().length() > 200 ? note.trim().substring(0, 200) : note.trim())
+                : "原平台岗位链接返回 404（页面不存在），未能确认停招，请前往原平台核对";
+        String now = LocalDateTime.now().toString();
+        String upsertSql = """
+                INSERT INTO job_link_status (platform, source_row_id, status, note, checked_at)
+                VALUES (?, ?, 'LINK_INVALID', ?, ?)
+                ON CONFLICT(platform, source_row_id) DO UPDATE SET
+                    status = 'LINK_INVALID',
+                    note = excluded.note,
+                    checked_at = excluded.checked_at
+                """;
+        ScoringWriteLock.LOCK.lock();
+        try {
+            JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+            try {
+                jdbc.update(upsertSql, platform, sourceRowId, cleanNote, now);
+            } catch (Exception firstErr) {
+                String msg = firstErr.getMessage() != null ? firstErr.getMessage().toLowerCase(java.util.Locale.ROOT) : "";
+                if (msg.contains("no such table")) {
+                    jdbc.execute("""
+                            CREATE TABLE IF NOT EXISTS job_link_status (
+                                platform TEXT NOT NULL,
+                                source_row_id INTEGER NOT NULL,
+                                status TEXT NOT NULL,
+                                note TEXT,
+                                checked_at TEXT,
+                                PRIMARY KEY (platform, source_row_id)
+                            )
+                            """);
+                    jdbc.update(upsertSql, platform, sourceRowId, cleanNote, now);
+                } else {
+                    throw firstErr;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("写入 job_link_status 失败 (platform={}, rowId={}): {}", platform, sourceRowId, e.getMessage());
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    /** 实测原页恢复可访问（STATUS_SUCCESS）、客观停招（STATUS_CLOSED）或智联编号自愈时清除原链失效标记。 */
+    public static void clearJobLinkInvalid(DataSource dataSource, String rawPlatform, Long sourceRowId) {
+        if (dataSource == null || sourceRowId == null || rawPlatform == null || rawPlatform.isBlank()) return;
+        String platform = com.zeqi.application.scoring.dto.ScoringModels.normalizePlatform(rawPlatform);
+        ScoringWriteLock.LOCK.lock();
+        try {
+            new JdbcTemplate(dataSource).update(
+                    "DELETE FROM job_link_status WHERE platform = ? AND source_row_id = ?",
+                    platform, sourceRowId);
+        } catch (Exception e) {
+            log.debug("清理 job_link_status 跳过 (platform={}, rowId={}): {}", platform, sourceRowId, e.getMessage());
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    private static boolean isZhilianImSnapshotRow(int hasIm, String rawSource, String externalUrl) {
+        if (hasIm == 1) return true;
+        if ("ZHILIAN_IM".equalsIgnoreCase(rawSource) || "ZHILIAN_IM_DELIVERED".equalsIgnoreCase(rawSource)) {
+            return true;
+        }
+        return externalUrl != null && externalUrl.toLowerCase(java.util.Locale.ROOT).contains("/im");
+    }
+
+    private static boolean isSnapshotLinkInvalidApplicableToLocalJob(
+            String platform, String availStatus, String externalJobKey, String externalUrl
+    ) {
+        if (!"LINK_INVALID".equalsIgnoreCase(availStatus)) return false;
+        if (com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            // 仅快照侧残缺纯数字键（无合法 CC...J... 编号）导致的 LINK_INVALID 只代表快照自身编号不全，绝不能污染本地合法直链岗位
+            return ZhilianJobKey.isValidDetailJobNumber(externalJobKey)
+                    || ZhilianJobKey.extractDetailNumberFromUrl(externalUrl) != null;
+        }
+        return true;
+    }
+
+    /** 按单岗 (platform, source_row_id) 精准查询原链失效态与智联 IM 聊天标记，避免单岗抽屉全表扫描。 */
+    public static JobLinkStatusView loadJobLinkStatusForJob(DataSource dataSource, String rawPlatform, Long sourceRowId) {
+        if (dataSource == null || sourceRowId == null || rawPlatform == null || rawPlatform.isBlank()) {
+            return JobLinkStatusView.NONE;
+        }
+        String platform = com.zeqi.application.scoring.dto.ScoringModels.normalizePlatform(rawPlatform);
+        boolean invalid = false;
+        String note = null;
+        boolean hasImChat = false;
+        try (Connection conn = dataSource.getConnection()) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT status, note FROM job_link_status WHERE platform = ? AND source_row_id = ?")) {
+                ps.setString(1, platform);
+                ps.setLong(2, sourceRowId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        if ("LINK_INVALID".equalsIgnoreCase(rs.getString(1))) {
+                            invalid = true;
+                            String n = rs.getString(2);
+                            if (n != null && !n.isBlank()) note = n.trim();
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT job_availability_status, job_availability_note, has_im_chat, raw_source, external_url, external_job_key "
+                            + "FROM platform_comm_snapshot WHERE platform = ? AND matched_source_row_id = ?")) {
+                ps.setString(1, platform);
+                ps.setLong(2, sourceRowId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String avail = rs.getString(1);
+                        String n = rs.getString(2);
+                        int hasIm = rs.getInt(3);
+                        String rawSource = rs.getString(4);
+                        String extUrl = rs.getString(5);
+                        String extJobKey = rs.getString(6);
+                        if (isSnapshotLinkInvalidApplicableToLocalJob(platform, avail, extJobKey, extUrl)) {
+                            invalid = true;
+                            if (note == null && n != null && !n.isBlank()) note = n.trim();
+                        }
+                        if (isZhilianImSnapshotRow(hasIm, rawSource, extUrl)) {
+                            hasImChat = true;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        } catch (Exception e) {
+            log.debug("读取单岗 {} #{} job_link_status 跳过: {}", platform, sourceRowId, e.getMessage());
+            return JobLinkStatusView.NONE;
+        }
+        if (!invalid && !hasImChat) return JobLinkStatusView.NONE;
+        return new JobLinkStatusView(invalid, invalid ? note : null, hasImChat);
+    }
+
+    /**
+     * 批量加载某平台已核验的链接失效状态与智联 IM 聊天标记（同时兜底兼容仅写入 platform_comm_snapshot 的历史库）。
+     */
+    public static Map<Long, JobLinkStatusView> loadJobLinkStatusMap(DataSource dataSource, String rawPlatform) {
+        if (dataSource == null || rawPlatform == null || rawPlatform.isBlank()) return Map.of();
+        String platform = com.zeqi.application.scoring.dto.ScoringModels.normalizePlatform(rawPlatform);
+        Map<Long, Boolean> invalidMap = new LinkedHashMap<>();
+        Map<Long, String> noteMap = new LinkedHashMap<>();
+        Map<Long, Boolean> imMap = new LinkedHashMap<>();
+        try (Connection conn = dataSource.getConnection()) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT source_row_id, status, note FROM job_link_status WHERE platform = ?")) {
+                ps.setString(1, platform);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        long rowId = rs.getLong(1);
+                        String st = rs.getString(2);
+                        String note = rs.getString(3);
+                        if ("LINK_INVALID".equalsIgnoreCase(st)) {
+                            invalidMap.put(rowId, true);
+                            if (note != null && !note.isBlank()) noteMap.put(rowId, note.trim());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // 轻量单测库可能未建 job_link_status 表
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT matched_source_row_id, job_availability_status, job_availability_note, has_im_chat, raw_source, external_url, external_job_key "
+                            + "FROM platform_comm_snapshot WHERE platform = ? AND matched_source_row_id IS NOT NULL")) {
+                ps.setString(1, platform);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        long rowId = rs.getLong(1);
+                        String avail = rs.getString(2);
+                        String note = rs.getString(3);
+                        int hasIm = rs.getInt(4);
+                        String rawSource = rs.getString(5);
+                        String extUrl = rs.getString(6);
+                        String extJobKey = rs.getString(7);
+                        if (isSnapshotLinkInvalidApplicableToLocalJob(platform, avail, extJobKey, extUrl)) {
+                            invalidMap.put(rowId, true);
+                            if (note != null && !note.isBlank() && !noteMap.containsKey(rowId)) {
+                                noteMap.put(rowId, note.trim());
+                            }
+                        }
+                        if (isZhilianImSnapshotRow(hasIm, rawSource, extUrl)) {
+                            imMap.put(rowId, true);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // 轻量单测库可能未建 platform_comm_snapshot 表
+            }
+        } catch (Exception e) {
+            log.debug("读取 {} job_link_status 跳过: {}", platform, e.getMessage());
+            return Map.of();
+        }
+        if (invalidMap.isEmpty() && imMap.isEmpty()) return Map.of();
+        Set<Long> allIds = new LinkedHashSet<>();
+        allIds.addAll(invalidMap.keySet());
+        allIds.addAll(imMap.keySet());
+        Map<Long, JobLinkStatusView> out = new LinkedHashMap<>();
+        for (Long rowId : allIds) {
+            boolean inv = Boolean.TRUE.equals(invalidMap.get(rowId));
+            out.put(rowId, new JobLinkStatusView(inv, inv ? noteMap.get(rowId) : null, Boolean.TRUE.equals(imMap.get(rowId))));
+        }
+        return out;
+    }
+
+    /**
+     * 统一解析列表/探索/抽屉的失效回退外链：仅智联在链接确认 404、编号畸形或客观/手动硬停招时回退至 IM 或求职进展，
+     * 不误伤久未见软收起，也不改写其他平台详情直链。
+     */
+    public static String resolveFallbackExternalUrl(
+            String rawPlatform,
+            String jobUrl,
+            boolean linkInvalid,
+            boolean objectiveClosed,
+            boolean hardManualClosed,
+            boolean zhilianHasImChat
+    ) {
+        String platform = com.zeqi.application.scoring.dto.ScoringModels.normalizePlatform(rawPlatform);
+        if (!com.zeqi.application.scoring.dto.ScoringModels.PLATFORM_ZHILIAN.equals(platform)) {
+            return null;
+        }
+        boolean broken = ZhilianJobKey.isBrokenDetailUrl(jobUrl);
+        if (!linkInvalid && !objectiveClosed && !hardManualClosed && !broken) {
+            return null;
+        }
+        return zhilianHasImChat ? "https://i.zhaopin.com/im" : "https://i.zhaopin.com/schedule";
+    }
+
     static LocalDateTime parseFlexibleDateTime(String raw) {
         if (raw == null || raw.isBlank()) return null;
         String s = raw.trim();

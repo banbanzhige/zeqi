@@ -2013,7 +2013,8 @@ const AnalysisContent = memo(function AnalysisContent({
     const isClosed =
       Boolean(job.platformClosed) ||
       job.observationStatus === "CLOSED_CONFIRMED" ||
-      Boolean(job.userArchived)
+      Boolean(job.userArchived) ||
+      Boolean(job.linkInvalid)
     return !isClosed
   }
 
@@ -2125,10 +2126,24 @@ const AnalysisContent = memo(function AnalysisContent({
         )
       }
       if (samePlatform) {
+        const isLinkInvalid = Boolean(data.linkInvalid)
+        if (isLinkInvalid && isSameDrawerOpen()) {
+          setOriginalJdError({
+            jobId: reqJobId,
+            platform: reqPlatform,
+            text: data.message || "原平台链接返回 404（页面不存在），未能确认停招，请前往原平台核对",
+          })
+        }
         if (!isAuto || isSameDrawerOpen()) {
           setActionNotice({
-            success: true,
-            text: data.message || (data.closed ? "原平台显示该岗位已停招，已同步标为已下线" : "已补拉原岗完整 JD 并更新评分"),
+            success: !isLinkInvalid,
+            text:
+              data.message ||
+              (isLinkInvalid
+                ? "原平台链接返回 404（页面不存在），已切换为平台核对入口"
+                : data.closed
+                ? "原平台显示该岗位已停招，已同步标为已下线"
+                : "已补拉原岗完整 JD 并更新评分"),
           })
         }
         if (showJobs) {
@@ -4574,20 +4589,36 @@ const AnalysisContent = memo(function AnalysisContent({
                                   {it.jobName || "-"}
                                 </span>
                               </Tooltip>
-                              {it.jobUrl && (
-                                <Tooltip content={`在择栖专用窗口打开${platformDesc.displayName}原岗位页`} className="shrink-0">
-                                  <a
-                                    href={it.jobUrl}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => handleControlledJobLinkClick(e, it.jobUrl, platform, true)}
-                                    aria-label={`打开${platformDesc.displayName}原岗位页`}
-                                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-400 opacity-45 group-hover:opacity-100 hover:bg-blue-500/10 hover:text-blue-600 dark:hover:text-blue-400 transition-all"
+                              {(() => {
+                                const useFallback = Boolean(it.linkFallback && it.fallbackExternalUrl)
+                                const rowHref = useFallback ? it.fallbackExternalUrl! : it.jobUrl
+                                if (!rowHref) return null
+                                return (
+                                  <Tooltip
+                                    content={
+                                      useFallback
+                                        ? `原岗链接已失效或已停招，在择栖专用窗口打开${platformDesc.displayName}求职进展/聊天页核对`
+                                        : `在择栖专用窗口打开${platformDesc.displayName}原岗位页`
+                                    }
+                                    className="shrink-0"
                                   >
-                                    <ExternalLink className="h-3.5 w-3.5" />
-                                  </a>
-                                </Tooltip>
-                              )}
+                                    <a
+                                      href={rowHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={(e) => handleControlledJobLinkClick(e, rowHref, platform, true)}
+                                      aria-label={useFallback ? `去${platformDesc.displayName}核对岗位状态` : `打开${platformDesc.displayName}原岗位页`}
+                                      className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded transition-all ${
+                                        useFallback
+                                          ? "text-amber-600 dark:text-amber-400 opacity-85 group-hover:opacity-100 hover:bg-amber-500/15"
+                                          : "text-slate-400 opacity-45 group-hover:opacity-100 hover:bg-blue-500/10 hover:text-blue-600 dark:hover:text-blue-400"
+                                      }`}
+                                    >
+                                      <ExternalLink className="h-3.5 w-3.5" />
+                                    </a>
+                                  </Tooltip>
+                                )
+                              })()}
                             </div>
                             <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
                               {selectedTrackId == null && it.bestTrackName && (() => {
@@ -5762,21 +5793,28 @@ const AnalysisContent = memo(function AnalysisContent({
                 ? "查看 AI 深度报告"
                 : "运行 AI 深度分析"}
             </button>
-            {rowMenu.job.jobUrl && (
-              <a
-                href={rowMenu.job.jobUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => {
-                  handleControlledJobLinkClick(e, rowMenu.job.jobUrl, platform)
-                  setRowMenu(null)
-                }}
-                className="flex items-center justify-between w-full rounded-lg px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 text-blue-600 dark:text-blue-400"
-              >
-                <span>打开 {platformDesc.shortLabel} 原页</span>
-                <ExternalLink className="h-3 w-3" />
-              </a>
-            )}
+            {(() => {
+              const useFallback = Boolean(rowMenu.job.linkFallback && rowMenu.job.fallbackExternalUrl)
+              const menuHref = useFallback ? rowMenu.job.fallbackExternalUrl! : rowMenu.job.jobUrl
+              if (!menuHref) return null
+              return (
+                <a
+                  href={menuHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => {
+                    handleControlledJobLinkClick(e, menuHref, platform)
+                    setRowMenu(null)
+                  }}
+                  className={`flex items-center justify-between w-full rounded-lg px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 ${
+                    useFallback ? "text-amber-700 dark:text-amber-300" : "text-blue-600 dark:text-blue-400"
+                  }`}
+                >
+                  <span>{useFallback ? `去 ${platformDesc.shortLabel} 核对岗位状态` : `打开 ${platformDesc.shortLabel} 原页`}</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )
+            })()}
             {!(rowMenu.job.deliveryStatus || "").includes("已投递") &&
               !(rowMenu.job.deliveryStatus || "").includes("已发送") &&
               !(rowMenu.job.deliveryStatus || "").includes("已沟通") &&
@@ -5941,6 +5979,14 @@ const AnalysisContent = memo(function AnalysisContent({
         onDeliver={platformDesc.supportsSingleDeliver ? handleDeliverSingle : undefined}
         onMarkDelivered={(target) => void handleMarkDeliveredManual(target)}
         onUnmarkDelivered={(target) => void handleUnmarkDeliveredManual(target)}
+        originalJobUrl={
+          drawerJob
+            ? drawerJob.linkFallback && drawerJob.fallbackExternalUrl
+              ? drawerJob.fallbackExternalUrl
+              : drawerJob.jobUrl
+            : undefined
+        }
+        originalJobUrlFallback={Boolean(drawerJob?.linkFallback)}
         fetchingOriginalJd={drawerJob != null && fetchingOriginalJdId === drawerJob.id}
         originalJdError={
           originalJdError && drawerJob && originalJdError.jobId === drawerJob.id && originalJdError.platform === platform

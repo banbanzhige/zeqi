@@ -555,6 +555,7 @@ public class JobAvailabilityVerifyService {
                                 try {
                                     platformCommSyncService.syncSnapshotsAvailabilityForLocalJob(
                                             platform, job.getId(), PlatformCommSyncService.AVAIL_CLOSED_CONFIRMED, closedMsg);
+                                    platformCommSyncService.clearLocalJobLinkInvalid(platform, job.getId());
                                 } catch (Exception ignored) {}
                             }
                             item.status = "CLOSED";
@@ -573,8 +574,7 @@ public class JobAvailabilityVerifyService {
                     String invalidMsg = firstNonBlank(detail.message(), "原链接失效或返回 404，保守跳过（未标停招）");
                     if (platformCommSyncService != null) {
                         try {
-                            platformCommSyncService.syncSnapshotsAvailabilityForLocalJob(
-                                    platform, job.getId(), PlatformCommSyncService.AVAIL_LINK_INVALID, invalidMsg);
+                            platformCommSyncService.recordLocalJobLinkInvalid(platform, job.getId(), invalidMsg);
                         } catch (Exception ignored) {}
                     }
                     item.status = "UNCONFIRMED";
@@ -612,6 +612,7 @@ public class JobAvailabilityVerifyService {
                                 try {
                                     platformCommSyncService.syncSnapshotsAvailabilityForLocalJob(
                                             platform, job.getId(), PlatformCommSyncService.AVAIL_ACTIVE, null);
+                                    platformCommSyncService.clearLocalJobLinkInvalid(platform, job.getId());
                                 } catch (Exception ignored) {
                                 }
                             }

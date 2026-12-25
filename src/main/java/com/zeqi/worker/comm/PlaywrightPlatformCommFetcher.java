@@ -869,22 +869,59 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               const closedPattern = /很抱歉，你选择的职位目前已经暂停招聘|^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|过期|不存在|结束招聘)|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)(?:[，,。！!：:、~～].*)?$/;
               const closed = !notFound && !hasActiveApply && statusLines.some(line => closedPattern.test(line));
               const labels = Array.from(document.querySelectorAll('.t1 span, .jtag span')).map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
-              const rawMsg = txt('.msg.ltype').replace(/\\u00a0/g, ' ').trim();
-              const msgParts = rawMsg
-                ? ((rawMsg.includes('|') || rawMsg.includes('｜'))
-                    ? rawMsg.split(/[|｜]/)
-                    : rawMsg.split(/\\s+/)).map(s => s.trim()).filter(Boolean)
+              const msgEls = Array.from(document.querySelectorAll('.msg.ltype'));
+              let rawMsg = '';
+              let rawMsgTitle = '';
+              if (msgEls.length) {
+                const leafParts = [];
+                const titles = [];
+                for (const msgEl of msgEls) {
+                  const titleAttr = (msgEl.getAttribute('title') || '').replace(/\\u00a0/g, ' ').trim();
+                  if (titleAttr) titles.push(titleAttr);
+                  const walker = document.createTreeWalker(msgEl, NodeFilter.SHOW_TEXT);
+                  let node;
+                  while ((node = walker.nextNode())) {
+                    const piece = (node.nodeValue || '').replace(/\\u00a0/g, ' ').trim();
+                    if (piece && !/^[|｜·•・]+$/.test(piece)) leafParts.push(piece);
+                  }
+                }
+                rawMsgTitle = titles.join(' | ');
+                rawMsg = leafParts.length > 1
+                  ? leafParts.join(' | ')
+                  : (rawMsgTitle || (msgEls[0].innerText || msgEls[0].textContent || '').replace(/\\u00a0/g, ' ').trim());
+              }
+              const splitMetaParts = (line) => line
+                ? ((line.includes('|') || line.includes('｜'))
+                    ? line.split(/[|｜\\r\\n]+/)
+                    : line.split(/\\s+/)).map(s => s.trim()).filter(Boolean)
                 : [];
-              const isEdu = (s) => /博士|硕士|本科|大专|中专|中技|高中|初中|学历不限/.test(s);
-              const isExp = (s) => /年经验|年以上|经验不限|无需经验|在校|应届|^[0-9]+[-~～至][0-9]+年$/.test(s);
+              const msgParts = splitMetaParts(rawMsg);
+              const isEdu = (s) => /^(?:中技\\/中专|中专\\/中技|中专\\/高中|高中\\/中专|(?:博士|硕士|本科|大专|中专|中技|高中|初中)(?:及以上|以上)?|学历不限)$/.test(s);
+              const isExp = (s) => /^(?:无需经验|无工作经验|经验不限|在校生\\/应届生|在校\\/应届|应届毕业生|应届生|在校生|[0-9]+\\s*[-~～至]\\s*[0-9]+\\s*年(?:工作)?(?:经验)?|[0-9]+\\s*年(?:及以上|以上|以下|以内|工作经验|经验)?)$/.test(s);
+              const isNonArea = (s) => /^(?:(?:客户公司|客户企业|入职公司|用工单位|代招企业|代招公司|招聘企业|合作企业|所属公司|公司名称|工作性质|职位类型)\\s*[:：].*|.*[:：].*|.{4,}(?:有限公司|有限责任公司|股份有限公司|集团有限公司)|招(?:若干|[0-9]+)人|(?:[0-9]{2,4}-)?[0-9]{1,2}-[0-9]{1,2}发布|今日发布|刚刚发布|全职|兼职|实习|校园招聘|社会招聘)$/.test(s);
               let parsedLoc = '';
               let parsedExp = '';
               let parsedEdu = '';
-              msgParts.forEach((part, idx) => {
+              for (const part of msgParts) {
+                if (!part || isNonArea(part)) continue;
                 if (!parsedEdu && isEdu(part)) parsedEdu = part;
                 else if (!parsedExp && isExp(part)) parsedExp = part;
-                else if (!parsedLoc && idx === 0 && part.length <= 32) parsedLoc = part;
-              });
+                else if (!parsedLoc && !parsedExp && !parsedEdu && part.length <= 32) parsedLoc = part;
+              }
+              if ((!parsedLoc || !parsedExp || !parsedEdu) && rawMsgTitle) {
+                let titleLoc = '';
+                let titleExp = '';
+                let titleEdu = '';
+                for (const part of splitMetaParts(rawMsgTitle)) {
+                  if (!part || isNonArea(part)) continue;
+                  if (!titleEdu && isEdu(part)) titleEdu = part;
+                  else if (!titleExp && isExp(part)) titleExp = part;
+                  else if (!titleLoc && !titleExp && !titleEdu && part.length <= 32) titleLoc = part;
+                }
+                if (!parsedLoc && titleLoc) parsedLoc = titleLoc;
+                if (!parsedExp && titleExp) parsedExp = titleExp;
+                if (!parsedEdu && titleEdu) parsedEdu = titleEdu;
+              }
               const normMeta = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, '').trim().toLowerCase();
               const expNorm = normMeta(parsedExp);
               const eduNorm = normMeta(parsedEdu);
@@ -922,6 +959,7 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 notFound,
                 jobName: titleText,
                 salary: txt('.cn strong'),
+                rawMsg,
                 location: parsedLoc,
                 experience: parsedExp,
                 degree: parsedEdu,
@@ -1062,6 +1100,23 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 else if (isBlank(industry)) industry = p;
             }
         }
+        String loc = strVal(dom.get("location"));
+        String exp = strVal(dom.get("experience"));
+        String deg = strVal(dom.get("degree"));
+        if (ScoringModels.PLATFORM_JOB51.equals(ScoringModels.normalizePlatform(rawPlatform))) {
+            boolean locDirty = com.zeqi.worker.job51.Job51.isDirtyJobArea(loc);
+            String rawMsg = firstNonBlank(strVal(dom.get("rawMsg")), loc);
+            if (!isBlank(rawMsg) && (isBlank(loc) || isBlank(exp) || isBlank(deg) || locDirty)) {
+                var parsed = com.zeqi.worker.job51.Job51.parseDetailMsgMeta(rawMsg);
+                if (isBlank(loc) || locDirty) {
+                    loc = !isBlank(parsed.area()) ? parsed.area() : (locDirty ? null : loc);
+                }
+                if (!isBlank(parsed.experience()) && isBlank(exp)) exp = parsed.experience();
+                if (!isBlank(parsed.degree()) && isBlank(deg)) deg = parsed.degree();
+            } else if (locDirty) {
+                loc = null;
+            }
+        }
         return new FetchedJobDetail(
                 STATUS_SUCCESS,
                 "已拉取" + ScoringModels.platformLabel(rawPlatform) + "原岗 JD",
@@ -1070,9 +1125,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 jobName,
                 strVal(dom.get("companyName")),
                 strVal(dom.get("salary")),
-                strVal(dom.get("location")),
-                strVal(dom.get("experience")),
-                strVal(dom.get("degree")),
+                loc,
+                exp,
+                deg,
                 industry,
                 scale,
                 financing,

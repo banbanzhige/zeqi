@@ -43,7 +43,7 @@ import BossJobDetailDrawer, {
 import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
-import { filterRedundantJobLabels, formatJobLocationDisplay } from '@/lib/job-meta-display'
+import { extractCleanJobMeta, filterRedundantJobLabels } from '@/lib/job-meta-display'
 import {
   normalizeDegBucket,
   notifyStarsChanged,
@@ -790,8 +790,19 @@ function ExplorePageContent() {
                   ? {
                       ...prev,
                       jobDescription: fetched.jobDescription ?? prev.jobDescription,
+                      location: fetched.location ?? prev.location,
+                      district: fetched.district ?? prev.district,
+                      experience: fetched.experience ?? prev.experience,
+                      degree: fetched.degree ?? prev.degree,
+                      hrName: fetched.hrName ?? prev.hrName,
+                      hrPosition: fetched.hrPosition ?? prev.hrPosition,
+                      hrActiveStatus: fetched.hrActiveStatus ?? prev.hrActiveStatus,
                       platformClosed: fetched.platformClosed ?? prev.platformClosed,
                       observationStatus: fetched.observationStatus ?? prev.observationStatus,
+                      linkInvalid: fetched.linkInvalid !== undefined ? fetched.linkInvalid : prev.linkInvalid,
+                      linkInvalidNote: fetched.linkInvalidNote !== undefined ? fetched.linkInvalidNote : prev.linkInvalidNote,
+                      linkFallback: fetched.linkFallback !== undefined ? fetched.linkFallback : prev.linkFallback,
+                      fallbackExternalUrl: fetched.fallbackExternalUrl !== undefined ? fetched.fallbackExternalUrl : prev.fallbackExternalUrl,
                     }
                   : prev
               )
@@ -810,6 +821,12 @@ function ExplorePageContent() {
                     ...x,
                     jobDescription: fetched.jobDescription ?? x.jobDescription,
                     degree: fetched.degree !== undefined ? fetched.degree : x.degree,
+                    experience: fetched.experience !== undefined ? fetched.experience : x.experience,
+                    location: fetched.location !== undefined ? fetched.location : x.location,
+                    linkInvalid: fetched.linkInvalid !== undefined ? fetched.linkInvalid : x.linkInvalid,
+                    linkInvalidNote: fetched.linkInvalidNote !== undefined ? fetched.linkInvalidNote : x.linkInvalidNote,
+                    linkFallback: fetched.linkFallback !== undefined ? fetched.linkFallback : x.linkFallback,
+                    fallbackExternalUrl: fetched.fallbackExternalUrl !== undefined ? fetched.fallbackExternalUrl : x.fallbackExternalUrl,
                     hasFullJd: Boolean(fetched.jobDescription && fetched.jobDescription.trim().length > 0) || x.hasFullJd,
                     localScore: sameListTrack ? (fetched.preScreen?.totalScore ?? x.localScore) : x.localScore,
                     localGrade: sameListTrack ? (fetched.preScreen?.grade ?? x.localGrade) : x.localGrade,
@@ -831,7 +848,12 @@ function ExplorePageContent() {
           })
         }
         if (isMatchingOpenDrawer()) {
-          setNotice({ success: true, text: data.message || '已拉取完整 JD 并重算评分' })
+          if (data.linkInvalid) {
+            setOriginalJdError(data.message || '原平台链接返回 404（页面不存在），未能确认停招，请前往原平台核对')
+            setNotice({ success: false, text: data.message || '原平台链接返回 404（页面不存在），已切换为平台核对入口' })
+          } else {
+            setNotice({ success: true, text: data.message || '已拉取完整 JD 并重算评分' })
+          }
         }
         setStarsRefreshTick((t) => t + 1)
       } else {
@@ -887,11 +909,12 @@ function ExplorePageContent() {
     const isClosed =
       Boolean(drawerJob.platformClosed) ||
       drawerJob.observationStatus === 'CLOSED_CONFIRMED' ||
-      Boolean(drawerJob.userArchived)
+      Boolean(drawerJob.userArchived) ||
+      Boolean(drawerJob.linkInvalid)
     if (isClosed) return
     void triggerExploreAutoFetchJd(drawerPlatform, drawerJob.id, drawerTrackId)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drawerPlatform, drawerJob?.id, drawerJob?.jobDescription, drawerJob?.starred, drawerJob?.platformFavorite, drawerJob?.sourceType])
+  }, [drawerPlatform, drawerJob?.id, drawerJob?.jobDescription, drawerJob?.starred, drawerJob?.platformFavorite, drawerJob?.sourceType, drawerJob?.linkInvalid])
 
   const handleDrawerMarkDelivered = async (job: BossJob) => {
     if (deliveringId != null) return
@@ -2026,11 +2049,16 @@ function ExplorePageContent() {
                             <span className="font-medium text-foreground/90 privacy-mask">
                               {item.companyName || '未知公司'}
                             </span>
-                            {item.location && (
-                              <span>· {formatJobLocationDisplay(item.location, null, item.experience, item.degree, '')}</span>
-                            )}
-                            {item.experience && <span>· {item.experience}</span>}
-                            {item.degree && <span>· {item.degree}</span>}
+                            {(() => {
+                              const cleanMeta = extractCleanJobMeta(item.location, null, item.experience, item.degree, '')
+                              return (
+                                <>
+                                  {cleanMeta.location && <span>· {cleanMeta.location}</span>}
+                                  {cleanMeta.experience && <span>· {cleanMeta.experience}</span>}
+                                  {cleanMeta.degree && <span>· {cleanMeta.degree}</span>}
+                                </>
+                              )
+                            })()}
                             {item.hrActiveStatus && (
                               <span className="text-teal-700 dark:text-teal-300">· HR {item.hrActiveStatus}</span>
                             )}
@@ -2105,18 +2133,31 @@ function ExplorePageContent() {
                             详情
                           </Button>
 
-                          {item.jobUrl && (
-                            <a
-                              href={item.jobUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={(e) => handleControlledJobLinkClick(e, item.jobUrl!, item.platform)}
-                              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 dark:border-white/15 text-muted-foreground hover:text-primary hover:border-primary/40 transition-colors"
-                              title={`打开${desc.shortLabel}原页`}
-                            >
-                              <ExternalLink className="h-3 w-3" />
-                            </a>
-                          )}
+                          {(() => {
+                            const useFallback = Boolean(item.linkFallback && item.fallbackExternalUrl)
+                            const href = useFallback ? item.fallbackExternalUrl! : item.jobUrl
+                            if (!href) return null
+                            return (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => handleControlledJobLinkClick(e, href, item.platform)}
+                                className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                                  useFallback
+                                    ? 'border-amber-400/60 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                                    : 'border-slate-200 dark:border-white/15 text-muted-foreground hover:text-primary hover:border-primary/40'
+                                }`}
+                                title={
+                                  useFallback
+                                    ? `原岗链接已失效或已停招，去${desc.shortLabel}求职进展/聊天页核对`
+                                    : `打开${desc.shortLabel}原页`
+                                }
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                              </a>
+                            )
+                          })()}
                         </div>
                       </div>
                     )
@@ -2168,7 +2209,12 @@ function ExplorePageContent() {
         onDeliver={drawerDelivery.onDeliver}
         onMarkDelivered={(target) => void handleDrawerMarkDelivered(target)}
         onUnmarkDelivered={(target) => void handleDrawerUnmarkDelivered(target)}
-        originalJobUrl={drawerJob?.jobUrl}
+        originalJobUrl={
+          drawerJob?.linkFallback && drawerJob?.fallbackExternalUrl
+            ? drawerJob.fallbackExternalUrl
+            : drawerJob?.jobUrl
+        }
+        originalJobUrlFallback={Boolean(drawerJob?.linkFallback)}
         fetchingOriginalJd={fetchingOriginalJd}
         originalJdError={originalJdError}
         autoFetchSkipHint={autoFetchSkipHint}

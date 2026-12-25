@@ -543,6 +543,7 @@ public class Job51Service {
 
     private UpsertObservationResult upsertObservedJobLocked(Job51Entity incoming, String sourceKeyword, boolean markBaseline) {
         if (incoming == null || incoming.getJobId() == null || job51Mapper == null) return null;
+        sanitizeIncomingAreaAndMeta(incoming);
         LocalDateTime now = LocalDateTime.now();
         String nowIso = now.toString();
         Job51Entity existing = job51Mapper.selectById(incoming.getJobId());
@@ -626,7 +627,29 @@ public class Job51Service {
         boolean linkRepaired = applyBetterJobLink(existing, update, incoming.getJobLink())
                 && com.zeqi.worker.job51.Job51.isLegacyPlaceholderDetailUrl(existing.getJobLink());
         if (nonBlank(incoming.getJobSalaryText())) update.setJobSalaryText(incoming.getJobSalaryText().trim());
-        if (nonBlank(incoming.getJobArea())) update.setJobArea(incoming.getJobArea().trim());
+        boolean existingAreaDirty = com.zeqi.worker.job51.Job51.isDirtyJobArea(existing.getJobArea());
+        boolean existingDistDirty = com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(existing.getBusinessDistrict());
+        boolean clearDistrictToNull = false;
+        boolean clearLabelsToNull = false;
+        if (nonBlank(incoming.getJobArea())) {
+            String cleanArea = incoming.getJobArea().trim();
+            update.setJobArea(cleanArea);
+            String derivedDist = com.zeqi.worker.job51.Job51.extractDistrictFromArea(cleanArea);
+            if (nonBlank(derivedDist) && (!nonBlank(existing.getBusinessDistrict()) || existingAreaDirty || existingDistDirty)) {
+                update.setBusinessDistrict(derivedDist);
+            } else if (existingDistDirty && !nonBlank(incoming.getBusinessDistrict())) {
+                clearDistrictToNull = true;
+            }
+        } else if (existingDistDirty && !nonBlank(incoming.getBusinessDistrict())) {
+            String derivedDist = nonBlank(existing.getJobArea()) && !existingAreaDirty
+                    ? com.zeqi.worker.job51.Job51.extractDistrictFromArea(existing.getJobArea())
+                    : null;
+            if (nonBlank(derivedDist)) {
+                update.setBusinessDistrict(derivedDist);
+            } else {
+                clearDistrictToNull = true;
+            }
+        }
         if (nonBlank(incoming.getJobEduReq())) update.setJobEduReq(incoming.getJobEduReq().trim());
         if (nonBlank(incoming.getJobExpReq())) update.setJobExpReq(incoming.getJobExpReq().trim());
         if (nonBlank(incoming.getJobPublishTime())) update.setJobPublishTime(incoming.getJobPublishTime().trim());
@@ -642,8 +665,11 @@ public class Job51Service {
             update.setHrActiveStatus(incoming.getHrActiveStatus().trim());
             update.setHrStatusObservedAt(now);
         }
-        if (nonBlank(incoming.getBusinessDistrict()) && !nonBlank(existing.getBusinessDistrict())) {
+        if (nonBlank(incoming.getBusinessDistrict())
+                && !com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(incoming.getBusinessDistrict())
+                && (!nonBlank(existing.getBusinessDistrict()) || existingDistDirty)) {
             update.setBusinessDistrict(incoming.getBusinessDistrict().trim());
+            clearDistrictToNull = false;
         }
         if (incoming.getLongitude() != null && incoming.getLatitude() != null
                 && (existing.getLongitude() == null || existing.getLatitude() == null)) {
@@ -651,8 +677,23 @@ public class Job51Service {
             update.setLatitude(incoming.getLatitude());
             if (nonBlank(incoming.getGeoSource())) update.setGeoSource(incoming.getGeoSource().trim());
         }
+        String effectiveExp = nonBlank(incoming.getJobExpReq()) ? incoming.getJobExpReq().trim() : existing.getJobExpReq();
+        String effectiveEdu = nonBlank(incoming.getJobEduReq()) ? incoming.getJobEduReq().trim() : existing.getJobEduReq();
         if (nonBlank(incoming.getJobLabels())) {
-            update.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), incoming.getJobLabels()));
+            String merged = JobLabels.mergeJson(existing.getJobLabels(), incoming.getJobLabels());
+            merged = com.zeqi.worker.job51.Job51.stripRedundantMetaLabelsJson(merged, effectiveExp, effectiveEdu);
+            if (nonBlank(merged)) {
+                update.setJobLabels(merged);
+            } else if (nonBlank(existing.getJobLabels())) {
+                clearLabelsToNull = true;
+            }
+        } else if (nonBlank(existing.getJobLabels())
+                && com.zeqi.worker.job51.Job51.mayContainRedundantMetaLabel(existing.getJobLabels(), effectiveExp, effectiveEdu)) {
+            String cleaned = com.zeqi.worker.job51.Job51.stripRedundantMetaLabelsJson(existing.getJobLabels(), effectiveExp, effectiveEdu);
+            if (!Objects.equals(cleaned, existing.getJobLabels())) {
+                if (nonBlank(cleaned)) update.setJobLabels(cleaned);
+                else clearLabelsToNull = true;
+            }
         }
         if (nonBlank(incoming.getCompanyAddress()) && !nonBlank(existing.getCompanyAddress())) {
             update.setCompanyAddress(incoming.getCompanyAddress().trim());
@@ -671,6 +712,12 @@ public class Job51Service {
         }
         // 监控复扫仅刷新观测字段与缺失补全，严禁修改 update_time
         job51Mapper.updateById(update);
+        if (clearDistrictToNull || clearLabelsToNull) {
+            job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+                    .eq("job_id", existing.getJobId())
+                    .set(clearDistrictToNull, "business_district", null)
+                    .set(clearLabelsToNull, "job_labels", null));
+        }
 
         Job51Entity refreshed = job51Mapper.selectById(existing.getJobId());
         Job51Entity effectiveAfter = refreshed != null ? refreshed : existing;
@@ -727,31 +774,103 @@ public class Job51Service {
             String hrTitle,
             String hrActiveStatus
     ) {
+        updateDetailFields(jobId, jobDescription, companyAddress, introduce, jobLabels,
+                jobLink, salaryText, jobArea, hrName, hrTitle, hrActiveStatus, null, null);
+    }
+
+    public void updateDetailFields(
+            Long jobId,
+            String jobDescription,
+            String companyAddress,
+            String introduce,
+            String jobLabels,
+            String jobLink,
+            String salaryText,
+            String jobArea,
+            String hrName,
+            String hrTitle,
+            String hrActiveStatus,
+            String jobExpReq,
+            String jobEduReq
+    ) {
         if (jobId == null || job51Mapper == null) return;
         LocalDateTime now = LocalDateTime.now();
         Job51Entity existing = job51Mapper.selectById(jobId);
         Job51Entity upd = new Job51Entity();
         upd.setJobId(jobId);
+
+        String resolvedArea = nonBlank(jobArea) ? jobArea.trim() : null;
+        String resolvedExp = nonBlank(jobExpReq) ? jobExpReq.trim() : null;
+        String resolvedEdu = nonBlank(jobEduReq) ? jobEduReq.trim() : null;
+        if (resolvedArea != null && com.zeqi.worker.job51.Job51.isDirtyJobArea(resolvedArea)) {
+            var parsed = com.zeqi.worker.job51.Job51.parseDetailMsgMeta(resolvedArea);
+            resolvedArea = parsed.area();
+            if (resolvedExp == null) resolvedExp = parsed.experience();
+            if (resolvedEdu == null) resolvedEdu = parsed.degree();
+        }
+        if (existing != null && com.zeqi.worker.job51.Job51.isDirtyJobArea(existing.getJobArea())) {
+            var existingParsed = com.zeqi.worker.job51.Job51.parseDetailMsgMeta(existing.getJobArea());
+            if (resolvedArea == null) resolvedArea = existingParsed.area();
+            if (resolvedExp == null) resolvedExp = existingParsed.experience();
+            if (resolvedEdu == null) resolvedEdu = existingParsed.degree();
+        }
+
         boolean hasDetailPayload = false;
+        boolean clearAreaToNull = false;
+        boolean clearDistrictToNull = false;
+        boolean clearLabelsToNull = false;
         if (nonBlank(jobDescription)) { upd.setJobDescription(jobDescription.trim()); hasDetailPayload = true; }
         if (nonBlank(companyAddress)) { upd.setCompanyAddress(companyAddress.trim()); hasDetailPayload = true; }
         if (nonBlank(introduce)) { upd.setIntroduce(introduce.trim()); hasDetailPayload = true; }
+        String effectiveExpForLabels = nonBlank(resolvedExp) ? resolvedExp : (existing != null ? existing.getJobExpReq() : null);
+        String effectiveEduForLabels = nonBlank(resolvedEdu) ? resolvedEdu : (existing != null ? existing.getJobEduReq() : null);
         if (nonBlank(jobLabels)) {
             String merged = JobLabels.mergeJson(existing != null ? existing.getJobLabels() : null, jobLabels);
-            if (nonBlank(merged)) { upd.setJobLabels(merged); hasDetailPayload = true; }
+            merged = com.zeqi.worker.job51.Job51.stripRedundantMetaLabelsJson(merged, effectiveExpForLabels, effectiveEduForLabels);
+            if (nonBlank(merged)) {
+                upd.setJobLabels(merged);
+                hasDetailPayload = true;
+            } else if (existing != null && nonBlank(existing.getJobLabels())) {
+                clearLabelsToNull = true;
+                hasDetailPayload = true;
+            }
+        } else if (existing != null && nonBlank(existing.getJobLabels())
+                && com.zeqi.worker.job51.Job51.mayContainRedundantMetaLabel(existing.getJobLabels(), effectiveExpForLabels, effectiveEduForLabels)) {
+            String cleaned = com.zeqi.worker.job51.Job51.stripRedundantMetaLabelsJson(
+                    existing.getJobLabels(), effectiveExpForLabels, effectiveEduForLabels);
+            if (!Objects.equals(cleaned, existing.getJobLabels())) {
+                if (nonBlank(cleaned)) upd.setJobLabels(cleaned);
+                else clearLabelsToNull = true;
+            }
         }
         if (existing != null) {
             applyBetterJobLink(existing, upd, jobLink);
             if (nonBlank(salaryText) && !nonBlank(existing.getJobSalaryText())) {
                 upd.setJobSalaryText(salaryText.trim());
             }
-            if (nonBlank(jobArea) && !nonBlank(existing.getJobArea())) {
-                String cleanArea = jobArea.trim();
-                upd.setJobArea(cleanArea);
-                if (!nonBlank(existing.getBusinessDistrict())) {
-                    String district = com.zeqi.worker.job51.Job51.extractDistrictFromArea(cleanArea);
-                    if (nonBlank(district)) upd.setBusinessDistrict(district);
-                }
+            boolean existingAreaDirty = com.zeqi.worker.job51.Job51.isDirtyJobArea(existing.getJobArea());
+            boolean existingDistDirty = com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(existing.getBusinessDistrict());
+            String finalAreaForDist = existingAreaDirty ? resolvedArea : existing.getJobArea();
+            if (nonBlank(resolvedArea) && (!nonBlank(existing.getJobArea()) || existingAreaDirty)) {
+                upd.setJobArea(resolvedArea);
+                finalAreaForDist = resolvedArea;
+            } else if (existingAreaDirty && !nonBlank(resolvedArea)) {
+                clearAreaToNull = true;
+                finalAreaForDist = null;
+            }
+            String derivedDist = nonBlank(finalAreaForDist)
+                    ? com.zeqi.worker.job51.Job51.extractDistrictFromArea(finalAreaForDist)
+                    : null;
+            if (nonBlank(derivedDist) && (!nonBlank(existing.getBusinessDistrict()) || existingAreaDirty || existingDistDirty)) {
+                upd.setBusinessDistrict(derivedDist);
+            } else if (existingDistDirty) {
+                clearDistrictToNull = true;
+            }
+            if (nonBlank(resolvedExp) && !nonBlank(existing.getJobExpReq())) {
+                upd.setJobExpReq(resolvedExp);
+            }
+            if (nonBlank(resolvedEdu) && !nonBlank(existing.getJobEduReq())) {
+                upd.setJobEduReq(resolvedEdu);
             }
             if (nonBlank(hrName) && !nonBlank(existing.getHrName())) upd.setHrName(hrName.trim());
             if (nonBlank(hrTitle) && !nonBlank(existing.getHrTitle())) upd.setHrTitle(hrTitle.trim());
@@ -772,6 +891,13 @@ public class Job51Service {
         }
         // 详情补抓仅更新内容、规范链接与观测时间，严禁修改 update_time
         job51Mapper.updateById(upd);
+        if (clearAreaToNull || clearDistrictToNull || clearLabelsToNull) {
+            job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+                    .eq("job_id", jobId)
+                    .set(clearAreaToNull, "job_area", null)
+                    .set(clearDistrictToNull, "business_district", null)
+                    .set(clearLabelsToNull, "job_labels", null));
+        }
 
         if (jobChangeLogService != null && existing != null && nonBlank(existing.getJobDescription()) && nonBlank(jobDescription)) {
             try {
@@ -972,10 +1098,31 @@ public class Job51Service {
             upd.setCompName(detail.companyName().trim());
             changed = true;
         }
+        String resolvedLoc = nonBlank(detail.location()) ? detail.location().trim() : null;
+        String resolvedExp = nonBlank(detail.experience()) ? detail.experience().trim() : null;
+        String resolvedEdu = nonBlank(detail.degree()) ? detail.degree().trim() : null;
+        if (nonBlank(resolvedLoc) && com.zeqi.worker.job51.Job51.isDirtyJobArea(resolvedLoc)) {
+            var parsed = com.zeqi.worker.job51.Job51.parseDetailMsgMeta(resolvedLoc);
+            resolvedLoc = parsed.area();
+            if (!nonBlank(resolvedExp)) resolvedExp = parsed.experience();
+            if (!nonBlank(resolvedEdu)) resolvedEdu = parsed.degree();
+        }
         if (nonBlank(detail.salary()) && !nonBlank(existing.getJobSalaryText())) { upd.setJobSalaryText(detail.salary().trim()); changed = true; }
-        if (nonBlank(detail.location()) && !nonBlank(existing.getJobArea())) { upd.setJobArea(detail.location().trim()); changed = true; }
-        if (nonBlank(detail.experience()) && !nonBlank(existing.getJobExpReq())) { upd.setJobExpReq(detail.experience().trim()); changed = true; }
-        if (nonBlank(detail.degree()) && !nonBlank(existing.getJobEduReq())) { upd.setJobEduReq(detail.degree().trim()); changed = true; }
+        boolean existingAreaDirty = com.zeqi.worker.job51.Job51.isDirtyJobArea(existing.getJobArea());
+        boolean existingDistDirty = com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(existing.getBusinessDistrict());
+        boolean clearDistToNull = false;
+        if (nonBlank(resolvedLoc) && (!nonBlank(existing.getJobArea()) || existingAreaDirty)) {
+            upd.setJobArea(resolvedLoc);
+            String derivedDist = com.zeqi.worker.job51.Job51.extractDistrictFromArea(resolvedLoc);
+            if (nonBlank(derivedDist) && (!nonBlank(existing.getBusinessDistrict()) || existingAreaDirty || existingDistDirty)) {
+                upd.setBusinessDistrict(derivedDist);
+            } else if (existingDistDirty) {
+                clearDistToNull = true;
+            }
+            changed = true;
+        }
+        if (nonBlank(resolvedExp) && !nonBlank(existing.getJobExpReq())) { upd.setJobExpReq(resolvedExp); changed = true; }
+        if (nonBlank(resolvedEdu) && !nonBlank(existing.getJobEduReq())) { upd.setJobEduReq(resolvedEdu); changed = true; }
         if (nonBlank(detail.industry()) && !nonBlank(existing.getCompIndustry())) { upd.setCompIndustry(detail.industry().trim()); changed = true; }
         if (nonBlank(detail.companyScale()) && !nonBlank(existing.getCompScale())) { upd.setCompScale(detail.companyScale().trim()); changed = true; }
         if (nonBlank(detail.financingStage()) && !nonBlank(existing.getFinancingStage())) { upd.setFinancingStage(detail.financingStage().trim()); changed = true; }
@@ -987,11 +1134,22 @@ public class Job51Service {
             if (existing.getHrStatusObservedAt() == null) upd.setHrStatusObservedAt(now);
             changed = true;
         }
+        String effectiveExp = nonBlank(resolvedExp) ? resolvedExp : existing.getJobExpReq();
+        String effectiveEdu = nonBlank(resolvedEdu) ? resolvedEdu : existing.getJobEduReq();
         if (nonBlank(detail.jobLabels()) && !nonBlank(existing.getJobLabels())) {
-            upd.setJobLabels(JobLabels.mergeJson(existing.getJobLabels(), detail.jobLabels()));
-            changed = true;
+            String merged = JobLabels.mergeJson(existing.getJobLabels(), detail.jobLabels());
+            merged = com.zeqi.worker.job51.Job51.stripRedundantMetaLabelsJson(merged, effectiveExp, effectiveEdu);
+            if (nonBlank(merged)) {
+                upd.setJobLabels(merged);
+                changed = true;
+            }
         }
         if (changed) job51Mapper.updateById(upd);
+        if (clearDistToNull) {
+            job51Mapper.update(null, new UpdateWrapper<Job51Entity>()
+                    .eq("job_id", jobId)
+                    .set("business_district", null));
+        }
     }
 
     private static String mergeSearchKeywords(String existing, String keyword) {
@@ -1005,6 +1163,31 @@ public class Job51Service {
         }
         set.add(keyword.trim());
         return String.join(",", set);
+    }
+
+    private static void sanitizeIncomingAreaAndMeta(Job51Entity incoming) {
+        if (incoming == null) return;
+        if (nonBlank(incoming.getJobArea()) && com.zeqi.worker.job51.Job51.isDirtyJobArea(incoming.getJobArea())) {
+            var parsed = com.zeqi.worker.job51.Job51.parseDetailMsgMeta(incoming.getJobArea());
+            incoming.setJobArea(parsed.area());
+            if (nonBlank(parsed.experience()) && !nonBlank(incoming.getJobExpReq())) {
+                incoming.setJobExpReq(parsed.experience());
+            }
+            if (nonBlank(parsed.degree()) && !nonBlank(incoming.getJobEduReq())) {
+                incoming.setJobEduReq(parsed.degree());
+            }
+        }
+        if (com.zeqi.worker.job51.Job51.isDirtyBusinessDistrict(incoming.getBusinessDistrict())) {
+            incoming.setBusinessDistrict(nonBlank(incoming.getJobArea())
+                    ? com.zeqi.worker.job51.Job51.extractDistrictFromArea(incoming.getJobArea())
+                    : null);
+        } else if (!nonBlank(incoming.getBusinessDistrict()) && nonBlank(incoming.getJobArea())) {
+            incoming.setBusinessDistrict(com.zeqi.worker.job51.Job51.extractDistrictFromArea(incoming.getJobArea()));
+        }
+        if (nonBlank(incoming.getJobLabels())) {
+            incoming.setJobLabels(com.zeqi.worker.job51.Job51.stripRedundantMetaLabelsJson(
+                    incoming.getJobLabels(), incoming.getJobExpReq(), incoming.getJobEduReq()));
+        }
     }
 
     private static boolean nonBlank(String s) {

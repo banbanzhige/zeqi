@@ -383,6 +383,10 @@ public final class ScoringModels {
         private boolean baseline;
         private Long observedDays;
         private boolean demotedByUnseen;
+        private boolean linkInvalid;
+        private String linkInvalidNote;
+        private boolean linkFallback;
+        private String fallbackExternalUrl;
 
         // 本地聚合同社信号、生命周期阶段与复扫异动轨迹
         private Integer companyActiveJobCount;

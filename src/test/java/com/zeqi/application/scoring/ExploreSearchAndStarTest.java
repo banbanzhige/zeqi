@@ -1179,6 +1179,57 @@ class ExploreSearchAndStarTest {
         assertEquals(3, resp.getJdSampleCount(), "仅计入 hasFullJd=true 的条目，长摘要不得混入完整 JD 样本数");
     }
 
+    @Test
+    void starredZhilianJobsExposeFallbackUrlAndSuppressLinkInvalidWhenObjectiveClosed(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) {
+        org.sqlite.SQLiteDataSource ds = new org.sqlite.SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + tempDir.resolve("starred-link.db").toAbsolutePath().toString().replace('\\', '/'));
+        new com.zeqi.application.scoring.service.ScoringSchemaInitializer(ds).ensureSchema();
+
+        com.zeqi.application.scoring.platform.SqlPlatformTableHelper.upsertJobLinkInvalid(
+                ds, "zhilian", 801L, "原平台链接返回 404");
+        com.zeqi.application.scoring.platform.SqlPlatformTableHelper.upsertJobLinkInvalid(
+                ds, "zhilian", 802L, "原平台链接返回 404");
+
+        var starMapper = mock(com.zeqi.application.scoring.mapper.UserStarredJobMapper.class);
+        var s1 = new com.zeqi.application.scoring.entity.UserStarredJobEntity();
+        s1.setId(1L); s1.setPlatform("zhilian"); s1.setJobKey("CCL1416523550J40890683611"); s1.setSourceRowId(801L);
+        s1.setCompanyName("甲公司"); s1.setJobName("运维A"); s1.setCreatedAt(LocalDateTime.now());
+        var s2 = new com.zeqi.application.scoring.entity.UserStarredJobEntity();
+        s2.setId(2L); s2.setPlatform("zhilian"); s2.setJobKey("CCL1416523550J40890683612"); s2.setSourceRowId(802L);
+        s2.setCompanyName("乙公司"); s2.setJobName("运维B"); s2.setCreatedAt(LocalDateTime.now().minusMinutes(1));
+        when(starMapper.selectList(any())).thenReturn(List.of(s1, s2));
+
+        PlatformJobAdapter zhilianAdapter = mock(PlatformJobAdapter.class);
+        when(zhilianAdapter.listAllJobs()).thenReturn(List.of(
+                CanonicalJob.builder().platform("zhilian").id(801L).jobKey("CCL1416523550J40890683611")
+                        .companyName("甲公司").jobName("运维A")
+                        .jobUrl("https://www.zhaopin.com/jobdetail/CCL1416523550J40890683611.htm")
+                        .observationStatus(BossService.OBS_ACTIVE).build(),
+                CanonicalJob.builder().platform("zhilian").id(802L).jobKey("CCL1416523550J40890683612")
+                        .companyName("乙公司").jobName("运维B")
+                        .jobUrl("https://www.zhaopin.com/jobdetail/CCL1416523550J40890683612.htm")
+                        .observationStatus(BossService.OBS_CLOSED_CONFIRMED).build()
+        ));
+        PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
+        when(registry.find("zhilian")).thenReturn(java.util.Optional.of(zhilianAdapter));
+
+        StarredJobService svc = new StarredJobService(starMapper);
+        svc.setAdapterRegistryForTesting(registry);
+        svc.setDataSourceForTesting(ds);
+
+        List<StarredJobItemDto> items = svc.listStarredJobs("zhilian", null, null, "latest");
+        assertEquals(2, items.size());
+        StarredJobItemDto item801 = items.stream().filter(i -> Long.valueOf(801L).equals(i.getSourceRowId())).findFirst().orElseThrow();
+        assertTrue(item801.isLinkInvalid());
+        assertTrue(item801.isLinkFallback());
+        assertEquals("https://i.zhaopin.com/schedule", item801.getFallbackExternalUrl());
+
+        StarredJobItemDto item802 = items.stream().filter(i -> Long.valueOf(802L).equals(i.getSourceRowId())).findFirst().orElseThrow();
+        assertFalse(item802.isLinkInvalid(), "客观已停招的关注岗应压制矛盾的 404 标记");
+        assertTrue(item802.isLinkFallback(), "客观已停招的关注岗外链仍应回退到求职进展页");
+        assertEquals("https://i.zhaopin.com/schedule", item802.getFallbackExternalUrl());
+    }
+
     private static JobEvaluationEntity eval(String platform, String jobKey, Long trackId, String stage, double score, String grade) {
         JobEvaluationEntity e = new JobEvaluationEntity();
         e.setPlatform(platform);

@@ -508,18 +508,31 @@ export default function StarredJobsTab({
                           详情
                         </Button>
                       )}
-                      {item.jobUrl && (
-                        <a
-                          href={item.jobUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => handleControlledJobLinkClick(e, item.jobUrl!, item.platform)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 dark:border-white/15 text-muted-foreground hover:text-primary hover:border-primary/40 transition-colors"
-                          title={`在择栖专用窗口中打开${desc.shortLabel}原页`}
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
+                      {(() => {
+                        const useFallback = Boolean(item.linkFallback && item.fallbackExternalUrl)
+                        const linkHref = useFallback ? item.fallbackExternalUrl! : item.jobUrl
+                        if (!linkHref) return null
+                        return (
+                          <a
+                            href={linkHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => handleControlledJobLinkClick(e, linkHref, item.platform)}
+                            className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                              useFallback
+                                ? 'border-amber-400/60 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                                : 'border-slate-200 dark:border-white/15 text-muted-foreground hover:text-primary hover:border-primary/40'
+                            }`}
+                            title={
+                              useFallback
+                                ? `原岗链接已失效或已停招，前往${desc.shortLabel}核对岗位状态`
+                                : `在择栖专用窗口中打开${desc.shortLabel}原页`
+                            }
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )
+                      })()}
                       <Button
                         type="button"
                         size="sm"

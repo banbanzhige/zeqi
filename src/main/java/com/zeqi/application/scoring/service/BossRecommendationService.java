@@ -52,6 +52,52 @@ public class BossRecommendationService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private StarredJobService starredJobService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private javax.sql.DataSource dataSource;
+
+    public void setDataSourceForTesting(javax.sql.DataSource dataSource) {
+        this.dataSource = dataSource;
+    }
+
+    private static void applyLinkAvailability(
+            String normPlatform,
+            RecommendationItemDto dto,
+            BossJobDataEntity job,
+            Map<Long, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView> linkStatusMap
+    ) {
+        if (dto == null || job == null) return;
+        var linkView = (linkStatusMap != null && job.getId() != null)
+                ? linkStatusMap.getOrDefault(job.getId(), com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE)
+                : com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE;
+        applyLinkAvailability(normPlatform, dto, job, linkView);
+    }
+
+    private static void applyLinkAvailability(
+            String normPlatform,
+            RecommendationItemDto dto,
+            BossJobDataEntity job,
+            com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView linkView
+    ) {
+        if (dto == null || job == null) return;
+        var effectiveLinkView = linkView != null
+                ? linkView
+                : com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView.NONE;
+        boolean objectiveClosed = BossService.isObjectivePlatformClosed(job);
+        // 客观已停招后以停招态为准，避免同时出现「已关闭」与「原链失效(404) · 未能确认停招」的矛盾展示
+        boolean linkInvalid = !objectiveClosed && effectiveLinkView.linkInvalid();
+        boolean hardManualClosed = BossService.isHardManualArchived(job);
+        String fallbackUrl = com.zeqi.application.scoring.platform.SqlPlatformTableHelper.resolveFallbackExternalUrl(
+                normPlatform, job.getJobUrl(), linkInvalid, objectiveClosed, hardManualClosed, effectiveLinkView.zhilianHasImChat());
+        dto.setLinkInvalid(linkInvalid);
+        dto.setLinkInvalidNote(linkInvalid
+                ? (effectiveLinkView.note() != null && !effectiveLinkView.note().isBlank()
+                ? effectiveLinkView.note()
+                : "原平台岗位链接返回 404（页面不存在），未能确认停招，请前往原平台核对")
+                : null);
+        dto.setLinkFallback(fallbackUrl != null);
+        dto.setFallbackExternalUrl(fallbackUrl);
+    }
+
     public void setStarredJobServiceForTesting(StarredJobService starredJobService) {
         this.starredJobService = starredJobService;
     }
@@ -674,6 +720,8 @@ public class BossRecommendationService {
             return RecommendationPagedResult.builder().items(List.of()).build();
         }
         int discoveries = 0;
+        Map<Long, com.zeqi.application.scoring.platform.SqlPlatformTableHelper.JobLinkStatusView> linkStatusMap =
+                com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusMap(dataSource, normPlatform);
         List<RecommendationItemDto> matched = new ArrayList<>();
         for (BossJobDataEntity job : baseFilteredJobs) {
             if (!BossService.matchesSourceKeyword(job, sourceKeyword)) {
@@ -931,6 +979,7 @@ public class BossRecommendationService {
                     .companyTier(job.getCompanyTier())
                     .riskFlags(BossService.parseSearchKeywords(job.getRiskFlagsJson()))
                     .build();
+            applyLinkAvailability(normPlatform, dto, job, linkStatusMap);
             if (distanceSort) {
                 setDistance(dto, job, resolvedOriginPoint, geoCache);
             }
@@ -1230,6 +1279,8 @@ public class BossRecommendationService {
                 .companyTier(job.getCompanyTier())
                 .riskFlags(BossService.parseSearchKeywords(job.getRiskFlagsJson()))
                 .build();
+        applyLinkAvailability(normPlatform, dto, job,
+                com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusForJob(dataSource, normPlatform, job.getId()));
         attachCrossPlatformMatches(normPlatform, List.of(dto));
         return dto;
     }
