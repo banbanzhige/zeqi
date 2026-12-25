@@ -78,7 +78,7 @@ class McpSecurityAndProtocolTest {
         when(authLockService.isTrustProxyEnabled()).thenReturn(false);
 
         McpProtocolHandler handler = new McpProtocolHandler(
-                configStore, sessionRegistry, auditRingBuffer, toolCatalog, toolFacade, "1.2.8-beta.4"
+                configStore, sessionRegistry, auditRingBuffer, toolCatalog, toolFacade, "1.2.8-beta.5"
         );
         handler.wireRateLimiter();
 
