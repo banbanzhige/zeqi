@@ -6,14 +6,18 @@ body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈。提交前请确认**切勿粘贴个人简历原文、手机号、Cookie、API Key 或推送 Webhook 地址**（截图前请先按 `Alt + P` 开启隐私遮蔽）。
-        若问题属于某招聘平台页面改版导致的采集或同步失效，请优先使用「招聘平台适配异常」模板。
+        感谢反馈。提交前请注意以下三点：
+        1. **隐私保护**：切勿粘贴个人简历原文、手机号、Cookie、API Key 或推送 Webhook 地址（截图前请先按 `Alt + P` 开启隐私遮蔽）。
+        2. **必附诊断包或日志**：请在下方优先上传「设置 → 关于与更新 → 导出脱敏诊断包 (.zip)」或粘贴脱敏日志片段，缺少运行上下文将很难复现与定位。
+        3. **先查分类与黑名单**：若问题属于某招聘平台页面改版导致的采集或同步失效，请改用「招聘平台适配异常」模板；若反馈打分混入中介、推广或无关岗位，请先查阅 README 常见问题 Q6，确认已在「求职意向 → 避坑与红线」按需配置个人全局黑名单（择栖出厂默认不预置黑名单）。
   - type: dropdown
     id: launch_mode
     attributes:
       label: 运行方式
       options:
         - Windows 便携桌面版 (ZeQi.exe)
+        - macOS 预览版 (ZeQi.app / .dmg)
+        - NAS / Linux Docker 部署
         - Windows 源码本地运行 (start-zeqi.bat / start-local.ps1)
         - macOS / Linux 源码运行
     validations:
@@ -23,7 +27,7 @@ body:
     attributes:
       label: 版本号与系统环境
       description: 可在「设置 → 关于与更新」点击「复制诊断信息」直接粘贴
-      placeholder: 例如：v1.1.8 / Windows 11 / 内置开源 Chromium（或本机 Chrome / Edge）
+      placeholder: 例如：v1.2.8 / Windows 11 / 内置开源 Chromium（或本机 Chrome / Edge）
     validations:
       required: true
   - type: dropdown
@@ -72,9 +76,12 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 脱敏诊断包、日志或截图（可选）
-      description: 推荐在「设置 → 关于与更新 → 环境与诊断体检」预览确认后导出强脱敏 .zip 诊断包上传（自动隐藏简历、公司/岗位、Cookie 与代理凭据），或粘贴脱敏截图 / launcher.log 报错片段
-      render: text
+      label: 脱敏诊断包或运行日志（必填）
+      description: 请优先在「设置 → 关于与更新 → 导出脱敏诊断包 (.zip)」预览确认后直接拖入此框上传（自动打包近 1000 行强脱敏日志，隐藏简历、公司/岗位、Cookie 与密钥），或粘贴脱敏后的 launcher.log / 报错日志片段。如为纯界面显示问题无报错日志，请写明原因并附按 Alt + P 脱敏后的截图。
+      placeholder: |
+        直接将导出的脱敏诊断包 .zip 拖入此处，或粘贴脱敏后的报错日志片段：
+    validations:
+      required: true
   - type: checkboxes
     id: checklist
     attributes:
@@ -82,5 +89,5 @@ body:
       options:
         - label: 我已确认正文、日志和截图中不包含个人隐私、Cookie、API Key 或 Webhook 密钥
           required: true
-        - label: 如为启动拦截、代理滑块或基础配置问题，我已先查阅 README 常见问题
-          required: false
+        - label: 如涉及打分混入中介/无关岗、启动拦截或代理滑块，我已先查阅 README 常见问题并检查个人黑名单配置
+          required: true

@@ -378,17 +378,25 @@ public class BossConfigController {
         return bossService.getAllBlacklist();
     }
 
+    private static String sanitizeBlacklistType(String rawType) {
+        String normalized = rawType != null ? rawType.trim().toLowerCase(java.util.Locale.ROOT) : "company";
+        return switch (normalized) {
+            case "company", "job", "job_content", "recruiter" -> normalized;
+            default -> "company";
+        };
+    }
+
+    public record BatchBlacklistItem(String type, String value) {}
+
+    public record BatchBlacklistRequest(List<BatchBlacklistItem> items) {}
+
     /**
      * 添加黑名单
      */
     @PostMapping("/blacklist")
     public BlacklistEntity addBlacklist(@RequestBody BlacklistEntity blacklist) {
         String value = blacklist.getValue() != null ? blacklist.getValue().trim() : "";
-        String rawType = blacklist.getType() != null ? blacklist.getType().trim().toLowerCase(java.util.Locale.ROOT) : "company";
-        String type = switch (rawType) {
-            case "company", "job", "job_content", "recruiter" -> rawType;
-            default -> "company";
-        };
+        String type = sanitizeBlacklistType(blacklist.getType());
         blacklist.setType(type);
         blacklist.setValue(value);
 
@@ -417,6 +425,50 @@ public class BossConfigController {
             // 已存在或添加失败
             return blacklist;
         }
+    }
+
+    /**
+     * 批量增量添加全局黑名单（供新手向导与快捷点选一次性提交，仅触发单次评分刷新，绝不删除已有条目）。
+     */
+    @PostMapping("/blacklist/batch")
+    public ResponseEntity<Map<String, Object>> addBlacklistBatch(@RequestBody(required = false) BatchBlacklistRequest request) {
+        List<BatchBlacklistItem> rawItems = request != null && request.items() != null ? request.items() : List.of();
+        if (rawItems.size() > 200) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "单次最多批量添加 200 条黑名单"
+            ));
+        }
+        int addedCount = 0;
+        int skippedCount = 0;
+        java.util.Set<String> seenInBatch = new java.util.HashSet<>();
+        for (BatchBlacklistItem item : rawItems) {
+            if (item == null || item.value() == null) continue;
+            String value = item.value().trim();
+            if (value.isBlank()) continue;
+            String type = sanitizeBlacklistType(item.type());
+            String dedupeKey = type + ":" + value.toLowerCase(java.util.Locale.ROOT);
+            if (!seenInBatch.add(dedupeKey)) {
+                skippedCount++;
+                continue;
+            }
+            if (bossService.addBlacklist(type, value)) {
+                addedCount++;
+            } else {
+                skippedCount++;
+            }
+        }
+        if (addedCount > 0) {
+            triggerBlacklistScoringRefresh();
+        }
+        List<BlacklistEntity> latest = bossService.getAllBlacklist();
+        Map<String, Object> resp = new java.util.LinkedHashMap<>();
+        resp.put("success", true);
+        resp.put("addedCount", addedCount);
+        resp.put("skippedCount", skippedCount);
+        resp.put("totalCount", latest.size());
+        resp.put("blacklist", latest);
+        return ResponseEntity.ok(resp);
     }
 
     /**

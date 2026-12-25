@@ -11,49 +11,25 @@ import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { isImeSafeEnter } from '@/lib/utils'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import {
+  type BlacklistItem,
+  type BlacklistType,
+  BLACKLIST_QUICK_SUGGESTIONS,
+  blacklistEntryKey,
+  normalizeBlacklistType,
+} from '@/lib/blacklist-presets'
 
-export type BlacklistType = 'company' | 'job' | 'job_content' | 'recruiter'
-
-export type BlacklistItem = {
-  id: number
-  value: string
-  type: BlacklistType
-}
+export type { BlacklistItem, BlacklistType }
 
 type Props = {
   onCountChange?: (count: number) => void
 }
 
-const QUICK_SUGGESTIONS: Record<BlacklistType, { hint: string; terms: string[] }> = {
-  company: {
-    hint: '按公司名称拦截（常见中介/人力参考，点击才加入，出厂默认为空）：',
-    terms: ['劳务派遣', '人力资源', '人才服务', '外包'],
-  },
-  job: {
-    hint: '只查岗位标题与标签，不误伤正文背景（点击才加入）：',
-    terms: ['电销', '纯销售', '客服', '实习'],
-  },
-  job_content: {
-    hint: '连岗位说明正文一起严查，自动跳过“非/无/不”否定句（点击才加入）：',
-    terms: ['招转培', '培训贷', '付费培训', '无底薪'],
-  },
-  recruiter: {
-    hint: '同时匹配 HR 姓名和 HR 职位（点击才加入）：',
-    terms: ['猎头', '招聘顾问'],
-  },
-}
-
 const PLACEHOLDERS: Record<BlacklistType, string> = {
   company: '输入公司名称或简称（如现东家、劳务派遣、人力资源）回车添加',
-  job: '输入不想投的岗位标题词（如电销、销售、实习），不误伤正文背景描述',
+  job: '输入不想投的岗位标题词（如电销、销售、兼职、实习），不误伤正文背景描述',
   job_content: '输入藏在正文里的雷词（如招转培、培训贷、无底薪），自动跳过“非/无/不”否定句',
   recruiter: '输入要跳过的 HR 姓名或职位（如某位 HR 名字、猎头），姓名和职位都会匹配',
-}
-
-function normalizeBlacklistType(raw?: string): BlacklistType {
-  const t = (raw || '').trim().toLowerCase()
-  if (t === 'job' || t === 'job_content' || t === 'recruiter') return t
-  return 'company'
 }
 
 export default function GlobalBlacklistPanel({ onCountChange }: Props) {
@@ -98,7 +74,7 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
   const existingKeys = useMemo(() => {
     const set = new Set<string>()
     for (const item of items) {
-      set.add(`${item.type}:${item.value.trim().toLowerCase()}`)
+      set.add(blacklistEntryKey(item.type, item.value))
     }
     return set
   }, [items])
@@ -106,7 +82,7 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
   const addEntry = async (rawValue: string, targetType: BlacklistType, clearInput: boolean) => {
     const clean = rawValue.trim()
     if (!clean || submitting) return
-    if (existingKeys.has(`${targetType}:${clean.toLowerCase()}`)) {
+    if (existingKeys.has(blacklistEntryKey(targetType, clean))) {
       setFeedback({
         success: true,
         text: `「${clean}」已在对应黑名单中`,
@@ -199,7 +175,7 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
     },
   ]
 
-  const activeSuggestions = QUICK_SUGGESTIONS[type]
+  const activeSuggestions = BLACKLIST_QUICK_SUGGESTIONS[type]
 
   return (
     <Card className="border-orange-500/20">
@@ -263,7 +239,7 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
         <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground">
           <span>{activeSuggestions.hint}</span>
           {activeSuggestions.terms.map((term) => {
-            const added = existingKeys.has(`${type}:${term.toLowerCase()}`)
+            const added = existingKeys.has(blacklistEntryKey(type, term))
             return (
               <button
                 key={`${type}-${term}`}

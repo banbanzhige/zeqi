@@ -38,6 +38,15 @@ import {
   mergeSmartFillResult,
 } from '@/lib/onboarding-tasks'
 import { isImeSafeEnter } from '@/lib/utils'
+import { splitTagInput } from '@/lib/tag-input'
+import {
+  type BlacklistItem,
+  type BlacklistType,
+  BLACKLIST_TYPE_SHORT_LABELS,
+  ONBOARDING_BLACKLIST_PRESETS,
+  blacklistEntryKey,
+  normalizeBlacklistType,
+} from '@/lib/blacklist-presets'
 import {
   type JobTrack,
   formatPlatformShort,
@@ -65,6 +74,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  ShieldBan,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -355,6 +365,11 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const [expectedSalaryMinK, setExpectedSalaryMinK] = useState('')
   const [expectedSalaryMaxK, setExpectedSalaryMaxK] = useState('')
   const [hardFloorSalaryK, setHardFloorSalaryK] = useState('')
+  const [savedBlacklist, setSavedBlacklist] = useState<BlacklistItem[]>([])
+  const [blacklistLoaded, setBlacklistLoaded] = useState(false)
+  const [pendingBlacklistItems, setPendingBlacklistItems] = useState<Array<{ type: BlacklistType; value: string }>>([])
+  const [customBlacklistType, setCustomBlacklistType] = useState<BlacklistType>('company')
+  const [customBlacklistInput, setCustomBlacklistInput] = useState('')
   const editedPrefs = useRef(new Set<string>())
   const [scanFailed, setScanFailed] = useState(false)
   const [applyingPrefs, setApplyingPrefs] = useState(false)
@@ -453,12 +468,13 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const refreshWizardData = useCallback(async () => {
     try {
       const autoSeq = autoSyncSavingRef.current ? -1 : ++autoSyncSeqRef.current
-      const [cfgRes, resumeRes, trackRes, profRes, autoSyncRes] = await Promise.allSettled([
+      const [cfgRes, resumeRes, trackRes, profRes, autoSyncRes, blacklistRes] = await Promise.allSettled([
         fetch(`${API_BASE}/api/config`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/resumes`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/tracks`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/scoring/profile`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/scoring/offers/comm/auto-sync/config`, { cache: 'no-store' }).then((r) => r.json()),
+        fetch(`${API_BASE}/api/boss/config/blacklist`, { cache: 'no-store' }).then((r) => r.json()),
       ])
 
       if (cfgRes.status === 'fulfilled' && cfgRes.value?.success && cfgRes.value.data) {
@@ -539,6 +555,20 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
         } else {
           setAutoSyncLoadError(true)
         }
+      }
+
+      if (blacklistRes.status === 'fulfilled' && Array.isArray(blacklistRes.value)) {
+        const normalized: BlacklistItem[] = blacklistRes.value
+          .filter((item: { value?: string } | null) => Boolean(item && item.value))
+          .map((item: { id: number; value: string; type?: string }) => ({
+            id: item.id,
+            value: String(item.value).trim(),
+            type: normalizeBlacklistType(item.type),
+          }))
+        setSavedBlacklist(normalized)
+        setBlacklistLoaded(true)
+        const existingSet = new Set(normalized.map((item) => blacklistEntryKey(item.type, item.value)))
+        setPendingBlacklistItems((prev) => prev.filter((item) => !existingSet.has(blacklistEntryKey(item.type, item.value))))
       }
     } catch {
       // 忽略首次加载抖动
@@ -1109,6 +1139,69 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
     }
   }
 
+  const savedBlacklistKeys = useMemo(() => {
+    const set = new Set<string>()
+    for (const item of savedBlacklist) {
+      set.add(blacklistEntryKey(item.type, item.value))
+    }
+    return set
+  }, [savedBlacklist])
+
+  const pendingBlacklistKeys = useMemo(() => {
+    const set = new Set<string>()
+    for (const item of pendingBlacklistItems) {
+      set.add(blacklistEntryKey(item.type, item.value))
+    }
+    return set
+  }, [pendingBlacklistItems])
+
+  const presetBlacklistKeys = useMemo(
+    () => new Set(ONBOARDING_BLACKLIST_PRESETS.map((item) => blacklistEntryKey(item.type, item.value))),
+    []
+  )
+
+  const customPendingBlacklistItems = useMemo(
+    () => pendingBlacklistItems.filter((item) => !presetBlacklistKeys.has(blacklistEntryKey(item.type, item.value))),
+    [pendingBlacklistItems, presetBlacklistKeys]
+  )
+
+  const toggleOnboardingBlacklistPreset = (type: BlacklistType, value: string) => {
+    const key = blacklistEntryKey(type, value)
+    if (savedBlacklistKeys.has(key)) return
+    setPendingBlacklistItems((prev) => {
+      const exists = prev.some((item) => blacklistEntryKey(item.type, item.value) === key)
+      if (exists) return prev.filter((item) => blacklistEntryKey(item.type, item.value) !== key)
+      return [...prev, { type, value }]
+    })
+    setStep4Notice(null)
+  }
+
+  const commitCustomBlacklistInput = () => {
+    const parts = splitTagInput(customBlacklistInput)
+    if (parts.length === 0) return
+    setPendingBlacklistItems((prev) => {
+      const seen = new Set<string>([
+        ...savedBlacklistKeys,
+        ...prev.map((item) => blacklistEntryKey(item.type, item.value)),
+      ])
+      const next = [...prev]
+      for (const part of parts) {
+        const key = blacklistEntryKey(customBlacklistType, part)
+        if (seen.has(key)) continue
+        seen.add(key)
+        next.push({ type: customBlacklistType, value: part })
+      }
+      return next
+    })
+    setCustomBlacklistInput('')
+    setStep4Notice(null)
+  }
+
+  const removePendingBlacklistItem = (type: BlacklistType, value: string) => {
+    const key = blacklistEntryKey(type, value)
+    setPendingBlacklistItems((prev) => prev.filter((item) => blacklistEntryKey(item.type, item.value) !== key))
+  }
+
   // Step 4 handler
   const handleApplyPreferences = async () => {
     if (selectedTrackIds.length === 0) {
@@ -1125,9 +1218,56 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
       setStep4Notice({ ok: false, text: '期望月薪上限不能低于下限' })
       return
     }
+
+    const blacklistToSubmit: Array<{ type: BlacklistType; value: string }> = []
+    const submitSeen = new Set<string>(savedBlacklistKeys)
+    const enqueueBlacklist = (type: BlacklistType, value: string) => {
+      const clean = value.trim()
+      if (!clean) return
+      const key = blacklistEntryKey(type, clean)
+      if (submitSeen.has(key)) return
+      submitSeen.add(key)
+      blacklistToSubmit.push({ type, value: clean })
+    }
+    for (const item of pendingBlacklistItems) {
+      enqueueBlacklist(item.type, item.value)
+    }
+    for (const part of splitTagInput(customBlacklistInput)) {
+      enqueueBlacklist(customBlacklistType, part)
+    }
+
     setApplyingPrefs(true)
     setStep4Notice(null)
     try {
+      let addedBlacklistCount = 0
+      if (blacklistToSubmit.length > 0) {
+        const blRes = await fetch(`${API_BASE}/api/boss/config/blacklist/batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: blacklistToSubmit }),
+        })
+        const blData = await blRes.json().catch(() => ({}))
+        if (!blRes.ok || !blData.success) {
+          setStep4Notice({ ok: false, text: blData.message || '保存全局黑名单失败，请稍后重试' })
+          return
+        }
+        addedBlacklistCount = Number(blData.addedCount || 0)
+        if (Array.isArray(blData.blacklist)) {
+          setSavedBlacklist(
+            blData.blacklist
+              .filter((item: { value?: string } | null) => Boolean(item && item.value))
+              .map((item: { id: number; value: string; type?: string }) => ({
+                id: item.id,
+                value: String(item.value).trim(),
+                type: normalizeBlacklistType(item.type),
+              }))
+          )
+          setBlacklistLoaded(true)
+        }
+        setPendingBlacklistItems([])
+        setCustomBlacklistInput('')
+      }
+
       const floorNum = Number(hardFloorSalaryK)
       const res = await fetch(`${API_BASE}/api/tracks/onboarding/apply-preferences`, {
         method: 'POST',
@@ -1157,7 +1297,11 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
       if (res.ok && data.success) {
         setPrefsApplied(true)
         if (Array.isArray(data.tracks)) setLocalTracks(data.tracks.filter((track: JobTrack) => !track.baselineOnly))
-        setStep4Notice({ ok: true, text: data.message || '已应用你的求职偏好与评分策略' })
+        const baseMsg = data.message || '已应用你的求职偏好与评分策略'
+        setStep4Notice({
+          ok: true,
+          text: addedBlacklistCount > 0 ? `${baseMsg}，并新增 ${addedBlacklistCount} 条全局黑名单` : baseMsg,
+        })
         await onRefreshOverview()
         setStep(5)
       } else {
@@ -2347,6 +2491,132 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
             </div>
           </div>
 
+          <div className="rounded-xl border border-orange-500/20 bg-orange-500/[0.03] dark:bg-orange-500/[0.04] p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ShieldBan className="h-3.5 w-3.5 text-orange-500 shrink-0" />
+                <span className="text-xs font-semibold text-foreground">
+                  Q3. 全局黑名单 · 常用屏蔽词（选填，点选才加入）
+                </span>
+                <InfoTip
+                  maxWidth={340}
+                  content="为避免误伤应聘 HR、兼职、销售或正规包培训岗的求职者，择栖出厂默认不预置任何黑名单。点选或输入不想看的公司/岗位词后，命中将直接判 D 级并在自动与批量投递中强制跳过；此处仅做增量添加，不会删除你已有的黑名单。"
+                />
+              </div>
+              <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                {blacklistLoaded && (
+                  <span className="tabular-nums">
+                    已生效 {savedBlacklist.length} 条
+                    {pendingBlacklistItems.length > 0 ? ` · 待新增 ${pendingBlacklistItems.length} 条` : ''}
+                  </span>
+                )}
+                <Link
+                  href="/preferences?tab=redlines"
+                  className="text-teal-700 dark:text-teal-300 hover:underline shrink-0"
+                >
+                  完整管理 →
+                </Link>
+              </div>
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-relaxed">
+              出厂默认留空以免误伤其他行业岗位；按需点选下方高频雷词或顺手填现东家，点击底部「保存并去开扫」一并生效。
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {ONBOARDING_BLACKLIST_PRESETS.map((chip) => {
+                const key = blacklistEntryKey(chip.type, chip.value)
+                const alreadySaved = savedBlacklistKeys.has(key)
+                const selected = pendingBlacklistKeys.has(key)
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    disabled={alreadySaved}
+                    title={alreadySaved ? `已在全局黑名单中（${chip.scopeLabel}）` : chip.tip}
+                    onClick={() => toggleOnboardingBlacklistPreset(chip.type, chip.value)}
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                      alreadySaved
+                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200 cursor-default'
+                        : selected
+                        ? 'border-orange-500/50 bg-orange-500/12 text-orange-800 dark:text-orange-200 cursor-pointer'
+                        : 'border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 text-muted-foreground hover:border-orange-400/60 hover:text-foreground cursor-pointer'
+                    }`}
+                  >
+                    {alreadySaved || selected ? (
+                      <Check className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Plus className="h-3 w-3 shrink-0 opacity-60" />
+                    )}
+                    <span>{chip.value}</span>
+                    <span className="text-[10px] opacity-60">
+                      {alreadySaved ? '已有' : chip.scopeLabel}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+            <div className="flex flex-col sm:flex-row gap-1.5 pt-0.5">
+              <select
+                aria-label="自定义屏蔽词类型"
+                value={customBlacklistType}
+                onChange={(e) => setCustomBlacklistType(normalizeBlacklistType(e.target.value))}
+                className="h-8 sm:w-32 shrink-0 rounded-lg border border-slate-300/80 dark:border-white/15 bg-white dark:bg-white/5 px-2 text-xs text-foreground outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-400/25"
+              >
+                <option value="company">屏蔽公司</option>
+                <option value="job">只查标题</option>
+                <option value="job_content">含正文严查</option>
+                <option value="recruiter">屏蔽招聘者</option>
+              </select>
+              <Input
+                value={customBlacklistInput}
+                onChange={(e) => setCustomBlacklistInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeSafeEnter(e)) {
+                    e.preventDefault()
+                    commitCustomBlacklistInput()
+                  }
+                }}
+                placeholder="选填：顺手加现东家或屏蔽词（顿号/逗号多条），如：某公司、语音厅"
+                className="h-8 rounded-lg text-xs privacy-mask"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={!customBlacklistInput.trim()}
+                onClick={commitCustomBlacklistInput}
+                className="h-8 rounded-lg px-3 text-xs shrink-0"
+              >
+                <Plus className="mr-1 h-3 w-3" />
+                加入
+              </Button>
+            </div>
+            {customPendingBlacklistItems.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[11px] text-muted-foreground">待保存自定义：</span>
+                {customPendingBlacklistItems.map((item) => {
+                  const key = blacklistEntryKey(item.type, item.value)
+                  return (
+                    <span
+                      key={key}
+                      className="inline-flex items-center gap-1 rounded-full border border-orange-500/40 bg-orange-500/10 px-2.5 py-0.5 text-[11px] font-medium text-orange-800 dark:text-orange-200"
+                    >
+                      <span className="opacity-65">{BLACKLIST_TYPE_SHORT_LABELS[item.type]}</span>
+                      <span className="privacy-mask">{item.value}</span>
+                      <button
+                        type="button"
+                        aria-label="移除待添加黑名单"
+                        onClick={() => removePendingBlacklistItem(item.type, item.value)}
+                        className="opacity-70 hover:opacity-100 cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start pt-1">
             <SearchableCitySelect
               size="sm"
@@ -2563,6 +2833,52 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
               </div>
             </div>
           </div>
+
+          {blacklistLoaded && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+                pendingBlacklistItems.length > 0 || customBlacklistInput.trim()
+                  ? 'border-amber-400/40 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                  : savedBlacklist.length > 0
+                  ? 'border-slate-200/80 dark:border-white/10 bg-slate-50/60 dark:bg-white/[0.02] text-muted-foreground'
+                  : 'border-orange-500/25 bg-orange-500/[0.05] text-orange-900 dark:text-orange-200'
+              }`}
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <ShieldBan className="h-3.5 w-3.5 text-orange-500 shrink-0" />
+                {pendingBlacklistItems.length > 0 || customBlacklistInput.trim() ? (
+                  <span>
+                    你在第 4 步勾选了待保存的屏蔽词（尚未提交），请回第 4 步点「保存并去开扫」使其生效。
+                  </span>
+                ) : savedBlacklist.length > 0 ? (
+                  <span>
+                    全局黑名单已生效 <b className="text-foreground tabular-nums">{savedBlacklist.length}</b> 条（命中直判 D 级并在投递中强制跳过）。
+                  </span>
+                ) : (
+                  <span>
+                    全局黑名单暂未设置（出厂默认留空）；如需提前屏蔽中介、兼职、培训贷或现东家，建议先回第 4 步快速点选。
+                  </span>
+                )}
+              </span>
+              <div className="flex items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setStep(4)}
+                  className="font-semibold text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                >
+                  {savedBlacklist.length > 0 && pendingBlacklistItems.length === 0 && !customBlacklistInput.trim()
+                    ? '回第 4 步补充'
+                    : '去第 4 步点选 →'}
+                </button>
+                <Link
+                  href="/preferences?tab=redlines"
+                  className="text-muted-foreground hover:text-foreground hover:underline"
+                >
+                  完整黑名单
+                </Link>
+              </div>
+            </div>
+          )}
 
           {/* 后台简历同步 / AI 填充仍在运行时给出清晰说明与预期提示 */}
           {hasServerTrackedTask && (
