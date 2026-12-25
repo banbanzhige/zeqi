@@ -238,6 +238,7 @@
   </tbody>
 </table>
 
+- **任务中心与多平台只读并行采集**：侧栏新增「任务中心」集中管理全平台巡检计划、实时进度、排队状态与投递记录；支持多平台纯采集后台有序并发推进，可在「设置 → 采集与安全」按需调节并发上限，并支持按需开启仅绑定本机的 **内置 MCP 助手服务**（向外部 AI 桌面端开放「查 · 择 · 研」9 项本地工具与情报回写）。
 - **全站 7 平台星标「我关注的岗位」与存活性核验**：任一列表或详情抽屉一键星标集中追踪（自动融合原平台收藏并静默补抓缺失 JD），支持跨平台核验在招状态与停招下线、对星标岗重点巡检、可读展示 JD 薪资/要求异动对比，并自动柔和折叠久未出现岗位。
 
 ---
@@ -250,7 +251,7 @@
 
 接上 **DeepSeek、通义千问、智谱 GLM、Kimi / Moonshot、OpenAI 或本地 Ollama**，零提示词点一下即跑通全流程：
 
-- **国产模型原生联网背调 + 并发提速**：**通义千问、智谱 GLM、Kimi** 无需另购搜索 Key 即可查证公司稳定性与裁员舆情（附原始来源），敢对名实不符的高薪陷阱岗劝退；支持 **1–32 并发可调**、同公司背调去重，查无实据诚实标 **「未知（?）」**，同步生成初筛反问与 STAR 面试腹稿。
+- **国产模型原生联网背调 + 智联职场名片免登录直拉 + 并发提速**：**通义千问、智谱 GLM、Kimi** 无需另购搜索 Key 即可查证公司稳定性与裁员舆情（附原始来源），敢对名实不符的高薪陷阱岗劝退；同步支持 **0-Key 免登录按需直拉智联公开企业名片与职Q员工点评/面经**（14 天本地缓存）及一键核查双模式切换；支持 **1–32 并发可调**、同公司背调去重，查无实据诚实标 **「未知（?）」**，同步生成初筛反问与 STAR 面试腹稿。
 
 <p align="center">
   <img src="doc/screenshots/06-ai-advisor.png" alt="AI深度参谋与10维雷达" width="100%" /><br/>
@@ -273,7 +274,7 @@
 > **一岗一档聚合沟通与面试复盘，一手情报回填重评，算清真实时薪定去留**
 
 - **沟通聚合 + 回复参谋 + 拒岗洞察**：只读汇总各平台沟通进展并过滤推广广告；提供 **0-Key 模板与 AI「沟通回复参谋」**（只基于真实经历起草、识别 5 类敏感红牌、不消未读、绝不代发），自动汇总忽略与沉默/拒岗原因反哺调优偏好。
-- **投后漏斗 + 即时搜索 + 一手情报回填重评**：统一管理沟通 → 约面 → 复试 → Offer 与跨岗公司记忆库，支持跟进列表与平台动态多关键词即时搜索、简历发送状态拆分筛选与手动阶段锁；把聊出的真实薪资、加班与团队实情回填进档案，AI 即刻点亮原「未知」维度并展示分数变化（Score Diff）。
+- **投后漏斗 + 未通过复盘 + 一手情报回填重评**：统一管理沟通 → 约面 → 复试 → Offer 与跨岗公司记忆库，支持跟进列表与平台动态多关键词即时搜索、独立的 **「未通过复盘」看板与 `.md` 错题本导出**、简历发送状态拆分筛选与手动阶段锁；把聊出的真实薪资、加班与团队实情回填进档案，AI 即刻点亮原「未知」维度并展示分数变化（Score Diff）。
 - **谈薪锚点 + 有效时薪 + 多 Offer 权衡**：联动同城分位锚定报价，折算「大小周 / 996 / 通勤」真实时薪，支持 2~5 岗叠加 10 维雷达对比与一键 **「AI 深度权衡报告」**。
 
 <p align="center">
@@ -290,7 +291,7 @@
 ## <img src="doc/assets/icons/bird.svg" width="22" height="22" alt="" />&nbsp;&nbsp;90 秒快速上手
 
 1. 前往 [Releases 发布页](https://github.com/banbanzhige/zeqi/releases) 下载 Windows 全内置便携包 **`ZeQi-Portable-Full-*.zip`**（内置 Java、Node.js 与开源 Chromium）。桌面窗口依赖 Windows 10/11 的 WebView2 Runtime，精简系统缺少时可从 [微软官网下载](https://developer.microsoft.com/microsoft-edge/webview2/) 安装。
-   > **macOS（Apple Silicon M 系列）预览版**：可同步在 Releases 页下载 `ZeQi-*-mac-arm64.dmg`（ad-hoc 签名、复用本机 Chrome / Edge，数据默认落盘于 `~/Library/Application Support/ZeQi/data`；首次打开遇系统拦截可在访达右键「打开」或按 [`doc/macOS-本地运行.md`](doc/macOS-%E6%9C%AC%E5%9C%B0%E8%BF%90%E8%A1%8C.md) 处理）。免登录央国企采集可用，各商业平台真机登录采集尚待实机验证；支持启动自动检查新版本并弹出 Releases `.dmg` 下载指引（暂不参与应用内自动热更新）。
+   > **macOS（Apple Silicon M 系列）预览版**：可同步在 Releases 页下载 `ZeQi-*-mac-arm64.dmg`（ad-hoc 签名、复用本机 Chrome / Edge，数据默认落盘于 `~/Library/Application Support/ZeQi/data`；首次打开遇系统拦截可在访达右键「打开」或按 [`doc/macOS-本地运行.md`](doc/macOS-%E6%9C%AC%E5%9C%B0%E8%BF%90%E8%A1%8C.md) 处理）。免登录央国企采集可用，各商业平台真机登录采集尚待实机验证；支持启动自动检查新版本及应用内包外版本化覆层热更新（不改动 `.app` 签名密封，异常自动回滚）。
    >
    > **NAS / Linux 单卷 Docker 部署**：仓库已内置多阶段构建 `Dockerfile` 与 `docker-compose.yml`（默认强制开启 Web 访问密码锁与 `/data` 单卷持久化），详见 [`doc/docker-deploy.md`](doc/docker-deploy.md)。
 2. 解压到不含中文与空格的路径（如 `D:\ZeQi`），双击 **`ZeQi.exe`**（或打开 macOS `ZeQi.app`），跟着内置「5 步新手上手向导」点选即可：
@@ -340,7 +341,7 @@
 
 - **SmartScreen 提示**：个人免费软件未购买商业签名证书，首次打开点击「更多信息」→「仍要运行」即可，也可核对 GitHub Release 附件旁自带的 SHA-256 摘要。
 - **开代理出滑块 / 登录不稳**：国内招聘网站建议走直连（Clash Verge / Mihomo 可参考 [`mihomo-direct-rules.yaml`](mihomo-direct-rules.yaml)），大模型如需代理可在「设置 → AI 与背调」单独填 `AI_PROXY`。若遇到特定站点风控、滑块或登录态异常，可在「设置 → 关于与更新」运行 **一键环境与风控体检**，并在「设置 → 采集与安全」将采集浏览器切至 **本机 Chrome / Edge 兜底（按内核独立隔离数据目录）** 或切换 **直连 / 跟随系统代理**；需要提 Issue 反馈排查时，可先在线预览确认再一键导出 **强脱敏 `.zip` 诊断包**。
-- **版本升级**：Windows 与 macOS 启动检测到新版本时均会在右下角弹出提醒浮卡与侧栏提示条；Windows 便携版内置 Ed25519 验签差量热更新（升级前自动热备数据库、异常自动回滚），macOS 可一键直达 Releases 下载最新 `.dmg`；手动升级只需保留数据目录即可无损迁移。
+- **版本升级**：Windows 与 macOS 启动检测到新版本时均会在右下角弹出提醒浮卡与侧栏提示条；Windows 便携版内置 Ed25519 验签差量热更新，macOS `.app` 内置包外版本化覆层热更新（均在升级前自动热备数据库、异常自动回滚，且不破坏 macOS 包签名）；手动升级只需保留数据目录即可无损迁移。
 
 </details>
 
@@ -395,7 +396,7 @@
 - **后端**：JDK 21 · Spring Boot 3.5 · Gradle 9.7 · MyBatis-Plus · SQLite 3 (WAL)
 - **前端**：Next.js 16 · React 19 · Tailwind CSS · Chart.js · Leaflet（静态导出嵌入后端）
 - **浏览器自动化**：Patchright 1.62（按需懒启动，支持在设置页切换内置开源 Chromium 优先 / 本机 Chrome / 系统 Edge / 自定义路径与直连/系统代理策略，按内核独立隔离 Profile 目录并配套本地一键环境体检与白名单脱敏诊断包）；央国企招聘采用纯 HTTP 轻量抓取，不占浏览器
-- **桌面壳（Windows / macOS 预览）**：Tauri 2 (Rust) · 系统托盘守护（Windows 受限环境自动降级、macOS 托盘与 Dock 重开） · JobObject / Unix 进程组子进程优雅回收 · Windows Ed25519 验签差量热更新与事务回滚（macOS `.app` 自动禁用包内自更新并隔离数据目录）
+- **桌面壳（Windows / macOS 预览）**：Tauri 2 (Rust) · 系统托盘守护（Windows 受限环境自动降级、macOS 托盘与 Dock 重开） · JobObject / Unix 进程组子进程优雅回收 · Windows 便携差量热更新与 macOS 包外版本化覆层热更新（均经 Ed25519 验签、数据库热备与异常自动回滚，零改动 `.app` 签名密封）
 
 ### 目录结构
 ```text

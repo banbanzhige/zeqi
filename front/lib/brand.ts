@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.8-beta.5',
+  version: process.env.APP_VERSION || '1.2.8',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -69,6 +69,56 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.8',
+    date: '2026-12-25',
+    title: '任务中心与多平台只读并行、本地 MCP 助手、macOS 热更新、智联职场名片背调与未通过复盘',
+    summary:
+      '重磅上线「任务中心」集中管理 7 大平台巡检计划与多平台后台只读并发采集；内置按需启用的本机 MCP 助手服务，向外部 AI 桌面端开放 9 项查择研工具与情报回写；新增智联公司主页与职Q职场名片免登录背调、「面试与 Offer」未通过复盘板块、macOS 包外覆层热更新、Windows 快捷方式一键创建及 QQ 内测交流群入口；同步深度打磨定制简历净化导出、首页与全站视觉排版、Boss 聊天会话直达、智联 404 全出口持久回退、51job 招聘官与脏库自愈以及智谱联网与投递回执稳定性。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '「任务中心」与多平台只读并行采集：侧栏新增任务中心集中查看 7 大平台巡检计划、实时进度、排队原因与投递记录；6 大登录平台（含 Boss 全模式只读）支持后台有序并发推进，可在「设置 → 采集与安全」按需设置并发上限并保护退出期回执',
+      },
+      {
+        category: 'feat',
+        text: '内置本地 MCP 助手服务：在「设置 → 采集与安全」可按需开启仅监听本机的 MCP 服务，向外部 AI 桌面客户端开放「查 · 择 · 研」9 项本地工具，并支持将外部对话沉淀的面试情报与复盘笔记回写到对应岗位档案（附隐私脱敏与本地审计）',
+      },
+      {
+        category: 'feat',
+        text: '智联公司主页与职Q职场名片免登录背调：公司背调支持 0-Key 零登录按需直拉智联公开企业名片与职Q员工点评、面经及满意度（14 天缓存）；外部一键核查支持在「择栖专用窗口 / 系统浏览器」间自由切换，小红书核查自动复制品牌核心词',
+      },
+      {
+        category: 'feat',
+        text: '「面试与 Offer」未通过复盘板块：新增独立的未通过复盘视图、零门槛原因汇总看板、逐岗复盘卡片、错题本、脱敏 AI 复盘洞察与单岗/汇总 .md 复盘文档导出',
+      },
+      {
+        category: 'feat',
+        text: 'macOS 软件内热更新与 Windows 快捷方式一键创建：macOS 桌面版支持包外版本化覆层热更新与异常自动回滚（零改动 .app 签名密封）；Windows 关于页支持一键创建桌面与开始菜单快捷方式并即时刷新图标，同步新增 QQ 内测交流群反馈入口',
+      },
+      {
+        category: 'improve',
+        text: '定制简历净化导出与桌面原生保存：全面清理定制版简历（含历史旧稿 0-Token 自动升级）中的 AI 内部批注并新增可选融合润色；导出 .md、打印 PDF 与生成图片简历仅在内存中代入本机抬头不污染底稿；桌面端补齐原生保存对话框',
+      },
+      {
+        category: 'improve',
+        text: '首页与全站排版、学历/代招口径及教培技能库扩展：优化首页总览对齐、商圈地图热力与全站实机数据显示；统一有效学历、完整 JD、第三方代招与央国企新鲜度识别；扩充教育与内容类内置技能词库（PR #28），透明披露同行在线上报字段',
+      },
+      {
+        category: 'improve',
+        text: '每日简报直达、Boss 聊天深链与自动补拉升级：简报与沟通中心优先直达具体原岗，Boss 聊天入口精准直达对应招聘者会话；沟通自动补拉新增冷启动顺延与休眠断网退避恢复；打招呼与平台默认简历下拉自动过滤其他岗位的单岗定制简历',
+      },
+      {
+        category: 'fix',
+        text: '智联 404 全出口持久回退与 51job 招聘官/脏库自愈：智联 404 持久记录并在列表、菜单、抽屉（含无 JD 空态）、探索、关注与简报全出口回退核对页，不受归档/取消归档影响；51job 适配最新招聘官卡片与代招元信息并在启动自动清洗历史脏数据（不改 update_time）',
+      },
+      {
+        category: 'fix',
+        text: '智谱联网降级与多平台投递稳定性修复：修复智谱原生联网参数异常并给出清晰排查提示；加固单投与批量投递的临时页回收与迟到回执保护，修复 Boss 慢确认框、51job 历史占位坏链与多处实机显示偏差',
+      },
+    ],
+  },
   {
     version: '1.2.7',
     date: '2026-12-22',

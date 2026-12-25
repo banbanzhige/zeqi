@@ -82,7 +82,7 @@ cargo build --release
 
 `.app` 之所以必须改走用户目录：往已签名的 bundle 内部写入任何一个文件，都会作废签名密封，`codesign --verify --deep --strict` 报 `a sealed resource is missing or invalid`；而在 `.dmg` 里直接运行时 App Translocation 会让写入静默丢失。偏好文件（主题、关闭行为）、启动日志与后端数据目录共用 `platform::resolve_data_root()` 这同一个判定，不再各写一套。
 
-同一个根目录判定还决定注入给 Java 的更新变量：只有便携根布局才宣告 `ZEQI_UPDATER_PROTOCOL=1`，`.app` 包内布局显式注入 `ZEQI_UPDATE_ENABLED=false` 与 `ZEQI_UPDATER_PROTOCOL=0` 并跳过包内更新恢复。原因是 Java 侧 `UpdateService.isPortableLayout()` 看的是「`work_dir/app/zeqi.jar` 是否存在」，`.app` 里的 `Contents/Resources/app/zeqi.jar` 恰好也满足，不区分会让自更新把已签名包当成便携根去原地替换组件。
+同一个根目录判定也决定热更新落点：便携根布局在 `<exe 目录>` 原地事务替换并宣告 `ZEQI_UPDATER_PROTOCOL=1`；macOS `.app` 布局**严禁向 `.app` 包内写入**，改为在包外兄弟目录 `~/Library/Application Support/ZeQi/overlay` 执行版本化覆层热更新（同样校验 Ed25519 签名、启动前自动热备数据库、新覆层健康检查失败时自动降级回滚至 `.app` 内置版本，若发布包升级了 `min_mac_shell` 则自动提示下载新版 `.dmg`）。
 
 ## 6. Gatekeeper 与运行时路径
 
