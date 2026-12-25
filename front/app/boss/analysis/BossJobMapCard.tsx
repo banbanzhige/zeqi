@@ -18,6 +18,7 @@ import {
 } from "@/lib/commute-origin"
 import { isImeSafeEnter } from "@/lib/utils"
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from "@/lib/platforms"
+import PlatformBrandLogo from "@/app/components/PlatformBrandLogo"
 import {
   ArrowLeft,
   ArrowRight,
@@ -311,31 +312,79 @@ function buildZoomClusters(points: MapJobPoint[], zoom: number): MapCluster[] {
   return clusters.sort((a, b) => b.points.length - a.points.length || (b.avgSalaryK ?? -1) - (a.avgSalaryK ?? -1))
 }
 
+function normalizeHubToken(raw?: string | null): string {
+  const s = (raw || "").trim()
+  if (!s) return ""
+  if (s.length >= 3 && s.endsWith("市")) return s.slice(0, -1)
+  return s
+}
+
+function normalizeDistrictKey(raw?: string | null): string {
+  const s = normalizeHubToken(raw)
+  if (!s || s === "未标注区域") return ""
+  if (s.length >= 3 && (s.endsWith("区") || s.endsWith("县"))) return s.slice(0, -1)
+  return s
+}
+
+function pickCanonicalDistrictLabel(items: MapJobPoint[], fallback: string): string {
+  const counts = new Map<string, number>()
+  for (const p of items) {
+    const d = normalizeHubToken(p.district)
+    if (!d || d === "未标注区域") continue
+    counts.set(d, (counts.get(d) || 0) + 1)
+  }
+  if (counts.size === 0) return normalizeHubToken(fallback) || fallback
+  return [...counts.entries()].sort((a, b) => {
+    const sufA = a[0].endsWith("区") || a[0].endsWith("县") ? 1 : 0
+    const sufB = b[0].endsWith("区") || b[0].endsWith("县") ? 1 : 0
+    if (sufA !== sufB) return sufB - sufA
+    if (b[1] !== a[1]) return b[1] - a[1]
+    return b[0].length - a[0].length
+  })[0][0]
+}
+
 /**
  * 右侧默认「热门写字楼 / 商圈榜」归组（按写字楼名或商圈聚合，与缩放无关，便于稳定浏览）。
  */
 function buildHubRankings(points: MapJobPoint[]): MapCluster[] {
-  const byHub = new Map<string, MapJobPoint[]>()
+  const byHub = new Map<string, { items: MapJobPoint[]; rawLabels: Map<string, number> }>()
   for (const p of points) {
     if (p.longitude == null || p.latitude == null) continue
-    const hub = p.buildingName?.trim() || p.businessDistrict?.trim() || p.district || p.location || "未知区域"
-    const city = p.city || p.location?.split(/[·•・/|\s]/)[0]?.trim() || ""
-    const key = [city, p.district || "", hub].join("|")
-    const arr = byHub.get(key) || []
-    arr.push(p)
-    byHub.set(key, arr)
+    const rawHub = normalizeHubToken(
+      p.buildingName?.trim() || p.businessDistrict?.trim() || p.district || p.location || "未知区域"
+    )
+    const city = normalizeHubToken(p.city || p.location?.split(/[·•・/|\s]/)[0]?.trim() || "")
+    const distKey = normalizeDistrictKey(p.district)
+    const isDistrictFallback = !p.buildingName?.trim() && !p.businessDistrict?.trim()
+    const hubKey = isDistrictFallback ? normalizeDistrictKey(rawHub) || rawHub : rawHub
+    const key = [city, distKey, hubKey].join("|")
+    let bucket = byHub.get(key)
+    if (!bucket) {
+      bucket = { items: [], rawLabels: new Map() }
+      byHub.set(key, bucket)
+    }
+    bucket.items.push(p)
+    bucket.rawLabels.set(rawHub, (bucket.rawLabels.get(rawHub) || 0) + 1)
   }
   const hubs: MapCluster[] = []
-  byHub.forEach((items, key) => {
+  byHub.forEach(({ items, rawLabels }, key) => {
     const exactItems = items.filter((x) => x.geoPrecision === "EXACT")
     const coordSrc = exactItems.length > 0 ? exactItems : items
     const lng = coordSrc.reduce((s, x) => s + (x.longitude as number), 0) / coordSrc.length
     const lat = coordSrc.reduce((s, x) => s + (x.latitude as number), 0) / coordSrc.length
     const summary = summarizeCluster(`hub-${key}`, items, lng, lat)
-    const [, , rawHubName] = key.split("|")
+    const canonicalDistrict = pickCanonicalDistrictLabel(items, summary.district)
+    const bestRawLabel = [...rawLabels.entries()].sort((a, b) => {
+      const sufA = a[0].endsWith("区") || a[0].endsWith("县") ? 1 : 0
+      const sufB = b[0].endsWith("区") || b[0].endsWith("县") ? 1 : 0
+      if (sufA !== sufB) return sufB - sufA
+      if (b[1] !== a[1]) return b[1] - a[1]
+      return b[0].length - a[0].length
+    })[0]?.[0]
     hubs.push({
       ...summary,
-      label: rawHubName || summary.label,
+      district: canonicalDistrict,
+      label: bestRawLabel || summary.label,
     })
   })
   return hubs.sort((a, b) => {
@@ -1204,9 +1253,17 @@ const BossJobMapCard = memo(function BossJobMapCard({
                               {job.grade || "-"}
                             </span>
                             {platform === "all" && (
-                              <span className={`shrink-0 rounded border px-1 py-0.2 text-[9.5px] font-medium ${pfDesc.badgeClassName}`}>
-                                {job.platformLabel || pfDesc.shortLabel}
-                                {crossCount > 1 ? ` +${crossCount - 1}` : ""}
+                              <span className="inline-flex items-center gap-0.5 shrink-0">
+                                <PlatformBrandLogo
+                                  platform={jobPlatform}
+                                  description={job.platformLabel || pfDesc.displayName}
+                                  className="h-4 w-4 rounded-[4px] shrink-0"
+                                />
+                                {crossCount > 1 && (
+                                  <span className="rounded bg-slate-100 dark:bg-white/10 px-1 py-0.2 text-[9.5px] font-semibold tabular-nums text-muted-foreground">
+                                    +{crossCount - 1}
+                                  </span>
+                                )}
                               </span>
                             )}
                             <span className="text-xs font-semibold text-foreground truncate group-hover:text-blue-600 dark:group-hover:text-blue-400">
@@ -1293,11 +1350,26 @@ const BossJobMapCard = memo(function BossJobMapCard({
                           </div>
                           <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                             <span className="truncate">
-                              {hub.district}
-                              {hub.exactCount === 0 ? " · 区估" : ""}
-                              {distKm != null && (
-                                <> · 距<span className="privacy-mask">{distKm.toFixed(1)}km</span></>
-                              )}
+                              {(() => {
+                                const sameAsLabel =
+                                  normalizeDistrictKey(hub.district) !== "" &&
+                                  normalizeDistrictKey(hub.district) === normalizeDistrictKey(hub.label)
+                                const parts: string[] = []
+                                if (!sameAsLabel && hub.district) parts.push(hub.district)
+                                if (hub.exactCount === 0) parts.push(sameAsLabel ? "区级估算" : "区估")
+                                else if (sameAsLabel) parts.push("精准定位")
+                                return (
+                                  <>
+                                    {parts.join(" · ")}
+                                    {distKm != null && (
+                                      <>
+                                        {parts.length > 0 ? " · " : ""}
+                                        距<span className="privacy-mask">{distKm.toFixed(1)}km</span>
+                                      </>
+                                    )}
+                                  </>
+                                )
+                              })()}
                             </span>
                             <span className="shrink-0 tabular-nums flex items-center gap-1.5">
                               <span>{hub.avgSalaryK != null ? `均${hub.avgSalaryK}K` : "面议"}</span>

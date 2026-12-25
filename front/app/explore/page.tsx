@@ -22,13 +22,18 @@ import {
   Star,
   X,
 } from 'lucide-react'
-import PageHeader from '@/app/components/PageHeader'
+import {
+  FLOATING_SECONDARY_BTN_CLASS,
+  FloatingTabBar,
+  FloatingTopBar,
+  floatingTabButtonClass,
+} from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
-import { Tooltip } from '@/components/ui/tooltip'
+import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { useDrawerDelivery } from '@/app/components/workbench/useDrawerDelivery'
 import BossJobDetailDrawer, {
   type BossJob,
@@ -1318,72 +1323,79 @@ function ExplorePageContent() {
     : ''
 
   return (
-    <div className="space-y-3.5">
-      <PageHeader
-        compact
-        celadonArt="bamboo"
-        icon={<Compass className="h-6 w-6" />}
-        title="探索寻岗"
-        subtitle="跨平台查公司与岗位 · 汇总全站星标关注"
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <Tooltip content="不确定自己能干什么或该搜什么词？点此让 AI 结合你的描述或脱敏简历拆解可搜方向">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                aria-expanded={activeTab === 'search' && directionOpen}
-                onClick={() => {
-                  if (activeTab !== 'search') {
-                    setActiveTab('search')
-                    setDirectionOpen(true)
-                  } else {
-                    setDirectionOpen((v) => !v)
-                  }
-                }}
-                className={`h-9 rounded-xl px-3 text-xs font-medium shrink-0 transition-colors ${
-                  activeTab === 'search' && directionOpen
-                    ? 'border-primary bg-primary/12 text-primary'
-                    : 'border-primary/30 bg-white/85 dark:bg-[#1e2636]/85 text-primary hover:bg-primary/10'
-                }`}
-              >
-                <Lightbulb className="h-3.5 w-3.5 mr-1.5" />
-                <span>AI 找方向</span>
-              </Button>
-            </Tooltip>
-
-            <div className="inline-flex rounded-xl border border-slate-200 dark:border-white/15 bg-slate-100/70 dark:bg-white/5 p-1">
-              <button
-                type="button"
-                onClick={() => setActiveTab('search')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
-                  activeTab === 'search'
-                    ? 'bg-white dark:bg-[#1e2636] text-primary shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Search className="h-3.5 w-3.5" />
-                <span>定向寻岗</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('stars')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
-                  activeTab === 'stars'
-                    ? 'bg-white dark:bg-[#1e2636] text-primary shadow-xs'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <Star className="h-3.5 w-3.5 text-amber-500" />
-                <span>我关注的岗位</span>
-                {starredCount > 0 && (
-                  <span className="rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-1.5 text-[10.5px] tabular-nums">
-                    {starredCount}
-                  </span>
-                )}
-              </button>
+    <div className="space-y-4">
+      <FloatingTopBar
+        left={
+          <>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
+              <Compass className="h-[18px] w-[18px]" />
             </div>
-          </div>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                探索寻岗
+              </h1>
+              <InfoTip
+                maxWidth={320}
+                label="探索寻岗说明"
+                content="跨平台快速检索公司与岗位（支持毫秒查本机与实时按需搜），并在「我关注的岗位」统一管理全站星标与平台收藏。"
+              />
+            </div>
+          </>
+        }
+        center={
+          <FloatingTabBar ariaLabel="探索寻岗分区">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'search'}
+              onClick={() => setActiveTab('search')}
+              className={floatingTabButtonClass(activeTab === 'search', 'teal')}
+            >
+              <Search className="h-4 w-4 shrink-0" />
+              <span>定向寻岗</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'stars'}
+              onClick={() => setActiveTab('stars')}
+              className={floatingTabButtonClass(activeTab === 'stars', 'teal')}
+            >
+              <Star className="h-4 w-4 shrink-0 text-amber-500" />
+              <span>我关注的岗位</span>
+              {starredCount > 0 && (
+                <span className="rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
+                  {starredCount}
+                </span>
+              )}
+            </button>
+          </FloatingTabBar>
+        }
+        right={
+          <Tooltip content="不确定自己能干什么或该搜什么词？点此让 AI 结合你的描述或脱敏简历拆解可搜方向">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              aria-expanded={activeTab === 'search' && directionOpen}
+              onClick={() => {
+                if (activeTab !== 'search') {
+                  setActiveTab('search')
+                  setDirectionOpen(true)
+                } else {
+                  setDirectionOpen((v) => !v)
+                }
+              }}
+              className={`h-9 px-3.5 text-xs font-medium shrink-0 transition-colors ${
+                activeTab === 'search' && directionOpen
+                  ? 'rounded-full border-primary bg-primary/12 text-primary shadow-xs'
+                  : `${FLOATING_SECONDARY_BTN_CLASS} text-primary hover:bg-primary/10`
+              }`}
+            >
+              <Lightbulb className="h-3.5 w-3.5 mr-1.5" />
+              <span>AI 找方向</span>
+            </Button>
+          </Tooltip>
         }
       />
 

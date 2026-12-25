@@ -6,7 +6,14 @@ import {
   AlertCircle, ArrowRight, CalendarClock, Check, CheckCircle2, ChevronRight,
   CirclePause, History as HistoryIcon, Loader2, Play, Radio, RefreshCw, Settings2, X,
 } from 'lucide-react'
+import {
+  FLOATING_SECONDARY_BTN_CLASS,
+  FloatingTabBar,
+  FloatingTopBar,
+  floatingTabButtonClass,
+} from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import { InfoTip } from '@/components/ui/tooltip'
 import { ActiveScanTrack, DeliveryList, useQueueCenter } from '@/app/components/SingleDeliverProvider'
 import type { PlatformId } from '@/lib/platforms'
 import { API_BASE } from '@/lib/api'
@@ -424,22 +431,71 @@ export default function QueuesPage() {
   const resource = snapshot?.coordinator
   const stop = (platform: PlatformId, id: string) => act(platform,
     () => postQueueAction(QUEUE_API + '/plans/' + platform + '/runs/' + id + '/stop'), '正在停止本轮，定时计划保持不变')
-  return <div className="mx-auto max-w-5xl space-y-5 pb-14">
-    <header className="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">任务中心</h1>
-        <p className="mt-1.5 text-sm text-muted-foreground">{offline ? '连接中断，正在核对最新状态' : snapshot ? '按服务端时间显示 · ' + snapshot.zoneId : '正在读取后台任务…'}</p>
-      </div>
-      <button type="button" className={button} onClick={() => void refresh()} disabled={refreshing}>
-        <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />刷新
-      </button>
-    </header>
-    <nav className="flex gap-1 overflow-x-auto border-b" aria-label="任务中心">
-      {tabs.map(({ id, label, icon: Icon }) => <button key={id} aria-current={tab === id ? 'page' : undefined}
-        className={'flex shrink-0 items-center gap-2 border-b-2 px-3 py-3 text-sm transition-colors ' + (tab === id
-          ? 'border-primary font-semibold text-primary' : 'border-transparent text-muted-foreground hover:text-foreground')}
-        onClick={() => switchTab(id)}><Icon size={16} className="hidden sm:block" />{label}</button>)}
-    </nav>
+  return <div className="space-y-4 pb-12">
+    <FloatingTopBar
+      left={
+        <>
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
+            <Radio className="h-[18px] w-[18px]" />
+          </div>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+              任务中心
+            </h1>
+            <InfoTip
+              maxWidth={300}
+              label="任务中心说明"
+              content={
+                offline
+                  ? '当前与本机服务连接中断，正在核对最新后台任务状态。'
+                  : snapshot
+                  ? `统一查看本机后台采集、投递、沟通同步与 AI 研判任务状态（时区：${snapshot.zoneId}）。`
+                  : '统一查看本机后台调度与执行状态。'
+              }
+            />
+            {offline && (
+              <span className="rounded-full border border-amber-500/35 bg-amber-500/12 px-2 py-0.5 text-[10.5px] font-medium text-amber-800 dark:text-amber-300 whitespace-nowrap">
+                连接中断
+              </span>
+            )}
+          </div>
+        </>
+      }
+      center={
+        <FloatingTabBar ariaLabel="任务中心分区">
+          {tabs.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              aria-current={tab === id ? 'page' : undefined}
+              className={floatingTabButtonClass(tab === id, 'teal')}
+              onClick={() => switchTab(id)}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              <span>{label}</span>
+              {id === 'overview' && count > 0 && (
+                <span className="rounded-full bg-primary/15 text-primary px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums">
+                  {count}
+                </span>
+              )}
+            </button>
+          ))}
+        </FloatingTabBar>
+      }
+      right={
+        <button
+          type="button"
+          className={`inline-flex h-9 shrink-0 items-center justify-center gap-1.5 border px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:text-primary transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 ${FLOATING_SECONDARY_BTN_CLASS}`}
+          onClick={() => void refresh()}
+          disabled={refreshing}
+        >
+          <RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />
+          <span>刷新</span>
+        </button>
+      }
+    />
     {feedback && <div role="status" className={'flex items-center justify-between rounded-xl border px-4 py-3 text-sm ' +
       (feedback.error ? 'border-amber-500/40 bg-amber-500/10' : 'border-primary/25 bg-primary/5')}>
       <span className={feedback.error ? 'privacy-mask' : ''}>{feedback.text}</span>

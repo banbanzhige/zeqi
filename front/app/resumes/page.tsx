@@ -2829,36 +2829,35 @@ export default function ResumesCenterPage() {
                           </div>
                         </div>
 
-                        {/* 第 2 行：精简元信息 + 适用方向合并成舒展一行（无多余分割线） */}
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-0.5">
-                          <div
-                            title={rawFileName ? `原文件：${rawFileName}（已脱敏 ${selectedResume.maskedCount} 处隐私）` : undefined}
-                            className="flex items-center gap-x-1.5 text-xs text-muted-foreground min-w-0 flex-wrap"
-                          >
-                            {showDistinctFileName && (
-                              <>
-                                <span className="truncate max-w-[180px] privacy-mask-strong">{rawFileName}</span>
-                                <span className="opacity-45">·</span>
-                              </>
-                            )}
-                            <span className="whitespace-nowrap">{selectedResume.fileExt.toUpperCase()}</span>
-                            {selectedResume.pageCount ? (
-                              <>
-                                <span className="opacity-45">·</span>
-                                <span className="whitespace-nowrap">{selectedResume.pageCount} 页</span>
-                              </>
-                            ) : null}
-                            <span className="opacity-45">·</span>
-                            <span className="whitespace-nowrap tabular-nums">{formatResumeFileSize(selectedResume.fileSize)}</span>
-                            <span className="opacity-45">·</span>
-                            <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                              已脱敏 {selectedResume.maskedCount} 处
-                            </span>
-                          </div>
+                        {/* 第 2 行：精简文件元信息 */}
+                        <div
+                          title={rawFileName ? `原文件：${rawFileName}（已脱敏 ${selectedResume.maskedCount} 处隐私）` : undefined}
+                          className="flex items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground min-w-0 flex-wrap pt-0.5"
+                        >
+                          {showDistinctFileName && (
+                            <>
+                              <span className="truncate max-w-[240px] privacy-mask-strong">{rawFileName}</span>
+                              <span className="opacity-45">·</span>
+                            </>
+                          )}
+                          <span className="whitespace-nowrap">{selectedResume.fileExt.toUpperCase()}</span>
+                          {selectedResume.pageCount ? (
+                            <>
+                              <span className="opacity-45">·</span>
+                              <span className="whitespace-nowrap">{selectedResume.pageCount} 页</span>
+                            </>
+                          ) : null}
+                          <span className="opacity-45">·</span>
+                          <span className="whitespace-nowrap tabular-nums">{formatResumeFileSize(selectedResume.fileSize)}</span>
+                          <span className="opacity-45">·</span>
+                          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                            已脱敏 {selectedResume.maskedCount} 处
+                          </span>
+                        </div>
 
-                          <span className="hidden md:inline-block h-3.5 w-px bg-slate-200 dark:bg-white/15 shrink-0" />
-
+                        {/* 第 3 行：适用方向独享一行，多方向胶囊自然铺展不与文件信息互相挤压 */}
+                        <div className="pt-2 border-t border-slate-100 dark:border-white/[0.06]">
                           <ResumeTrackBindingRow
                             borderless
                             resumeId={selectedResume.id}

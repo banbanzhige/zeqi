@@ -993,7 +993,7 @@ export default function BossJobDetailDrawer({
                   </span>
                 )}
               </>
-            ) : (
+            ) : (job.hrName || job.hrPosition || job.hrActiveStatus) ? (
               <Tooltip
                 content={
                   job.hrActiveStatus
@@ -1010,7 +1010,7 @@ export default function BossJobDetailDrawer({
                   {job.hrActiveStatus ? ` · ${job.hrActiveStatus}` : ""}
                 </span>
               </Tooltip>
-            )}
+            ) : null}
           </div>
 
           {/* 央国企 0-Key 用工风险警示（劳务派遣 / 第三方签约 / 第三方代招 / 外包 / 收费字样） */}

@@ -36,6 +36,14 @@ export type ProfileSavePayload = {
   rebuildMarkdownFromDraft?: boolean
 }
 
+function cleanProjectRoleDisplay(role?: string | null): string {
+  if (!role) return ''
+  return role
+    .replace(/\[已脱敏姓名\]/g, '')
+    .replace(/^[·•/|,，\-\s]+|[·•/|,，\-\s]+$/g, '')
+    .trim()
+}
+
 export default function ResumeProfileEditor({
   resume,
   draft,
@@ -178,7 +186,7 @@ export default function ResumeProfileEditor({
     setAddingProject(false)
     setEditingProjIndex(index)
     setProjName(p.name || '')
-    setProjRole(p.role || '')
+    setProjRole(cleanProjectRoleDisplay(p.role))
     setProjPeriod(p.period || '')
     setProjTechText((p.techStack || []).join('、'))
     setProjHighlightsText((p.highlights || []).join('\n'))
@@ -746,8 +754,8 @@ export default function ResumeProfileEditor({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-semibold text-xs text-foreground">
                       {p.name}
-                      {p.role ? (
-                        <span className="font-normal text-muted-foreground"> · {p.role}</span>
+                      {cleanProjectRoleDisplay(p.role) ? (
+                        <span className="font-normal text-muted-foreground"> · {cleanProjectRoleDisplay(p.role)}</span>
                       ) : null}
                     </div>
                     <div className="flex items-center gap-1">

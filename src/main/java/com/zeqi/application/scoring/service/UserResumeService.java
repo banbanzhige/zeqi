@@ -4861,7 +4861,15 @@ public class UserResumeService {
             return null;
         }
         try {
-            return MAPPER.readValue(json, StoredParsePayload.class);
+            StoredParsePayload payload = MAPPER.readValue(json, StoredParsePayload.class);
+            if (payload != null && payload.getDraft() != null && payload.getDraft().getProjects() != null) {
+                for (ParsedResumeProjectDto proj : payload.getDraft().getProjects()) {
+                    if (proj != null && proj.getRole() != null && proj.getRole().contains("[已脱敏姓名]")) {
+                        proj.setRole(ResumeParserService.sanitizeProjectRole(proj.getRole()));
+                    }
+                }
+            }
+            return payload;
         } catch (Exception e) {
             return null;
         }

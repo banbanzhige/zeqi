@@ -82,6 +82,10 @@ public class GeoLocationService {
     private static final Pattern BUILDING_CORE_PATTERN = Pattern.compile(
             "([\\u4e00-\\u9fa5A-Za-z0-9（）()]{2,20}?(?:国际中心|世纪中心|总部基地|总部大厦|商务中心|金融中心|科技大厦|科技园|产业园|软件园|创意园|数智公园|创业园|信息港|现代城|航洋城|万象城|万达广场|商业广场|购物中心|广场|大厦|中心|大楼|商厦|写字楼|园区|基地|城|谷|港|汇|湾|阁))"
     );
+    private static final Pattern DUP_ADMIN_TOKEN_PATTERN = Pattern.compile("([\\p{IsHan}]{2,5}[区县市])\\1+");
+    private static final Pattern ADDRESS_HINT_PATTERN = Pattern.compile(
+            "[路街号栋座楼厦馆院站场园城港谷湾汇坊巷弄道区县镇村府轩居庭里坪桥湖山江海岛塔阁亭]"
+    );
     private static final Pattern CITY_SPLIT_PATTERN = Pattern.compile("[·•・/|\\s,，-]+");
 
     public record GeoPoint(double lng, double lat) {}
@@ -1254,19 +1258,39 @@ public class GeoLocationService {
         String s = safe(companyAddress);
         if (s.isEmpty()) return "";
         s = PARENS_TAIL_PATTERN.matcher(s).replaceAll("").trim();
+        // 清洗脏地址中的连续重复行政区（如「南宁青秀区青秀区桃源路...」->「南宁青秀区桃源路...」）
+        s = DUP_ADMIN_TOKEN_PATTERN.matcher(s).replaceAll("$1");
 
-        // 去掉开头的省/市/区前缀
-        if (city != null && !city.isBlank()) {
-            String c = normalizeCityName(city);
-            if (s.startsWith(c + "市")) s = s.substring(c.length() + 1).trim();
-            else if (s.startsWith(c)) s = s.substring(c.length()).trim();
-        }
-        if (district != null && !district.isBlank() && !"未标注区域".equals(district)) {
-            if (s.startsWith(district)) {
-                s = s.substring(district.length()).trim();
+        // 循环去掉开头的省/市/区前缀（兼容重复前缀）
+        String normCity = (city != null && !city.isBlank()) ? normalizeCityName(city) : "";
+        String normDistrict = (district != null && !district.isBlank() && !"未标注区域".equals(district)) ? district.trim() : "";
+        String normDistrictBare = (normDistrict.length() >= 3 && (normDistrict.endsWith("区") || normDistrict.endsWith("县")))
+                ? normDistrict.substring(0, normDistrict.length() - 1)
+                : "";
+        boolean strippedAny = true;
+        while (strippedAny && !s.isEmpty()) {
+            strippedAny = false;
+            if (!normCity.isEmpty()) {
+                if (s.startsWith(normCity + "市")) {
+                    s = s.substring(normCity.length() + 1).trim();
+                    strippedAny = true;
+                } else if (s.startsWith(normCity)) {
+                    s = s.substring(normCity.length()).trim();
+                    strippedAny = true;
+                }
             }
+            if (!normDistrict.isEmpty()) {
+                if (s.startsWith(normDistrict)) {
+                    s = s.substring(normDistrict.length()).trim();
+                    strippedAny = true;
+                } else if (!normDistrictBare.isEmpty() && s.startsWith(normDistrictBare + "区")) {
+                    s = s.substring(normDistrictBare.length() + 1).trim();
+                    strippedAny = true;
+                }
+            }
+            s = s.replaceFirst("^[·•・/|\\s,，-]+", "").trim();
         }
-        s = s.replaceFirst("^[·•・/|\\s,，-]+", "").trim();
+        if (s.isEmpty()) return "";
 
         // 优先命中常见楼宇/园区/广场词尾
         Matcher core = BUILDING_CORE_PATTERN.matcher(s);
@@ -1284,7 +1308,18 @@ public class GeoLocationService {
         if (cut.length() > 18) {
             cut = cut.substring(0, 18);
         }
-        return !cut.isEmpty() ? cut : (s.length() > 18 ? s.substring(0, 18) : s);
+        String result = !cut.isEmpty() ? cut : (s.length() > 18 ? s.substring(0, 18) : s);
+        // 拦截误入 company_address 的纯行业短词（如猎聘脏数据「日化」），避免污染写字楼/商圈榜
+        if (result.length() <= 3 && !ADDRESS_HINT_PATTERN.matcher(result).find()) {
+            return "";
+        }
+        if (!normDistrict.isEmpty() && (result.equals(normDistrict) || result.equals(normDistrictBare))) {
+            return "";
+        }
+        if (!normCity.isEmpty() && (result.equals(normCity) || result.equals(normCity + "市"))) {
+            return "";
+        }
+        return result;
     }
 
     public static String cleanAddressForGeocode(String rawAddress) {

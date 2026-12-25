@@ -2478,9 +2478,15 @@ public class MarketInsightService {
                 .filter(city -> !city.isEmpty()).distinct().limit(2).count() > 1;
         String homeCity = profile != null ? GeoLocationService.normalizeCityName(profile.getHomeCity()) : "";
         Map<DistrictScope, List<BossJobDataEntity>> byDistrict = new LinkedHashMap<>();
+        Map<DistrictScope, Map<String, Integer>> rawDistrictLabelCounts = new LinkedHashMap<>();
         for (BossJobDataEntity job : uniqueJobs) {
-            var scope = new DistrictScope(showCity ? marketCity(job) : "", extractDistrict(job));
+            String rawDistrict = extractDistrict(job);
+            String canonicalKey = normalizeDistrictGroupKey(rawDistrict);
+            var scope = new DistrictScope(showCity ? marketCity(job) : "", canonicalKey);
             byDistrict.computeIfAbsent(scope, k -> new ArrayList<>()).add(job);
+            rawDistrictLabelCounts
+                    .computeIfAbsent(scope, k -> new LinkedHashMap<>())
+                    .merge(rawDistrict, 1, Integer::sum);
         }
 
         return byDistrict.entrySet().stream()
@@ -2492,7 +2498,9 @@ public class MarketInsightService {
                     }
                     Collections.sort(salaries);
                     DistrictScope scope = entry.getKey();
-                    String district = showCity ? nonBlankOr(scope.city(), "未标注城市") + "·" + scope.district() : scope.district();
+                    String displayDistrict = selectPreferredDistrictLabel(
+                            rawDistrictLabelCounts.get(scope), scope.district());
+                    String district = showCity ? nonBlankOr(scope.city(), "未标注城市") + "·" + displayDistrict : displayDistrict;
                     return DistrictStatItem.builder()
                             .district(district)
                             .jobCount(entry.getValue().size())
@@ -2500,7 +2508,7 @@ public class MarketInsightService {
                             .avgSalaryMedianK(average(salaries))
                             .medianSalaryK(percentile(salaries, 0.50))
                             .preferred((!showCity || homeCity.isEmpty() || homeCity.equals(scope.city()))
-                                    && isPreferredDistrict(scope.district(), preferredDistricts))
+                                    && isPreferredDistrict(displayDistrict, preferredDistricts))
                             .build();
                 })
                 .sorted((a, b) -> {
@@ -2555,7 +2563,42 @@ public class MarketInsightService {
                 }
             }
         }
-        return !cityPrefix.isEmpty() ? cityPrefix : "未标注区域";
+        if (!cityPrefix.isEmpty()) {
+            String normalizedCity = GeoLocationService.normalizeCityName(cityPrefix);
+            return !normalizedCity.isEmpty() ? normalizedCity : cityPrefix;
+        }
+        return "未标注区域";
+    }
+
+    /**
+     * 跨平台行政区归并键：合并智联（如「青秀」）与 Boss/广西人才（如「青秀区」）及城市后缀（「南宁市」/「南宁」）。
+     */
+    private static String normalizeDistrictGroupKey(String raw) {
+        if (raw == null || raw.isBlank() || "未标注区域".equals(raw)) return "未标注区域";
+        String trimmed = raw.trim();
+        if (trimmed.length() >= 3 && trimmed.endsWith("市")) {
+            return GeoLocationService.normalizeCityName(trimmed);
+        }
+        if (trimmed.length() >= 3 && (trimmed.endsWith("区") || trimmed.endsWith("县"))) {
+            return stripDistrictSuffix(trimmed);
+        }
+        return trimmed;
+    }
+
+    private static String selectPreferredDistrictLabel(Map<String, Integer> counts, String fallback) {
+        if (counts == null || counts.isEmpty()) return fallback;
+        // 若同组存在带标准行政区后缀（如「青秀区」vs「青秀」），优先展示标准完整名，其次按出现频次选主名
+        return counts.entrySet().stream()
+                .max((a, b) -> {
+                    int suffixA = (a.getKey().endsWith("区") || a.getKey().endsWith("县")) ? 1 : 0;
+                    int suffixB = (b.getKey().endsWith("区") || b.getKey().endsWith("县")) ? 1 : 0;
+                    if (suffixA != suffixB) return Integer.compare(suffixA, suffixB);
+                    int freqCmp = Integer.compare(a.getValue(), b.getValue());
+                    if (freqCmp != 0) return freqCmp;
+                    return Integer.compare(a.getKey().length(), b.getKey().length());
+                })
+                .map(Map.Entry::getKey)
+                .orElse(fallback);
     }
 
     private static boolean isProvincePrefixToken(String raw) {

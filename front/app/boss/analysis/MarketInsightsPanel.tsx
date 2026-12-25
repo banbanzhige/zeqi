@@ -14,6 +14,7 @@ import {
   syncChartMotionAttribute,
 } from "@/lib/motion"
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from "@/lib/platforms"
+import PlatformBrandLogo from "@/app/components/PlatformBrandLogo"
 import type { BossFilterState } from "./AnalysisContent"
 import BossJobMapCard, { type GeoMapData } from "./BossJobMapCard"
 import {
@@ -351,6 +352,8 @@ function createDynamicOverlayPlugin(dataRef: { current?: LocalChartPluginData })
                 ctx.fillRect(chartArea.left, yTop, chartArea.right - chartArea.left, yBot - yTop)
               }
             }
+            // 期望薪资标签优先画在图表右侧专属留白区，避免遮挡右侧柱体与数值；碰撞时自动错开高度
+            const placedLabels: Array<{ yPos: number; label: string; color: string; boxW: number; boxH: number; boxY: number }> = []
             for (const line of visibleLines) {
               const yPos = yScale.getPixelForValue(line.val)
               if (yPos < chartArea.top - 4 || yPos > chartArea.bottom + 4) continue
@@ -368,16 +371,29 @@ function createDynamicOverlayPlugin(dataRef: { current?: LocalChartPluginData })
               const padX = 5
               const boxW = textWidth + padX * 2
               const boxH = 16
-              const boxX = chartArea.right - boxW - 4
-              const boxY = Math.max(chartArea.top + 2, yPos - boxH - 2)
-              ctx.fillStyle = line.color
+              const idealY = Math.max(chartArea.top, Math.min(chartArea.bottom - boxH, yPos - boxH / 2))
+              placedLabels.push({ yPos, label: line.label, color: line.color, boxW, boxH, boxY: idealY })
+            }
+            placedLabels.sort((a, b) => a.boxY - b.boxY)
+            for (let i = 1; i < placedLabels.length; i++) {
+              const prev = placedLabels[i - 1]
+              if (placedLabels[i].boxY < prev.boxY + prev.boxH + 3) {
+                placedLabels[i].boxY = Math.min(chartArea.bottom - placedLabels[i].boxH, prev.boxY + prev.boxH + 3)
+              }
+            }
+            for (const item of placedLabels) {
+              const outsideRightFits = chartArea.right + 6 + item.boxW <= chart.width - 2
+              const boxX = outsideRightFits
+                ? chartArea.right + 6
+                : Math.max(chartArea.left + 4, chartArea.right - item.boxW - 4)
+              ctx.fillStyle = outsideRightFits ? item.color : `${item.color}d9`
               ctx.beginPath()
-              ctx.roundRect(boxX, boxY, boxW, boxH, 4)
+              ctx.roundRect(boxX, item.boxY, item.boxW, item.boxH, 4)
               ctx.fill()
               ctx.fillStyle = "#ffffff"
               ctx.textAlign = "left"
               ctx.textBaseline = "middle"
-              ctx.fillText(line.label, boxX + padX, boxY + boxH / 2 + 0.5)
+              ctx.fillText(item.label, boxX + 5, item.boxY + item.boxH / 2 + 0.5)
             }
             if (overflowLines.length > 0) {
               const label =
@@ -702,6 +718,11 @@ function buildSalaryQuartileChart(
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      layout: {
+        padding: {
+          right: expectedMinK != null || expectedMaxK != null ? 86 : 8,
+        },
+      },
       plugins: {
         legend: { position: "top", labels: { boxWidth: 10, font: { size: 11 } } },
         tooltip: {
@@ -1228,7 +1249,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
             suggestedMax: isSalaryMode ? Math.ceil(maxVal * 1.15) : Math.min(100, Math.ceil(maxVal * 1.15)),
             ticks: { callback: (v) => (isSalaryMode ? `${v}K` : `${v}%`), font: { size: 10.5 } },
           },
-          y: { ticks: { font: { size: 11 } } },
+          y: { ticks: { autoSkip: false, font: { size: 11 } } },
         },
       },
     }
@@ -1281,7 +1302,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
         },
         scales: {
           x: { beginAtZero: true, suggestedMax: Math.ceil(maxCount * 1.2), ticks: { precision: 0, font: { size: 10.5 } } },
-          y: { ticks: { font: { size: 11 } } },
+          y: { ticks: { autoSkip: false, font: { size: 11 } } },
         },
       },
     }
@@ -1334,7 +1355,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
         },
         scales: {
           x: { beginAtZero: true, suggestedMax: Math.ceil(maxCount * 1.2), ticks: { precision: 0, font: { size: 10.5 } } },
-          y: { ticks: { font: { size: 11 } } },
+          y: { ticks: { autoSkip: false, font: { size: 11 } } },
         },
       },
     }
@@ -1573,7 +1594,8 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
       }${confidence ? ` · ${confidence.message}` : ""}`
     : "挂牌月薪统计（已剔除面议）"
 
-  const topRowChartHeight = displayedSkills.length > 10 ? "h-80" : "h-72"
+  const topRowChartHeight =
+    displayedSkills.length > 14 ? "h-[420px]" : displayedSkills.length > 10 ? "h-80" : "h-72"
 
   const handleInlineAiClick = () => {
     if (aiSummaryOpen && aiSummary && !aiSummaryLoading) {
@@ -2565,9 +2587,11 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
                           <div className="min-w-0 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-1.5">
                               {meta?.crossPlatform && ch.platform && (
-                                <span className={`rounded border px-1 py-0.2 text-[9.5px] font-medium shrink-0 ${getPlatformDescriptor(ch.platform).badgeClassName}`}>
-                                  {getPlatformDescriptor(ch.platform).shortLabel}
-                                </span>
+                                <PlatformBrandLogo
+                                  platform={ch.platform}
+                                  description={getPlatformDescriptor(ch.platform).displayName}
+                                  className="h-4 w-4 rounded-[4px] shrink-0"
+                                />
                               )}
                               <span className={`rounded px-1.5 py-0.2 text-[10px] font-semibold shrink-0 ${badgeCls}`}>
                                 {ch.changeLabel || ch.changeType}

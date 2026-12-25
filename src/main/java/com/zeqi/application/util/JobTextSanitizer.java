@@ -87,7 +87,13 @@ public final class JobTextSanitizer {
         return normalized;
     }
 
-    private static String decodeHtmlEntities(String input) {
+    /**
+     * 单遍解码常见命名与十进制/十六进制数值 HTML 实体（如 {@code &#183;} / {@code &middot;} -> {@code ·}）。
+     */
+    public static String decodeHtmlEntities(String input) {
+        if (input == null || input.indexOf('&') < 0) {
+            return input;
+        }
         Matcher m = HTML_ENTITY.matcher(input);
         StringBuilder sb = new StringBuilder(input.length());
         while (m.find()) {

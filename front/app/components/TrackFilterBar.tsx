@@ -1,7 +1,8 @@
 'use client'
 
+import { useMemo, useState } from 'react'
 import Link from 'next/link'
-import { Briefcase, Radar, Star } from 'lucide-react'
+import { Briefcase, ChevronDown, ChevronUp, Radar, Star } from 'lucide-react'
 import {
   JobTrack,
   getTrackColorStyle,
@@ -68,15 +69,57 @@ export default function TrackFilterBar({
   showManageLink = true,
   className = '',
 }: Props) {
+  const [expanded, setExpanded] = useState(false)
   const showFavoriteShortcut = Boolean(onToggleFavorite) && ((favoriteCount ?? 0) > 0 || favoriteActive)
   const hasPlatformSynced = Boolean(platformSyncedMetaByTrackId && Object.keys(platformSyncedMetaByTrackId).length > 0)
-  const visibleTracks = tracks.filter((track) => !track.baselineOnly)
+  const visibleTracks = useMemo(
+    () => tracks.filter((track) => !track.baselineOnly),
+    [tracks]
+  )
+  const boundIdSet = useMemo(() => (boundTrackIds ? new Set(boundTrackIds) : null), [boundTrackIds])
+
+  const COLLAPSED_MAX_TRACKS = 6
+  const { displayedTracks, hiddenCount } = useMemo(() => {
+    if (expanded || visibleTracks.length <= COLLAPSED_MAX_TRACKS) {
+      return { displayedTracks: visibleTracks, hiddenCount: 0 }
+    }
+    const chosenIds = new Set<number>()
+    const tryAdd = (id: number) => {
+      if (chosenIds.size < COLLAPSED_MAX_TRACKS) chosenIds.add(id)
+    }
+    if (selectedTrackId != null && visibleTracks.some((t) => t.id === selectedTrackId)) {
+      tryAdd(selectedTrackId)
+    }
+    if (activeScanningTrackId != null && visibleTracks.some((t) => t.id === activeScanningTrackId)) {
+      tryAdd(activeScanningTrackId)
+    }
+    // 优先保留有有效在招岗且已启用的方向，避免 0 岗方向挤占首屏
+    for (const t of visibleTracks) {
+      const boundOk = !boundIdSet || boundIdSet.has(t.id)
+      if ((t.matchedJobCount || 0) > 0 && t.enabled && boundOk) tryAdd(t.id)
+    }
+    for (const t of visibleTracks) {
+      if ((t.matchedJobCount || 0) > 0) tryAdd(t.id)
+    }
+    for (const t of visibleTracks) {
+      const boundOk = !boundIdSet || boundIdSet.has(t.id)
+      if (t.enabled && boundOk) tryAdd(t.id)
+    }
+    for (const t of visibleTracks) {
+      tryAdd(t.id)
+    }
+    const picked = visibleTracks.filter((t) => chosenIds.has(t.id))
+    return {
+      displayedTracks: picked,
+      hiddenCount: Math.max(0, visibleTracks.length - picked.length),
+    }
+  }, [expanded, visibleTracks, selectedTrackId, activeScanningTrackId, boundIdSet])
+
   if (visibleTracks.length <= 1 && !alwaysShow && !showFavoriteShortcut && !hasPlatformSynced) {
     return null
   }
 
   const totalCount = visibleTracks.reduce((sum, t) => sum + (t.matchedJobCount || 0), 0)
-  const boundIdSet = boundTrackIds ? new Set(boundTrackIds) : null
   const resolveCityForTrack = (t: JobTrack): string =>
     resolveTrackCity(t, platform, platformSyncedMetaByTrackId?.[t.id])
   const distinctCities = new Set(visibleTracks.map(resolveCityForTrack).filter(Boolean))
@@ -135,7 +178,7 @@ export default function TrackFilterBar({
         <span className="text-xs text-muted-foreground">{emptyLabel || '暂无关联方向'}</span>
       )}
 
-      {visibleTracks.map((track) => {
+      {displayedTracks.map((track) => {
         const active = selectedTrackId === track.id
         const color = getTrackColorStyle(track.colorTag)
         const scanning = activeScanningTrackId != null && activeScanningTrackId === track.id
@@ -212,6 +255,29 @@ export default function TrackFilterBar({
           </button>
         )
       })}
+
+      {visibleTracks.length > COLLAPSED_MAX_TRACKS && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          title={expanded ? '收起其余求职方向，保留首屏清爽' : `展开其余 ${hiddenCount} 个求职方向`}
+          className="inline-flex items-center gap-1 rounded-full border border-dashed border-slate-300/90 dark:border-white/20 bg-slate-50/75 dark:bg-white/[0.04] px-2.5 py-1 text-xs font-medium text-muted-foreground hover:border-teal-400 hover:text-foreground transition-colors cursor-pointer shrink-0"
+        >
+          {expanded ? (
+            <>
+              <span>收起</span>
+              <ChevronUp className="h-3 w-3 shrink-0" />
+            </>
+          ) : (
+            <>
+              <span>更多</span>
+              <span className="tabular-nums text-[10.5px]">+{hiddenCount}</span>
+              <ChevronDown className="h-3 w-3 shrink-0" />
+            </>
+          )}
+        </button>
+      )}
 
       {showFavoriteShortcut && (
         <>

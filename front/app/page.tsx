@@ -1680,29 +1680,32 @@ export default function HomeOverviewPage() {
                 }`}
               >
                 {data.applicationPipeline.items.slice(0, 6).map((item, idx) => {
-                  const itemPlatformDesc = getPlatformDescriptor(item.platform)
+                  const itemPlatform = normalizePlatformId(item.platform)
+                  const itemPlatformDesc = getPlatformDescriptor(itemPlatform)
                   const itemBaseHref = item.platform ? itemPlatformDesc.routePath : primaryHref
                   return (
                   <Link
-                    key={`${item.platform ?? 'boss'}-${item.sourceRowId ?? idx}`}
+                    key={`${itemPlatform}-${item.sourceRowId ?? idx}`}
                     prefetch={false}
                     href={item.sourceRowId ? `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}`
                       : item.id == null ? '/offers?tab=follow' : `/offers?tab=follow&trackerId=${item.id}`}
-                    className="group rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/55 dark:bg-white/[0.03] px-3 py-2 flex items-center justify-between gap-2 hover:border-primary/40 transition-colors"
+                    className="group rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/55 dark:bg-white/[0.03] px-3 py-2.5 flex items-center justify-between gap-2.5 hover:border-primary/40 hover:bg-white/90 dark:hover:bg-white/[0.06] transition-colors"
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="text-xs font-semibold text-foreground truncate group-hover:text-primary flex items-center gap-1.5">
-                        {item.platform && item.platform !== 'boss' && (
-                          <span className="rounded border border-slate-200/90 dark:border-white/15 bg-white dark:bg-white/[0.06] px-1 py-0.2 text-[10px] font-medium text-muted-foreground shrink-0">
-                            {itemPlatformDesc.shortLabel}
-                          </span>
-                        )}
-                        <span className="truncate">{item.jobName || '未命名岗位'}</span>
-                      </div>
-                      <div className="text-[11px] text-muted-foreground truncate">
-                        {item.companyName || '未知公司'}
-                        {item.salary ? ` · ${item.salary}` : ''}
-                        {item.nextActionAt ? ` · ${item.nextActionAt}` : ''}
+                    <div className="min-w-0 flex items-center gap-2.5 flex-1">
+                      <PlatformBrandLogo
+                        platform={itemPlatform}
+                        description={itemPlatformDesc.displayName}
+                        className="h-7 w-7 rounded-lg shrink-0"
+                      />
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-xs font-semibold text-foreground truncate group-hover:text-primary transition-colors">
+                          {item.jobName || '未命名岗位'}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground truncate">
+                          {item.companyName || '未知公司'}
+                          {item.salary ? ` · ${item.salary}` : ''}
+                          {item.nextActionAt ? ` · ${item.nextActionAt}` : ''}
+                        </div>
                       </div>
                     </div>
                     <div className="flex flex-col items-end gap-1 shrink-0">
@@ -1827,6 +1830,11 @@ export default function HomeOverviewPage() {
                     (job.crossPlatformMatches || []).some((m) => m.sameRole && m.deliveryStatus === '已投递')
                   )
 
+                  const showTrackPill = Boolean(
+                    selectedTrackId == null && (data?.tracks?.length ?? 0) > 1 && job.bestTrackName
+                  )
+                  const hasFooterTags = showTrackPill || Boolean(sameRolePeer) || reasons.length > 0
+
                   return (
                     <div
                       key={`${platform}-${job.id}`}
@@ -1834,108 +1842,133 @@ export default function HomeOverviewPage() {
                         setDrawerTarget({ platform: itemPlatform, jobId: job.id })
                         setDrawerTab('jd')
                       }}
-                      className={`group cursor-pointer px-3.5 py-2.5 transition-colors flex items-center justify-between gap-3 ${
+                      className={`group cursor-pointer px-3.5 py-2.5 transition-colors flex items-center gap-3 ${
                         isActiveRow
                           ? 'bg-primary/[0.07]'
                           : 'bg-white dark:bg-blacksection hover:bg-slate-50/90 dark:hover:bg-white/[0.04]'
                       }`}
                     >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <PlatformBrandLogo
-                            platform={itemPlatform}
-                            description={platformLabel || itemDesc.displayName}
-                            className="h-5 w-5 rounded-[5px] shrink-0"
-                          />
-                          {selectedTrackId == null && (data?.tracks?.length ?? 0) > 1 && job.bestTrackName && (() => {
-                            const tc = getTrackColorStyle(job.bestTrackColor)
-                            return (
-                              <span className="inline-flex items-center gap-1 rounded border border-slate-200/80 dark:border-white/15 bg-slate-50 dark:bg-white/5 px-1.5 py-0.2 text-[10px] font-medium text-foreground/80 shrink-0">
-                                <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${tc.dot}`} />
-                                <span className="max-w-[85px] truncate">{job.bestTrackName}</span>
-                              </span>
-                            )
-                          })()}
-                          <Tooltip
-                            content={
-                              <div className="space-y-0.5">
-                                <div className="font-semibold text-white">
-                                  {grade} 级 · {pre?.totalScore != null ? `${pre.totalScore.toFixed(1)} 分` : '-'}
-                                  {pre?.quadrantLabel ? ` · ${pre.quadrantLabel}` : ''}
-                                </div>
-                                <div className="text-[11px] text-slate-300">点击整行核对完整 JD 与 10 维评分详情</div>
+                      {/* 左列：固定宽度评分锚点（含可选 AI 深度分，保证右侧岗位标题严格垂直对齐） */}
+                      <div className="w-[68px] shrink-0 flex flex-col items-center gap-1">
+                        <Tooltip
+                          asBlock
+                          className="w-full"
+                          content={
+                            <div className="space-y-0.5">
+                              <div className="font-semibold text-white">
+                                {grade} 级 · {pre?.totalScore != null ? `${pre.totalScore.toFixed(1)} 分` : '-'}
+                                {pre?.quadrantLabel ? ` · ${pre.quadrantLabel}` : ''}
                               </div>
-                            }
-                          >
-                            <span className="inline-flex items-center gap-1.5 shrink-0">
-                              <span
-                                className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold ${gradeBadgeClass(grade)}`}
-                              >
-                                {grade}
-                              </span>
-                              <span className="text-sm font-bold tabular-nums text-foreground shrink-0">
-                                {pre?.totalScore != null ? pre.totalScore.toFixed(1) : '-'}
-                              </span>
+                              <div className="text-[11px] text-slate-300">点击整行核对完整 JD 与 10 维评分详情</div>
+                            </div>
+                          }
+                        >
+                          <div className="w-full rounded-lg border border-slate-200/80 dark:border-white/10 bg-slate-50/85 dark:bg-white/[0.04] px-1.5 py-1 flex items-center justify-center gap-1">
+                            <span
+                              className={`inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[4px] text-[10.5px] font-bold leading-none ${gradeBadgeClass(grade)}`}
+                            >
+                              {grade}
                             </span>
+                            <span className="text-[12.5px] font-bold tabular-nums leading-none text-foreground">
+                              {pre?.totalScore != null ? pre.totalScore.toFixed(1) : '-'}
+                            </span>
+                          </div>
+                        </Tooltip>
+                        {job.aiDeep?.totalScore != null && (
+                          <Tooltip asBlock className="w-full" content="点击直接查看 AI 深度评估报告与定制开场白">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setDrawerTarget({ platform: itemPlatform, jobId: job.id })
+                                setDrawerTab('ai')
+                              }}
+                              className="w-full rounded-md border border-primary/25 bg-primary/[0.08] hover:bg-primary/15 px-1 py-0.5 text-[10px] font-semibold tabular-nums leading-tight text-primary text-center transition-colors cursor-pointer"
+                            >
+                              AI {job.aiDeep.totalScore.toFixed(0)}
+                            </button>
                           </Tooltip>
-                          {job.aiDeep?.totalScore != null && (
-                            <Tooltip content="点击直接查看 AI 深度评估报告与定制开场白">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  setDrawerTarget({ platform: itemPlatform, jobId: job.id })
-                                  setDrawerTab('ai')
-                                }}
-                                className="rounded border border-primary/25 bg-primary/[0.08] hover:bg-primary/15 px-1.5 py-0.2 text-[10.5px] font-semibold text-primary shrink-0 transition-colors"
-                              >
-                                AI {job.aiDeep.totalScore.toFixed(0)}
-                              </button>
-                            </Tooltip>
-                          )}
-                          <span className="text-sm font-semibold text-foreground truncate group-hover:text-primary transition-colors">
-                            {job.jobName || '未命名岗位'}
-                          </span>
-                          <span className="text-sm font-bold tabular-nums text-primary shrink-0">
+                        )}
+                      </div>
+
+                      {/* 中列：主信息区（第一行固定单行标题+薪资，第二行公司与活跃度，第三行轻标签） */}
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center justify-between gap-2.5 min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                            <PlatformBrandLogo
+                              platform={itemPlatform}
+                              description={platformLabel || itemDesc.displayName}
+                              className="h-[18px] w-[18px] rounded-[4px] shrink-0"
+                            />
+                            <span
+                              title={job.jobName || '未命名岗位'}
+                              className="text-[13.5px] font-semibold text-foreground truncate group-hover:text-primary transition-colors"
+                            >
+                              {job.jobName || '未命名岗位'}
+                            </span>
+                          </div>
+                          <span className="text-[13.5px] font-bold tabular-nums text-primary shrink-0 whitespace-nowrap">
                             {job.salary || '面议'}
                           </span>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
-                          <span className="text-foreground/85 truncate max-w-[170px]">{job.companyName || '-'}</span>
-                          {job.district && job.district !== '未标注区域' && <span>{job.district}</span>}
+                        <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground min-w-0">
+                          <span className="text-foreground/80 truncate">{job.companyName || '-'}</span>
+                          {job.district && job.district !== '未标注区域' && (
+                            <>
+                              <span aria-hidden="true" className="opacity-45 shrink-0">·</span>
+                              <span className="shrink-0">{job.district}</span>
+                            </>
+                          )}
                           {job.hrActiveStatus && (
-                            <span
-                              className={`inline-flex items-center gap-0.5 ${
-                                hotHr ? 'text-foreground/85 font-medium' : ''
-                              }`}
-                            >
-                              {hotHr && <Flame className="h-3 w-3 text-amber-600 dark:text-amber-400" />}
-                              {job.hrActiveStatus}
-                            </span>
+                            <>
+                              <span aria-hidden="true" className="opacity-45 shrink-0">·</span>
+                              <span
+                                className={`inline-flex items-center gap-0.5 shrink-0 ${
+                                  hotHr ? 'text-foreground/85 font-medium' : ''
+                                }`}
+                              >
+                                {hotHr && <Flame className="h-3 w-3 text-amber-600 dark:text-amber-400" />}
+                                {job.hrActiveStatus}
+                              </span>
+                            </>
                           )}
-                          {sameRolePeer && (
-                            <span
-                              className={`rounded px-1.5 py-0.2 text-[10.5px] font-medium whitespace-nowrap ${
-                                peerDeliveredSameRole
-                                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
-                                  : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
-                              }`}
-                            >
-                              {peerDeliveredSameRole
-                                ? `${sameRolePeer.platformLabel}已投同岗`
-                                : `同岗·${sameRolePeer.platformLabel}`}
-                            </span>
-                          )}
-                          {reasons.map((r, i) => (
-                            <span
-                              key={i}
-                              className="rounded bg-slate-100/90 dark:bg-white/[0.06] text-muted-foreground px-1.5 py-0.2 text-[10.5px] whitespace-nowrap"
-                            >
-                              {r}
-                            </span>
-                          ))}
                         </div>
+
+                        {hasFooterTags && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            {showTrackPill && (() => {
+                              const tc = getTrackColorStyle(job.bestTrackColor)
+                              return (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-slate-200/80 dark:border-white/12 bg-slate-50/90 dark:bg-white/[0.05] px-1.5 py-0.5 text-[10.5px] font-medium text-foreground/80 whitespace-nowrap">
+                                  <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${tc.dot}`} />
+                                  <span className="max-w-[110px] truncate">{job.bestTrackName}</span>
+                                </span>
+                              )
+                            })()}
+                            {sameRolePeer && (
+                              <span
+                                className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${
+                                  peerDeliveredSameRole
+                                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                                    : 'bg-slate-100 dark:bg-white/10 text-muted-foreground'
+                                }`}
+                              >
+                                {peerDeliveredSameRole
+                                  ? `${sameRolePeer.platformLabel}已投同岗`
+                                  : `同岗·${sameRolePeer.platformLabel}`}
+                              </span>
+                            )}
+                            {reasons.map((r, i) => (
+                              <span
+                                key={i}
+                                className="rounded-md bg-slate-100/85 dark:bg-white/[0.06] text-muted-foreground px-1.5 py-0.5 text-[10.5px] whitespace-nowrap"
+                              >
+                                {r}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
                       <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
@@ -2077,7 +2110,10 @@ export default function HomeOverviewPage() {
                             </span>
                           </div>
                           <div className="text-[11px] text-muted-foreground tabular-nums mt-0.5 truncate">
-                            在招 {pf.activeJobs} 岗 · 优质待投 {pf.pendingHighGrade} 岗
+                            {pf.activeJobs === 0 && pf.totalJobs > 0
+                              ? `已存 ${pf.totalJobs} 岗`
+                              : `在招 ${pf.activeJobs} 岗`}
+                            {` · 优质待投 ${pf.pendingHighGrade} 岗`}
                             {pf.todayDelivered > 0
                               ? pf.requiresLogin === false
                                 ? ` · 今日网申 ${pf.todayDelivered}`

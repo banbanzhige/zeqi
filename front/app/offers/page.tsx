@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Input } from '@/components/ui/input'
+import { Select } from '@/components/ui/select'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
@@ -2143,7 +2144,34 @@ function OffersWorkbenchInner() {
                 )
               })}
             </div>
-            <div className="flex items-center gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {(hasChatFirstFollowItems || resumeFilter !== 'ALL') && (
+                <Select
+                  aria-label="按简历送达状态筛选"
+                  title="按简历送达状态筛选在途跟进岗位"
+                  value={resumeFilter}
+                  onChange={(e) => setResumeFilter(e.target.value as typeof resumeFilter)}
+                  className={`h-7 w-auto min-w-[132px] rounded-full px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer ${
+                    resumeFilter !== 'ALL'
+                      ? 'border-primary/45 bg-primary/10 text-primary'
+                      : 'border-slate-200/90 dark:border-white/15 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <option value="ALL">简历送达：全部 ({workspace?.items.length ?? 0})</option>
+                  {(resumeFilterCounts.NOT_SENT > 0 || resumeFilter === 'NOT_SENT') && (
+                    <option value="NOT_SENT">未发简历/待标 ({resumeFilterCounts.NOT_SENT})</option>
+                  )}
+                  {(resumeFilterCounts.UNCONFIRMED > 0 || resumeFilter === 'UNCONFIRMED') && (
+                    <option value="UNCONFIRMED">图简待核对 ({resumeFilterCounts.UNCONFIRMED})</option>
+                  )}
+                  {(resumeFilterCounts.IMAGE_SENT > 0 || resumeFilter === 'IMAGE_SENT') && (
+                    <option value="IMAGE_SENT">含图简 ({resumeFilterCounts.IMAGE_SENT})</option>
+                  )}
+                  {(resumeFilterCounts.RESUME_SENT > 0 || resumeFilter === 'RESUME_SENT') && (
+                    <option value="RESUME_SENT">已发简历 ({resumeFilterCounts.RESUME_SENT})</option>
+                  )}
+                </Select>
+              )}
               {compareRefs.length >= 2 && (
                 <Button
                   type="button"
@@ -2166,41 +2194,6 @@ function OffersWorkbenchInner() {
               </button>
             </div>
           </div>
-
-          {(hasChatFirstFollowItems || resumeFilter !== 'ALL') && (
-            <div className="flex flex-wrap items-center gap-1.5 px-0.5 text-[11.5px]">
-              <span className="text-muted-foreground mr-0.5">简历送达：</span>
-              {(
-                [
-                  { key: 'ALL', label: '全部', count: workspace?.items.length ?? 0, activeCls: 'border-primary/45 bg-primary/12 text-primary font-semibold', title: '显示当前阶段下的全部跟进岗位' },
-                  { key: 'NOT_SENT', label: '未发简历/待标', count: resumeFilterCounts.NOT_SENT, activeCls: 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200 font-semibold', title: '仅按简历送达状态筛选（尚未发简历或未标注的在途跟进岗）；岗位阶段仍可能是已打招呼或已沟通' },
-                  { key: 'UNCONFIRMED', label: '图简待核对', count: resumeFilterCounts.UNCONFIRMED, activeCls: 'border-orange-500 bg-orange-500/15 text-orange-900 dark:text-orange-200 font-semibold', title: '图片简历已尝试上传但未观察到回执的在途岗位' },
-                  { key: 'IMAGE_SENT', label: '含图简', count: resumeFilterCounts.IMAGE_SENT, activeCls: 'border-teal-500 bg-teal-500/15 text-teal-800 dark:text-teal-200 font-semibold', title: '已确认附带图片简历的在途岗位' },
-                  { key: 'RESUME_SENT', label: '已发简历', count: resumeFilterCounts.RESUME_SENT, activeCls: 'border-emerald-500 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200 font-semibold', title: '已发送完整简历的在途岗位' },
-                ] as const
-              )
-                .filter((opt) => opt.key === 'ALL' || opt.count > 0 || resumeFilter === opt.key)
-                .map((opt) => {
-                  const active = resumeFilter === opt.key
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      title={opt.title}
-                      onClick={() => setResumeFilter(opt.key)}
-                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition-colors cursor-pointer ${
-                        active
-                          ? opt.activeCls
-                          : 'border-slate-200/90 dark:border-white/12 bg-white dark:bg-[#171d29] text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      <span>{opt.label}</span>
-                      <span className="text-[10.5px] tabular-nums opacity-80">{opt.count}</span>
-                    </button>
-                  )
-                })}
-            </div>
-          )}
 
           {stageFilter === 'REJECTED' && workspace?.rejectionSummary && (
             <RejectionSummaryPanel

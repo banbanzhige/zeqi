@@ -1,7 +1,7 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
-import { Check, Pencil, Plus, Search } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Check, ChevronDown, ChevronUp, Pencil, Plus, Search } from 'lucide-react'
 import { Input } from '@/components/ui/input'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { isImeSafeEnter } from '@/lib/utils'
@@ -50,6 +50,36 @@ export default function JobTrackSwitcherBar({
   const selectedTrack = tracks.find((t) => t.id === selectedTrackId)
   const popoverRef = useRef<HTMLDivElement>(null)
   const nameInputRef = useRef<HTMLInputElement>(null)
+  const [expanded, setExpanded] = useState(false)
+
+  const COLLAPSED_MAX_TRACKS = 7
+  const { displayedTracks, hiddenCount } = useMemo(() => {
+    if (expanded || tracks.length <= COLLAPSED_MAX_TRACKS) {
+      return { displayedTracks: tracks, hiddenCount: 0 }
+    }
+    const chosenIds = new Set<number>()
+    const tryAdd = (id: number) => {
+      if (chosenIds.size < COLLAPSED_MAX_TRACKS) chosenIds.add(id)
+    }
+    if (selectedTrack) tryAdd(selectedTrack.id)
+    for (const t of tracks) {
+      if (t.isDefault) tryAdd(t.id)
+    }
+    for (const t of tracks) {
+      if ((t.matchedJobCount || 0) > 0 && t.enabled) tryAdd(t.id)
+    }
+    for (const t of tracks) {
+      if ((t.matchedJobCount || 0) > 0) tryAdd(t.id)
+    }
+    for (const t of tracks) {
+      tryAdd(t.id)
+    }
+    const picked = tracks.filter((t) => chosenIds.has(t.id))
+    return {
+      displayedTracks: picked,
+      hiddenCount: Math.max(0, tracks.length - picked.length),
+    }
+  }, [expanded, tracks, selectedTrack])
 
   useEffect(() => {
     if (!renamePopoverOpen) return
@@ -76,7 +106,7 @@ export default function JobTrackSwitcherBar({
 
   return (
     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-      {tracks.map((track) => {
+      {displayedTracks.map((track) => {
         const active = track.id === selectedTrack?.id
         const effectiveColor = active && activeColorDraft ? activeColorDraft : track.colorTag
         const effectiveName = active && activeNameDraft !== undefined ? activeNameDraft : track.name
@@ -260,6 +290,29 @@ export default function JobTrackSwitcherBar({
           </button>
         )
       })}
+
+      {tracks.length > COLLAPSED_MAX_TRACKS && (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          title={expanded ? '收起其余求职方向' : `展开其余 ${hiddenCount} 个求职方向`}
+          className="inline-flex h-8 items-center gap-1 rounded-full border border-dashed border-slate-300/90 dark:border-white/20 bg-slate-50/75 dark:bg-white/[0.04] px-2.5 text-xs font-medium text-muted-foreground hover:border-teal-400 hover:text-foreground transition-colors cursor-pointer shrink-0"
+        >
+          {expanded ? (
+            <>
+              <span>收起</span>
+              <ChevronUp className="h-3 w-3 shrink-0" />
+            </>
+          ) : (
+            <>
+              <span>更多</span>
+              <span className="tabular-nums text-[10.5px]">+{hiddenCount}</span>
+              <ChevronDown className="h-3 w-3 shrink-0" />
+            </>
+          )}
+        </button>
+      )}
 
       <button
         type="button"

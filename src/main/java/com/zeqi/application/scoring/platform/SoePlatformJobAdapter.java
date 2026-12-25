@@ -2,6 +2,7 @@ package com.zeqi.application.scoring.platform;
 
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.util.JobTextSanitizer;
 import com.zeqi.application.soe.entity.SoeJobEntity;
 import com.zeqi.application.soe.mapper.SoeJobMapper;
 import lombok.RequiredArgsConstructor;
@@ -209,19 +210,19 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
                 .platform(ScoringModels.PLATFORM_SOE)
                 .id(e.getId())
                 .jobKey(jobKey)
-                .companyName(e.getCompanyName())
-                .jobName(e.getJobName())
-                .salary(e.getSalary())
-                .location(e.getLocation())
-                .experience(e.getExperience())
-                .degree(e.getDegree())
-                .jobDescription(e.getJobDescription())
-                .jobLabels(e.getJobLabels())
+                .companyName(JobTextSanitizer.decodeHtmlEntities(e.getCompanyName()))
+                .jobName(JobTextSanitizer.decodeHtmlEntities(e.getJobName()))
+                .salary(JobTextSanitizer.decodeHtmlEntities(e.getSalary()))
+                .location(JobTextSanitizer.decodeHtmlEntities(e.getLocation()))
+                .experience(JobTextSanitizer.decodeHtmlEntities(e.getExperience()))
+                .degree(JobTextSanitizer.decodeHtmlEntities(e.getDegree()))
+                .jobDescription(JobTextSanitizer.decodeHtmlEntities(e.getJobDescription()))
+                .jobLabels(JobTextSanitizer.decodeHtmlEntities(e.getJobLabels()))
                 .jobUrl(e.getJobUrl())
                 .recruitmentStatus(e.getRecruitmentStatus())
-                .companyAddress(e.getCompanyAddress())
-                .industry(e.getIndustry())
-                .introduce(e.getIntroduce())
+                .companyAddress(JobTextSanitizer.decodeHtmlEntities(e.getCompanyAddress()))
+                .industry(JobTextSanitizer.decodeHtmlEntities(e.getIndustry()))
+                .introduce(JobTextSanitizer.decodeHtmlEntities(e.getIntroduce()))
                 .financingStage(e.getCompanyNature())
                 .companyScale(e.getCompanyScale())
                 .deliveryStatus(e.getDeliveryStatus() != null && !e.getDeliveryStatus().isBlank() ? e.getDeliveryStatus() : "未投递")
@@ -243,7 +244,7 @@ public class SoePlatformJobAdapter implements PlatformJobAdapter {
                 .publishedAt(e.getPublishedAt())
                 .deadlineAt(e.getDeadlineAt())
                 .recruitmentType(e.getRecruitmentType())
-                .majorRequirements(e.getMajorRequirements())
+                .majorRequirements(JobTextSanitizer.decodeHtmlEntities(e.getMajorRequirements()))
                 .sourceSubPlatform(e.getSourceSubPlatform())
                 .officialDomain(e.getOfficialDomain())
                 .entryType(e.getEntryType() != null && !e.getEntryType().isBlank() ? e.getEntryType() : "JOB")

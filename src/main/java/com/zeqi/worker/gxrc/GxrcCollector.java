@@ -19,6 +19,7 @@ import com.zeqi.application.scoring.service.PlatformExpectationService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.service.PlatformRiskCooldown;
+import com.zeqi.application.util.JobTextSanitizer;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.dto.MonitorProgress;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -2119,13 +2120,7 @@ public class GxrcCollector {
     }
 
     private static String decodeHtmlEntities(String s) {
-        return s.replace("&nbsp;", " ")
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&#x27;", "'");
+        return JobTextSanitizer.decodeHtmlEntities(s);
     }
 
     private static String firstGroup(Pattern pattern, String text) {

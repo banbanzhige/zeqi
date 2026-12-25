@@ -764,7 +764,7 @@ export default function EnvConfig() {
               className={floatingTabButtonClass(activeTab === 'rules', 'teal', true)}
             >
               <BiBookOpen className="text-[15px] shrink-0" />
-              <span>行业技能词库</span>
+              <span>技能词库</span>
               {skillCatalogCount != null && (
                 <span className="rounded-full bg-teal-500/12 text-teal-700 dark:text-teal-300 px-1.5 py-0.2 text-[10px] font-semibold tabular-nums">
                   {skillCatalogCount}
@@ -808,9 +808,22 @@ export default function EnvConfig() {
                 onClick={() => void handleSave()}
                 disabled={loading || saving || !hasChanges || needsKeyConfirmation}
                 size="sm"
-                className="h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm transition-colors"
+                className="relative h-9 rounded-full bg-primary hover:bg-primary/90 text-primary-foreground px-4 text-xs font-medium shadow-sm transition-colors"
               >
-                <BiSave className="mr-1.5 text-sm" /> {saving ? '保存中...' : '保存全部配置'}
+                <BiSave className="mr-1.5 text-sm" />
+                <span>
+                  {saving
+                    ? '保存中...'
+                    : hasChanges && activeTab !== 'ai' && activeTab !== 'ai-policy'
+                    ? '保存未存改动'
+                    : '保存全部配置'}
+                </span>
+                {hasChanges && !saving && (
+                  <span
+                    aria-hidden="true"
+                    className="ml-1.5 h-1.5 w-1.5 rounded-full bg-amber-300"
+                  />
+                )}
               </Button>
             </Tooltip>
           ) : (

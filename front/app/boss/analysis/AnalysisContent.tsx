@@ -4252,6 +4252,50 @@ const AnalysisContent = memo(function AnalysisContent({
                                 )}
                               </div>
                             </>
+                          ) : (observationFilter === "DEFAULT" || observationFilter === "ACTIVE_ONLY") &&
+                            unseenCount > 0 &&
+                            !keyword.trim() &&
+                            !location.trim() &&
+                            !sourceKeyword.trim() &&
+                            !(sourceFilter && sourceFilter !== "ALL") &&
+                            !industry.trim() &&
+                            advancedFilterCount === 0 &&
+                            !activeHrOnly &&
+                            !freshOnly &&
+                            !changedOnly &&
+                            !aiAnalyzedOnly &&
+                            !trackerFilter &&
+                            selectedGrades.length === 0 &&
+                            !hideVetoed ? (
+                            <>
+                              <p className="celadon-serif text-sm font-medium text-foreground/85">
+                                {observationFilter === "DEFAULT" ? "推荐池暂无近期在招岗" : "暂无近期活跃在招岗"}
+                              </p>
+                              <p className="text-xs text-muted-foreground max-w-md">
+                                本地已保留 {unseenCount} 条历史采集岗位（超过活跃窗口后自动归入「近期未见」），数据并未丢失。
+                              </p>
+                              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-2">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  onClick={() => setObservationFilter("UNSEEN_ONLY")}
+                                  className="h-8 rounded-full px-4 text-xs"
+                                >
+                                  查看近期未见（{unseenCount} 岗）
+                                </Button>
+                                {onTriggerScanNow && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={onTriggerScanNow}
+                                    className="h-8 rounded-full px-3.5 text-xs"
+                                  >
+                                    {platform === "soe" ? "立即拉取" : "增量快扫刷新"}
+                                  </Button>
+                                )}
+                              </div>
+                            </>
                           ) : (
                             <>
                               <p className="celadon-serif text-sm font-medium text-foreground/85">当前筛选条件下暂无匹配岗位</p>
@@ -4712,35 +4756,37 @@ const AnalysisContent = memo(function AnalysisContent({
                                 </div>
                               }
                             >
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <span className="text-sm font-medium text-foreground leading-5 truncate">
+                              <div className="min-w-0">
+                                <span className="block text-sm font-medium text-foreground leading-5 truncate">
                                   {it.companyName || "-"}
                                 </span>
+                              </div>
+                              <div className="mt-1 flex items-center gap-1.5 min-w-0 text-[11px] text-muted-foreground leading-4">
+                                <span className="truncate">
+                                  {platform === "soe"
+                                    ? [
+                                        formatCompanyTierLabel(it.companyTier) || it.companyNature,
+                                        it.officialDomain,
+                                        !it.officialDomain ? it.sourceSubPlatform : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · ") || "官方公开源"
+                                    : companySubParts.length > 0
+                                    ? companySubParts.join(" · ")
+                                    : "背景待核实"}
+                                </span>
                                 {(it.companyActiveJobCount ?? 0) >= 2 && (
-                                  <span className="rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300 shrink-0">
+                                  <span className="rounded bg-indigo-500/10 px-1.5 py-0.2 text-[10px] font-medium text-indigo-700 dark:text-indigo-300 shrink-0 tabular-nums">
                                     {it.companyActiveJobCount}岗
                                   </span>
                                 )}
                                 {it.crossPlatformMatches &&
                                   it.crossPlatformMatches.length > 0 &&
                                   !it.crossPlatformMatches.some((m) => m.sameRole) && (
-                                    <span className="rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:text-teal-300 shrink-0">
+                                    <span className="rounded bg-teal-500/12 px-1.5 py-0.2 text-[10px] font-medium text-teal-700 dark:text-teal-300 shrink-0">
                                       同社·{it.crossPlatformMatches[0].platformLabel}
                                     </span>
                                   )}
-                              </div>
-                              <div className="mt-1 text-[11px] text-muted-foreground leading-4 truncate">
-                                {platform === "soe"
-                                  ? [
-                                      formatCompanyTierLabel(it.companyTier) || it.companyNature,
-                                      it.officialDomain,
-                                      !it.officialDomain ? it.sourceSubPlatform : null,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ") || "官方公开源"
-                                  : companySubParts.length > 0
-                                  ? companySubParts.join(" · ")
-                                  : "背景待核实"}
                               </div>
                             </Tooltip>
                           </td>

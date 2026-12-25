@@ -2,6 +2,7 @@ package com.zeqi.application.scoring.platform;
 
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.util.JobTextSanitizer;
 import com.zeqi.application.wpin.entity.WpinJobEntity;
 import com.zeqi.application.wpin.mapper.WpinJobMapper;
 import com.zeqi.application.wpin.service.WpinService;
@@ -213,27 +214,34 @@ public class WpinPlatformJobAdapter implements PlatformJobAdapter {
         if (e.getVisaSupport() != null && !e.getVisaSupport().isBlank()) {
             labels.add(e.getVisaSupport().trim());
         }
-        labels.addAll(WpinService.parseStringList(e.getWelfareTagsJson()));
-        labels.addAll(WpinService.parseStringList(e.getJobLabels()));
+        for (String w : WpinService.parseStringList(e.getWelfareTagsJson())) {
+            String decoded = JobTextSanitizer.decodeHtmlEntities(w);
+            if (decoded != null && !decoded.isBlank()) labels.add(decoded.trim());
+        }
+        for (String l : WpinService.parseStringList(e.getJobLabels())) {
+            String decoded = JobTextSanitizer.decodeHtmlEntities(l);
+            if (decoded != null && !decoded.isBlank()) labels.add(decoded.trim());
+        }
         for (String risk : WpinService.parseStringList(e.getRiskFlagsJson())) {
-            if (risk != null && !risk.isBlank()) labels.add(risk.trim());
+            String decoded = JobTextSanitizer.decodeHtmlEntities(risk);
+            if (decoded != null && !decoded.isBlank()) labels.add(decoded.trim());
         }
 
         return CanonicalJob.builder()
                 .platform(ScoringModels.PLATFORM_WPIN)
                 .id(e.getId())
                 .jobKey(jobKey)
-                .companyName(e.getCompanyName())
-                .jobName(e.getJobName())
-                .salary(e.getSalary())
-                .location(loc)
-                .experience(e.getExperience())
-                .degree(e.getDegree())
-                .jobDescription(e.getJobDescription())
+                .companyName(JobTextSanitizer.decodeHtmlEntities(e.getCompanyName()))
+                .jobName(JobTextSanitizer.decodeHtmlEntities(e.getJobName()))
+                .salary(JobTextSanitizer.decodeHtmlEntities(e.getSalary()))
+                .location(JobTextSanitizer.decodeHtmlEntities(loc))
+                .experience(JobTextSanitizer.decodeHtmlEntities(e.getExperience()))
+                .degree(JobTextSanitizer.decodeHtmlEntities(e.getDegree()))
+                .jobDescription(JobTextSanitizer.decodeHtmlEntities(e.getJobDescription()))
                 .jobLabels(labels.isEmpty() ? null : WpinService.writeJson(new ArrayList<>(labels)))
                 .jobUrl(e.getSourceUrl())
-                .companyAddress(e.getCompanyAddress())
-                .industry(e.getIndustry())
+                .companyAddress(JobTextSanitizer.decodeHtmlEntities(e.getCompanyAddress()))
+                .industry(JobTextSanitizer.decodeHtmlEntities(e.getIndustry()))
                 .companyScale(e.getCompanyScale())
                 .companyNature(e.getCompanyNature())
                 .financingStage(e.getCompanyNature())

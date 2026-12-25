@@ -635,7 +635,7 @@ public class ResumeParserService {
             name = header;
         }
         name = ResumeSanitizer.sanitizeField(name);
-        role = ResumeSanitizer.sanitizeField(role);
+        role = sanitizeProjectRole(ResumeSanitizer.sanitizeField(role));
         period = ResumeSanitizer.sanitizeField(period);
         if (name.isBlank()) return;
 
@@ -685,7 +685,7 @@ public class ResumeParserService {
             String name = ResumeSanitizer.sanitizeField(obj.optString("name", "").trim());
             if (name.isBlank()) continue;
             String period = ResumeSanitizer.sanitizeField(obj.optString("period", "").trim());
-            String role = ResumeSanitizer.sanitizeField(obj.optString("role", "").trim());
+            String role = sanitizeProjectRole(ResumeSanitizer.sanitizeField(obj.optString("role", "").trim()));
             List<String> techStack = cleanTagList(readStringList(obj.optJSONArray("techStack")), 12, 32);
             List<String> rawHighlights = readStringList(obj.optJSONArray("highlights"));
             List<String> highlights = new ArrayList<>();
@@ -703,6 +703,16 @@ public class ResumeParserService {
                     .build());
         }
         return res;
+    }
+
+    /**
+     * 过滤历史误脱敏遗留或模型误填到项目职位字段的「[已脱敏姓名]」占位符，避免简历展示页显示为「某店 · [已脱敏姓名]」。
+     */
+    public static String sanitizeProjectRole(String role) {
+        if (role == null) return "";
+        String cleaned = role.replace("[已脱敏姓名]", "").trim();
+        cleaned = cleaned.replaceAll("^[·•/|,，\\-\\s]+|[·•/|,，\\-\\s]+$", "").trim();
+        return cleaned;
     }
 
     private static List<String> readStringList(JSONArray arr) {

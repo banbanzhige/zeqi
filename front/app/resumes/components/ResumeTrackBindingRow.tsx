@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, ChevronDown, Loader2, Plus, Tag, X } from 'lucide-react'
 import { InfoTip } from '@/components/ui/tooltip'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { isImeSafeEnter } from '@/lib/utils'
 import {
   JobTrack,
@@ -150,8 +151,19 @@ export default function ResumeTrackBindingRow({
           >
             <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${color.dot}`} />
             <span className="max-w-[140px] truncate">{track.name}</span>
-            {platformsText && (
-              <span className="text-[10px] opacity-70">{platformsText}</span>
+            {(track.platforms?.length ?? 0) > 0 && (
+              <span className="inline-flex items-center gap-0.5 border-l border-primary/25 pl-1.5 shrink-0">
+                {(track.platforms || []).slice(0, 4).map((code) => (
+                  <PlatformBrandLogo
+                    key={code}
+                    platform={code}
+                    className="h-3.5 w-3.5 rounded-[3px] shrink-0"
+                  />
+                ))}
+                {(track.platforms?.length ?? 0) > 4 && (
+                  <span className="text-[10px] opacity-75">+{track.platforms!.length - 4}</span>
+                )}
+              </span>
             )}
             <button
               type="button"

@@ -608,23 +608,23 @@ export default function CrossPlatformMarketPage() {
                     onClick={() => togglePlatform(pf)}
                     className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs border transition-all duration-150 tabular-nums cursor-pointer shrink-0 ${
                       active
-                        ? `${activeStyle.pill} font-semibold`
+                        ? hasJobs || !stats
+                          ? `${activeStyle.pill} font-semibold`
+                          : 'border-slate-200/85 dark:border-white/12 bg-slate-50/75 dark:bg-white/[0.03] text-muted-foreground hover:text-foreground hover:border-slate-300'
                         : 'border-dashed border-slate-300/90 dark:border-white/15 bg-slate-100/65 dark:bg-white/[0.02] text-slate-400 dark:text-slate-500 hover:text-foreground hover:border-slate-400/70 hover:bg-slate-100 dark:hover:bg-white/[0.06]'
                     }`}
                   >
                     <PlatformBrandLogo
                       platform={pf}
-                      className={`h-3.5 w-3.5 shrink-0 transition-opacity ${active ? 'opacity-100' : 'grayscale opacity-45'}`}
+                      className={`h-3.5 w-3.5 shrink-0 transition-opacity ${
+                        active ? (hasJobs || !stats ? 'opacity-100' : 'opacity-60') : 'grayscale opacity-45'
+                      }`}
                     />
                     <span>{desc.shortLabel}</span>
-                    {stats ? (
-                      hasJobs ? (
-                        <span className={`text-[10.5px] font-normal ${active ? 'opacity-90' : 'opacity-70'}`}>
-                          {count}岗{stats.salaryMedianK != null ? `·${stats.salaryMedianK}K` : ''}
-                        </span>
-                      ) : (
-                        <span className="text-[10.5px] opacity-65 font-normal">0岗</span>
-                      )
+                    {stats && hasJobs ? (
+                      <span className={`text-[10.5px] font-normal ${active ? 'opacity-90' : 'opacity-70'}`}>
+                        {count}岗{stats.salaryMedianK != null ? `·${stats.salaryMedianK}K` : ''}
+                      </span>
                     ) : null}
                     {active && !allPlatformsSelected && (
                       <span

@@ -4,6 +4,7 @@ import com.zeqi.application.entity.Job51Entity;
 import com.zeqi.application.mapper.Job51Mapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.util.JobTextSanitizer;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -173,24 +174,24 @@ public class Job51PlatformJobAdapter implements PlatformJobAdapter {
                 .platform(ScoringModels.PLATFORM_JOB51)
                 .id(e.getJobId())
                 .jobKey(buildJob51JobKey(e))
-                .companyName(e.getCompName())
-                .jobName(e.getJobTitle())
-                .salary(e.getJobSalaryText())
-                .location(e.getJobArea())
-                .experience(e.getJobExpReq())
-                .degree(e.getJobEduReq())
+                .companyName(JobTextSanitizer.decodeHtmlEntities(e.getCompName()))
+                .jobName(JobTextSanitizer.decodeHtmlEntities(e.getJobTitle()))
+                .salary(JobTextSanitizer.decodeHtmlEntities(e.getJobSalaryText()))
+                .location(JobTextSanitizer.decodeHtmlEntities(e.getJobArea()))
+                .experience(JobTextSanitizer.decodeHtmlEntities(e.getJobExpReq()))
+                .degree(JobTextSanitizer.decodeHtmlEntities(e.getJobEduReq()))
                 .jobUrl(com.zeqi.worker.job51.Job51.normalizeJobLink(e.getJobLink(), e.getJobId()))
-                .industry(e.getCompIndustry())
+                .industry(JobTextSanitizer.decodeHtmlEntities(e.getCompIndustry()))
                 .companyScale(e.getCompScale())
                 .financingStage(e.getFinancingStage())
-                .companyAddress(e.getCompanyAddress())
-                .introduce(e.getIntroduce())
+                .companyAddress(JobTextSanitizer.decodeHtmlEntities(e.getCompanyAddress()))
+                .introduce(JobTextSanitizer.decodeHtmlEntities(e.getIntroduce()))
                 .hrName(e.getHrName())
                 .hrPosition(e.getHrTitle())
                 .hrActiveStatus(e.getHrActiveStatus())
                 .hrStatusObservedAt(e.getHrStatusObservedAt())
-                .jobDescription(e.getJobDescription())
-                .jobLabels(e.getJobLabels())
+                .jobDescription(JobTextSanitizer.decodeHtmlEntities(e.getJobDescription()))
+                .jobLabels(JobTextSanitizer.decodeHtmlEntities(e.getJobLabels()))
                 .recruitmentStatus(e.getRecruitmentStatus())
                 .deliveryStatus(SqlPlatformTableHelper.resolveDeliveryStatus(e.getDeliveryStatus(), e.getDelivered()))
                 .firstSeenAt(e.getFirstSeenAt() != null ? e.getFirstSeenAt() : createdAt)

@@ -6,6 +6,7 @@ import com.zeqi.application.gxrc.mapper.GxrcJobMapper;
 import com.zeqi.application.gxrc.service.GxrcService;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.service.BossService;
+import com.zeqi.application.util.JobTextSanitizer;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -222,10 +223,12 @@ public class GxrcPlatformJobAdapter implements PlatformJobAdapter {
 
         LinkedHashSet<String> mergedLabels = new LinkedHashSet<>();
         for (String w : GxrcService.parseStringList(e.getWelfareTagsJson())) {
-            if (w != null && !w.isBlank()) mergedLabels.add(w.trim());
+            String decoded = JobTextSanitizer.decodeHtmlEntities(w);
+            if (decoded != null && !decoded.isBlank()) mergedLabels.add(decoded.trim());
         }
         for (String l : GxrcService.parseStringList(e.getJobLabels())) {
-            if (l != null && !l.isBlank()) mergedLabels.add(l.trim());
+            String decoded = JobTextSanitizer.decodeHtmlEntities(l);
+            if (decoded != null && !decoded.isBlank()) mergedLabels.add(decoded.trim());
         }
 
         String safeHr = GxrcService.sanitizeHrActiveStatus(e.getHrActiveStatus());
@@ -237,23 +240,23 @@ public class GxrcPlatformJobAdapter implements PlatformJobAdapter {
                 .platform(ScoringModels.PLATFORM_GXRC)
                 .id(e.getId())
                 .jobKey(normKey)
-                .companyName(e.getCompanyName())
-                .jobName(e.getJobName())
-                .salary(e.getSalary())
-                .location(e.getLocation())
-                .experience(e.getExperience())
-                .degree(e.getDegree())
-                .jobDescription(e.getJobDescription())
+                .companyName(JobTextSanitizer.decodeHtmlEntities(e.getCompanyName()))
+                .jobName(JobTextSanitizer.decodeHtmlEntities(e.getJobName()))
+                .salary(JobTextSanitizer.decodeHtmlEntities(e.getSalary()))
+                .location(JobTextSanitizer.decodeHtmlEntities(e.getLocation()))
+                .experience(JobTextSanitizer.decodeHtmlEntities(e.getExperience()))
+                .degree(JobTextSanitizer.decodeHtmlEntities(e.getDegree()))
+                .jobDescription(JobTextSanitizer.decodeHtmlEntities(e.getJobDescription()))
                 .jobLabels(mergedLabels.isEmpty() ? null : GxrcService.writeJson(new ArrayList<>(mergedLabels)))
                 .jobUrl(jobUrl)
                 .recruitmentStatus(e.getRecruitmentStatus())
-                .companyAddress(e.getCompanyAddress())
-                .industry(e.getIndustry())
-                .introduce(e.getIntroduce())
+                .companyAddress(JobTextSanitizer.decodeHtmlEntities(e.getCompanyAddress()))
+                .industry(JobTextSanitizer.decodeHtmlEntities(e.getIndustry()))
+                .introduce(JobTextSanitizer.decodeHtmlEntities(e.getIntroduce()))
                 .companyScale(e.getCompanyScale())
                 .companyNature(e.getCompanyNature())
                 .financingStage(e.getCompanyNature())
-                .majorRequirements(e.getMajorRequirements())
+                .majorRequirements(JobTextSanitizer.decodeHtmlEntities(e.getMajorRequirements()))
                 .recruitmentType(e.getRecruitmentType())
                 .hrName(e.getHrName())
                 .hrActiveStatus(safeHr)

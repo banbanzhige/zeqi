@@ -1254,16 +1254,16 @@ export default function Sidebar({
                   )}
                 </span>
                 {collapsed ? (
-                  <span className="font-mono text-[9.5px] leading-none text-slate-400 dark:text-slate-500 tabular-nums">
+                  <span className="max-w-full truncate whitespace-nowrap font-mono text-[9.5px] leading-none text-slate-400 dark:text-slate-500 tabular-nums">
                     {displayVersion}
                   </span>
                 ) : (
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="whitespace-nowrap text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                  <div className="flex items-center gap-1 min-w-0">
+                    <span className="whitespace-nowrap shrink-0 text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
                       {healthMeta.label}
                     </span>
                     <span
-                      className={`relative inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums transition-colors ${
+                      className={`relative inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-md border px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums transition-colors ${
                         versionMismatch || hasRollbackNotice
                           ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
                           : hasRemoteUpdate

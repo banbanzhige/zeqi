@@ -2,7 +2,9 @@
 
 import { Fragment, type ReactNode } from 'react'
 import { ExternalLink } from 'lucide-react'
+import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
+import type { PlatformId } from '@/lib/platforms'
 
 interface DigestMarkdownViewProps {
   markdown: string
@@ -54,6 +56,37 @@ function resolveTrustedRecruitmentLink(raw: string): { href: string; platform: s
   }
 }
 
+const PLATFORM_TAG_ALIASES: Record<string, PlatformId> = {
+  boss: 'boss',
+  'boss直聘': 'boss',
+  '智联': 'zhilian',
+  '智联招聘': 'zhilian',
+  '猎聘': 'liepin',
+  '51job': 'job51',
+  '前程无忧': 'job51',
+  '央国企': 'soe',
+  '央国企招聘': 'soe',
+  '外聘': 'wpin',
+  '外聘网': 'wpin',
+  '广西人才': 'gxrc',
+  '广西人才网': 'gxrc',
+}
+
+function parsePlatformTag(rawTag: string): { platform: PlatformId; suffix: string } | null {
+  const trimmed = rawTag.trim()
+  const sepIdx = trimmed.indexOf('·')
+  const head = (sepIdx >= 0 ? trimmed.slice(0, sepIdx) : trimmed).trim()
+  const suffix = (sepIdx >= 0 ? trimmed.slice(sepIdx + 1) : '').trim()
+  const platform = PLATFORM_TAG_ALIASES[head.toLowerCase()]
+  if (!platform) return null
+  return { platform, suffix }
+}
+
+function startsWithPlatformTag(text: string): boolean {
+  const m = /^\*\*\[([^\]]+)\]\*\*/.exec(text.trim())
+  return Boolean(m && parsePlatformTag(m[1]))
+}
+
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = []
   // 匹配：[链接文本](url) | **粗体** | `代码`
@@ -96,14 +129,35 @@ function renderInline(text: string): ReactNode[] {
       const inner = token.slice(2, -2)
       const isTagLike = inner.startsWith('[') && inner.endsWith(']') && !inner.includes('](')
       if (isTagLike) {
-        nodes.push(
-          <span
-            key={`tag-${keySeq++}`}
-            className="mr-1 inline-flex items-center rounded-md bg-primary/10 px-1.5 py-0.2 text-[11px] font-semibold text-primary"
-          >
-            {inner.slice(1, -1)}
-          </span>
-        )
+        const tagText = inner.slice(1, -1)
+        const parsedPlatform = parsePlatformTag(tagText)
+        if (parsedPlatform) {
+          nodes.push(
+            <span
+              key={`ptag-${keySeq++}`}
+              className="mr-1.5 inline-flex items-center gap-1 align-text-bottom"
+            >
+              <PlatformBrandLogo
+                platform={parsedPlatform.platform}
+                className="h-4 w-4 rounded-[4px] shrink-0"
+              />
+              {parsedPlatform.suffix && (
+                <span className="inline-flex items-center rounded-md bg-primary/10 px-1.5 py-0.2 text-[11px] font-semibold text-primary">
+                  {parsedPlatform.suffix}
+                </span>
+              )}
+            </span>
+          )
+        } else {
+          nodes.push(
+            <span
+              key={`tag-${keySeq++}`}
+              className="mr-1 inline-flex items-center rounded-md bg-primary/10 px-1.5 py-0.2 text-[11px] font-semibold text-primary"
+            >
+              {tagText}
+            </span>
+          )
+        }
       } else {
         nodes.push(
           <strong key={`b-${keySeq++}`} className="font-semibold text-foreground">
@@ -239,12 +293,15 @@ export default function DigestMarkdownView({
                 )
               }
               if (item.type === 'bullet') {
+                const hasLeadingPlatformLogo = startsWithPlatformTag(item.text)
                 return (
                   <div
                     key={itemIdx}
                     className="flex items-start gap-2 rounded-lg px-2 py-1 text-xs leading-5 text-foreground/90 hover:bg-slate-50/90 dark:hover:bg-white/[0.03] transition-colors"
                   >
-                    <span className="mt-2 h-1.5 w-1.5 rounded-full bg-primary/60 shrink-0" />
+                    {!hasLeadingPlatformLogo && (
+                      <span className="mt-2 h-1.5 w-1.5 rounded-full bg-primary/60 shrink-0" />
+                    )}
                     <div className="min-w-0 flex-1 break-words">{renderInline(item.text)}</div>
                   </div>
                 )

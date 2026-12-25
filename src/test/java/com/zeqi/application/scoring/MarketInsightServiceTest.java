@@ -806,6 +806,36 @@ class MarketInsightServiceTest {
                 "跨平台聚合必须保留 jdComplete=false，不得将摘要误当完整正文判为本科");
     }
 
+    @Test
+    void mergesSameDistrictWithAndWithoutSuffixAcrossPlatforms() {
+        MarketInsightService insightService = new MarketInsightService(null, null);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 25, 16, 0);
+
+        BossJobDataEntity bossJob = job(921L, "boss-qx-1", null, "广西甘化", "电商运营", "5-8K", "1-3年", "负责电商运营");
+        bossJob.setLocation("南宁·青秀区");
+        bossJob.setFirstSeenAt(now.minusDays(1));
+        bossJob.setLastSeenAt(now);
+
+        BossJobDataEntity zhilianJob = job(922L, "zl-qx-1", null, "智联企业", "产品经理", "8-12K", "3-5年", "负责产品规划");
+        zhilianJob.setLocation("南宁·青秀·津头");
+        zhilianJob.setFirstSeenAt(now.minusDays(1));
+        zhilianJob.setLastSeenAt(now);
+
+        MarketInsightResponse cross = aggregate(
+                insightService,
+                Map.of(
+                        ScoringModels.PLATFORM_BOSS, List.of(bossJob),
+                        ScoringModels.PLATFORM_ZHILIAN, List.of(zhilianJob)
+                ),
+                now,
+                false
+        );
+
+        assertEquals(1, cross.getDistrictStats().size(), "同城「青秀」与「青秀区」必须合并为同一区域统计");
+        assertEquals("青秀区", cross.getDistrictStats().get(0).getDistrict());
+        assertEquals(2, cross.getDistrictStats().get(0).getJobCount());
+    }
+
     private static MarketInsightResponse aggregate(
             MarketInsightService service, Map<String, List<BossJobDataEntity>> platforms,
             LocalDateTime now, boolean history

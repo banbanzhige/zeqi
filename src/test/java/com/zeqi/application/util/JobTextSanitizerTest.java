@@ -117,4 +117,58 @@ class JobTextSanitizerTest {
         assertNull(upd.getIntroduce(), "空 HTML 容器绝不能覆盖已有有效公司简介");
         assertNull(upd.getLastVerifiedActiveAt(), "仅有空 HTML 占位时不应将岗位误标为已核验活跃");
     }
+
+    @Test
+    void decodesGxrcNumericHtmlEntitiesInCollectorAndLegacyDbRows() {
+        assertEquals("5-10K·13薪", com.zeqi.worker.gxrc.GxrcCollector.stripHtml("5-10K&#183;13薪"));
+        assertEquals("8-12K·14薪", JobTextSanitizer.decodeHtmlEntities("8-12K&middot;14薪"));
+
+        var entity = new com.zeqi.application.gxrc.entity.GxrcJobEntity();
+        entity.setId(7L);
+        entity.setJobKey("gxrc:abc123");
+        entity.setJobName("平台运营&#183;电商");
+        entity.setCompanyName("A&amp;B 科技");
+        entity.setSalary("5-10K&#183;13薪");
+        entity.setLocation("南宁&#183;良庆区");
+        var canonical = com.zeqi.application.scoring.platform.GxrcPlatformJobAdapter.toCanonical(entity);
+        assertEquals("平台运营·电商", canonical.getJobName());
+        assertEquals("A&B 科技", canonical.getCompanyName());
+        assertEquals("5-10K·13薪", canonical.getSalary());
+        assertEquals("南宁·良庆区", canonical.getLocation());
+
+        // 51job 等其他平台历史数据中的 &amp; 实体也在适配器层单遍解码
+        var job51 = new com.zeqi.application.entity.Job51Entity();
+        job51.setJobId(89L);
+        job51.setCompName("测试餐饮&amp;零售");
+        job51.setJobTitle("市场运营");
+        job51.setJobDescription("负责咖啡饮品&amp;DP 业务增长");
+        var job51Canonical = com.zeqi.application.scoring.platform.Job51PlatformJobAdapter.toCanonical(job51);
+        assertEquals("测试餐饮&零售", job51Canonical.getCompanyName());
+        assertEquals("负责咖啡饮品&DP 业务增长", job51Canonical.getJobDescription());
+    }
+
+    @Test
+    void normalizesDirtyDistrictBuildingAndFalseRedactedProjectRole() {
+        // 重复行政区与纯行业短词清洗
+        assertEquals(
+                "桃源路69号广西自治区财政大厦",
+                com.zeqi.application.scoring.service.GeoLocationService.extractBuildingOrLandmark(
+                        "南宁青秀区青秀区桃源路69号广西自治区财政大厦", "南宁", "青秀区"
+                )
+        );
+        assertEquals(
+                "",
+                com.zeqi.application.scoring.service.GeoLocationService.extractBuildingOrLandmark(
+                        "日化", "广州", "天河区"
+                )
+        );
+        // 城市后缀归一：南宁市 -> 南宁
+        var gxrcCityOnly = new com.zeqi.application.entity.BossJobDataEntity();
+        gxrcCityOnly.setLocation("南宁市");
+        assertEquals("南宁", com.zeqi.application.scoring.service.MarketInsightService.extractDistrict(gxrcCityOnly));
+
+        // 简历项目角色误脱敏占位符清理
+        assertEquals("", com.zeqi.application.scoring.service.ResumeParserService.sanitizeProjectRole("[已脱敏姓名]"));
+        assertEquals("电商店长", com.zeqi.application.scoring.service.ResumeParserService.sanitizeProjectRole("电商店长"));
+    }
 }
