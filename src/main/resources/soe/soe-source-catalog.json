@@ -1,5 +1,5 @@
 {
-  "catalogVersion": "2026.12.1",
+  "catalogVersion": "2026.12.2",
   "sources": [
     {
       "id": "iguopin_cujiuye",
@@ -456,6 +456,74 @@
       "homeUrl": "https://cmbcn.zhiye.com/",
       "defaultEnabled": false,
       "supportsKeywordQuery": false
+    },
+    {
+      "id": "hubei_cjcy_recruit",
+      "name": "长江产业投资集团 · 人才招聘",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "长江产业投资集团有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "产业投资与资本运营",
+      "province": "湖北",
+      "officialDomain": "www.cjtouzi.com",
+      "homeUrl": "https://www.cjtouzi.com/jrwm/rczp/",
+      "listUrl": "https://www.cjtouzi.com/jrwm/rczp/",
+      "defaultEnabled": false,
+      "supportsKeywordQuery": false,
+      "description": "湖北省属产业投资集团官网人才招聘专栏，含集团校招与所属企业社招公告"
+    },
+    {
+      "id": "hubei_hongtai_recruit",
+      "name": "湖北宏泰集团 · 招贤纳士",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "湖北宏泰集团有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "金融服务",
+      "province": "湖北",
+      "officialDomain": "www.hbhtgroup.com",
+      "homeUrl": "https://www.hbhtgroup.com/rcfz/zxns/",
+      "listUrl": "https://www.hbhtgroup.com/rcfz/zxns/",
+      "defaultEnabled": false,
+      "supportsKeywordQuery": false,
+      "description": "湖北省属金融服务类集团官网招贤纳士专栏，含总部及所属企业招聘公告"
+    },
+    {
+      "id": "hubei_airport_recruit",
+      "name": "湖北机场集团 · 人才招聘",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "湖北机场集团有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "机场与航空服务",
+      "province": "湖北",
+      "officialDomain": "www.hbairport.com",
+      "homeUrl": "http://www.hbairport.com/xxgk/rlzy/",
+      "listUrl": "http://www.hbairport.com/xxgk/rlzy/",
+      "defaultEnabled": false,
+      "supportsKeywordQuery": false,
+      "description": "湖北机场集团官网信息公开-人才招聘专栏，含集团及所属公司校招社招公告"
+    },
+    {
+      "id": "hubei_wenlv_recruit",
+      "name": "湖北文旅集团 · 公示公告",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "湖北文化旅游集团有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "文化旅游",
+      "province": "湖北",
+      "officialDomain": "www.hbctic.com",
+      "homeUrl": "http://www.hbctic.com/xwzx_1/gqgg/",
+      "listUrl": "http://www.hbctic.com/xwzx_1/gqgg/",
+      "defaultEnabled": false,
+      "supportsKeywordQuery": false,
+      "description": "湖北文旅集团官网公示公告专栏，含集团及所属企业公开招聘公告"
     }
   ],
   "officialPortals": [
@@ -575,6 +643,15 @@
       "officialDomain": "job.mohrss.gov.cn",
       "url": "http://job.mohrss.gov.cn/",
       "note": "国家级公益性就业平台，设有中央企业应届生招聘信息公开专栏"
+    },
+    {
+      "id": "portal_jobhb",
+      "name": "湖北人才网",
+      "groupName": "湖北省人才发展集团",
+      "industry": "省级人才平台",
+      "officialDomain": "www.jobhb.com",
+      "url": "https://www.jobhb.com/",
+      "note": "湖北省人才发展集团旗下官方人才平台，省属国企与事业单位招聘公告及考试报名常用发布渠道，站点为前端渲染应用，请直达官网查看"
     }
   ],
   "calendarMilestones": [
