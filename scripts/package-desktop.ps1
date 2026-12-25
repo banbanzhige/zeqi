@@ -497,11 +497,37 @@ if ($IsFull) {
             (Join-Path $cache "chromium-$($chromium.revision)\chrome-win64"),
             (Join-Path $cache "chromium-$($chromium.revision)\chrome-win")
         )
+        # 自动探测发布根目录及其上级 .staging/chromium-<requiredMajor>-* 下已校验解压的开源 Chromium 构建
+        $stagingRoots = @((Join-Path $ProjectDist '.staging'))
+        $distSuperParent = Split-Path -Path $ProjectDist -Parent
+        if ($distSuperParent) { $stagingRoots += (Join-Path $distSuperParent '.staging') }
+        foreach ($stRoot in ($stagingRoots | Select-Object -Unique)) {
+            if (-not (Test-Path -LiteralPath $stRoot -PathType Container)) { continue }
+            $chromeDirs = Get-ChildItem -LiteralPath $stRoot -Directory -Filter "chromium-$requiredMajor-*" -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending
+            foreach ($cd in $chromeDirs) {
+                $candidates += $cd.FullName
+                $unzipped = Join-Path $cd.FullName 'unzipped'
+                if (Test-Path -LiteralPath $unzipped -PathType Container) {
+                    $candidates += $unzipped
+                    Get-ChildItem -LiteralPath $unzipped -Directory -ErrorAction SilentlyContinue |
+                        Sort-Object LastWriteTime -Descending |
+                        ForEach-Object { $candidates += $_.FullName }
+                }
+            }
+        }
         $SrcChrome = $candidates | Where-Object {
-            Test-Path -LiteralPath (Join-Path $_ 'chrome.exe') -PathType Leaf
+            (Test-Path -LiteralPath (Join-Path $_ 'chrome.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $_ 'LICENSE') -PathType Leaf)
         } | Select-Object -First 1
+        if (-not $SrcChrome) {
+            $SrcChrome = $candidates | Where-Object {
+                Test-Path -LiteralPath (Join-Path $_ 'chrome.exe') -PathType Leaf
+            } | Select-Object -First 1
+        }
     }
     if (-not $SrcChrome) { throw '请通过 -ChromeDir 指定已核验来源的开源 Chromium x64 便携目录' }
+    Write-Host "  开源 Chromium 源目录: $SrcChrome" -ForegroundColor DarkGray
     $SrcChrome = [IO.Path]::GetFullPath($SrcChrome)
     Assert-ChromiumSource $SrcChrome $requiredMajor
 

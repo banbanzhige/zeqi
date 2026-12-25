@@ -18,11 +18,14 @@
     .\scripts\publish-release.ps1
     推送 main 与 vX.Y.Z Tag，创建 Draft 草稿 Release 上传 Windows 5 项标准资产，并自动触发云端 package-macos.yml 将 macOS .dmg 直传补齐至同一草稿。
 .EXAMPLE
+    .\scripts\publish-release.ps1 -WatchMacOS
+    推送 main 与 vX.Y.Z Tag，创建 Draft 草稿上传 Windows 5 项标准资产，触发云端 package-macos.yml 并持续等待 macOS 打包直传草稿全部完成。
+.EXAMPLE
     .\scripts\publish-release.ps1 -SkipMacOS
     仅上传 Windows 资产并创建 Draft 草稿 Release，不触发云端 macOS 打包。
 .EXAMPLE
-    .\scripts\publish-release.ps1 -BuildMacIntel
-    创建 Draft 草稿并同时触发 Apple Silicon (arm64) 与 Intel (x64) 双架构 macOS 云端打包。
+    .\scripts\publish-release.ps1 -BuildMacIntel -WatchMacOS
+    创建 Draft 草稿并同时触发 Apple Silicon (arm64) 与 Intel (x64) 双架构 macOS 云端打包并等待完成。
 .EXAMPLE
     .\scripts\publish-release.ps1 -Publish
     直接创建正式（非草稿）GitHub Release（会立即触发桌面端在线自更新检查；不自动触发 macOS 草稿补传）。
@@ -38,6 +41,9 @@ param(
     [switch]$SkipPush,
     [switch]$SkipMacOS,
     [switch]$BuildMacIntel,
+    [switch]$WatchMacOS,
+    [int]$WatchTimeoutMinutes = 35,
+    [switch]$ResumeDraft,
     [string]$MacOSTemplateVersion = '',
     [switch]$AllowDirty,
     [switch]$AllowNonMain
@@ -275,19 +281,119 @@ function Test-LocalTag([string]$TagRef, [string]$Commit) {
     return $true
 }
 
+function Invoke-ExternalRaw([string]$Exe, [string[]]$Arguments) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $stdout = New-Object System.Collections.Generic.List[string]
+    $stderr = New-Object System.Collections.Generic.List[string]
+    try {
+        & $Exe @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $stderr.Add($_.ToString())
+            } else {
+                $stdout.Add([string]$_)
+            }
+        }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $all = @($stdout) + @($stderr)
+    return [pscustomobject]@{
+        ExitCode    = $code
+        StdoutLines = @($stdout)
+        StderrLines = @($stderr)
+        Stdout      = ($stdout -join "`n").Trim()
+        Stderr      = ($stderr -join "`n").Trim()
+        Output      = ($all -join "`n").Trim()
+    }
+}
+
+function Test-TransientNetworkMessage([string]$Text, [switch]$IncludeGhAuthBlip) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    if ($Text -match '(?i)(\bEOF\b|unexpected eof|TLS|SSL|OpenSSL|connection reset|connection refused|broken pipe|timed out|timeout|i/o timeout|context deadline exceeded|remote end hung up|could not resolve host|Temporary failure|HTTP/2 stream|stream error|proxyconnect|wsarecv|wsasend|ECONNRESET|ETIMEDOUT|error connecting to|HTTP 50[0234]|Bad Gateway|Service Unavailable|Gateway Timeout|try again)') {
+        return $true
+    }
+    if ($IncludeGhAuthBlip -and ($Text -match '(?i)token in keyring is invalid')) {
+        return $true
+    }
+    return $false
+}
+
+function Invoke-WithNetworkRetry {
+    param(
+        [string]$ActionLabel,
+        [scriptblock]$Action,
+        [int]$MaxAttempts = 5,
+        [int[]]$BackoffSeconds = @(3, 6, 12, 24),
+        [switch]$IncludeGhAuthBlip
+    )
+    $lastRes = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $lastRes = & $Action
+        if ($lastRes.ExitCode -eq 0) { return $lastRes }
+        $isTransient = Test-TransientNetworkMessage -Text $lastRes.Output -IncludeGhAuthBlip:$IncludeGhAuthBlip
+        if ($attempt -lt $MaxAttempts -and $isTransient) {
+            $idx = [Math]::Min($attempt - 1, $BackoffSeconds.Length - 1)
+            $delay = $BackoffSeconds[$idx]
+            $snippet = (($lastRes.Output -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 2) -join ' | ')
+            if ($snippet.Length -gt 220) { $snippet = $snippet.Substring(0, 220) + '...' }
+            Write-Warning "$ActionLabel 第 $attempt/$MaxAttempts 次遇到瞬时网络/代理波动，${delay} 秒后自动重试..."
+            if ($snippet) { Write-Host "    详情：$snippet" -ForegroundColor DarkGray }
+            Start-Sleep -Seconds $delay
+            continue
+        }
+        return $lastRes
+    }
+    return $lastRes
+}
+
+function Test-RemoteBranchAtCommit([string]$BranchName, [string]$Commit) {
+    $branchRef = "refs/heads/$BranchName"
+    $res = Invoke-WithNetworkRetry -ActionLabel "检查远端分支 origin/$BranchName" -Action {
+        Invoke-ExternalRaw 'git' @('-C', $RepoRoot, 'ls-remote', '--heads', 'origin', $branchRef)
+    }
+    if ($res.ExitCode -ne 0) {
+        throw "无法读取远端分支 $branchRef（已自动重试）：$($res.Output)"
+    }
+    foreach ($line in $res.StdoutLines) {
+        if (-not $line.Trim()) { continue }
+        if ($line -match '^(?<sha>[0-9a-f]{40})\t(?<ref>.+)$' -and $Matches.ref -ceq $branchRef) {
+            return ($Matches.sha -ceq $Commit)
+        }
+    }
+    return $false
+}
+
 function Test-RemoteTag([string]$TagRef, [string]$Commit) {
     $peeledRef = "${TagRef}^{}"
-    $refs = git -C $RepoRoot ls-remote --tags origin $TagRef $peeledRef
-    if ($LASTEXITCODE -ne 0) { throw "无法读取 origin 标签 $TagRef" }
+    $res = Invoke-WithNetworkRetry -ActionLabel "检查远端标签 $TagRef" -Action {
+        Invoke-ExternalRaw 'git' @('-C', $RepoRoot, 'ls-remote', '--tags', 'origin', $TagRef, $peeledRef)
+    }
+    if ($res.ExitCode -ne 0) { throw "无法读取 origin 标签 $TagRef（已自动重试）：$($res.Output)" }
     $tags = @{}
-    foreach ($line in $refs) {
-        if ($line -notmatch '^(?<sha>[0-9a-f]{40})\t(?<ref>.+)$') { throw '远端标签响应格式无效' }
+    foreach ($line in $res.StdoutLines) {
+        if (-not $line.Trim()) { continue }
+        if ($line -notmatch '^(?<sha>[0-9a-f]{40})\t(?<ref>.+)$') { throw "远端标签响应格式无效：$line" }
         $tags[$Matches.ref] = $Matches.sha
     }
     if (-not $tags.ContainsKey($TagRef)) { return $false }
     $target = if ($tags.ContainsKey($peeledRef)) { $tags[$peeledRef] } else { $tags[$TagRef] }
     if ($target -cne $Commit) { throw "远端标签 $TagRef 指向 $target，与构建提交 $Commit 冲突" }
     return $true
+}
+
+function Get-RemoteReleaseInfo([string]$GhExePath, [string]$TargetTag, [string]$TargetRepo) {
+    $res = Invoke-WithNetworkRetry -ActionLabel "查询远端 Release $TargetTag" -MaxAttempts 4 -BackoffSeconds @(3, 6, 12) -Action {
+        Invoke-ExternalRaw $GhExePath @('release', 'view', $TargetTag, '--repo', $TargetRepo, '--json', 'isDraft,url,tagName,assets')
+    }
+    if ($res.ExitCode -eq 0) {
+        return ($res.Stdout | ConvertFrom-Json)
+    }
+    if ($res.Output -match '(?i)release not found|not found|HTTP 404') {
+        return $null
+    }
+    throw "查询远端 Release $TargetTag 状态失败（已自动重试）：$($res.Output)"
 }
 
 $AppVersion = Resolve-AppVersion -Override $Version
@@ -542,30 +648,48 @@ if ($DryRun) {
     if ($WillTriggerMacOS) {
         Write-Host "正式执行时将在创建 Draft 草稿后自动触发 package-macos.yml ($MacArchDesc)，云端冒烟通过后直传 .dmg 至本草稿。" -ForegroundColor DarkCyan
     }
-    Write-Host "确认无误后执行以下命令创建 Draft 草稿 Release：" -ForegroundColor Cyan
-    Write-Host "  .\scripts\publish-release.ps1" -ForegroundColor White
+    Write-Host "确认无误后执行以下命令创建 Draft 草稿并等待云端 macOS 自动补传完成：" -ForegroundColor Cyan
+    Write-Host "  .\scripts\publish-release.ps1 -WatchMacOS" -ForegroundColor White
     exit 0
 }
 
-& $GhExe auth status | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw 'GitHub CLI 未登录，请先执行 gh auth login'
+$authRes = Invoke-WithNetworkRetry -ActionLabel '校验 GitHub CLI 登录态' -MaxAttempts 4 -BackoffSeconds @(3, 6, 12) -IncludeGhAuthBlip -Action {
+    Invoke-ExternalRaw $GhExe @('auth', 'status')
+}
+if ($authRes.ExitCode -ne 0) {
+    throw "GitHub CLI 未登录或网络不可达（已自动重试）：$($authRes.Output)`n请检查代理或执行 gh auth login"
 }
 
-# 防止覆盖已有 Release
-$existingRelease = $false
-try {
-    & $GhExe release view $TagName --repo $Repo 1>$null 2>$null
-    if ($LASTEXITCODE -eq 0) { $existingRelease = $true }
-} catch {}
-if ($existingRelease) {
-    throw "远端仓库 $Repo 已存在 Release $TagName，为防止误覆盖已中止；如需重发请先在 GitHub 删除旧草稿或升级版本号"
+# 检查是否已存在同版本 Release：正式版严禁覆盖；不完整草稿自动断点续传，完整草稿需显式 -ResumeDraft
+$existingReleaseInfo = Get-RemoteReleaseInfo -GhExePath $GhExe -TargetTag $TagName -TargetRepo $Repo
+$resumingExistingDraft = $false
+$existingAssetNames = @()
+if ($null -ne $existingReleaseInfo) {
+    if (-not $existingReleaseInfo.isDraft) {
+        throw "远端仓库 $Repo 已存在正式 Release $TagName ($($existingReleaseInfo.url))，严禁覆盖；请升级版本号后再发版"
+    }
+    if ($Publish) {
+        throw "远端仓库 $Repo 已存在 Draft 草稿 $TagName ($($existingReleaseInfo.url))，-Publish 模式下禁止覆盖，请先在 GitHub 核对或手动删除草稿"
+    }
+    $existingAssetNames = @($existingReleaseInfo.assets | ForEach-Object { [string]$_.name })
+    $expectedWinNames = @($UploadAssets | ForEach-Object { Split-Path -Leaf $_ })
+    $missingWinNames = @($expectedWinNames | Where-Object { $existingAssetNames -notcontains $_ })
+    if ($missingWinNames.Count -gt 0) {
+        Write-Warning "检测到同版本未完成 Draft 草稿 $TagName（缺少 Windows 资产：$($missingWinNames -join ', ')），自动启用断点续传模式补齐草稿与资产。"
+        $resumingExistingDraft = $true
+    } elseif ($ResumeDraft) {
+        Write-Warning "已启用 -ResumeDraft：将原地更新 Draft 草稿 $TagName 正文并覆写全部 Windows 资产。"
+        $resumingExistingDraft = $true
+    } else {
+        throw "远端仓库 $Repo 已存在包含全部 Windows 资产的 Draft 草稿 $TagName ($($existingReleaseInfo.url))，为防误覆盖已中止；如需原地刷新请附加 -ResumeDraft，或先在 GitHub 删除旧草稿"
+    }
 }
 
 $currentCommit = git -C $RepoRoot rev-parse --verify HEAD
 if ($LASTEXITCODE -ne 0 -or $currentCommit -cne $headFullSha) { throw '预检期间 HEAD 已变化，请重新预检' }
 Assert-OriginRepo $Repo
 $localTagExists = Test-LocalTag $TagRef $headFullSha
+$remoteBranchSynced = Test-RemoteBranchAtCommit -BranchName $branch -Commit $headFullSha
 $remoteTagExists = Test-RemoteTag $TagRef $headFullSha
 if ($SkipPush -and -not $remoteTagExists) { throw "启用 -SkipPush 时，远端必须已有对应提交的 $TagName" }
 
@@ -578,63 +702,248 @@ Assert-NoReparsePoint $WinReleaseChecksumPath
 Write-Host "  已生成 Windows 校验文件：$WinReleaseChecksumPath" -ForegroundColor Green
 
 if (-not $SkipPush) {
-    $refspecs = @("${headFullSha}:refs/heads/$branch")
-    if (-not $remoteTagExists) {
-        if (-not $localTagExists) {
-            git -C $RepoRoot tag -a $TagName $headFullSha -m "Release $TagName"
-            if ($LASTEXITCODE -ne 0) { throw "创建本地标签 $TagName 失败" }
+    if ($remoteBranchSynced -and $remoteTagExists) {
+        Write-Host "  ✓ 远端 origin/$branch 与标签 $TagName 均已指向 $headFullSha，自动跳过重复 git push" -ForegroundColor Green
+    } else {
+        $refspecs = New-Object System.Collections.Generic.List[string]
+        if (-not $remoteBranchSynced) {
+            $refspecs.Add("${headFullSha}:refs/heads/$branch")
         }
-        $refspecs += "${TagRef}:$TagRef"
+        if (-not $remoteTagExists) {
+            if (-not $localTagExists) {
+                git -C $RepoRoot tag -a $TagName $headFullSha -m "Release $TagName"
+                if ($LASTEXITCODE -ne 0) { throw "创建本地标签 $TagName 失败" }
+            }
+            $refspecs.Add("${TagRef}:$TagRef")
+        }
+        $pushArgs = @('-C', $RepoRoot, 'push', '--atomic', 'origin') + @($refspecs)
+        $pushRes = Invoke-WithNetworkRetry -ActionLabel "原子推送 $branch 与 $TagName" -MaxAttempts 5 -BackoffSeconds @(3, 6, 12, 24) -Action {
+            Invoke-ExternalRaw 'git' $pushArgs
+        }
+        if ($pushRes.ExitCode -ne 0) {
+            # 若最后一次在服务端已落盘但代理断连，做一次远端实态复核
+            $postBranchOk = Test-RemoteBranchAtCommit -BranchName $branch -Commit $headFullSha
+            $postTagOk = Test-RemoteTag $TagRef $headFullSha
+            if (-not ($postBranchOk -and $postTagOk)) {
+                throw "原子推送分支与标签失败（已自动重试）：$($pushRes.Output)"
+            }
+            Write-Host "  ✓ 远端复核确认 origin/$branch 与 $TagName 已落盘" -ForegroundColor Green
+        }
     }
-    git -C $RepoRoot push --atomic origin @refspecs
-    if ($LASTEXITCODE -ne 0) { throw '原子推送分支与标签失败' }
 }
 if (-not (Test-RemoteTag $TagRef $headFullSha)) { throw "远端缺少已验证的标签 $TagName" }
 
-$ghArgs = @(
-    'release', 'create', $TagName,
-    '--repo', $Repo,
-    '--verify-tag',
-    '--title', $TagName,
-    '--notes-file', $NotesPath
-)
-if (-not $Publish) {
-    $ghArgs += '--draft'
-}
-foreach ($asset in $UploadAssets) {
-    $ghArgs += $asset
-}
-
-Write-Host "`n正在上传 $($UploadAssets.Count) 个资产并创建 GitHub Release ($TagName)..." -ForegroundColor Yellow
-& $GhExe @ghArgs
-if ($LASTEXITCODE -ne 0) {
-    throw 'gh release create 失败'
-}
-
-Write-Host "`n✓ GitHub Release $TagName 创建完成！" -ForegroundColor Green
-if ($WillTriggerMacOS) {
-    Write-Host "`n正在自动触发云端 macOS 预览版打包工作流 (package-macos.yml, $MacArchDesc)..." -ForegroundColor Yellow
-    $wfArgs = @(
-        'workflow', 'run', 'package-macos.yml',
+# 分两阶段创建/更新草稿并逐个上传资产（--clobber + 指数退避重试），防大文件传输因代理瞬断导致半残草稿
+if ($resumingExistingDraft) {
+    Write-Host "`n正在更新既有 Draft 草稿正文与标题 ($TagName)..." -ForegroundColor Yellow
+    $editRes = Invoke-WithNetworkRetry -ActionLabel "更新 Draft 草稿 $TagName 正文" -MaxAttempts 4 -BackoffSeconds @(3, 6, 12) -Action {
+        Invoke-ExternalRaw $GhExe @('release', 'edit', $TagName, '--repo', $Repo, '--title', $TagName, '--notes-file', $NotesPath)
+    }
+    if ($editRes.ExitCode -ne 0) {
+        throw "更新 Draft 草稿正文失败（已自动重试）：$($editRes.Output)"
+    }
+} else {
+    Write-Host "`n正在创建空 Draft 草稿 Release ($TagName)..." -ForegroundColor Yellow
+    $createArgs = @(
+        'release', 'create', $TagName,
         '--repo', $Repo,
-        '--ref', $TagName,
-        '-f', "attach_draft_tag=$TagName"
+        '--verify-tag',
+        '--title', $TagName,
+        '--notes-file', $NotesPath,
+        '--draft'
     )
+    $createRes = Invoke-WithNetworkRetry -ActionLabel "创建 Draft 草稿 $TagName" -MaxAttempts 4 -BackoffSeconds @(3, 6, 12) -Action {
+        $r = Invoke-ExternalRaw $GhExe $createArgs
+        if ($r.ExitCode -ne 0) {
+            # 防止首轮已在服务端创建成功但返回 EOF 时重复报错
+            $check = Invoke-ExternalRaw $GhExe @('release', 'view', $TagName, '--repo', $Repo, '--json', 'isDraft')
+            if ($check.ExitCode -eq 0) {
+                $info = $check.Stdout | ConvertFrom-Json
+                if ($info.isDraft) {
+                    return [pscustomobject]@{ ExitCode = 0; StdoutLines = @(); StderrLines = @(); Stdout = ''; Stderr = ''; Output = '' }
+                }
+            }
+        }
+        return $r
+    }
+    if ($createRes.ExitCode -ne 0) {
+        throw "创建 Draft 草稿 Release 失败（已自动重试）：$($createRes.Output)"
+    }
+}
+
+Write-Host "`n正在逐个上传 $($UploadAssets.Count) 个 Windows 标准资产（内置 --clobber 与断线自动重试）..." -ForegroundColor Yellow
+$assetIndex = 0
+foreach ($asset in $UploadAssets) {
+    $assetIndex++
+    $leaf = Split-Path -Leaf $asset
+    $mb = [math]::Round(((Get-Item -LiteralPath $asset).Length / 1MB), 2)
+    Write-Host ("  [{0}/{1}] 上传 {2} ({3:N2} MB)..." -f $assetIndex, $UploadAssets.Count, $leaf, $mb) -ForegroundColor DarkCyan
+    $upRes = Invoke-WithNetworkRetry -ActionLabel "上传资产 $leaf" -MaxAttempts 5 -BackoffSeconds @(5, 10, 20, 30) -Action {
+        Invoke-ExternalRaw $GhExe @('release', 'upload', $TagName, $asset, '--repo', $Repo, '--clobber')
+    }
+    if ($upRes.ExitCode -ne 0) {
+        throw "上传发布资产 $leaf 失败（已自动重试）：$($upRes.Output)"
+    }
+}
+
+if ($Publish) {
+    Write-Host "`n正在将完整草稿切换为正式发布状态 ($TagName)..." -ForegroundColor Yellow
+    $pubRes = Invoke-WithNetworkRetry -ActionLabel "正式发布 $TagName" -MaxAttempts 4 -BackoffSeconds @(3, 6, 12) -Action {
+        Invoke-ExternalRaw $GhExe @('release', 'edit', $TagName, '--repo', $Repo, '--draft=false')
+    }
+    if ($pubRes.ExitCode -ne 0) {
+        throw "切换为正式发布状态失败（已自动重试）：$($pubRes.Output)"
+    }
+}
+
+$draftInfoAfterWin = Get-RemoteReleaseInfo -GhExePath $GhExe -TargetTag $TagName -TargetRepo $Repo
+$draftUrl = if ($draftInfoAfterWin -and $draftInfoAfterWin.url) { $draftInfoAfterWin.url } else { "https://github.com/$Repo/releases" }
+Write-Host "`n✓ GitHub Release $TagName Windows 资产上传完成！" -ForegroundColor Green
+Write-Host "  草稿链接：$draftUrl" -ForegroundColor Cyan
+
+if ($WillTriggerMacOS) {
+    $expectedMacAssets = New-Object System.Collections.Generic.List[string]
+    $expectedMacAssets.Add("ZeQi-$TagName-mac-arm64.dmg")
+    $expectedMacAssets.Add('SHA256SUMS-mac-arm64.txt')
     if ($BuildMacIntel) {
-        $wfArgs += @('-f', 'build_intel=true')
+        $expectedMacAssets.Add("ZeQi-$TagName-mac-x64.dmg")
+        $expectedMacAssets.Add('SHA256SUMS-mac-x64.txt')
     }
-    if ($ResolvedMacTplVersion) {
-        $wfArgs += @('-f', "template_release_version=$ResolvedMacTplVersion")
-    }
-    & $GhExe @wfArgs
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "✓ 已触发云端 macOS 打包（https://github.com/$Repo/actions/workflows/package-macos.yml）" -ForegroundColor Green
-        Write-Host "  云端通过 codesign 与自动冒烟后，将直接把 .dmg 与校验文件上传至 $TagName 草稿并补全正文（无需本机中转）。" -ForegroundColor Cyan
+    $currentDraftAssetNames = if ($draftInfoAfterWin -and $draftInfoAfterWin.assets) {
+        @($draftInfoAfterWin.assets | ForEach-Object { [string]$_.name })
+    } else { @() }
+    $missingMacAssets = @($expectedMacAssets | Where-Object { $currentDraftAssetNames -notcontains $_ })
+
+    if ($resumingExistingDraft -and $missingMacAssets.Count -eq 0) {
+        Write-Host "`n✓ 现有草稿已包含全部预期 macOS 资产（$($expectedMacAssets -join ', ')），无需重复触发云端打包。" -ForegroundColor Green
     } else {
-        Write-Warning "自动触发 package-macos.yml 失败，Windows 草稿已安全创建。可手动补跑："
-        Write-Host "  gh workflow run package-macos.yml --repo $Repo --ref $TagName -f attach_draft_tag=$TagName" -ForegroundColor White
+        Write-Host "`n正在自动触发云端 macOS 预览版打包工作流 (package-macos.yml, $MacArchDesc)..." -ForegroundColor Yellow
+        $dispatchUtc = [DateTime]::UtcNow.AddSeconds(-15)
+        $wfArgs = @(
+            'workflow', 'run', 'package-macos.yml',
+            '--repo', $Repo,
+            '--ref', $TagName,
+            '-f', "attach_draft_tag=$TagName"
+        )
+        if ($BuildMacIntel) {
+            $wfArgs += @('-f', 'build_intel=true')
+        }
+        if ($ResolvedMacTplVersion) {
+            $wfArgs += @('-f', "template_release_version=$ResolvedMacTplVersion")
+        }
+        $wfRes = Invoke-WithNetworkRetry -ActionLabel '触发云端 package-macos.yml' -MaxAttempts 4 -BackoffSeconds @(3, 6, 12) -Action {
+            Invoke-ExternalRaw $GhExe $wfArgs
+        }
+        if ($wfRes.ExitCode -eq 0) {
+            Write-Host "✓ 已触发云端 macOS 打包（https://github.com/$Repo/actions/workflows/package-macos.yml）" -ForegroundColor Green
+            Write-Host "  云端通过 codesign 与自动冒烟后，将直接把 .dmg 与校验文件上传至 $TagName 草稿并补全正文（无需本机中转）。" -ForegroundColor Cyan
+
+            if ($WatchMacOS) {
+                Write-Host "`n正在自动等待云端 macOS 打包与草稿补传完成（最长等待 $WatchTimeoutMinutes 分钟，内置断线自动重连）..." -ForegroundColor Yellow
+                $watchDeadline = [DateTime]::UtcNow.AddMinutes([Math]::Max(5, $WatchTimeoutMinutes))
+                $runId = $null
+                $runUrl = $null
+
+                # 最多等待 120 秒定位刚刚派发的 workflow_dispatch 运行 ID
+                $locateDeadline = [DateTime]::UtcNow.AddSeconds(120)
+                while ([DateTime]::UtcNow -lt $locateDeadline) {
+                    Start-Sleep -Seconds 6
+                    $listRes = Invoke-WithNetworkRetry -ActionLabel '查找刚派发的 macOS Actions Run' -MaxAttempts 3 -BackoffSeconds @(3, 6) -Action {
+                        Invoke-ExternalRaw $GhExe @(
+                            'run', 'list',
+                            '--workflow', 'package-macos.yml',
+                            '--repo', $Repo,
+                            '--event', 'workflow_dispatch',
+                            '--limit', '8',
+                            '--json', 'databaseId,status,conclusion,createdAt,url,headSha,headBranch'
+                        )
+                    }
+                    if ($listRes.ExitCode -eq 0 -and $listRes.Stdout) {
+                        $runs = @($listRes.Stdout | ConvertFrom-Json)
+                        foreach ($r in $runs) {
+                            $createdUtc = [DateTime]::Parse([string]$r.createdAt, $null, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+                            $shaMatches = (-not $r.headSha) -or ($r.headSha -ceq $headFullSha)
+                            $refMatches = ($r.headBranch -ceq $TagName) -or $shaMatches
+                            if ($createdUtc -ge $dispatchUtc -and $refMatches) {
+                                $runId = [string]$r.databaseId
+                                $runUrl = [string]$r.url
+                                break
+                            }
+                        }
+                        if ($runId) { break }
+                    }
+                }
+
+                if (-not $runId) {
+                    throw "已触发 package-macos.yml，但在 120 秒内未能定位运行实例；Windows 草稿已就绪 ($draftUrl)，请查看 https://github.com/$Repo/actions/workflows/package-macos.yml"
+                }
+
+                Write-Host "  已锁定云端运行 #$runId : $runUrl" -ForegroundColor Cyan
+                $watchStart = [DateTime]::UtcNow
+                $lastSummaryLine = ''
+                $completedRun = $null
+
+                while ([DateTime]::UtcNow -lt $watchDeadline) {
+                    $viewRes = Invoke-WithNetworkRetry -ActionLabel "查询云端 Run #$runId 状态" -MaxAttempts 3 -BackoffSeconds @(4, 8) -Action {
+                        Invoke-ExternalRaw $GhExe @('run', 'view', $runId, '--repo', $Repo, '--json', 'status,conclusion,url,jobs')
+                    }
+                    if ($viewRes.ExitCode -eq 0 -and $viewRes.Stdout) {
+                        $runObj = $viewRes.Stdout | ConvertFrom-Json
+                        $elapsed = [DateTime]::UtcNow - $watchStart
+                        $elapsedStr = '{0:00}:{1:00}' -f [int][Math]::Floor($elapsed.TotalMinutes), $elapsed.Seconds
+                        $jobParts = @()
+                        foreach ($j in @($runObj.jobs)) {
+                            $jState = if ($j.conclusion) { "$($j.status)/$($j.conclusion)" } else { "$($j.status)" }
+                            $jobParts += "$($j.name): $jState"
+                        }
+                        $summaryLine = "[$elapsedStr] Run #$runId ($($runObj.status)) | $($jobParts -join ' ; ')"
+                        if ($summaryLine -cne $lastSummaryLine) {
+                            Write-Host "  $summaryLine" -ForegroundColor DarkGray
+                            $lastSummaryLine = $summaryLine
+                        }
+                        if ($runObj.status -ceq 'completed') {
+                            $completedRun = $runObj
+                            break
+                        }
+                    } else {
+                        Write-Warning "查询 Run #$runId 遇网络波动，20 秒后继续重连..."
+                    }
+                    Start-Sleep -Seconds 20
+                }
+
+                if (-not $completedRun) {
+                    throw "等待云端 macOS 打包超时（已超过 $WatchTimeoutMinutes 分钟），Windows 草稿已就绪 ($draftUrl)，请继续关注：$runUrl"
+                }
+                if ($completedRun.conclusion -cne 'success') {
+                    $failedJobs = @($completedRun.jobs | Where-Object { $_.conclusion -and $_.conclusion -cne 'success' -and $_.conclusion -cne 'skipped' } | ForEach-Object { "$($_.name) ($($_.conclusion))" })
+                    throw "云端 macOS 打包工作流失败（conclusion=$($completedRun.conclusion)，失败作业：$($failedJobs -join ', ')）；Windows 草稿已安全保留 ($draftUrl)，请查看日志：$runUrl"
+                }
+
+                # 校验云端 macOS 资产已实际挂载到 Draft 草稿
+                $finalDraft = Get-RemoteReleaseInfo -GhExePath $GhExe -TargetTag $TagName -TargetRepo $Repo
+                $finalNames = if ($finalDraft -and $finalDraft.assets) { @($finalDraft.assets | ForEach-Object { [string]$_.name }) } else { @() }
+                $stillMissingMac = @($expectedMacAssets | Where-Object { $finalNames -notcontains $_ })
+                if ($stillMissingMac.Count -gt 0) {
+                    throw "云端 Run #$runId 显示成功，但草稿中仍缺少 macOS 资产：$($stillMissingMac -join ', ')；请核查 $runUrl 与 $draftUrl"
+                }
+
+                Write-Host "`n✓ 云端 macOS 打包、codesign 校验、自动冒烟与草稿直传全部转绿！" -ForegroundColor Green
+                Write-Host "  最终 Draft 资产列表（共 $($finalNames.Count) 项）：" -ForegroundColor Green
+                foreach ($a in @($finalDraft.assets)) {
+                    $amb = [math]::Round(([double]$a.size / 1MB), 2)
+                    Write-Host ("    - {0,-44} ({1,7:N2} MB)" -f $a.name, $amb) -ForegroundColor DarkGray
+                }
+            }
+        } else {
+            Write-Warning "自动触发 package-macos.yml 失败（已自动重试），Windows 草稿已安全创建。可手动补跑："
+            Write-Host "  gh workflow run package-macos.yml --repo $Repo --ref $TagName -f attach_draft_tag=$TagName" -ForegroundColor White
+            if ($WatchMacOS) {
+                throw "已开启 -WatchMacOS 但触发 package-macos.yml 失败（Windows 草稿已就绪：$draftUrl）：$($wfRes.Output)"
+            }
+        }
     }
 }
 if (-not $Publish) {
-    Write-Host "  当前为 Draft 草稿状态，待云端 macOS 任务转绿后打开 https://github.com/$Repo/releases 核对无误再点击「Publish release」正式上线。" -ForegroundColor Cyan
+    Write-Host "`n  当前为 Draft 草稿状态，打开以下链接核对无误后点击「Publish release」即可正式上线：" -ForegroundColor Cyan
+    Write-Host "  $draftUrl" -ForegroundColor White
 }
