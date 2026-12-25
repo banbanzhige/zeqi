@@ -4562,6 +4562,398 @@ class PlatformCommSyncTest {
         }
     }
 
+    @Test
+    void zhilianLocalJdForceReverify404AndManualCloseBothFallbackFromDetailUrl(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.now().minusMinutes(10);
+        String key404 = "CCL1530910270J40901860014";
+        String keyManualClosed = "CCL1530910270J40901860015";
+
+        BossJobDataEntity local404 = sampleJob(801L, "zhilian", key404, "星脉测试科技", "运维工程师", "1.1-1.5万");
+        local404.setJobUrl("https://www.zhaopin.com/jobdetail/" + key404 + ".htm");
+        local404.setJobDescription("负责机房巡检与服务器运维管理。");
+        BossJobDataEntity localClosed = sampleJob(802L, "zhilian", keyManualClosed, "已关测试科技", "系统运维", "10-14K");
+        localClosed.setJobUrl("https://www.zhaopin.com/jobdetail/" + keyManualClosed + ".htm");
+        localClosed.setJobDescription("负责企业内部系统维护。");
+        localClosed.setUserArchived(BossService.ARCHIVE_MANUAL_CLOSED);
+        h.registerPlatformJobs("zhilian", local404, localClosed);
+
+        ingest(h, new FetchedCommItem("zhilian", key404, key404, "星脉测试科技", "运维工程师", "1.1-1.5万",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已发送附件简历", false, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + key404 + ".htm", "ZHILIAN_FEEDBACK"), now);
+        ingest(h, new FetchedCommItem("zhilian", keyManualClosed, keyManualClosed, "已关测试科技", "系统运维", "10-14K",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + keyManualClosed + ".htm", "ZHILIAN_FEEDBACK"), now);
+
+        var feed = h.syncService.loadSnapshotFeed("zhilian", "ALL").items();
+        var dto404 = feed.stream().filter(i -> key404.equals(i.getExternalJobKey())).findFirst().orElseThrow();
+        var dtoClosed = feed.stream().filter(i -> keyManualClosed.equals(i.getExternalJobKey())).findFirst().orElseThrow();
+
+        // 1) 本地已手动标停招的智联岗位必须直接回退求职进展，不再输出旧 jobdetail
+        assertEquals(PlatformCommSyncService.AVAIL_MANUAL_CLOSED, dtoClosed.getJobAvailabilityStatus());
+        assertFalse(dtoClosed.isHasDirectDetailUrl(), "手动标停招的智联岗位不得继续输出直达原岗链");
+        assertEquals("https://i.zhaopin.com/schedule", dtoClosed.getExternalUrl());
+
+        // 2) 含本地 JD 的智联老岗：非强制不触发浏览器，强制核验命中 404 后落库 LINK_INVALID 并回退求职进展
+        AtomicInteger fetchCalls = new AtomicInteger();
+        h.detailFetcher = () -> {
+            fetchCalls.incrementAndGet();
+            return PlatformCommFetcher.FetchedJobDetail.linkInvalid("原平台链接返回 404（页面不存在）");
+        };
+        var cachedRes = h.syncService.enrichSnapshotJobDetail(dto404.getId(), false);
+        assertEquals(0, fetchCalls.get(), "非强制调用命中完整本地 JD 时应零请求短路");
+        assertFalse(cachedRes.linkInvalid());
+
+        var forcedRes = h.syncService.enrichSnapshotJobDetail(dto404.getId(), true);
+        assertEquals(1, fetchCalls.get(), "强制核验应穿透本地 JD 实测原页");
+        assertTrue(forcedRes.linkInvalid());
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, forcedRes.snapshot().getJobAvailabilityStatus());
+        assertFalse(forcedRes.snapshot().isHasDirectDetailUrl());
+        assertEquals("https://i.zhaopin.com/schedule", forcedRes.snapshot().getExternalUrl());
+
+        // 3) 回归 #1：已确认 LINK_INVALID 后再点「标记已停招」和「取消手动归档」，绝不可洗回 ACTIVE 暴露 404 链接
+        h.syncService.markSnapshotsManualClosedForLocalJob("zhilian", local404.getId(), "用户手动标停招");
+        h.syncService.clearManualClosedAvailabilityForLocalJob("zhilian", local404.getId());
+        var afterArchiveRoundtrip = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().stream()
+                .filter(i -> key404.equals(i.getExternalJobKey())).findFirst().orElseThrow();
+        assertEquals(PlatformCommSyncService.AVAIL_LINK_INVALID, afterArchiveRoundtrip.getJobAvailabilityStatus(),
+                "已实证的 404/LINK_INVALID 证据不得被手动归档再取消归档洗回 ACTIVE");
+        assertFalse(afterArchiveRoundtrip.isHasDirectDetailUrl());
+        assertEquals("https://i.zhaopin.com/schedule", afterArchiveRoundtrip.getExternalUrl());
+    }
+
+    @Test
+    void forceReverifyExistingLocalJobUpdatesDetailOnlyWithoutUpsertSideEffects(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        LocalDateTime now = LocalDateTime.now().minusMinutes(5);
+        String zlKey = "CCL1530910270J40901860022";
+        String j51Key = "174563999";
+        String wpinKey = "wpin:998877";
+
+        BossJobDataEntity zlLocal = sampleJob(811L, "zhilian", zlKey, "清风测试科技", "运维工程师", "1.2-1.6万");
+        zlLocal.setJobUrl("https://www.zhaopin.com/jobdetail/" + zlKey + ".htm");
+        zlLocal.setJobDescription("原有智联 JD");
+        zlLocal.setDeliveryStatus("未投递");
+        BossJobDataEntity j51Local = sampleJob(174563999L, "job51", j51Key, "江南测试信息", "Java工程师", "1.5-2万");
+        j51Local.setJobUrl("https://jobs.51job.com/hangzhou/174563999.html");
+        j51Local.setJobDescription("原有 51job JD");
+        j51Local.setDeliveryStatus("未投递");
+        BossJobDataEntity wpinLocal = sampleJob(813L, "wpin", wpinKey, "桂聘测试科技", "运维专员", "8-10K");
+        wpinLocal.setJobUrl("https://www.wpinjobs.com/jobs/jobs-show-998877-.htm");
+        wpinLocal.setJobDescription("原有桂聘 JD");
+        wpinLocal.setDeliveryStatus("未投递");
+
+        h.registerPlatformJobs("zhilian", zlLocal);
+        h.registerPlatformJobs("job51", j51Local);
+        h.registerPlatformJobs("wpin", wpinLocal);
+
+        ZhilianService zhilianService = mock(ZhilianService.class);
+        com.zeqi.application.service.Job51Service job51Service = mock(com.zeqi.application.service.Job51Service.class);
+        com.zeqi.application.wpin.service.WpinService wpinService = mock(com.zeqi.application.wpin.service.WpinService.class);
+        ReflectionTestUtils.setField(h.syncService, "zhilianService", zhilianService);
+        ReflectionTestUtils.setField(h.syncService, "job51Service", job51Service);
+        ReflectionTestUtils.setField(h.syncService, "wpinService", wpinService);
+
+        ingest(h, new FetchedCommItem("zhilian", zlKey, zlKey, "清风测试科技", "运维工程师", "1.2-1.6万",
+                "王HR", "招聘经理", PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now, "刚刚", "https://www.zhaopin.com/jobdetail/" + zlKey + ".htm", "ZHILIAN_FEEDBACK"), now);
+        ingest(h, new FetchedCommItem("job51", j51Key, j51Key, "江南测试信息", "Java工程师", "1.5-2万",
+                "李HR", "HRBP", PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now, "刚刚", "https://jobs.51job.com/hangzhou/174563999.html", "JOB51_APPLY"), now);
+        ingest(h, new FetchedCommItem("wpin", wpinKey, wpinKey, "桂聘测试科技", "运维专员", "8-10K",
+                null, null, PlatformCommSyncService.COMM_APPLIED, "已投递", 0,
+                "已投递", false, now, "刚刚", "https://www.wpinjobs.com/jobs/jobs-show-998877-.htm", "WPIN_APPLY"), now);
+
+        Long zlSnapId = h.syncService.loadSnapshotFeed("zhilian", "ALL").items().getFirst().getId();
+        Long j51SnapId = h.syncService.loadSnapshotFeed("job51", "ALL").items().getFirst().getId();
+        Long wpinSnapId = h.syncService.loadSnapshotFeed("wpin", "ALL").items().getFirst().getId();
+
+        h.detailFetcher = () -> new FetchedJobDetail(
+                PlatformCommFetcher.STATUS_SUCCESS, "ok", zlKey, null,
+                "运维工程师", "清风测试科技", "1.2-1.6万", "杭州", "3-5年", "本科",
+                "互联网", "100-499人", "A轮", "杭州市滨江区", "王HR", "招聘经理",
+                "今日活跃", "更新后的智联完整 JD", "[\"五险一金\"]",
+                "https://www.zhaopin.com/jobdetail/" + zlKey + ".htm");
+        h.syncService.enrichSnapshotJobDetail(zlSnapId, true);
+        verify(zhilianService).updateDetailFields(eq(811L), eq("更新后的智联完整 JD"), eq("杭州市滨江区"),
+                isNull(), eq("王HR"), eq("招聘经理"), eq("[\"五险一金\"]"), eq("A轮"), eq("互联网"), eq("100-499人"));
+        verify(zhilianService, never()).upsertObservedJob(any(), any(), anyBoolean());
+
+        h.detailFetcher = () -> new FetchedJobDetail(
+                PlatformCommFetcher.STATUS_SUCCESS, "ok", j51Key, null,
+                "Java工程师", "江南测试信息", "1.5-2万", "杭州-萧山区", "3-4年", "本科",
+                "软件", "500-999人", null, "杭州市萧山区", "李HR", "HRBP",
+                "今日活跃", "更新后的 51job 完整 JD", "[\"Java\"]",
+                "https://jobs.51job.com/hangzhou/174563999.html");
+        h.syncService.enrichSnapshotJobDetail(j51SnapId, true);
+        verify(job51Service).updateDetailFields(eq(174563999L), eq("更新后的 51job 完整 JD"), eq("杭州市萧山区"),
+                isNull(), eq("[\"Java\"]"), eq("https://jobs.51job.com/hangzhou/174563999.html"),
+                eq("1.5-2万"), eq("杭州-萧山区"), eq("李HR"), eq("HRBP"), eq("今日活跃"));
+        verify(job51Service, never()).upsertObservedJob(any(), any(), anyBoolean());
+
+        h.detailFetcher = () -> new FetchedJobDetail(
+                PlatformCommFetcher.STATUS_SUCCESS, "ok", "998877", null,
+                "运维专员", "桂聘测试科技", "8-10K", "南宁", "1-3年", "大专",
+                "信息服务", "50-99人", null, "南宁市青秀区", null, null,
+                "今日活跃", "更新后的桂聘完整 JD", "[\"双休\"]",
+                "https://www.wpinjobs.com/jobs/jobs-show-998877-.htm");
+        h.syncService.enrichSnapshotJobDetail(wpinSnapId, true);
+        verify(wpinService).fillMissingFavoriteJobDetail(eq(813L), any(FetchedJobDetail.class));
+        verify(wpinService, never()).upsertJob(any(), anyBoolean(), anyList(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pageOpenAutoSyncDefersDuringRealColdStartAndIsolatesPerPlatformTransientRetries(@TempDir Path tempDir) throws Exception {
+        // 1) 回归 #2：真实冷启动懒初始化时（未占浏览器槽位，isBrowserInUse=false，hasSavedSession 被 initializingPlatforms 短路为 false）
+        // 必须仍识别 persisted session 并顺延排队，绝不返回 NO_ELIGIBLE_PLATFORM 静默丢弃
+        Path coldInitDir = java.nio.file.Files.createDirectories(tempDir.resolve("cold-init"));
+        TestHarness hInit = createHarness(coldInitDir);
+        PlaywrightManager initPm = mock(PlaywrightManager.class);
+        when(initPm.isInitialized()).thenReturn(true);
+        when(initPm.isAnyPlatformInitializing()).thenReturn(true);
+        when(initPm.getInitializingPlatforms()).thenReturn(Set.of("51job"));
+        when(initPm.isLoggedIn("51job")).thenReturn(false);
+        when(initPm.hasSavedSession("51job")).thenReturn(false);
+        when(initPm.hasPersistedSessionCookie("51job")).thenReturn(true);
+        hInit.syncService.setCommFetcher(new PlaywrightPlatformCommFetcher(initPm));
+        hInit.syncService.saveAutoSyncConfig(CommAutoSyncConfigDto.builder()
+                .syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(15).avoidInterruptingUser(true).build());
+        var freeCoordinator = new com.zeqi.worker.scheduler.PlatformMonitorCoordinator();
+        assertFalse(freeCoordinator.isBrowserInUse(), "冷唤醒前未占浏览器槽位");
+        var coldScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(hInit.syncService);
+        ReflectionTestUtils.setField(coldScheduler, "monitorCoordinator", freeCoordinator);
+        ReflectionTestUtils.setField(coldScheduler, "playwrightManager", initPm);
+        try {
+            var coldRes = coldScheduler.triggerOnPageOpenAsyncDetailed();
+            assertFalse(coldRes.triggered());
+            assertTrue(coldRes.deferred(), "未占槽位但平台处于懒初始化且本地有持久化凭证时必须顺延排队");
+            assertEquals("DEFERRED_BROWSER_BUSY", coldRes.reason());
+            assertTrue(coldScheduler.hasDeferredPageOpenSync());
+            assertTrue(String.valueOf(coldScheduler.getDeferredHint()).contains("抓岗浏览器当前正忙"));
+        } finally {
+            ReflectionTestUtils.invokeMethod(coldScheduler, "shutdown");
+        }
+
+        // 对照：无持久化凭证的首次登录初始化不应误顺延
+        when(initPm.hasPersistedSessionCookie("51job")).thenReturn(false);
+        var noCookieScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(hInit.syncService);
+        ReflectionTestUtils.setField(noCookieScheduler, "monitorCoordinator", freeCoordinator);
+        ReflectionTestUtils.setField(noCookieScheduler, "playwrightManager", initPm);
+        try {
+            var noCookieRes = noCookieScheduler.triggerOnPageOpenAsyncDetailed();
+            assertFalse(noCookieRes.deferred());
+            assertEquals("NO_ELIGIBLE_PLATFORM", noCookieRes.reason());
+        } finally {
+            ReflectionTestUtils.invokeMethod(noCookieScheduler, "shutdown");
+        }
+
+        // 2) 回归 #3：Boss 主标签页关闭但会话仍热态在线，CDP 后台页创建失败时应返回 BROWSER_BUSY 并走 30s 瞬时退避，绝不误判 NOT_LOGGED_IN 锁死整周期
+        Path bgBusyDir = java.nio.file.Files.createDirectories(tempDir.resolve("bg-tab-busy"));
+        TestHarness hBusy = createHarness(bgBusyDir);
+        PlaywrightManager busyPm = mock(PlaywrightManager.class);
+        when(busyPm.isInitialized()).thenReturn(true);
+        when(busyPm.isLoggedIn("boss")).thenReturn(true);
+        when(busyPm.isPlatformReady("boss")).thenReturn(false);
+        when(busyPm.callWithHotPlatformPage(eq("boss"), any())).thenReturn(Optional.empty());
+        when(busyPm.callWithHotReadOnlyTab(eq("boss"), any())).thenReturn(Optional.empty());
+        var hotFetcher = new PlaywrightPlatformCommFetcher(busyPm);
+        FetchedCommBatch bgUnavailable = hotFetcher.fetchPlatformCommHot("boss");
+        assertEquals(PlatformCommFetcher.STATUS_BROWSER_BUSY, bgUnavailable.status(),
+                "已登录热态下后台临时页暂不可用必须返回 BROWSER_BUSY，而非 SKIPPED_NOT_LOGGED_IN");
+        hBusy.syncService.setCommFetcher(hotFetcher);
+        hBusy.syncService.setCooldownSecondsForTest(0L);
+        assertNull(hBusy.syncService.syncPlatformsQuietAuto(List.of("boss"), 30, "进页自动补拉"));
+        assertEquals(30L, hBusy.syncService.consumeRecentTransientRetryDelaySeconds("boss"),
+                "后台页不可用应进入 30 秒瞬时退避");
+        assertEquals("FAILURE_BACKOFF",
+                hBusy.syncService.inspectAutoSyncEligibility(List.of("boss"), 30).skippedReasons().get("boss"),
+                "不应写入整周期 WITHIN_INTERVAL 锁死 30 分钟");
+
+        // 3) 回归 #5 + #6：瞬时失败提示不误报“用户正在操作浏览器”，且跨平台进页触发绝不误杀其他平台的退避重试任务
+        Path multiDir = java.nio.file.Files.createDirectories(tempDir.resolve("multi-retry"));
+        TestHarness hMulti = createHarness(multiDir);
+        PlatformCommFetcher multiFetcher = mock(PlatformCommFetcher.class);
+        when(multiFetcher.isPlatformLoggedIn("boss")).thenReturn(true);
+        when(multiFetcher.isPlatformHot("boss")).thenReturn(true);
+        when(multiFetcher.fetchPlatformCommHot("boss"))
+                .thenReturn(FetchedCommBatch.error("boss", "net::ERR_NETWORK_CHANGED"));
+        when(multiFetcher.isPlatformLoggedIn("job51")).thenReturn(false);
+        when(multiFetcher.isPlatformHot("job51")).thenReturn(false);
+        hMulti.syncService.setCommFetcher(multiFetcher);
+        hMulti.syncService.setCooldownSecondsForTest(0L);
+        hMulti.syncService.saveAutoSyncConfig(CommAutoSyncConfigDto.builder()
+                .syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(15).avoidInterruptingUser(false).build());
+
+        var multiScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(hMulti.syncService);
+        try {
+            var r1 = multiScheduler.triggerOnPageOpenAsyncDetailed();
+            assertTrue(r1.triggered());
+            long deadline = System.currentTimeMillis() + 3000L;
+            while (System.currentTimeMillis() < deadline && !multiScheduler.hasDeferredPageOpenSync()) {
+                Thread.sleep(25L);
+            }
+            assertTrue(multiScheduler.hasDeferredPageOpenSync());
+            String hint = multiScheduler.getDeferredHint();
+            assertNotNull(hint);
+            assertTrue(hint.contains("波动") || hint.contains("自动重试"), "瞬时失败提示应如实说明波动重试：" + hint);
+            assertFalse(hint.contains("正在招聘浏览器中编辑或浏览"), "未开防打扰/未操作浏览器时绝不可误报用户活跃：" + hint);
+
+            Map<String, java.util.concurrent.ScheduledFuture<?>> pending =
+                    (Map<String, java.util.concurrent.ScheduledFuture<?>>) ReflectionTestUtils.getField(multiScheduler, "pendingAfterScan");
+            assertNotNull(pending);
+            var bossRetryFuture = pending.get("__PAGE_OPEN_RETRY__:boss");
+            assertNotNull(bossRetryFuture, "Boss 瞬时失败应挂在专属平台重试 key 下");
+            assertFalse(bossRetryFuture.isCancelled());
+
+            // 随后 51job 变为可用并进页成功，绝不能取消 Boss 的待重试任务
+            when(multiFetcher.isPlatformLoggedIn("job51")).thenReturn(true);
+            when(multiFetcher.isPlatformHot("job51")).thenReturn(true);
+            when(multiFetcher.fetchPlatformCommHot("job51"))
+                    .thenReturn(new FetchedCommBatch("job51", PlatformCommFetcher.STATUS_SUCCESS, "ok", 0, List.of()));
+            var r2 = multiScheduler.triggerOnPageOpenAsyncDetailed();
+            assertTrue(r2.triggered());
+            assertEquals(List.of("job51"), r2.eligiblePlatforms());
+            long waitJob51 = System.currentTimeMillis() + 3000L;
+            while (System.currentTimeMillis() < waitJob51 && multiScheduler.isAutoSyncRunning()) {
+                Thread.sleep(25L);
+            }
+            assertFalse(bossRetryFuture.isCancelled(), "51job 进页补拉成功绝不可取消 Boss 尚未到期的退避重试");
+            assertTrue(multiScheduler.hasDeferredPageOpenSync(), "Boss 仍在退避重试中时仍应保持待补拉标记");
+        } finally {
+            ReflectionTestUtils.invokeMethod(multiScheduler, "shutdown");
+        }
+
+        // 4) 回归 #5b：同轮 Boss（30s）与智联（180s）同时瞬时失败时，分别挂独立平台重试 key 且延迟互不覆盖
+        Path dualDir = java.nio.file.Files.createDirectories(tempDir.resolve("dual-backoff"));
+        TestHarness hDual = createHarness(dualDir);
+        PlatformCommFetcher dualFetcher = mock(PlatformCommFetcher.class);
+        when(dualFetcher.isPlatformLoggedIn("boss")).thenReturn(true);
+        when(dualFetcher.isPlatformHot("boss")).thenReturn(true);
+        when(dualFetcher.isPlatformLoggedIn("zhilian")).thenReturn(true);
+        when(dualFetcher.isPlatformHot("zhilian")).thenReturn(true);
+        when(dualFetcher.fetchPlatformCommHot("boss"))
+                .thenReturn(FetchedCommBatch.error("boss", "net::ERR_TIMED_OUT"));
+        when(dualFetcher.fetchPlatformCommHot("zhilian"))
+                .thenReturn(FetchedCommBatch.error("zhilian", "net::ERR_TIMED_OUT"));
+        hDual.syncService.setCommFetcher(dualFetcher);
+        hDual.syncService.setCooldownSecondsForTest(0L);
+        hDual.syncService.saveAutoSyncConfig(CommAutoSyncConfigDto.builder()
+                .syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(15).avoidInterruptingUser(false).build());
+        // 预设智联已连续失败 1 次，使本轮退避升至 180s，而 Boss 为首次失败 30s
+        Map<String, Integer> failCounts =
+                (Map<String, Integer>) ReflectionTestUtils.getField(hDual.syncService, "consecutiveAutoTransientFailures");
+        assertNotNull(failCounts);
+        failCounts.put("zhilian", 1);
+
+        var dualScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(hDual.syncService);
+        try {
+            var dualRes = dualScheduler.triggerOnPageOpenAsyncDetailed();
+            assertTrue(dualRes.triggered());
+            Map<String, java.util.concurrent.ScheduledFuture<?>> dualPending =
+                    (Map<String, java.util.concurrent.ScheduledFuture<?>>) ReflectionTestUtils.getField(dualScheduler, "pendingAfterScan");
+            assertNotNull(dualPending);
+            long dualDeadline = System.currentTimeMillis() + 3000L;
+            while (System.currentTimeMillis() < dualDeadline
+                    && (!dualPending.containsKey("__PAGE_OPEN_RETRY__:boss")
+                    || !dualPending.containsKey("__PAGE_OPEN_RETRY__:zhilian"))) {
+                Thread.sleep(25L);
+            }
+            var fBoss = dualPending.get("__PAGE_OPEN_RETRY__:boss");
+            var fZl = dualPending.get("__PAGE_OPEN_RETRY__:zhilian");
+            assertNotNull(fBoss, "Boss 应拥有独立进页退避重试任务");
+            assertNotNull(fZl, "智联应拥有独立进页退避重试任务");
+            long bossSec = fBoss.getDelay(java.util.concurrent.TimeUnit.SECONDS);
+            long zlSec = fZl.getDelay(java.util.concurrent.TimeUnit.SECONDS);
+            assertTrue(bossSec > 0 && bossSec <= 35, "Boss 首次瞬断退避应约为 30s，实际=" + bossSec);
+            assertTrue(zlSec >= 120 && zlSec <= 185, "智联连续第 2 次瞬断退避应约为 180s，实际=" + zlSec);
+        } finally {
+            ReflectionTestUtils.invokeMethod(dualScheduler, "shutdown");
+        }
+    }
+
+    @Test
+    void pageOpenAutoSyncDefersDuringLazyInitOrConcurrentCasAndRetriesTransientFailure(@TempDir Path tempDir) throws Exception {
+        // 1) 浏览器忙碌且正在懒初始化目标平台（eligible 暂为空）-> 必须排队顺延而非直接丢弃
+        PlatformCommSyncService sync = mock(PlatformCommSyncService.class);
+        when(sync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(15).avoidInterruptingUser(true).build());
+        when(sync.isSyncRunning()).thenReturn(false);
+        when(sync.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of());
+        var coordinator = new com.zeqi.worker.scheduler.PlatformMonitorCoordinator();
+        assertTrue(coordinator.tryAcquireBrowserSlot("job51"));
+        var pm = mock(com.zeqi.worker.manager.PlaywrightManager.class);
+        when(pm.isAnyPlatformInitializing()).thenReturn(true);
+
+        var initScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(sync);
+        ReflectionTestUtils.setField(initScheduler, "monitorCoordinator", coordinator);
+        ReflectionTestUtils.setField(initScheduler, "playwrightManager", pm);
+        try {
+            var res = initScheduler.triggerOnPageOpenAsyncDetailed();
+            assertFalse(res.triggered());
+            assertTrue(res.deferred(), "平台正在懒初始化导致浏览器忙碌时必须顺延排队");
+            assertEquals("DEFERRED_BROWSER_BUSY", res.reason());
+            assertTrue(initScheduler.hasDeferredPageOpenSync());
+        } finally {
+            coordinator.releaseBrowserSlot("job51");
+            ReflectionTestUtils.invokeMethod(initScheduler, "shutdown");
+        }
+
+        // 2) autoTaskActive CAS 竞争失败 -> 必须顺延排队并返回明确原因，不得静默丢弃
+        PlatformCommSyncService casSync = mock(PlatformCommSyncService.class);
+        when(casSync.loadAutoSyncConfig()).thenReturn(CommAutoSyncConfigDto.builder()
+                .syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(15).avoidInterruptingUser(false).build());
+        when(casSync.isSyncRunning()).thenReturn(false);
+        when(casSync.findEligibleAutoSyncPlatforms(isNull(), eq(15))).thenReturn(List.of("boss"));
+        var casScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(casSync);
+        ((java.util.concurrent.atomic.AtomicBoolean) ReflectionTestUtils.getField(casScheduler, "autoTaskActive")).set(true);
+        try {
+            var res = casScheduler.triggerOnPageOpenAsyncDetailed();
+            assertFalse(res.triggered());
+            assertTrue(res.deferred(), "并发自动同步占用 autoTaskActive 时必须顺延排队");
+            assertEquals("DEFERRED_CONCURRENT_AUTO_SYNC", res.reason());
+            assertTrue(casScheduler.hasDeferredPageOpenSync());
+        } finally {
+            ReflectionTestUtils.invokeMethod(casScheduler, "shutdown");
+        }
+
+        // 3) 真实服务遇到瞬时网络失败 -> 暴露 30s 首次退避且调度器不吞成 DONE
+        TestHarness h = createHarness(tempDir);
+        PlatformCommFetcher flakyFetcher = mock(PlatformCommFetcher.class);
+        when(flakyFetcher.isPlatformLoggedIn("job51")).thenReturn(true);
+        when(flakyFetcher.isPlatformHot("job51")).thenReturn(true);
+        when(flakyFetcher.fetchPlatformCommHot("job51"))
+                .thenReturn(PlatformCommFetcher.FetchedCommBatch.error("job51", "net::ERR_INTERNET_DISCONNECTED"));
+        h.syncService.setCommFetcher(flakyFetcher);
+        h.syncService.setCooldownSecondsForTest(0L);
+        h.syncService.saveAutoSyncConfig(CommAutoSyncConfigDto.builder()
+                .syncOnPageOpen(true).periodicEnabled(true).intervalMinutes(15).avoidInterruptingUser(false).build());
+
+        var retryScheduler = new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler(h.syncService);
+        try {
+            var res = retryScheduler.triggerOnPageOpenAsyncDetailed();
+            assertTrue(res.triggered());
+            assertEquals("TRIGGERED", res.reason());
+            long deadline = System.currentTimeMillis() + 3000L;
+            while (System.currentTimeMillis() < deadline && !retryScheduler.hasDeferredPageOpenSync()) {
+                Thread.sleep(25L);
+            }
+            assertTrue(retryScheduler.hasDeferredPageOpenSync(), "瞬时网络失败不得被调度器吞成 DONE，必须按退避排队重试");
+        } finally {
+            ReflectionTestUtils.invokeMethod(retryScheduler, "shutdown");
+        }
+
+        // 4) 热态口径（选项 1）：浏览器运行且已登录即视为热态（即使主标签页已关闭），待命未登录平台绝不放行
+        var livePm = mock(com.zeqi.worker.manager.PlaywrightManager.class);
+        when(livePm.isInitialized()).thenReturn(true);
+        when(livePm.isLoggedIn("boss")).thenReturn(true);
+        when(livePm.isPlatformReady("boss")).thenReturn(false);
+        when(livePm.isLoggedIn("zhilian")).thenReturn(false);
+        var realFetcher = new com.zeqi.worker.comm.PlaywrightPlatformCommFetcher(livePm);
+        assertTrue(realFetcher.isPlatformHot("boss"), "浏览器运行且已登录时，关掉主标签页仍应保持自动只读热态");
+        assertFalse(realFetcher.isPlatformHot("zhilian"), "待命未登录平台绝不可被自动拉取唤醒");
+    }
+
     private static BossJobDataEntity sampleJob(long id, String platform, String encryptId, String company, String title, String salary) {
         BossJobDataEntity j = new BossJobDataEntity();
         j.setId(id);

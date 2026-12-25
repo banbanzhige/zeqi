@@ -471,16 +471,28 @@ function CommReplyAdvisorEditor({
               {copied ? <Check className="mr-1 h-3.5 w-3.5 text-emerald-600" /> : <Copy className="mr-1 h-3.5 w-3.5" />}
               {copied ? '已复制' : '一键复制话术'}
             </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => void handleOpenChat()}
-              title="在择栖专用窗口打开原聊天页（保持登录态不顶号，日常沟通也推荐手机 APP）"
-              className="h-8 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
-            >
-              <ExternalLink className="mr-1 h-3.5 w-3.5" />
-              在择栖专用窗口打开原聊天页
-            </Button>
+            {(() => {
+              const targetUrl = (snapshot.chatUrl || snapshot.externalUrl || '').trim()
+              const isBossListFallback =
+                snapshot.platform === 'boss' &&
+                /^https?:\/\/(?:www\.)?zhipin\.com\/web\/geek\/chat\/?$/i.test(targetUrl)
+              return (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void handleOpenChat()}
+                  title={
+                    isBossListFallback
+                      ? '该历史记录暂缺招聘者直达编号，将在择栖专用窗口打开 Boss 聊天列表'
+                      : '在择栖专用窗口打开原聊天页（保持登录态不顶号，日常沟通也推荐手机 APP）'
+                  }
+                  className="h-8 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
+                >
+                  <ExternalLink className="mr-1 h-3.5 w-3.5" />
+                  {isBossListFallback ? '在择栖专用窗口打开聊天列表' : '在择栖专用窗口打开原聊天页'}
+                </Button>
+              )
+            })()}
           </div>
         </div>
       </div>

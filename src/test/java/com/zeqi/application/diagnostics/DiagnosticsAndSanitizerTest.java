@@ -205,6 +205,7 @@ class DiagnosticsAndSanitizerTest {
         Files.writeString(dataRoot.resolve("logs/zeqi.log"),
                 """
                 2026-12-10T09:00:00.000+08:00 INFO 2344 --- [zeqi] [main] c.z.w.m.PlaywrightManager : 浏览器正在运行
+                2026-12-10T09:00:00.500+08:00 INFO 2344 --- [zeqi] [main] c.z.w.s.PlatformCommAutoSyncScheduler : [offers-auto-sync] 进页触发（源=page_open）：已延迟到空闲后重试（reason=DEFERRED_BROWSER_BUSY_INIT）
                 2026-12-10T09:00:01.000+08:00 WARN 2344 --- [zeqi] [main] c.z.w.m.PlaywrightManager : Cookie: wt2=topsecret123; 手机号：13987654321; sk-secretkey999999999999
                 2026-12-10T09:00:02.000+08:00 INFO 2344 --- [zeqi] [main] c.z.w.m.PlaywrightManager : company=机密甲方有限公司, job=岗位标记, title=标题标记
                 2026-12-10T09:00:03.000+08:00 INFO 2344 --- [zeqi] [main] c.z.a.s.s.UserResumeService : fileName=个人简历标记.pdf
@@ -268,6 +269,8 @@ class DiagnosticsAndSanitizerTest {
         );
         String allContent = String.join("\n", entries.values());
         assertTrue(entries.get("zeqi-sanitized-tail.log").contains("浏览器正在运行"));
+        assertTrue(entries.get("zeqi-sanitized-tail.log").contains("[offers-auto-sync]"));
+        assertTrue(entries.get("zeqi-sanitized-tail.log").contains("DEFERRED_BROWSER_BUSY_INIT"));
         assertTrue(entries.get("launcher-sanitized-tail.log").contains("启动器已收到后端日志"));
         assertTrue(new ObjectMapper().readTree(entries.get("diagnostics-report.json")).path("checks").isArray());
         for (String forbidden : List.of(

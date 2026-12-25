@@ -46,6 +46,35 @@ const CONTROLLED_COMMERCIAL_DOMAINS = [
 ]
 
 export const RESEARCH_CHECK_PLATFORM = 'research_check'
+export type ResearchCheckBrowserMode = 'controlled' | 'system'
+export const RESEARCH_CHECK_BROWSER_MODE_KEY = 'zeqi_research_check_browser_mode'
+export const RESEARCH_CHECK_BROWSER_MODE_EVENT = 'zeqi:research-check-browser-mode-change'
+
+export function getResearchCheckBrowserMode(): ResearchCheckBrowserMode {
+  if (typeof window === 'undefined') return 'controlled'
+  try {
+    return window.localStorage.getItem(RESEARCH_CHECK_BROWSER_MODE_KEY) === 'system'
+      ? 'system'
+      : 'controlled'
+  } catch {
+    return 'controlled'
+  }
+}
+
+export function setResearchCheckBrowserMode(mode: ResearchCheckBrowserMode): void {
+  if (typeof window === 'undefined') return
+  const normalized: ResearchCheckBrowserMode = mode === 'system' ? 'system' : 'controlled'
+  try {
+    window.localStorage.setItem(RESEARCH_CHECK_BROWSER_MODE_KEY, normalized)
+  } catch {
+    // 忽略受限环境存储异常
+  }
+  try {
+    window.dispatchEvent(new CustomEvent(RESEARCH_CHECK_BROWSER_MODE_EVENT, { detail: normalized }))
+  } catch {
+    // 忽略事件派发异常
+  }
+}
 
 const RESEARCH_CHECK_RULES: ReadonlyArray<{
   origin: string
@@ -373,7 +402,8 @@ export async function openResearchCheckInControlledBrowser(
 
 /**
  * 绑定到「一键核查」`<a href={url} target="_blank">` 的点击事件：
- * 普通左键点击收口到择栖受控浏览器只读通道；按住 Ctrl / Cmd / Shift 或中键时保留用户显式用系统浏览器打开。
+ * 默认收口到择栖受控浏览器只读通道（内置窗口登录一次可持久记住）；若用户切换为「系统浏览器」偏好，
+ * 或按住 Ctrl / Cmd / Shift / 中键点击，则在严格通过核查白名单校验后走系统默认浏览器打开。
  */
 export function handleControlledResearchLinkClick(
   event: {
@@ -387,7 +417,8 @@ export function handleControlledResearchLinkClick(
   },
   url?: string | null,
   siteLabel?: string,
-  stopPropagation = false
+  stopPropagation = false,
+  browserMode?: ResearchCheckBrowserMode
 ): void {
   if (!url) return
   if (stopPropagation) {
@@ -403,5 +434,14 @@ export function handleControlledResearchLinkClick(
     return
   }
   event.preventDefault()
+  const effectiveMode = browserMode ?? getResearchCheckBrowserMode()
+  if (effectiveMode === 'system') {
+    if (!isAllowedResearchCheckUrl(url)) {
+      showControlledNotice('该核查链接不在核查白名单内，已拦截打开')
+      return
+    }
+    openInUserBrowser(url)
+    return
+  }
   void openResearchCheckInControlledBrowser(url, siteLabel)
 }

@@ -6,6 +6,7 @@ import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { handleControlledJobLinkClick } from "@/lib/controlled-browser"
+import { filterRedundantJobLabels, formatJobLocationDisplay } from "@/lib/job-meta-display"
 import {
   Activity,
   AlertTriangle,
@@ -374,6 +375,7 @@ export default function BossJobDetailDrawer({
   onMarkDelivered,
   onUnmarkDelivered,
   originalJobUrl,
+  originalJobUrlFallback = false,
   onFetchOriginalJd,
   fetchingOriginalJd = false,
   originalJdError,
@@ -410,6 +412,7 @@ export default function BossJobDetailDrawer({
   onMarkDelivered?: (job: BossJob) => void
   onUnmarkDelivered?: (job: BossJob) => void
   originalJobUrl?: string
+  originalJobUrlFallback?: boolean
   onFetchOriginalJd?: () => void
   fetchingOriginalJd?: boolean
   originalJdError?: string | null
@@ -731,7 +734,13 @@ export default function BossJobDetailDrawer({
               </Link>
             </Tooltip>
             {originalJobUrl && (
-              <Tooltip content={`在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`}>
+              <Tooltip
+                content={
+                  originalJobUrlFallback
+                    ? `原岗链接已失效或已停招，将在择栖专用窗口打开${platformDesc.shortLabel}求职进展/聊天页核对`
+                    : `在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`
+                }
+              >
                 <a
                   href={originalJobUrl}
                   target="_blank"
@@ -739,7 +748,7 @@ export default function BossJobDetailDrawer({
                   onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
                   className="inline-flex h-7 items-center gap-1 rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 text-xs text-muted-foreground hover:border-blue-400 hover:text-blue-600 transition-colors"
                 >
-                  <span>原页</span>
+                  <span>{originalJobUrlFallback ? "去平台核对" : "原页"}</span>
                   <ExternalLink className="h-3 w-3" />
                 </a>
               </Tooltip>
@@ -925,7 +934,7 @@ export default function BossJobDetailDrawer({
           <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
               <MapPin className="h-3 w-3 text-blue-500" />
-              {job.district && job.district !== job.location ? `${job.location || ""} · ${job.district}` : job.location || "-"}
+              {formatJobLocationDisplay(job.location, job.district, job.experience, job.degree)}
             </span>
             {job.experience && (
               <span className="rounded-full bg-slate-100 dark:bg-white/10 px-2.5 py-0.5 text-foreground/85">
@@ -1184,20 +1193,29 @@ export default function BossJobDetailDrawer({
                 </div>
               )}
 
-              {/* Boss 岗位标签 */}
-              {job.jobLabels && job.jobLabels.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] text-muted-foreground">岗位标签：</span>
-                  {job.jobLabels.map((lbl, i) => (
-                    <span
-                      key={i}
-                      className="rounded border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 px-2 py-0.5 text-[11px] text-foreground/80"
-                    >
-                      {lbl}
-                    </span>
-                  ))}
-                </div>
-              )}
+              {/* 岗位标签（过滤与经验/学历/地点重复的元信息，避免双显） */}
+              {(() => {
+                const displayLabels = filterRedundantJobLabels(job.jobLabels, {
+                  experience: job.experience,
+                  degree: job.degree,
+                  location: job.location,
+                  district: job.district,
+                })
+                if (displayLabels.length === 0) return null
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-muted-foreground">岗位标签：</span>
+                    {displayLabels.map((lbl, i) => (
+                      <span
+                        key={i}
+                        className="rounded border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 px-2 py-0.5 text-[11px] text-foreground/80"
+                      >
+                        {lbl}
+                      </span>
+                    ))}
+                  </div>
+                )
+              })()}
 
               {/* 央国企公告拆岗 / 附件岗位表按简历一键筛岗 */}
               {platform === "soe" && (
@@ -1235,16 +1253,36 @@ export default function BossJobDetailDrawer({
                       }
                     />
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => copyText("jd", job.jobDescription)}
-                    disabled={!job.jobDescription}
-                    className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
-                  >
-                    {copiedField === "jd" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copiedField === "jd" ? "已复制" : "复制 JD"}
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    {jdRendered && onFetchOriginalJd && (
+                      <Tooltip content="按需只读访问原岗页面一次，核验是否仍在招或链接是否失效（404 将自动回退平台进展页）">
+                        <button
+                          type="button"
+                          onClick={onFetchOriginalJd}
+                          disabled={fetchingOriginalJd}
+                          className="inline-flex items-center gap-1 font-medium text-muted-foreground hover:text-primary disabled:opacity-45 cursor-pointer"
+                        >
+                          {fetchingOriginalJd && <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />}
+                          {fetchingOriginalJd ? "核验中..." : "核验原页"}
+                        </button>
+                      </Tooltip>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => copyText("jd", job.jobDescription)}
+                      disabled={!job.jobDescription}
+                      className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-40"
+                    >
+                      {copiedField === "jd" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copiedField === "jd" ? "已复制" : "复制 JD"}
+                    </button>
+                  </div>
                 </div>
+                {jdRendered && originalJdError && (
+                  <p role="status" className="text-xs text-amber-700 dark:text-amber-300">
+                    {originalJdError}
+                  </p>
+                )}
                 {jdRendered ? (
                   jdRendered
                 ) : (
@@ -1802,15 +1840,15 @@ export default function BossJobDetailDrawer({
                         </Button>
                       )
                     )}
-                    {(originalJobUrl || job.jobUrl) && (
+                    {(originalJobUrlFallback ? originalJobUrl : (originalJobUrl || job.jobUrl)) && (
                       <Button asChild size="sm" className="h-8 px-3.5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0">
                         <a
-                          href={originalJobUrl || job.jobUrl || undefined}
+                          href={(originalJobUrlFallback ? originalJobUrl : (originalJobUrl || job.jobUrl)) || undefined}
                           target="_blank"
                           rel="noopener noreferrer"
-                          onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl || job.jobUrl, platform)}
+                          onClick={(e) => handleControlledJobLinkClick(e, originalJobUrlFallback ? originalJobUrl : (originalJobUrl || job.jobUrl), platform)}
                         >
-                          {platformDesc.externalLinkFallbackLabel} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                          {originalJobUrlFallback ? "去平台核对" : platformDesc.externalLinkFallbackLabel} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
                         </a>
                       </Button>
                     )}
@@ -1970,9 +2008,13 @@ export default function BossJobDetailDrawer({
                           target="_blank"
                           rel="noopener noreferrer"
                           onClick={(e) => handleControlledJobLinkClick(e, originalJobUrl, platform)}
-                          title={`在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`}
+                          title={
+                            originalJobUrlFallback
+                              ? `原岗链接已失效或已停招，将在择栖专用窗口打开${platformDesc.shortLabel}求职进展/聊天页核对`
+                              : `在择栖专用窗口中打开${platformDesc.shortLabel}原页（保持登录态不顶号）`
+                          }
                         >
-                          去原平台查看 <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
+                          {originalJobUrlFallback ? "去平台核对" : "去原平台查看"} <ExternalLink aria-hidden="true" className="ml-1 h-3.5 w-3.5" />
                         </a>
                       </Button>
                     )}

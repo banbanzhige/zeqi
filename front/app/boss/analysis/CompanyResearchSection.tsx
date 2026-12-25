@@ -5,7 +5,14 @@ import { Award, Building2, ChevronDown, ChevronUp, ExternalLink, Loader2, Messag
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { API_BASE } from "@/lib/api"
-import { handleControlledResearchLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
+import {
+  getResearchCheckBrowserMode,
+  handleControlledResearchLinkClick,
+  openInControlledBrowser,
+  RESEARCH_CHECK_BROWSER_MODE_EVENT,
+  setResearchCheckBrowserMode,
+  type ResearchCheckBrowserMode,
+} from "@/lib/controlled-browser"
 import type { CompanySnapshot, EvidenceItem } from "./AiDeepReportPanel"
 
 function isZhilianDomain(url?: string | null): boolean {
@@ -99,6 +106,9 @@ export default function CompanyResearchSection({
   const [confirmClearOpen, setConfirmClearOpen] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
   const [samplesExpanded, setSamplesExpanded] = useState(false)
+  const [checkBrowserMode, setCheckBrowserMode] = useState<ResearchCheckBrowserMode>("controlled")
+  const [quickCheckHint, setQuickCheckHint] = useState<string | null>(null)
+  const quickCheckHintTimerRef = useRef<number | null>(null)
   const activeScopeRef = useRef(scopeKey)
   activeScopeRef.current = scopeKey
   const editingRef = useRef(editing)
@@ -106,11 +116,82 @@ export default function CompanyResearchSection({
   const previousNotesRef = useRef(effectiveNotes)
 
   useEffect(() => {
+    setCheckBrowserMode(getResearchCheckBrowserMode())
+    const handleModeSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<ResearchCheckBrowserMode>).detail
+      setCheckBrowserMode(detail === "system" ? "system" : getResearchCheckBrowserMode())
+    }
+    window.addEventListener(RESEARCH_CHECK_BROWSER_MODE_EVENT, handleModeSync)
+    return () => {
+      window.removeEventListener(RESEARCH_CHECK_BROWSER_MODE_EVENT, handleModeSync)
+      if (quickCheckHintTimerRef.current != null) {
+        window.clearTimeout(quickCheckHintTimerRef.current)
+      }
+    }
+  }, [])
+
+  const showQuickCheckHint = (text: string) => {
+    setQuickCheckHint(text)
+    if (quickCheckHintTimerRef.current != null) {
+      window.clearTimeout(quickCheckHintTimerRef.current)
+    }
+    quickCheckHintTimerRef.current = window.setTimeout(() => {
+      quickCheckHintTimerRef.current = null
+      setQuickCheckHint(null)
+    }, 6500)
+  }
+
+  const handleToggleCheckBrowserMode = (mode: ResearchCheckBrowserMode) => {
+    setCheckBrowserMode(mode)
+    setResearchCheckBrowserMode(mode)
+  }
+
+  const handleQuickCheckClick = (
+    event: React.MouseEvent<HTMLAnchorElement>,
+    lnk: { label: string; href: string }
+  ) => {
+    const brandCore = extractBrandCore(effectiveCompany)
+    const willUseControlled =
+      checkBrowserMode === "controlled" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.button === 0
+    if (willUseControlled && lnk.label === "小红书" && brandCore) {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard
+          .writeText(brandCore)
+          .then(() => {
+            showQuickCheckHint(
+              `已复制「${brandCore}」：若小红书未登录跳转首页，扫码后直接粘贴搜索即可（也可右侧切「系统浏览器」复用日常登录态）`
+            )
+          })
+          .catch(() => {
+            showQuickCheckHint(
+              `若小红书未登录跳转首页，登录后搜索「${brandCore}」即可（也可右侧切「系统浏览器」复用日常登录态）`
+            )
+          })
+      } else {
+        showQuickCheckHint(
+          `若小红书未登录跳转首页，登录后搜索「${brandCore}」即可（也可右侧切「系统浏览器」复用日常登录态）`
+        )
+      }
+    }
+    handleControlledResearchLinkClick(event, lnk.href, lnk.label, false, checkBrowserMode)
+  }
+
+  useEffect(() => {
     setDraft(effectiveNotes)
     setEditing(false)
     setSaving(false)
     setErrorText(null)
     setSamplesExpanded(false)
+    setQuickCheckHint(null)
+    if (quickCheckHintTimerRef.current != null) {
+      window.clearTimeout(quickCheckHintTimerRef.current)
+      quickCheckHintTimerRef.current = null
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeKey])
 
@@ -487,37 +568,79 @@ export default function CompanyResearchSection({
         </div>
       )}
 
-      {/* 快捷外链核查条（直达封闭社区 / 工商公开搜索，默认收口至择栖受控窗口只读通道） */}
+      {/* 快捷外链核查条（直达封闭社区 / 工商公开搜索，默认收口至择栖内置窗口并支持一键切系统浏览器） */}
       {quickLinks.length > 0 && (
-        <div className="pt-1.5 border-t border-slate-200/60 dark:border-white/10 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
-            <span className="inline-flex items-center gap-1">
-              <span>一键核查：</span>
-              <InfoTip content="默认在择栖专用窗口以只读方式打开这 4 个官方搜索页，避免在日常浏览器留下求职搜索记录；若需复用日常浏览器登录态，可按住 Ctrl 点击或按提示切换系统浏览器。" />
-            </span>
-            {quickLinks.map((lnk) => (
-              <a
-                key={lnk.label}
-                href={lnk.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => handleControlledResearchLinkClick(e, lnk.href, lnk.label)}
-                className="inline-flex items-center gap-0.5 rounded-md border border-slate-200/80 dark:border-white/10 bg-white/90 dark:bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-medium text-foreground/85 hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-300 transition-colors"
+        <div className="pt-1.5 border-t border-slate-200/60 dark:border-white/10 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1">
+                <span>一键核查：</span>
+                <InfoTip content="默认在择栖内置专用窗口以只读方式打开（登录一次可自动记住，避免在日常浏览器留下求职搜索记录）；若想直接复用日常浏览器的知乎/小红书/脉脉/企查查登录态，可点右侧切到「系统浏览器」。" />
+              </span>
+              {quickLinks.map((lnk) => (
+                <a
+                  key={lnk.label}
+                  href={lnk.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => handleQuickCheckClick(e, lnk)}
+                  className="inline-flex items-center gap-0.5 rounded-md border border-slate-200/80 dark:border-white/10 bg-white/90 dark:bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] font-medium text-foreground/85 hover:border-violet-400/60 hover:text-violet-700 dark:hover:text-violet-300 transition-colors"
+                >
+                  {lnk.label}
+                  <ExternalLink className="h-2.5 w-2.5 opacity-70" />
+                </a>
+              ))}
+              <div
+                role="group"
+                aria-label="一键核查打开方式"
+                className="inline-flex items-center rounded-md border border-slate-200/85 dark:border-white/12 bg-slate-100/80 dark:bg-white/[0.04] p-0.5 text-[10px]"
               >
-                {lnk.label}
-                <ExternalLink className="h-2.5 w-2.5 opacity-70" />
-              </a>
-            ))}
+                <button
+                  type="button"
+                  aria-pressed={checkBrowserMode === "controlled"}
+                  onClick={() => handleToggleCheckBrowserMode("controlled")}
+                  title="在择栖内置专用窗口打开（独立档案，扫码登录一次可长期记住）"
+                  className={`rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
+                    checkBrowserMode === "controlled"
+                      ? "bg-white dark:bg-[#171d29] text-foreground font-medium shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  内置窗口
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={checkBrowserMode === "system"}
+                  onClick={() => handleToggleCheckBrowserMode("system")}
+                  title="改用系统默认浏览器打开，直接复用日常已登录的小红书 / 脉脉 / 知乎 / 企查查账号"
+                  className={`rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
+                    checkBrowserMode === "system"
+                      ? "bg-white dark:bg-[#171d29] text-foreground font-medium shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  系统浏览器
+                </button>
+              </div>
+            </div>
+            {!editing && (
+              <button
+                type="button"
+                onClick={() => setEditing(true)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:underline shrink-0"
+              >
+                <PencilLine className="h-3 w-3" />
+                {effectiveNotes ? "编辑人工备注" : "补充人工背调"}
+              </button>
+            )}
           </div>
-          {!editing && (
-            <button
-              type="button"
-              onClick={() => setEditing(true)}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:underline shrink-0"
+          {quickCheckHint && (
+            <div
+              role="status"
+              className="rounded-md border border-violet-400/30 bg-violet-500/[0.07] px-2 py-1 text-[10.5px] leading-4 text-violet-900 dark:text-violet-200"
             >
-              <PencilLine className="h-3 w-3" />
-              {effectiveNotes ? "编辑人工备注" : "补充人工背调"}
-            </button>
+              {quickCheckHint}
+            </div>
           )}
         </div>
       )}

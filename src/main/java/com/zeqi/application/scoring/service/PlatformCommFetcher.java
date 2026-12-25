@@ -258,6 +258,10 @@ public interface PlatformCommFetcher {
             return new FetchedCommBatch(platform, STATUS_RISK_PAUSED, message, 0, List.of(), false);
         }
 
+        public static FetchedCommBatch browserBusy(String platform, String message) {
+            return new FetchedCommBatch(platform, STATUS_BROWSER_BUSY, message, 0, List.of(), false);
+        }
+
         public static FetchedCommBatch error(String platform, String message) {
             return new FetchedCommBatch(platform, STATUS_ERROR, message, 0, List.of(), false);
         }
@@ -266,6 +270,13 @@ public interface PlatformCommFetcher {
     boolean isPlatformLoggedIn(String platform);
 
     boolean hasPlatformSavedSession(String platform);
+
+    /**
+     * 检查平台在本地是否存有可恢复的持久化会话凭证（不因平台正处于懒初始化阶段而被短路为 false）。
+     */
+    default boolean hasPlatformPersistedSession(String platform) {
+        return hasPlatformSavedSession(platform);
+    }
 
     default boolean isPlatformHot(String platform) {
         return false;

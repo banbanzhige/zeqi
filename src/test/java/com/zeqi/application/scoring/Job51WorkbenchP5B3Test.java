@@ -678,6 +678,48 @@ class Job51WorkbenchP5B3Test {
         assertEquals(originalUpdateTime, saved.getUpdateTime(), "51job 详情补抓 HR 字段绝不可篡改 update_time");
     }
 
+    @Test
+    void detailMsgLtypeExtractsPureAreaAndSearchJsonFiltersDuplicateExpEduLabels() {
+        // 1) 无竖线空格分隔的现网 `.msg.ltype`：只提纯地区，不把经验/学历/语言混入 jobArea
+        Job51.DetailMsgMeta spaced = Job51.parseDetailMsgMeta("杭州-萧山区\u00A0无需经验 大专 英语良好");
+        assertEquals("杭州-萧山区", spaced.area());
+        assertEquals("无需经验", spaced.experience());
+        assertEquals("大专", spaced.degree());
+
+        // 2) 经典竖线分隔 `.msg.ltype` 保持兼容
+        Job51.DetailMsgMeta piped = Job51.parseDetailMsgMeta("北京-朝阳区 | 3-5年经验 | 本科 | 招2人");
+        assertEquals("北京-朝阳区", piped.area());
+        assertEquals("3-5年经验", piped.experience());
+        assertEquals("本科", piped.degree());
+
+        // 3) 搜索接口 JSON：与 workYearString/degreeString 重复的标签不再写入 jobLabels，保留真正福利/岗位标签
+        String json = """
+                {
+                  "resultbody": {
+                    "job": {
+                      "items": [
+                        {
+                          "jobId": 175500001,
+                          "jobName": "售后服务工程师（杭州）",
+                          "provideSalaryString": "5千-1万·13薪",
+                          "jobAreaString": "杭州-萧山区",
+                          "workYearString": "无需经验",
+                          "degreeString": "大专",
+                          "jobTags": ["无需经验", "大专", "五险一金"],
+                          "welfareList": ["周末双休"],
+                          "termStr": "大专"
+                        }
+                      ]
+                    }
+                  }
+                }
+                """;
+        List<Job51Entity> parsed = Job51.parseSearchApiJson(json);
+        assertEquals(1, parsed.size());
+        List<String> labels = PreScreenScoringService.parseStringList(parsed.get(0).getJobLabels());
+        assertEquals(List.of("五险一金", "周末双休"), labels, "与独立经验/学历字段重复的标签应自动去重");
+    }
+
     private void migrate() {
         new ScoringSchemaInitializer(dataSource).ensureSchema();
     }

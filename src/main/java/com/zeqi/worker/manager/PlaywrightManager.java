@@ -1107,6 +1107,16 @@ public class PlaywrightManager {
         }
     }
 
+    /** 是否有任意平台正在按需懒初始化（用于进页自动补拉遇浏览器忙碌时识别瞬时初始化窗口并排队顺延）。 */
+    public boolean isAnyPlatformInitializing() {
+        return !initializingPlatforms.isEmpty();
+    }
+
+    /** 返回当前正在按需懒初始化中的平台键快照。 */
+    public Set<String> getInitializingPlatforms() {
+        return Set.copyOf(initializingPlatforms);
+    }
+
     private void ensureBrowserContextReadyInternal() {
         if (isInitialized()) {
             return;
@@ -4513,6 +4523,32 @@ public class PlaywrightManager {
             return isLoggedIn(key);
         }
 
+        return hasPersistedSessionCookieInternal(key);
+    }
+
+    /**
+     * 检查目标平台本地是否持久化了有效登录凭证（不因平台当前正处于 {@code initializingPlatforms} 懒初始化窗口而被短路为 false）。
+     */
+    public boolean hasPersistedSessionCookie(String platform) {
+        if (platform == null || platform.isBlank()) {
+            return false;
+        }
+        String key;
+        try {
+            key = normalizePlatform(platform);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (needsFreshPlatformAuth(key)) {
+            return false;
+        }
+        if (isLoggedIn(key)) {
+            return true;
+        }
+        return hasPersistedSessionCookieInternal(key);
+    }
+
+    private boolean hasPersistedSessionCookieInternal(String key) {
         if (cookieService != null) {
             try {
                 CookieEntity entity = cookieService.getCookieByPlatform(key);
@@ -5224,11 +5260,11 @@ public class PlaywrightManager {
         });
     }
 
-    /** 自动任务只使用当前打开且已登录的会话，且仅使用不抢焦点的 CDP 后台临时页（不可用时放弃本轮而非回退前台页）。 */
+    /** 自动任务只使用当前运行中的浏览器内已登录会话（即使主标签页已关闭），且仅使用不抢焦点的 CDP 后台临时页（不可用时放弃本轮而非回退前台页）。 */
     public <T> Optional<T> callWithHotReadOnlyTab(String platform, java.util.function.Function<Page, T> action) {
         String key = normalizePlatform(platform);
         return callOnPlaywright(() -> {
-            if (!isPlatformReady(key) || !isLoggedIn(key)) return Optional.empty();
+            if (!isInitialized() || !isLoggedIn(key)) return Optional.empty();
             return Optional.ofNullable(withTemporaryReadOnlyPage(key, action, true, false));
         });
     }

@@ -1932,13 +1932,14 @@ public class Job51 {
                     e.setDeliveryStatus("已投递");
                 }
 
-                // 岗位标签统一序列化为 JSON 数组供 10 维评分直接消费
+                // 岗位标签统一序列化为 JSON 数组供 10 维评分直接消费（过滤与经验/学历独立字段完全重复的标签，避免前端双显）
                 LinkedHashSet<String> labels = new LinkedHashSet<>();
                 collectLabels(item.path("jobTags"), labels);
                 collectLabels(item.path("jobTagsForOrder"), labels);
                 collectLabels(item.path("welfareList"), labels);
                 String termStr = readText(item, "termStr");
                 if (termStr != null) labels.add(termStr);
+                removeRedundantMetaLabels(labels, e.getJobExpReq(), e.getJobEduReq());
                 if (!labels.isEmpty()) {
                     try {
                         e.setJobLabels(OBJECT_MAPPER.writeValueAsString(new ArrayList<>(labels)));
@@ -2212,15 +2213,16 @@ public class Job51 {
         if (entity == null) return;
         if (!isBlank(salary)) entity.setJobSalaryText(salary.trim());
         if (!isBlank(area)) {
-            String cleanArea = area.trim();
-            String[] parts = cleanArea.split("\\|");
-            String firstArea = parts[0].trim();
-            if (!firstArea.isEmpty()) {
-                entity.setJobArea(firstArea);
-                entity.setBusinessDistrict(extractDistrictFromArea(firstArea));
+            DetailMsgMeta parsed = parseDetailMsgMeta(area);
+            if (!isBlank(parsed.area())) {
+                entity.setJobArea(parsed.area());
+                entity.setBusinessDistrict(extractDistrictFromArea(parsed.area()));
             }
-            for (int i = 1; i < parts.length; i++) {
-                classifyDomTag(entity, parts[i].trim());
+            if (!isBlank(parsed.experience()) && isBlank(entity.getJobExpReq())) {
+                entity.setJobExpReq(parsed.experience());
+            }
+            if (!isBlank(parsed.degree()) && isBlank(entity.getJobEduReq())) {
+                entity.setJobEduReq(parsed.degree());
             }
         }
         if (meta != null) {
@@ -2228,6 +2230,77 @@ public class Job51 {
                 classifyDomTag(entity, tag);
             }
         }
+    }
+
+    private static void removeRedundantMetaLabels(Set<String> labels, String expReq, String eduReq) {
+        if (labels == null || labels.isEmpty()) return;
+        String expNorm = normalizeMetaToken(expReq);
+        String eduNorm = normalizeMetaToken(eduReq);
+        labels.removeIf(raw -> {
+            String norm = normalizeMetaToken(raw);
+            if (norm.isEmpty()) return true;
+            return (!expNorm.isEmpty() && norm.equals(expNorm))
+                    || (!eduNorm.isEmpty() && norm.equals(eduNorm));
+        });
+    }
+
+    private static String normalizeMetaToken(String raw) {
+        if (raw == null) return "";
+        return raw.replace('\u00A0', ' ').replaceAll("\\s+", "").trim().toLowerCase(Locale.ROOT);
+    }
+
+    public record DetailMsgMeta(String area, String experience, String degree) {
+        public static final DetailMsgMeta EMPTY = new DetailMsgMeta(null, null, null);
+    }
+
+    private static boolean isDegreeToken(String t) {
+        return t != null && (t.contains("博士") || t.contains("硕士") || t.contains("本科") || t.contains("大专")
+                || t.contains("中专") || t.contains("中技") || t.contains("高中") || t.contains("初中")
+                || t.contains("学历不限"));
+    }
+
+    private static boolean isExperienceToken(String t) {
+        return t != null && (t.contains("年经验") || t.contains("年以上") || t.contains("经验不限")
+                || t.contains("无需经验") || t.contains("在校") || t.contains("应届")
+                || t.matches("^[0-9]+[-~～至][0-9]+年$"));
+    }
+
+    /**
+     * 解析 51job 详情页 `.msg.ltype` 或卡片区域元信息（兼容 ASCII `|`、全角 `｜` 与现网无竖线空格分隔），
+     * 避免把「无需经验 大专 英语良好」整体混入 `job_area` 导致前端标签重复。
+     */
+    public static DetailMsgMeta parseDetailMsgMeta(String rawMsgLine) {
+        if (isBlank(rawMsgLine)) return DetailMsgMeta.EMPTY;
+        String normalized = rawMsgLine.replace('\u00A0', ' ').trim();
+        if (normalized.isEmpty()) return DetailMsgMeta.EMPTY;
+        String[] rawParts = (normalized.contains("|") || normalized.contains("｜"))
+                ? normalized.split("[|｜]")
+                : normalized.split("\\s+");
+        List<String> tokens = new ArrayList<>();
+        for (String part : rawParts) {
+            String clean = part == null ? "" : part.trim();
+            if (!clean.isEmpty()) tokens.add(clean);
+        }
+        if (tokens.isEmpty()) return DetailMsgMeta.EMPTY;
+
+        String area = null;
+        String experience = null;
+        String degree = null;
+        for (int i = 0; i < tokens.size(); i++) {
+            String token = tokens.get(i);
+            if (degree == null && isDegreeToken(token)) {
+                degree = token;
+                continue;
+            }
+            if (experience == null && isExperienceToken(token)) {
+                experience = token;
+                continue;
+            }
+            if (area == null && i == 0 && token.length() <= 32) {
+                area = token;
+            }
+        }
+        return new DetailMsgMeta(area, experience, degree);
     }
 
     private static void classifyDomTag(Job51Entity entity, String tag) {
@@ -2987,13 +3060,8 @@ public class Job51 {
                 ".company-introduction");
         String salary = extractFirstText(detailPage, ".cn strong");
         String msgLine = extractFirstText(detailPage, ".msg.ltype");
-        String area = null;
-        if (!isBlank(msgLine)) {
-            String firstPart = msgLine.split("\\|")[0].trim();
-            if (!firstPart.isEmpty() && firstPart.length() <= 32) {
-                area = firstPart;
-            }
-        }
+        DetailMsgMeta msgMeta = parseDetailMsgMeta(msgLine);
+        String area = msgMeta.area();
         DetailHrInfo hrInfo = extractDetailHrInfo(detailPage);
         String hrName = hrInfo.hrName();
         String hrTitle = hrInfo.hrTitle();

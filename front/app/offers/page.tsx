@@ -1428,7 +1428,9 @@ function OffersWorkbenchInner() {
               setCommDrawerError(null)
               setNotice({ ok: true, text: data.message || '原平台已确认该岗位停招或下线' })
             } else {
-              setCommDrawerError(data.message || '原平台链接已失效或返回 404，请前往原平台进展核对')
+              const invalidMsg = data.message || '原平台链接已失效或返回 404，已自动回退原平台进展/聊天页'
+              setCommDrawerError(invalidMsg)
+              setNotice({ ok: true, text: invalidMsg })
             }
           }
           return
@@ -1492,6 +1494,49 @@ function OffersWorkbenchInner() {
       }
     } catch {
       setNotice({ ok: false, text: '更新岗位状态请求失败' })
+    } finally {
+      setDrawerUpdatingObsId(null)
+    }
+  }
+
+  const handleDrawerMarkClosed = async (job: BossJob) => {
+    if (drawerUpdatingObsId != null) return
+    const p = (job.platform || commDrawerSnap?.platform || 'boss') as PlatformId
+    const drawerSeq = drawerReqSeq.current
+    const isArchived = Boolean(job.userArchived) || Boolean(job.staleArchived)
+    const nextStatus = isArchived ? 'ACTIVE' : 'CLOSED_CONFIRMED'
+    try {
+      setDrawerUpdatingObsId(job.id)
+      const res = await fetch(`${API_BASE}/api/scoring/${p}/jobs/${job.id}/observation-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setCommDrawerJob((prev) =>
+          prev && drawerSeq === drawerReqSeq.current && prev.id === job.id && (prev.platform || p) === p
+            ? {
+                ...prev,
+                userArchived: nextStatus === 'CLOSED_CONFIRMED',
+                staleArchived: false,
+                observationStatus: nextStatus === 'ACTIVE' && !prev.platformClosed ? 'ACTIVE' : prev.observationStatus,
+              }
+            : prev
+        )
+        void loadCommFeed()
+        void loadWorkspace()
+        setNotice({
+          ok: true,
+          text: nextStatus === 'CLOSED_CONFIRMED'
+            ? '已标记该岗位停招归档（失效原页链接将自动回退平台进展页）'
+            : '已取消手动停招归档',
+        })
+      } else {
+        setNotice({ ok: false, text: data.message || '更新岗位停招状态失败' })
+      }
+    } catch {
+      setNotice({ ok: false, text: '更新岗位停招状态请求失败' })
     } finally {
       setDrawerUpdatingObsId(null)
     }
@@ -2655,19 +2700,30 @@ function OffersWorkbenchInner() {
                                 <MessageSquare className="h-3 w-3" />
                                 回复参谋
                               </button>
-                              {safeHttpUrl(selectedItem.latestComm.chatUrl || selectedItem.latestComm.externalUrl) && (
-                                <a
-                                  href={safeHttpUrl(selectedItem.latestComm.chatUrl || selectedItem.latestComm.externalUrl)!}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={(e) => handleControlledJobLinkClick(e, safeHttpUrl(selectedItem.latestComm?.chatUrl || selectedItem.latestComm?.externalUrl), selectedItem.latestComm?.platform || selectedItem.platform)}
-                                  title="在择栖专用窗口中打开沟通页回复（日常聊天也推荐手机 APP）"
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
-                                >
-                                  去原平台回复
-                                  <ExternalLink className="h-3 w-3" />
-                                </a>
-                              )}
+                              {(() => {
+                                const replyUrl = safeHttpUrl(selectedItem.latestComm.chatUrl || selectedItem.latestComm.externalUrl)
+                                if (!replyUrl) return null
+                                const isBossListFallback =
+                                  (selectedItem.latestComm.platform || selectedItem.platform) === 'boss' &&
+                                  /^https?:\/\/(?:www\.)?zhipin\.com\/web\/geek\/chat\/?$/i.test(replyUrl)
+                                return (
+                                  <a
+                                    href={replyUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => handleControlledJobLinkClick(e, replyUrl, selectedItem.latestComm?.platform || selectedItem.platform)}
+                                    title={
+                                      isBossListFallback
+                                        ? '该历史记录暂缺招聘者直达编号，将在择栖专用窗口打开 Boss 聊天列表'
+                                        : '在择栖专用窗口中打开沟通页回复（日常聊天也推荐手机 APP）'
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-[#171d29] px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+                                  >
+                                    {isBossListFallback ? '打开聊天列表' : '去原平台回复'}
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                )
+                              })()}
                             </div>
                           </div>
                           {selectedItem.latestComm.lastMessagePreview && (
@@ -4451,7 +4507,20 @@ function OffersWorkbenchInner() {
         )}
 
       {/* ==================== 平台动态右侧滑出抽屉（库内直开完整 JD 抽屉；库外支持一键只读拉取 JD 并原地升级） ==================== */}
-      {commDrawerSnap && commDrawerJob && (
+      {commDrawerSnap && commDrawerJob && (() => {
+        const isZhilianDrawer = (commDrawerJob.platform || commDrawerSnap.platform) === 'zhilian'
+        const snapFallbackUrl =
+          commDrawerSnap.hasDirectDetailUrl === false ||
+          (isZhilianDrawer &&
+            (commDrawerSnap.jobAvailabilityStatus === 'LINK_INVALID' ||
+              commDrawerSnap.jobAvailabilityStatus === 'CLOSED_CONFIRMED' ||
+              commDrawerSnap.jobAvailabilityStatus === 'MANUAL_CLOSED' ||
+              Boolean(commDrawerJob.platformClosed) ||
+              Boolean(commDrawerJob.userArchived && !commDrawerJob.staleArchived)))
+        const resolvedDrawerUrl = snapFallbackUrl
+          ? safeHttpUrl(commDrawerSnap.externalUrl) || undefined
+          : safeHttpUrl(commDrawerJob.jobUrl) || safeHttpUrl(commDrawerSnap.externalUrl) || undefined
+        return (
         <BossJobDetailDrawer
           platform={(commDrawerJob.platform || commDrawerSnap.platform) as PlatformId}
           job={commDrawerJob}
@@ -4467,14 +4536,17 @@ function OffersWorkbenchInner() {
           deliveringId={null}
           updatingObsId={drawerUpdatingObsId}
           blacklistingCompany={drawerBlacklistingComp}
-          originalJobUrl={safeHttpUrl(commDrawerJob.jobUrl) || safeHttpUrl(commDrawerSnap.externalUrl) || undefined}
+          originalJobUrl={resolvedDrawerUrl}
+          originalJobUrlFallback={snapFallbackUrl}
           fetchingOriginalJd={commDrawerFetchingJd}
           originalJdError={commDrawerError}
           onFetchOriginalJd={() =>
             void handleFetchSnapshotJd(
               commDrawerSnap,
-              commDrawerJob.observationStatus === 'CLOSED_CONFIRMED' ||
-                commDrawerSnap.jobAvailabilityStatus === 'CLOSED_CONFIRMED'
+              Boolean(commDrawerJob.jobDescription?.trim()) ||
+                commDrawerJob.observationStatus === 'CLOSED_CONFIRMED' ||
+                commDrawerSnap.jobAvailabilityStatus === 'CLOSED_CONFIRMED' ||
+                commDrawerSnap.jobAvailabilityStatus === 'LINK_INVALID'
             )
           }
           onOpenOfferFollow={() => {
@@ -4482,6 +4554,7 @@ function OffersWorkbenchInner() {
             handleOpenLinkedSnapshot(commDrawerSnap)
           }}
           onToggleIgnore={(job) => void handleDrawerToggleIgnore(job)}
+          onMarkClosed={(job) => void handleDrawerMarkClosed(job)}
           onBlacklistCompany={(companyName) => void handleDrawerBlacklistCompany(companyName)}
           onQueueAiDeep={(jobs, force, trackId) => void handleDrawerQueueAiDeep(jobs, force, trackId)}
           aiReportRefreshKey={drawerAiRefreshKey}
@@ -4491,7 +4564,8 @@ function OffersWorkbenchInner() {
             void loadCommFeed()
           }}
         />
-      )}
+        )
+      })()}
 
       {commDrawerSnap && !commDrawerJob && commDrawerFallbackReady && typeof document !== 'undefined' && createPortal(
         <div

@@ -103,6 +103,7 @@ public class DiagnosticLogSanitizer {
             "com.zeqi.application.service.CookieService",
             "com.zeqi.application.service.PlatformRiskCooldown",
             "com.zeqi.worker.scheduler.PlatformMonitorCoordinator",
+            "com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler",
             "com.zeqi.application.config.StartupRunner",
             "com.zeqi.application.controller.SystemLifecycleController",
             "com.zeqi.application.update.UpdateService",

@@ -26,6 +26,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -976,6 +977,126 @@ class NotificationRhythmServiceTest {
         assertTrue(md.contains("[平台工程师](https://www.zhipin.com/job_detail/encJobOnly03.html)（丙网络）· 对方已沉默 4 天 · [聊天列表](https://www.zhipin.com/web/geek/chat)"), md);
         assertFalse(md.contains("?id=encJobOnly03"), md);
         assertTrue(md.contains("[与周总沟通](https://www.zhipin.com/web/geek/chat?id=encBossOnly55~)（丁科技）· 待回复已 2 天\n"), md);
+    }
+
+    @Test
+    void dailyDigestZhilianReminderFallsBackWhenMatchedLocalJobIsManuallyClosed() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 25, 11, 30);
+        String key = "CCL1530910270J40901860014";
+        CanonicalJob closedLocal = CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .id(106L)
+                .jobKey(key)
+                .companyName("星脉智动传媒科技")
+                .jobName("运维工程师")
+                .jobUrl("https://www.zhaopin.com/jobdetail/" + key + ".htm")
+                .observationStatus(BossService.OBS_ACTIVE)
+                .userArchived(BossService.ARCHIVE_MANUAL_CLOSED)
+                .build();
+
+        PlatformJobAdapter zhilianAdapter = mock(PlatformJobAdapter.class);
+        when(zhilianAdapter.platform()).thenReturn(ScoringModels.PLATFORM_ZHILIAN);
+        when(zhilianAdapter.listAllJobs()).thenReturn(List.of(closedLocal));
+        when(zhilianAdapter.getBlackCompanies()).thenReturn(Set.of());
+        when(zhilianAdapter.getBlackJobs()).thenReturn(Set.of());
+        when(zhilianAdapter.getBlackJobContents()).thenReturn(Set.of());
+        when(zhilianAdapter.getBlackRecruiters()).thenReturn(Set.of());
+
+        PlatformCommSnapshotEntity snap = comm("zhilian", "星脉智动传媒科技", "运维工程师", null,
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_APPLIED,
+                0, now.minusDays(8), "https://www.zhaopin.com/jobdetail/" + key + ".htm");
+        snap.setMatchedSourceRowId(106L);
+        snap.setMatchedJobKey(key);
+        snap.setExternalJobKey(key);
+        snap.setRawSource("ZHILIAN_FEEDBACK");
+        snap.setJobAvailabilityStatus(PlatformCommSyncService.AVAIL_UNKNOWN);
+
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        when(commMapper.selectList(any()))
+                .thenReturn(List.of())
+                .thenReturn(List.of(snap));
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of(zhilianAdapter)), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+
+        String md = service.buildDailyDigest(now, NotificationPolicyDto.builder()
+                .digestIncludeCommReminders(true)
+                .digestIncludeTrackerStale(false)
+                .build()).getMarkdown();
+
+        assertFalse(md.contains(key), "关联本地岗已手动标停招时，简报绝不应继续拼 404 原岗链接：\n" + md);
+        assertTrue(md.contains("运维工程师（星脉智动传媒科技）· 对方已沉默 8 天 · [查看求职进展](https://i.zhaopin.com/schedule)"), md);
+    }
+
+    @Test
+    void dailyDigestZhilianDoesNotMisclassifyStaleFoldedOrDifferentCompanySameNumericSuffix() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 25, 12, 0);
+        String closedKeyA = "CCL1000000001J90000000017";
+        String activeKeyB = "CCL1000000002J90000000017"; // 不同公司但 11 位数字后缀相同的在招岗
+        String staleFoldedKeyC = "CCL1000000003J90000000099"; // 仅久未见软收起，非停招
+
+        CanonicalJob closedA = CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .id(201L)
+                .jobKey(closedKeyA)
+                .companyName("甲公司")
+                .jobName("旧运维")
+                .jobUrl("https://www.zhaopin.com/jobdetail/" + closedKeyA + ".htm")
+                .observationStatus(BossService.OBS_ACTIVE)
+                .userArchived(BossService.ARCHIVE_MANUAL_CLOSED)
+                .build();
+        CanonicalJob staleC = CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .id(203L)
+                .jobKey(staleFoldedKeyC)
+                .companyName("丙公司")
+                .jobName("软收起岗")
+                .jobUrl("https://www.zhaopin.com/jobdetail/" + staleFoldedKeyC + ".htm")
+                .observationStatus(BossService.OBS_STALE_ARCHIVED)
+                .userArchived(BossService.ARCHIVE_STALE_FOLDED)
+                .build();
+
+        PlatformJobAdapter zhilianAdapter = mock(PlatformJobAdapter.class);
+        when(zhilianAdapter.platform()).thenReturn(ScoringModels.PLATFORM_ZHILIAN);
+        when(zhilianAdapter.listAllJobs()).thenReturn(List.of(closedA, staleC));
+        when(zhilianAdapter.getBlackCompanies()).thenReturn(Set.of());
+        when(zhilianAdapter.getBlackJobs()).thenReturn(Set.of());
+        when(zhilianAdapter.getBlackJobContents()).thenReturn(Set.of());
+        when(zhilianAdapter.getBlackRecruiters()).thenReturn(Set.of());
+
+        PlatformCommSnapshotEntity snapB = comm("zhilian", "乙公司", "在招运维", null,
+                PlatformCommSyncService.CLAIM_CLAIMED, PlatformCommSyncService.COMM_APPLIED,
+                0, now.minusDays(4), "https://www.zhaopin.com/jobdetail/" + activeKeyB + ".htm");
+        snapB.setExternalJobKey(activeKeyB);
+        snapB.setRawSource("ZHILIAN_FEEDBACK");
+        snapB.setJobAvailabilityStatus(PlatformCommSyncService.AVAIL_UNKNOWN);
+
+        PlatformCommSnapshotEntity snapC = comm("zhilian", "丙公司", "软收起岗", null,
+                PlatformCommSyncService.CLAIM_AUTO_LINKED, PlatformCommSyncService.COMM_APPLIED,
+                0, now.minusDays(5), "https://www.zhaopin.com/jobdetail/" + staleFoldedKeyC + ".htm");
+        snapC.setMatchedSourceRowId(203L);
+        snapC.setMatchedJobKey(staleFoldedKeyC);
+        snapC.setExternalJobKey(staleFoldedKeyC);
+        snapC.setRawSource("ZHILIAN_FEEDBACK");
+        snapC.setJobAvailabilityStatus(PlatformCommSyncService.AVAIL_UNKNOWN);
+
+        var commMapper = mock(PlatformCommSnapshotMapper.class);
+        when(commMapper.selectList(any()))
+                .thenReturn(List.of())
+                .thenReturn(List.of(snapB, snapC));
+        var service = new NotificationRhythmService(mock(NotificationDispatchService.class),
+                new PlatformJobAdapterRegistry(List.of(zhilianAdapter)), null, null, null);
+        service.setCommSnapshotMapperForTesting(commMapper);
+
+        String md = service.buildDailyDigest(now, NotificationPolicyDto.builder()
+                .digestIncludeCommReminders(true)
+                .digestIncludeTrackerStale(false)
+                .build()).getMarkdown();
+
+        assertTrue(md.contains("https://www.zhaopin.com/jobdetail/" + activeKeyB + ".htm"),
+                "完整智联编号绝不可误用 11 位数字后缀撞上他司停招岗：\n" + md);
+        assertTrue(md.contains("https://www.zhaopin.com/jobdetail/" + staleFoldedKeyC + ".htm"),
+                "仅久未见软收起（ARCHIVE_STALE_FOLDED）的智联岗不应误判停招降级：\n" + md);
     }
 
     private static PlatformCommSnapshotEntity comm(

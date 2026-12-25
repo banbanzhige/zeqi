@@ -512,13 +512,21 @@ public class OfferIntelController {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .body(Map.of("success", false, "message", "跨平台沟通同步服务未就绪"));
         }
-        boolean triggered = commAutoSyncScheduler != null && commAutoSyncScheduler.triggerOnPageOpenAsync();
-        boolean deferred = !triggered && commAutoSyncScheduler != null && commAutoSyncScheduler.hasDeferredPageOpenSync();
+        var result = commAutoSyncScheduler != null
+                ? commAutoSyncScheduler.triggerOnPageOpenAsyncDetailed()
+                : new com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler.PageOpenTriggerResult(
+                        false, false, "SCHEDULER_UNAVAILABLE", List.of(), Map.of());
+        boolean triggered = result.triggered();
+        boolean deferred = !triggered && (result.deferred()
+                || (commAutoSyncScheduler != null && commAutoSyncScheduler.hasDeferredPageOpenSync()));
         String deferredHint = commAutoSyncScheduler != null ? commAutoSyncScheduler.getDeferredHint() : null;
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", true);
         resp.put("triggered", triggered);
         resp.put("deferred", deferred);
+        resp.put("reason", result.reason());
+        resp.put("eligiblePlatforms", result.eligiblePlatforms());
+        resp.put("skippedPlatforms", result.skippedPlatforms());
         resp.put("hasDeferredSync", commAutoSyncScheduler != null && commAutoSyncScheduler.hasAnyDeferredSync());
         if (deferredHint != null) resp.put("deferredHint", deferredHint);
         resp.put("syncRunning", platformCommSyncService.isSyncRunning());

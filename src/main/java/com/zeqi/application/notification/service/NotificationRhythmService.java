@@ -644,6 +644,9 @@ public class NotificationRhythmService {
         Map<String, String> jobUrlByPlatformRowId = new HashMap<>();
         Map<String, String> jobUrlByPlatformKey = new HashMap<>();
         Map<String, String> uniqueJobUrlByPlatformPrefix = new HashMap<>();
+        Set<String> closedLocalByPlatformRowId = new HashSet<>();
+        Set<String> closedLocalByPlatformKey = new HashSet<>();
+        Map<String, String> uniqueLocalClosedByPlatformPrefix = new HashMap<>();
 
         List<PlatformJobAdapter> adapters = adapterRegistry != null ? adapterRegistry.listAllAdapters() : List.of();
         for (PlatformJobAdapter adapter : adapters) {
@@ -709,6 +712,27 @@ public class NotificationRhythmService {
                         }
                     }
                 }
+                boolean localClosed = BossService.isObjectivePlatformClosed(view) || BossService.isHardManualArchived(view);
+                String closedFlag = localClosed ? "1" : "0";
+                if (localClosed && cj.getId() != null) {
+                    closedLocalByPlatformRowId.add(normPlatform + "#" + cj.getId());
+                }
+                if (notBlank(jobKey)) {
+                    if (localClosed) {
+                        closedLocalByPlatformKey.add(normPlatform + ":" + jobKey);
+                    }
+                    int colon = jobKey.indexOf(':');
+                    String prefixId = colon > 0 ? jobKey.substring(0, colon).trim() : jobKey;
+                    if (!prefixId.isEmpty()) {
+                        registerUniqueValue(uniqueLocalClosedByPlatformPrefix, normPlatform + ":" + prefixId, closedFlag);
+                    }
+                    if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
+                        String suffix = ZhilianJobKey.extractNumericSuffix(jobKey);
+                        if (notBlank(suffix)) {
+                            registerUniqueValue(uniqueLocalClosedByPlatformPrefix, normPlatform + ":" + suffix, closedFlag);
+                        }
+                    }
+                }
                 if (!isEligibleActiveJob(view) || blacklisted.test(view) || gxrcAlreadyKnown(platform, view)) continue;
                 LocalDateTime discoveredAt = cj.getFirstSeenAt() != null ? cj.getFirstSeenAt() : cj.getCreatedAt();
                 if (!inDigestWindow(discoveredAt, windowStart, windowEnd)) continue;
@@ -766,12 +790,14 @@ public class NotificationRhythmService {
         List<DigestCommReminderRow> replyOverdueRows = policy.isDigestIncludeCommReminders()
                 ? queryReplyOverdueReminders(now, replyOverdueDays,
                         jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix,
-                        jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix)
+                        jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix,
+                        closedLocalByPlatformRowId, closedLocalByPlatformKey, uniqueLocalClosedByPlatformPrefix)
                 : List.of();
         List<DigestCommReminderRow> hrSilentRows = policy.isDigestIncludeCommReminders()
                 ? queryHrSilentReminders(now, hrSilentDays,
                         jobNameByPlatformRowId, jobNameByPlatformKey, uniqueJobNameByPlatformPrefix,
-                        jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix)
+                        jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix,
+                        closedLocalByPlatformRowId, closedLocalByPlatformKey, uniqueLocalClosedByPlatformPrefix)
                 : List.of();
         List<DigestTrackerStaleRow> trackerStaleRows = policy.isDigestIncludeTrackerStale()
                 ? queryTrackerStaleReminders(now, trackerStaleDays)
@@ -1021,7 +1047,10 @@ public class NotificationRhythmService {
             Map<String, String> uniqueJobNameByPlatformPrefix,
             Map<String, String> jobUrlByPlatformRowId,
             Map<String, String> jobUrlByPlatformKey,
-            Map<String, String> uniqueJobUrlByPlatformPrefix
+            Map<String, String> uniqueJobUrlByPlatformPrefix,
+            Set<String> closedLocalByPlatformRowId,
+            Set<String> closedLocalByPlatformKey,
+            Map<String, String> uniqueLocalClosedByPlatformPrefix
     ) {
         if (commSnapshotMapper == null) return List.of();
         LocalDateTime oldest = now.minusDays(30);
@@ -1046,7 +1075,8 @@ public class NotificationRhythmService {
             long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
             String normPlatform = ScoringModels.normalizePlatform(row.getPlatform());
             ResolvedCommReminderLink link = resolveCommReminderLink(
-                    row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix);
+                    row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix,
+                    closedLocalByPlatformRowId, closedLocalByPlatformKey, uniqueLocalClosedByPlatformPrefix);
             out.add(new DigestCommReminderRow(
                     normPlatform,
                     notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
@@ -1071,7 +1101,10 @@ public class NotificationRhythmService {
             Map<String, String> uniqueJobNameByPlatformPrefix,
             Map<String, String> jobUrlByPlatformRowId,
             Map<String, String> jobUrlByPlatformKey,
-            Map<String, String> uniqueJobUrlByPlatformPrefix
+            Map<String, String> uniqueJobUrlByPlatformPrefix,
+            Set<String> closedLocalByPlatformRowId,
+            Set<String> closedLocalByPlatformKey,
+            Map<String, String> uniqueLocalClosedByPlatformPrefix
     ) {
         if (commSnapshotMapper == null) return List.of();
         LocalDateTime oldest = now.minusDays(Math.max(45, hrSilentDays + 30));
@@ -1098,7 +1131,8 @@ public class NotificationRhythmService {
             long days = Math.max(1L, Duration.between(row.getLastActivityAt(), now).toDays());
             String normPlatform = ScoringModels.normalizePlatform(row.getPlatform());
             ResolvedCommReminderLink link = resolveCommReminderLink(
-                    row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix);
+                    row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix,
+                    closedLocalByPlatformRowId, closedLocalByPlatformKey, uniqueLocalClosedByPlatformPrefix);
             out.add(new DigestCommReminderRow(
                     normPlatform,
                     notBlank(row.getCompanyName()) ? row.getCompanyName().trim() : "未知公司",
@@ -1115,22 +1149,27 @@ public class NotificationRhythmService {
         return out;
     }
 
-    /**
-     * 解析简报沟通提醒的目标链接：
-     * - 各平台优先解析到该条记录对应的具体原岗详情页（本地已关联岗位 job_link → 快照合法原岗链接 → 完整岗位编号构造官方原岗链接），
-     *   避免点击岗位名时只落到平台通用的聊天首页或求职进展列表页；
-     * - 对拥有独立聊天收件箱的会话（Boss / 猎聘 / 智联真实 IM），命中具体原岗链接时同时附带 chatUrl：
-     *   Boss 含 `encryptBossId` 时生成 `/web/geek/chat?id=<encryptBossId>` 精确直达会话并标注「聊天页」，
-     *   缺失招聘者 ID 退回聊天首页时明确标注「聊天列表」，避免过度承诺定位；
-     * - 若无法解析出具体原岗链接：真实聊天入口（Boss / 猎聘 / 智联 IM）回落到平台聊天页；智联非 IM 投递反馈则显式标记
-     *   fallbackListPage=true 并输出「查看求职进展」兜底链接。
-     */
     static ResolvedCommReminderLink resolveCommReminderLink(
             PlatformCommSnapshotEntity row,
             String normPlatform,
             Map<String, String> jobUrlByPlatformRowId,
             Map<String, String> jobUrlByPlatformKey,
             Map<String, String> uniqueJobUrlByPlatformPrefix
+    ) {
+        return resolveCommReminderLink(
+                row, normPlatform, jobUrlByPlatformRowId, jobUrlByPlatformKey, uniqueJobUrlByPlatformPrefix,
+                Set.of(), Set.of(), Map.of());
+    }
+
+    static ResolvedCommReminderLink resolveCommReminderLink(
+            PlatformCommSnapshotEntity row,
+            String normPlatform,
+            Map<String, String> jobUrlByPlatformRowId,
+            Map<String, String> jobUrlByPlatformKey,
+            Map<String, String> uniqueJobUrlByPlatformPrefix,
+            Set<String> closedLocalByPlatformRowId,
+            Set<String> closedLocalByPlatformKey,
+            Map<String, String> uniqueLocalClosedByPlatformPrefix
     ) {
         if (row == null) return new ResolvedCommReminderLink("", null, false);
         String rawUrl = notBlank(row.getExternalUrl()) ? row.getExternalUrl().trim() : "";
@@ -1140,7 +1179,8 @@ public class NotificationRhythmService {
 
         if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
             boolean isRealIm = PlatformCommSyncService.hasRealZhilianImChat(row);
-            boolean knownUnavailable = isKnownUnavailableCommJob(row);
+            boolean knownUnavailable = isKnownUnavailableCommJob(row)
+                    || isLocalJobClosed(row, normPlatform, closedLocalByPlatformRowId, closedLocalByPlatformKey, uniqueLocalClosedByPlatformPrefix);
             String invalidFallbackUrl = PlatformCommSyncService.resolveInvalidZhilianFallbackUrl(row);
             if (isRealIm) {
                 String chatUrl = PlatformCommSyncService.resolveChatUrl(row);
@@ -1173,6 +1213,43 @@ public class NotificationRhythmService {
             return new ResolvedCommReminderLink(specificJobUrl, secondaryChat, false);
         }
         return new ResolvedCommReminderLink(chatUrl, null, false);
+    }
+
+    private static boolean isLocalJobClosed(
+            PlatformCommSnapshotEntity row,
+            String normPlatform,
+            Set<String> closedLocalByPlatformRowId,
+            Set<String> closedLocalByPlatformKey,
+            Map<String, String> uniqueLocalClosedByPlatformPrefix
+    ) {
+        if (row == null) return false;
+        if (row.getMatchedSourceRowId() != null && closedLocalByPlatformRowId != null
+                && closedLocalByPlatformRowId.contains(normPlatform + "#" + row.getMatchedSourceRowId())) {
+            return true;
+        }
+        for (String keyCandidate : List.of(
+                Objects.toString(row.getMatchedJobKey(), ""),
+                Objects.toString(row.getExternalJobKey(), ""))) {
+            String key = keyCandidate.trim();
+            if (key.isEmpty()) continue;
+            if (closedLocalByPlatformKey != null && closedLocalByPlatformKey.contains(normPlatform + ":" + key)) {
+                return true;
+            }
+            if (uniqueLocalClosedByPlatformPrefix != null) {
+                int colon = key.indexOf(':');
+                String prefix = colon > 0 ? key.substring(0, colon).trim() : key;
+                if (!prefix.isEmpty() && "1".equals(uniqueLocalClosedByPlatformPrefix.get(normPlatform + ":" + prefix))) {
+                    return true;
+                }
+                if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform) && ZhilianJobKey.isNumericOnlyJobId(key)) {
+                    String suffix = ZhilianJobKey.extractNumericSuffix(key);
+                    if (notBlank(suffix) && "1".equals(uniqueLocalClosedByPlatformPrefix.get(normPlatform + ":" + suffix))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean isKnownUnavailableCommJob(PlatformCommSnapshotEntity row) {

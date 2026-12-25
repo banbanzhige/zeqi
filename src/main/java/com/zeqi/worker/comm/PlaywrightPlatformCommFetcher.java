@@ -120,6 +120,12 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
     }
 
     @Override
+    public boolean hasPlatformPersistedSession(String platform) {
+        if (playwrightManager == null) return false;
+        return playwrightManager.hasPersistedSessionCookie(toManagerPlatformKey(platform));
+    }
+
+    @Override
     public FetchedCommBatch fetchPlatformComm(String rawPlatform) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (playwrightManager == null) {
@@ -133,13 +139,16 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
     @Override
     public boolean isPlatformHot(String platform) {
-        return isPlatformLoggedIn(platform) && playwrightManager.isPlatformReady(toManagerPlatformKey(platform));
+        return playwrightManager != null && playwrightManager.isInitialized() && isPlatformLoggedIn(platform);
     }
 
     @Override
     public FetchedCommBatch fetchPlatformCommHot(String rawPlatform) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (playwrightManager == null) return FetchedCommBatch.error(platform, "浏览器管理器未就绪");
+        if (!isPlatformHot(platform)) {
+            return FetchedCommBatch.skippedNotLoggedIn(platform, "平台会话未在线，已跳过");
+        }
         if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
             Optional<FetchedCommBatch> zeroTab = playwrightManager.callWithHotPlatformPage(
                     toManagerPlatformKey(platform), this::tryFetchBossCommInPlace);
@@ -149,7 +158,9 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
         return playwrightManager.callWithHotReadOnlyTab(toManagerPlatformKey(platform), page ->
                 ScoringModels.PLATFORM_GXRC.equals(platform) ? fetchGxrcComm(page, true) : fetchCommInTab(platform, page))
-                .orElseGet(() -> FetchedCommBatch.skippedNotLoggedIn(platform, "平台会话未在线，已跳过"));
+                .orElseGet(() -> isPlatformHot(platform)
+                        ? FetchedCommBatch.browserBusy(platform, "后台只读页暂不可用，稍后自动重试")
+                        : FetchedCommBatch.skippedNotLoggedIn(platform, "平台会话未在线，已跳过"));
     }
 
     /**
@@ -858,7 +869,29 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
               const closedPattern = /很抱歉，你选择的职位目前已经暂停招聘|^(?:(?:提示|很抱歉|抱歉)[，,:：！!]?)?(?:(?:该|本)?(?:岗位|职位)(?:已经|已)?(?:暂停招聘|停止招聘|下线|失效|关闭|过期|不存在|结束招聘)|已暂停招聘|已停止招聘|停止招聘|暂停招聘|已下线|已失效|职位已关闭|招聘已结束)(?:[，,。！!：:、~～].*)?$/;
               const closed = !notFound && !hasActiveApply && statusLines.some(line => closedPattern.test(line));
               const labels = Array.from(document.querySelectorAll('.t1 span, .jtag span')).map(el => (el.textContent || '').trim()).filter(Boolean).slice(0, 12);
-              const msgParts = txt('.msg.ltype').split('|').map(s => s.trim()).filter(Boolean);
+              const rawMsg = txt('.msg.ltype').replace(/\\u00a0/g, ' ').trim();
+              const msgParts = rawMsg
+                ? ((rawMsg.includes('|') || rawMsg.includes('｜'))
+                    ? rawMsg.split(/[|｜]/)
+                    : rawMsg.split(/\\s+/)).map(s => s.trim()).filter(Boolean)
+                : [];
+              const isEdu = (s) => /博士|硕士|本科|大专|中专|中技|高中|初中|学历不限/.test(s);
+              const isExp = (s) => /年经验|年以上|经验不限|无需经验|在校|应届|^[0-9]+[-~～至][0-9]+年$/.test(s);
+              let parsedLoc = '';
+              let parsedExp = '';
+              let parsedEdu = '';
+              msgParts.forEach((part, idx) => {
+                if (!parsedEdu && isEdu(part)) parsedEdu = part;
+                else if (!parsedExp && isExp(part)) parsedExp = part;
+                else if (!parsedLoc && idx === 0 && part.length <= 32) parsedLoc = part;
+              });
+              const normMeta = (s) => (s || '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, '').trim().toLowerCase();
+              const expNorm = normMeta(parsedExp);
+              const eduNorm = normMeta(parsedEdu);
+              const filteredLabels = labels.filter((lbl) => {
+                const n = normMeta(lbl);
+                return n && n !== expNorm && n !== eduNorm;
+              });
               const cleanSep = (s) => (s || '').replace(/^[\\s·•・|/]+|[\\s·•・|/]+$/g, '').trim();
               const activeRe = /^(?:(?:刚刚|今日|本日|昨日|昨天|本周|本月|当前|近期|最近|近[一二两三四五六七\\d]+(?:日|天|周|月)|\\d+\\s*(?:秒|分钟|小时|天|日|周|个月)前)?(?:活跃|在线)|活跃(?:中|度高)?)$/;
               // [PIT-11] 51job 详情页登录前后旧 .hr-name/.hr-title/.hr-active 均为 0，现网「职位招聘官」统一为 .hr-card .ict .iname 与 .itag span.at（2026-12-24 真机实证）
@@ -889,16 +922,16 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 notFound,
                 jobName: titleText,
                 salary: txt('.cn strong'),
-                location: msgParts[0] || '',
-                experience: msgParts[1] || '',
-                degree: msgParts[2] || '',
+                location: parsedLoc,
+                experience: parsedExp,
+                degree: parsedEdu,
                 companyName: txt('.cname a, .com_name'),
                 companyAddress: txt('.bmsg.inbox p.fp'),
                 hrName: cardHrName || cleanSep(txt('.hr-name')),
                 hrPosition: cardHrTitle || cleanSep(txt('.hr-title')),
                 hrActiveStatus: cardHrActive || cleanSep(txt('.hr-active')),
                 jobDescription: descText,
-                jobLabels: labels.join(',')
+                jobLabels: filteredLabels.join(',')
               };
             }
             """);

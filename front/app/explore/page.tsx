@@ -38,6 +38,7 @@ import BossJobDetailDrawer, {
 import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
+import { filterRedundantJobLabels, formatJobLocationDisplay } from '@/lib/job-meta-display'
 import {
   normalizeDegBucket,
   notifyStarsChanged,
@@ -2013,7 +2014,9 @@ function ExplorePageContent() {
                             <span className="font-medium text-foreground/90 privacy-mask">
                               {item.companyName || '未知公司'}
                             </span>
-                            {item.location && <span>· {item.location}</span>}
+                            {item.location && (
+                              <span>· {formatJobLocationDisplay(item.location, null, item.experience, item.degree, '')}</span>
+                            )}
                             {item.experience && <span>· {item.experience}</span>}
                             {item.degree && <span>· {item.degree}</span>}
                             {item.hrActiveStatus && (
@@ -2025,18 +2028,26 @@ function ExplorePageContent() {
                                 {item.localFirstSeenAt.slice(0, 10)}
                               </span>
                             )}
-                            {item.jobLabels && item.jobLabels.length > 0 && (
-                              <span className="inline-flex items-center gap-1 ml-1">
-                                {item.jobLabels.slice(0, 3).map((lbl) => (
-                                  <span
-                                    key={lbl}
-                                    className="rounded bg-slate-100 dark:bg-white/8 px-1.5 py-0.2 text-[10.5px] text-foreground/70"
-                                  >
-                                    {lbl}
-                                  </span>
-                                ))}
-                              </span>
-                            )}
+                            {(() => {
+                              const dedupLabels = filterRedundantJobLabels(item.jobLabels, {
+                                experience: item.experience,
+                                degree: item.degree,
+                                location: item.location,
+                              }).slice(0, 3)
+                              if (dedupLabels.length === 0) return null
+                              return (
+                                <span className="inline-flex items-center gap-1 ml-1">
+                                  {dedupLabels.map((lbl) => (
+                                    <span
+                                      key={lbl}
+                                      className="rounded bg-slate-100 dark:bg-white/8 px-1.5 py-0.2 text-[10.5px] text-foreground/70"
+                                    >
+                                      {lbl}
+                                    </span>
+                                  ))}
+                                </span>
+                              )
+                            })()}
                           </div>
                         </div>
 

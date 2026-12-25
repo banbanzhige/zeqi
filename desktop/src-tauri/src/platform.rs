@@ -912,7 +912,9 @@ mod win_shortcut {
         COINIT_APARTMENTTHREADED, STGM_READ,
     };
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath, ShellLink, SLGP_RAWPATH,
+        FOLDERID_Desktop, FOLDERID_Programs, SHChangeNotify, SHGetKnownFolderPath, ShellLink,
+        SHCNE_CREATE, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
+        SLGP_RAWPATH,
     };
 
     use super::{
@@ -1324,6 +1326,30 @@ mod win_shortcut {
         }
     }
 
+    pub(super) fn notify_shell_shortcut_changed(dir: &Path, dest: &Path, existed_before: bool) {
+        let dest_wide = to_wide_null(strip_win_extended_prefix(dest).as_os_str());
+        let dir_wide = to_wide_null(strip_win_extended_prefix(dir).as_os_str());
+        let item_event = if existed_before {
+            SHCNE_UPDATEITEM
+        } else {
+            SHCNE_CREATE
+        };
+        unsafe {
+            SHChangeNotify(
+                item_event as i32,
+                SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                dest_wide.as_ptr() as *const c_void,
+                std::ptr::null(),
+            );
+            SHChangeNotify(
+                SHCNE_UPDATEDIR as i32,
+                SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                dir_wide.as_ptr() as *const c_void,
+                std::ptr::null(),
+            );
+        }
+    }
+
     pub(super) fn create_shortcut_for_current_exe(
         target: WindowsShortcutTarget,
     ) -> Result<CreateWindowsShortcutResult, String> {
@@ -1333,7 +1359,9 @@ mod win_shortcut {
             WindowsShortcutTarget::StartMenu => &FOLDERID_Programs,
         };
         let dir = known_folder_path(folder_id)?;
-        create_shortcut_in_dir(&dir, &exe)?;
+        let existed_before = std::fs::symlink_metadata(dir.join(WINDOWS_SHORTCUT_FILE_NAME)).is_ok();
+        let dest = create_shortcut_in_dir(&dir, &exe)?;
+        notify_shell_shortcut_changed(&dir, &dest, existed_before);
         Ok(CreateWindowsShortcutResult {
             target: target.as_str().to_string(),
             file_name: WINDOWS_SHORTCUT_FILE_NAME.to_string(),

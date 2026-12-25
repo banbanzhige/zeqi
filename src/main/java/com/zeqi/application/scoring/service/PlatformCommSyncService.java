@@ -217,6 +217,7 @@ public class PlatformCommSyncService {
     private final AtomicBoolean detailFetchRunning = new AtomicBoolean(false);
     private final Map<String, LocalDateTime> lastFailedAttempt = new ConcurrentHashMap<>();
     private final Map<String, Integer> consecutiveAutoTransientFailures = new ConcurrentHashMap<>();
+    private final Map<String, Long> recentAutoTransientRetryDelaySeconds = new ConcurrentHashMap<>();
     private volatile long cooldownSeconds = DEFAULT_COOLDOWN_SECONDS;
     private volatile LocalDateTime lastAutoSyncAt;
     private volatile String lastAutoSyncMessage;
@@ -330,6 +331,11 @@ public class PlatformCommSyncService {
         return loadAutoSyncConfig();
     }
 
+    public record AutoSyncEligibilityReport(
+            List<String> eligiblePlatforms,
+            Map<String, String> skippedReasons
+    ) {}
+
     /**
      * 筛选当前满足「后台静默自动拉取」条件的平台：
      * 1. 仅限当前已在线热态平台。
@@ -337,38 +343,95 @@ public class PlatformCommSyncService {
      * 3. 自动尝试之间至少间隔 minIntervalMinutes 分钟，成功的手动同步也计入间隔。
      */
     public List<String> findEligibleAutoSyncPlatforms(List<String> candidates, int minIntervalMinutes) {
-        if (commFetcher == null || syncStateMapper == null) return List.of();
+        return inspectAutoSyncEligibility(candidates, minIntervalMinutes).eligiblePlatforms();
+    }
+
+    /**
+     * 诊断化评估各平台自动拉取准入状态：返回可执行平台及被跳过平台的明确归因码，便于前端和诊断日志定位问题。
+     */
+    public AutoSyncEligibilityReport inspectAutoSyncEligibility(List<String> candidates, int minIntervalMinutes) {
+        if (commFetcher == null || syncStateMapper == null) {
+            return new AutoSyncEligibilityReport(List.of(), Map.of("system", "SERVICE_NOT_READY"));
+        }
         List<String> targets = resolveTargetPlatforms(candidates);
         LocalDateTime now = LocalDateTime.now();
         long minSeconds = Math.max(cooldownSeconds, Math.max(5, minIntervalMinutes) * 60L);
         List<String> eligible = new ArrayList<>();
+        Map<String, String> skipped = new LinkedHashMap<>();
         for (String platform : targets) {
-            if (!isAutoSyncPlatformAvailable(platform)) continue;
-            LocalDateTime failedAt = lastFailedAttempt.get(platform);
-            if (failedAt != null) {
-                long retryWaitSeconds = resolveAutoFailureBackoffSeconds(platform, minSeconds);
-                if (Math.max(0L, Duration.between(failedAt, now).getSeconds()) < retryWaitSeconds) {
-                    continue;
-                }
-            }
-            LocalDateTime lastAttempt = lastAutoAttemptAt.get(platform);
-            if (lastAttempt != null && Math.max(0L, Duration.between(lastAttempt, now).getSeconds()) < minSeconds) continue;
-            PlatformCommSyncStateEntity prev = syncStateMapper.selectById(platform);
-            if (prev != null && PlatformCommFetcher.STATUS_RISK_PAUSED.equals(prev.getLastStatus())) continue;
-            if (computeCooldownRemainingSeconds(prev, now) > 0) continue;
-            if (prev != null && PlatformCommFetcher.STATUS_SUCCESS.equals(prev.getLastStatus())
-                    && prev.getLastSyncedAt() != null) {
-                long elapsed = Math.max(0L, Duration.between(prev.getLastSyncedAt(), now).getSeconds());
-                if (elapsed < minSeconds) continue;
+            String skipReason = evaluateAutoSyncSkipReason(platform, now, minSeconds, true);
+            if (skipReason != null) {
+                skipped.put(platform, skipReason);
+                continue;
             }
             eligible.add(platform);
         }
-        return eligible;
+        return new AutoSyncEligibilityReport(List.copyOf(eligible), Map.copyOf(skipped));
+    }
+
+    /**
+     * 判断当前正在初始化/占用浏览器的平台在热态就绪后是否具备自动同步资格（不受风控冷却与间隔约束阻拦），
+     * 用于进页触发撞上平台懒初始化瞬间时正常登记顺延排队而不误丢请求。
+     */
+    public boolean hasPlatformEligibleAfterInit(String rawPlatform, int minIntervalMinutes) {
+        if (commFetcher == null || syncStateMapper == null || isBlank(rawPlatform)) return false;
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        if (!ALL_PLATFORMS.contains(platform)) return false;
+        if (!commFetcher.isPlatformLoggedIn(platform) && !commFetcher.hasPlatformPersistedSession(platform)) {
+            return false;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        long minSeconds = Math.max(cooldownSeconds, Math.max(5, minIntervalMinutes) * 60L);
+        return evaluateAutoSyncSkipReason(platform, now, minSeconds, false) == null;
+    }
+
+    private String evaluateAutoSyncSkipReason(String platform, LocalDateTime now, long minSeconds, boolean requireHot) {
+        if (requireHot) {
+            if (!commFetcher.isPlatformHot(platform)) {
+                return commFetcher.isPlatformLoggedIn(platform) ? "BROWSER_NOT_READY" : "NOT_LOGGED_IN";
+            }
+        }
+        if (platformRiskCooldown != null && platformRiskCooldown.isActive(platform, Instant.now())) {
+            return "RISK_COOLDOWN";
+        }
+        LocalDateTime failedAt = lastFailedAttempt.get(platform);
+        if (failedAt != null) {
+            long retryWaitSeconds = resolveAutoFailureBackoffSeconds(platform, minSeconds);
+            if (Math.max(0L, Duration.between(failedAt, now).getSeconds()) < retryWaitSeconds) {
+                return "FAILURE_BACKOFF";
+            }
+        }
+        LocalDateTime lastAttempt = lastAutoAttemptAt.get(platform);
+        if (lastAttempt != null && Math.max(0L, Duration.between(lastAttempt, now).getSeconds()) < minSeconds) {
+            return "WITHIN_INTERVAL";
+        }
+        PlatformCommSyncStateEntity prev = syncStateMapper.selectById(platform);
+        if (prev != null && PlatformCommFetcher.STATUS_RISK_PAUSED.equals(prev.getLastStatus())) {
+            return "STATUS_RISK_PAUSED";
+        }
+        if (computeCooldownRemainingSeconds(prev, now) > 0) {
+            return "COOLDOWN";
+        }
+        if (prev != null && PlatformCommFetcher.STATUS_SUCCESS.equals(prev.getLastStatus())
+                && prev.getLastSyncedAt() != null) {
+            long elapsed = Math.max(0L, Duration.between(prev.getLastSyncedAt(), now).getSeconds());
+            if (elapsed < minSeconds) {
+                return "WITHIN_INTERVAL";
+            }
+        }
+        return null;
     }
 
     private boolean isAutoSyncPlatformAvailable(String platform) {
         return commFetcher.isPlatformHot(platform)
                 && (platformRiskCooldown == null || !platformRiskCooldown.isActive(platform, Instant.now()));
+    }
+
+    /** 读取并清除某平台刚发生的瞬时自动同步失败退避秒数（0 表示无待退避重试）。 */
+    public long consumeRecentTransientRetryDelaySeconds(String rawPlatform) {
+        if (isBlank(rawPlatform)) return 0L;
+        Long delay = recentAutoTransientRetryDelaySeconds.remove(ScoringModels.normalizePlatform(rawPlatform));
+        return delay != null && delay > 0L ? delay : 0L;
     }
 
     /** 给扫岗回调、定时任务和进页补拉使用的非唤醒同步入口。 */
@@ -377,6 +440,8 @@ public class PlatformCommSyncService {
         List<String> eligible = findEligibleAutoSyncPlatforms(requestedPlatforms, minIntervalMinutes);
         if (eligible.isEmpty()) return null;
         if (!syncRunning.compareAndSet(false, true)) return null;
+        long minSeconds = Math.max(cooldownSeconds, Math.max(5, minIntervalMinutes) * 60L);
+        String resolvedTrigger = firstNonBlank(triggerLabel, "AUTO");
         try {
             int syncedCount = 0;
             int totalFetched = 0;
@@ -386,6 +451,7 @@ public class PlatformCommSyncService {
 
             for (String platform : eligible) {
                 if (!isAutoSyncPlatformAvailable(platform)) continue;
+                recentAutoTransientRetryDelaySeconds.remove(platform);
                 LocalDateTime now = LocalDateTime.now();
                 var session = PlatformSyncSession.capture(platform);
                 PlatformCommSyncStateEntity prevState = syncStateMapper.selectById(platform);
@@ -395,25 +461,26 @@ public class PlatformCommSyncService {
                 } catch (Exception ex) {
                     // 瞬时网络/休眠唤醒重建异常按指数退避冷却：首次 30 秒快速重试（避免休眠唤醒锁死整周期），连败后逐步拉长至完整间隔防高频轰炸。
                     log.debug("自动只读同步 {} 进展异常（静默跳过）: {}", platform, ex.getMessage());
-                    recordAutoTransientFailure(platform, LocalDateTime.now());
+                    recordAutoTransientFailure(platform, LocalDateTime.now(), minSeconds);
                     continue;
                 }
                 if (batch == null) {
-                    recordAutoTransientFailure(platform, LocalDateTime.now());
+                    recordAutoTransientFailure(platform, LocalDateTime.now(), minSeconds);
                     continue;
                 }
                 if (!session.current()) continue;
                 if (!PlatformCommFetcher.STATUS_SUCCESS.equals(batch.status())) {
                     if (ScoringModels.PLATFORM_GXRC.equals(platform) && batch.items() != null && !batch.items().isEmpty()) {
-                        ingestPlatformBatch(platform, batch, now, session);
+                        ingestPlatformBatch(platform, batch, now, session, resolvedTrigger);
                     }
                     LocalDateTime completedAt = LocalDateTime.now();
                     boolean transientFailure = PlatformCommFetcher.STATUS_ERROR.equals(batch.status())
                             || PlatformCommFetcher.STATUS_BROWSER_BUSY.equals(batch.status());
                     if (transientFailure) {
-                        recordAutoTransientFailure(platform, completedAt);
+                        recordAutoTransientFailure(platform, completedAt, minSeconds);
                     } else {
                         consecutiveAutoTransientFailures.remove(platform);
+                        recentAutoTransientRetryDelaySeconds.remove(platform);
                         if (!PlatformCommFetcher.STATUS_NOT_LOGGED_IN.equals(batch.status())) {
                             lastFailedAttempt.put(platform, completedAt);
                         }
@@ -426,11 +493,12 @@ public class PlatformCommSyncService {
                     continue;
                 }
 
-                IngestStats stats = ingestPlatformBatch(platform, batch, now, session);
+                IngestStats stats = ingestPlatformBatch(platform, batch, now, session, resolvedTrigger);
                 LocalDateTime completedAt = LocalDateTime.now();
                 lastAutoAttemptAt.put(platform, completedAt);
                 lastFailedAttempt.remove(platform);
                 consecutiveAutoTransientFailures.remove(platform);
+                recentAutoTransientRetryDelaySeconds.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
                 totalAutoAdvanced += stats.autoAdvancedCount();
@@ -466,10 +534,11 @@ public class PlatformCommSyncService {
         }
     }
 
-    private void recordAutoTransientFailure(String platform, LocalDateTime at) {
+    private void recordAutoTransientFailure(String platform, LocalDateTime at, long minIntervalSeconds) {
         if (platform == null || platform.isBlank()) return;
         lastFailedAttempt.put(platform, at != null ? at : LocalDateTime.now());
         consecutiveAutoTransientFailures.merge(platform, 1, Integer::sum);
+        recentAutoTransientRetryDelaySeconds.put(platform, resolveAutoFailureBackoffSeconds(platform, minIntervalSeconds));
     }
 
     private long resolveAutoFailureBackoffSeconds(String platform, long minIntervalSeconds) {
@@ -598,9 +667,10 @@ public class PlatformCommSyncService {
                     continue;
                 }
 
-                IngestStats stats = ingestPlatformBatch(platform, batch, now, session);
+                IngestStats stats = ingestPlatformBatch(platform, batch, now, session, "MANUAL");
                 lastFailedAttempt.remove(platform);
                 consecutiveAutoTransientFailures.remove(platform);
+                recentAutoTransientRetryDelaySeconds.remove(platform);
                 syncedCount++;
                 totalFetched += stats.fetchedCount();
                 totalAutoAdvanced += stats.autoAdvancedCount();
@@ -637,10 +707,14 @@ public class PlatformCommSyncService {
      * 将单平台拉取到的规范化只读条目入库、匹配本地岗位、执行单向推进并分拣待认领收件箱。
      */
     public IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now) {
-        return ingestPlatformBatch(rawPlatform, batch, now, PlatformSyncSession.capture(rawPlatform));
+        return ingestPlatformBatch(rawPlatform, batch, now, PlatformSyncSession.capture(rawPlatform), "MANUAL");
     }
 
     private IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now, PlatformSyncSession session) {
+        return ingestPlatformBatch(rawPlatform, batch, now, session, "MANUAL");
+    }
+
+    private IngestStats ingestPlatformBatch(String rawPlatform, FetchedCommBatch batch, LocalDateTime now, PlatformSyncSession session, String triggerSource) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         List<FetchedCommItem> items = batch != null && batch.items() != null ? batch.items() : List.of();
         boolean authoritativeInterviewSet = batch != null && batch.authoritativeInterviewSet();
@@ -693,12 +767,16 @@ public class PlatformCommSyncService {
                 meta.put("deliveryBackfilled", deliveryBackfilledCount);
                 meta.put("autoAdvanced", autoAdvanced);
                 meta.put("newPending", newPending);
+                if (!isBlank(triggerSource)) {
+                    meta.put("triggerSource", triggerSource.trim());
+                }
                 String diagPlatform = ScoringModels.PLATFORM_JOB51.equals(platform) ? "51job" : platform;
                 diagnosticsService.record(diagPlatform,
                         com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_COMM_SYNC_DIAG,
                         "INFO", "COMM_INGEST_SUMMARY",
                         diagPlatform + " 进展入库匹配汇总（拉取=" + items.size()
-                                + "，命中本地=" + matchedCount + "，回写已投=" + deliveryBackfilledCount + "）",
+                                + "，命中本地=" + matchedCount + "，回写已投=" + deliveryBackfilledCount
+                                + (!isBlank(triggerSource) ? "，来源=" + triggerSource.trim() : "") + "）",
                         meta);
             } catch (Exception ignored) {
             }
@@ -1623,11 +1701,13 @@ public class PlatformCommSyncService {
         String platform = ScoringModels.normalizePlatform(snap.getPlatform());
 
         // 若已关联本地有效岗位且 JD 完整，直接返回，避免无意义拉起浏览器
+        BossJobDataEntity matchedExistingLocal = null;
         if (snap.getMatchedSourceRowId() != null) {
             BossJobDataEntity existingLocal = loadLocalJob(platform, snap.getMatchedSourceRowId());
             if (existingLocal != null && matchesSnapshotIdentity(platform, snap, existingLocal)) {
+                matchedExistingLocal = existingLocal;
                 String cleanLocalJd = com.zeqi.application.util.JobTextSanitizer.cleanRichText(existingLocal.getJobDescription());
-                if (!isBlank(cleanLocalJd)) {
+                if (!forceRefresh && !isBlank(cleanLocalJd)) {
                     String localKey = BossService.buildBossJobKey(existingLocal);
                     if (!localKey.equals(snap.getMatchedJobKey())) {
                         bindSnapshotToJob(snap, new PersistedJobRef(existingLocal.getId(), localKey),
@@ -1720,7 +1800,21 @@ public class PlatformCommSyncService {
                 throw new IllegalArgumentException("原岗详情与这条平台动态不一致，已停止补抓");
             }
 
-            PersistedJobRef persisted = persistFetchedJobDetail(platform, snap, detail);
+            PersistedJobRef persisted;
+            if (matchedExistingLocal != null && matchedExistingLocal.getId() != null) {
+                // 已关联本地岗位强制核验/补全详情时，仅走纯详情更新通道，严禁走采集 upsert 篡改 seen_count/last_seen_at 或把已撤销投递翻回「已投递」
+                if (ScoringModels.PLATFORM_BOSS.equals(platform)) {
+                    String expectedRecruiter = bossRecruiterFromThread(snap.getExternalThreadKey(), firstNonBlank(detailKey, snapshotKey));
+                    if (expectedRecruiter != null && !isBlank(detail.encryptUserId())
+                            && !expectedRecruiter.equals(detail.encryptUserId().trim())) {
+                        throw new IllegalArgumentException("原岗招聘者与这条平台动态不一致，已停止补抓");
+                    }
+                }
+                applyDetailToExistingLocalJob(platform, matchedExistingLocal.getId(), firstNonBlank(detailKey, snapshotKey), detail);
+                persisted = new PersistedJobRef(matchedExistingLocal.getId(), BossService.buildBossJobKey(matchedExistingLocal));
+            } else {
+                persisted = persistFetchedJobDetail(platform, snap, detail);
+            }
             if (persisted == null || persisted.rowId() == null) {
                 throw new IllegalStateException("原岗详情已读取，但写入本地库失败");
             }
@@ -1768,6 +1862,37 @@ public class PlatformCommSyncService {
                 snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
                         .eq("id", snapshotId)
                         .set("job_availability_status", normStatus)
+                        .set("job_availability_note", clamp(note, 200))
+                        .set("job_availability_checked_at", now)
+                        .set("updated_at", now)));
+    }
+
+    public void clearManualClosedAvailabilityForLocalJob(String rawPlatform, Long sourceRowId) {
+        if (snapshotMapper == null || sourceRowId == null) return;
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        LocalDateTime now = LocalDateTime.now();
+        ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeSnapshotWriteLock, () ->
+                snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                        .eq("platform", platform)
+                        .eq("matched_source_row_id", sourceRowId)
+                        .eq("job_availability_status", AVAIL_MANUAL_CLOSED)
+                        .set("job_availability_status", AVAIL_UNKNOWN)
+                        .set("job_availability_note", null)
+                        .set("updated_at", now)));
+    }
+
+    public void markSnapshotsManualClosedForLocalJob(String rawPlatform, Long sourceRowId, String note) {
+        if (snapshotMapper == null || sourceRowId == null) return;
+        String platform = ScoringModels.normalizePlatform(rawPlatform);
+        LocalDateTime now = LocalDateTime.now();
+        ScoringWriteLock.executeInWriteTransaction(transactionManager, this::primeSnapshotWriteLock, () ->
+                snapshotMapper.update(null, new UpdateWrapper<PlatformCommSnapshotEntity>()
+                        .eq("platform", platform)
+                        .eq("matched_source_row_id", sourceRowId)
+                        .and(w -> w.isNull("job_availability_status")
+                                .or()
+                                .notIn("job_availability_status", List.of(AVAIL_LINK_INVALID, AVAIL_CLOSED_CONFIRMED)))
+                        .set("job_availability_status", AVAIL_MANUAL_CLOSED)
                         .set("job_availability_note", clamp(note, 200))
                         .set("job_availability_checked_at", now)
                         .set("updated_at", now)));
@@ -1888,6 +2013,7 @@ public class PlatformCommSyncService {
             entity.setHrTitle(hrTitle);
             entity.setHrActiveStatus(detail.hrActiveStatus());
             entity.setJobDescription(detail.jobDescription());
+            entity.setJdComplete(1);
             entity.setJobLabels(detail.jobLabels());
             entity.setJobLink(firstNonBlank(detail.jobUrl(), snap.getExternalUrl()));
             entity.setDeliveryStatus(isZhilianApplicationHistory(snap.getRawSource()) ? "已投递" : "未投递");
@@ -2247,25 +2373,7 @@ public class PlatformCommSyncService {
             return;
         }
         if (ScoringModels.PLATFORM_WPIN.equals(platform) && wpinService != null) {
-            String cleanExtId = wpinExternalJobId(externalKey);
-            if (cleanExtId == null) return;
-            WpinJobEntity entity = new WpinJobEntity();
-            entity.setExternalJobId(cleanExtId);
-            entity.setJobKey("wpin:" + cleanExtId);
-            entity.setJobName(detail.jobName());
-            entity.setCompanyName(detail.companyName());
-            entity.setSalary(detail.salary());
-            entity.setLocation(detail.location());
-            entity.setExperience(detail.experience());
-            entity.setDegree(detail.degree());
-            entity.setIndustry(detail.industry());
-            entity.setCompanyScale(detail.companyScale());
-            entity.setCompanyAddress(detail.companyAddress());
-            entity.setHrActiveStatus(detail.hrActiveStatus());
-            entity.setJobDescription(detail.jobDescription());
-            entity.setJobLabels(detail.jobLabels());
-            entity.setSourceUrl(detail.jobUrl());
-            wpinService.upsertJob(entity, true, List.of(), null);
+            wpinService.fillMissingFavoriteJobDetail(rowId, detail);
             return;
         }
         if (ScoringModels.PLATFORM_GXRC.equals(platform) && gxrcService != null) {
@@ -3970,11 +4078,6 @@ public class PlatformCommSyncService {
                 || ZhilianJobKey.isBrokenDetailUrl(e.getExternalUrl())
                 || (!isBlank(e.getExternalJobKey()) && !ZhilianJobKey.isValidDetailJobNumber(e.getExternalJobKey()))))) {
             availStatus = AVAIL_LINK_INVALID;
-            if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)) {
-                // 统一简报与沟通中心出口：智联链接已确认失效（如 404）或编号畸形时，严禁继续输出失效 jobdetail 与 hasDirectDetailUrl=true
-                resolvedUrl = resolveInvalidZhilianFallbackUrl(e);
-                hasDirectDetailUrl = false;
-            }
             if (isBlank(availNote)) {
                 availNote = hasRealZhilianImChat(e)
                         ? "该智联原岗链接暂不可访问，已回退到智联聊天页核对（也可点「同步进展」尝试刷新）"
@@ -3984,6 +4087,16 @@ public class PlatformCommSyncService {
             availStatus = AVAIL_ACTIVE;
         } else {
             availStatus = AVAIL_UNKNOWN;
+        }
+
+        if (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform)
+                && (AVAIL_LINK_INVALID.equals(storedAvail)
+                || AVAIL_LINK_INVALID.equals(availStatus)
+                || AVAIL_CLOSED_CONFIRMED.equals(availStatus)
+                || AVAIL_MANUAL_CLOSED.equals(availStatus))) {
+            // 统一简报与沟通中心出口：智联链接已确认失效（如 404）、编号畸形或已停招/手标停招时，严禁继续输出失效 jobdetail 与 hasDirectDetailUrl=true
+            resolvedUrl = resolveInvalidZhilianFallbackUrl(e);
+            hasDirectDetailUrl = false;
         }
 
         return PlatformCommSnapshotDto.builder()

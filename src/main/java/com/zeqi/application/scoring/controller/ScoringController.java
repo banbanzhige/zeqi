@@ -769,6 +769,15 @@ public class ScoringController {
                             .reasonNote(body.get("reasonNote"))
                             .build());
                 }
+                if (platformCommSyncService != null) {
+                    if (BossService.OBS_CLOSED_CONFIRMED.equals(status)) {
+                        platformCommSyncService.markSnapshotsManualClosedForLocalJob(
+                                normPlatform, id,
+                                "您已手动将该岗位标记为停招（如需重投可在岗位列表恢复）");
+                    } else if (BossService.OBS_ACTIVE.equals(status)) {
+                        platformCommSyncService.clearManualClosedAvailabilityForLocalJob(normPlatform, id);
+                    }
+                }
                 if (job != null) {
                     if (BossService.OBS_CLOSED_CONFIRMED.equals(status) && jobChangeLogService != null) {
                         jobChangeLogService.recordManualLifecycleChange(
