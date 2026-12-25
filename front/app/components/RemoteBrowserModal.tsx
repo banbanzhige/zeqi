@@ -7,7 +7,9 @@ import { Button } from '@/components/ui/button'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import {
+  CLOSE_REMOTE_BROWSER_EVENT,
   OPEN_REMOTE_BROWSER_EVENT,
+  type CloseRemoteBrowserDetail,
   type OpenRemoteBrowserDetail,
   type RemoteBrowserStatusDto,
   fetchRemoteBrowserStatus,
@@ -26,7 +28,7 @@ interface RemoteBrowserModalProps {
 /**
  * 容器单端口 9527 认证远程浏览器画布弹窗（noVNC）：
  * - 复用同源 ZEQI_SESSION 会话鉴权与 WebSocket 隧道，不暴露 VNC 端口；
- * - 完整接入全局 Alt + P 隐私演示模式：开启时立即毛玻璃遮蔽远程画面；
+ * - 完整接入全局 Alt + P 隐私演示模式：开启时立即将 iframe 失焦并彻底隐藏，杜绝盲打透传与画面残影；
  * - 锁屏或会话失效时自动关闭并卸载 iframe；
  * - 兼容桌面鼠标与手机触屏操作；关闭弹窗不中断后台抓岗任务。
  */
@@ -44,9 +46,20 @@ export default function RemoteBrowserModal({
   const [fullscreen, setFullscreen] = useState(false)
   const [stoppingStream, setStoppingStream] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const restoreButtonRef = useRef<HTMLButtonElement | null>(null)
   const iframeKeyCleanupRef = useRef<(() => void) | null>(null)
   const togglePrivacyRef = useRef(togglePrivacyMode)
   togglePrivacyRef.current = togglePrivacyMode
+  const onStatusChangeRef = useRef(onStatusChange)
+  onStatusChangeRef.current = onStatusChange
+
+  const syncRemoteStatus = useCallback(async () => {
+    if (!onStatusChangeRef.current) return
+    const next = await fetchRemoteBrowserStatus()
+    if (next) {
+      onStatusChangeRef.current(next)
+    }
+  }, [])
 
   // 卸载或重连时清理挂载在同源 noVNC iframe 上的键盘监听器
   const detachIframeKeyListener = useCallback(() => {
@@ -56,23 +69,33 @@ export default function RemoteBrowserModal({
     }
   }, [])
 
-  // 同源 noVNC iframe 获得焦点时，仍确保 Alt + P 立即触发全局隐私遮蔽
+  // 同源 noVNC iframe 获得焦点时，仍确保 Alt + P 立即触发全局隐私遮蔽，并同步拦截 keyup 避免残键透传给远程浏览器
   const bindIframeKeyListener = useCallback(() => {
     detachIframeKeyListener()
     try {
       const win = iframeRef.current?.contentWindow
       if (!win) return
+      const isAltP = (event: KeyboardEvent) =>
+        event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === 'p'
       const onIframeKeyDown = (event: KeyboardEvent) => {
-        if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === 'p') {
+        if (isAltP(event)) {
           event.preventDefault()
-          event.stopPropagation()
+          event.stopImmediatePropagation()
           togglePrivacyRef.current()
         }
       }
+      const onIframeKeyUp = (event: KeyboardEvent) => {
+        if (isAltP(event)) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+        }
+      }
       win.addEventListener('keydown', onIframeKeyDown, true)
+      win.addEventListener('keyup', onIframeKeyUp, true)
       iframeKeyCleanupRef.current = () => {
         try {
           win.removeEventListener('keydown', onIframeKeyDown, true)
+          win.removeEventListener('keyup', onIframeKeyUp, true)
         } catch {
           // 忽略 iframe 已销毁时的异常
         }
@@ -89,6 +112,39 @@ export default function RemoteBrowserModal({
     return detachIframeKeyListener
   }, [open, reloadKey, detachIframeKeyListener])
 
+  // 开启隐私模式时强制将焦点移出 noVNC iframe，杜绝盲打透传至远程 Chromium 且恢复 Escape 关窗
+  useEffect(() => {
+    if (!open || !privacyMode) return
+    try {
+      iframeRef.current?.blur()
+    } catch {
+      // 忽略焦点异常
+    }
+    restoreButtonRef.current?.focus()
+  }, [open, privacyMode])
+
+  // 弹窗打开期间锁定页面背景滚动（防止手机触屏或长页面穿透滚动）
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = prevOverflow
+    }
+  }, [open])
+
+  // 弹窗打开建连后及关闭时刷新侧栏投屏状态徽标（「按需」<->「投屏中」）
+  useEffect(() => {
+    if (!open) return
+    const timer = window.setTimeout(() => {
+      void syncRemoteStatus()
+    }, 1800)
+    return () => {
+      window.clearTimeout(timer)
+      void syncRemoteStatus()
+    }
+  }, [open, reloadKey, syncRemoteStatus])
+
   // 会话锁定或登出时立即关闭远程画布，确保前端同步卸载 iframe
   useEffect(() => {
     if (open && authPhase !== 'unlocked') {
@@ -96,16 +152,18 @@ export default function RemoteBrowserModal({
     }
   }, [open, authPhase, onClose])
 
-  // Escape 关闭弹窗（仅在焦点未进入 iframe 时触发）
+  // Escape 关闭弹窗（捕获阶段阻断冒泡，避免同时关闭下方的岗位抽屉或新手引导弹窗）
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
         onClose()
       }
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [open, onClose])
 
   const handleStopStreamAndClose = useCallback(async () => {
@@ -113,32 +171,30 @@ export default function RemoteBrowserModal({
     setStoppingStream(true)
     try {
       await stopRemoteBrowserStream()
-      if (onStatusChange) {
-        const next = await fetchRemoteBrowserStatus()
-        onStatusChange(next)
-      }
+      await syncRemoteStatus()
     } finally {
       setStoppingStream(false)
       onClose()
     }
-  }, [stoppingStream, onStatusChange, onClose])
+  }, [stoppingStream, syncRemoteStatus, onClose])
 
   if (!open || !status?.available || !status.viewerUrl || typeof document === 'undefined') {
     return null
   }
 
   const idleMinutes = status.idleTimeoutMinutes || 15
-  const iframeSrc = `${status.viewerUrl}&_r=${reloadKey}`
+  const sep = status.viewerUrl.includes('?') ? '&' : '?'
+  const iframeSrc = `${status.viewerUrl}${sep}_r=${reloadKey}`
 
   return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-label={title || '远程浏览器扫码画布'}
-      className="fixed inset-0 z-[9970] flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-2 sm:p-4"
+      className="fixed inset-0 z-[10020] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-2 sm:p-4 overscroll-contain"
     >
       <div
-        className={`flex flex-col overflow-hidden rounded-2xl border border-slate-200/80 dark:border-white/15 bg-white dark:bg-[#111622] shadow-2xl transition-all ${
+        className={`flex flex-col overflow-hidden rounded-2xl border border-slate-200/80 dark:border-white/15 bg-white dark:bg-[#111622] shadow-2xl transition-all overscroll-contain ${
           fullscreen ? 'h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]' : 'h-[min(86vh,860px)] w-[min(96vw,1280px)]'
         }`}
       >
@@ -219,7 +275,7 @@ export default function RemoteBrowserModal({
           </div>
         </div>
 
-        {/* 画布主体（接入全局 Alt + P 隐私遮蔽） */}
+        {/* 画布主体（接入全局 Alt + P 隐私遮蔽，开启时彻底隐藏并失焦） */}
         <div className="relative flex-1 bg-slate-950 overflow-hidden">
           <iframe
             ref={iframeRef}
@@ -227,8 +283,10 @@ export default function RemoteBrowserModal({
             src={iframeSrc}
             onLoad={bindIframeKeyListener}
             title="择栖远程浏览器画布"
-            className={`h-full w-full border-0 transition-all duration-150 ${
-              privacyMode ? 'blur-2xl scale-105 opacity-15 pointer-events-none select-none' : ''
+            tabIndex={privacyMode ? -1 : 0}
+            aria-hidden={privacyMode}
+            className={`h-full w-full border-0 transition-opacity duration-150 ${
+              privacyMode ? 'privacy-mask-strong opacity-0 invisible pointer-events-none select-none' : ''
             }`}
             allow="clipboard-read; clipboard-write"
           />
@@ -237,7 +295,7 @@ export default function RemoteBrowserModal({
             <div
               role="status"
               aria-live="polite"
-              className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-slate-950/85 backdrop-blur-xl px-6 text-center text-white"
+              className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-slate-950 px-6 text-center text-white"
             >
               <span className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/20 text-amber-300 border border-amber-400/30">
                 <EyeOff className="h-6 w-6" />
@@ -245,11 +303,12 @@ export default function RemoteBrowserModal({
               <div className="space-y-1 max-w-md">
                 <div className="text-sm font-semibold">隐私演示模式已开启 · 远程浏览器画面已遮蔽</div>
                 <p className="text-xs text-slate-300 leading-5">
-                  为防止屏幕共享或录屏泄露招聘账号、简历与沟通记录，画布已自动遮挡。按{' '}
+                  为防止屏幕共享或录屏泄露招聘账号、简历与沟通记录，画布已彻底隐藏并锁定键盘输入。按{' '}
                   <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[11px]">Alt + P</kbd> 或点击下方按钮可立即恢复画面。
                 </p>
               </div>
               <Button
+                ref={restoreButtonRef}
                 type="button"
                 size="sm"
                 variant="outline"
@@ -279,16 +338,30 @@ export function RemoteBrowserModalHost({
 }) {
   const [open, setOpen] = useState(false)
   const [meta, setMeta] = useState<OpenRemoteBrowserDetail>({})
+  const activeTokenRef = useRef<string | undefined>(undefined)
 
   useEffect(() => {
     const onOpenEvent = (event: Event) => {
       if (!status?.available) return
       const detail = (event as CustomEvent<OpenRemoteBrowserDetail>).detail || {}
+      activeTokenRef.current = detail.token
       setMeta(detail)
       setOpen(true)
     }
+    const onCloseEvent = (event: Event) => {
+      const detail = (event as CustomEvent<CloseRemoteBrowserDetail>).detail || {}
+      if (detail.token && activeTokenRef.current && detail.token !== activeTokenRef.current) {
+        return
+      }
+      activeTokenRef.current = undefined
+      setOpen(false)
+    }
     window.addEventListener(OPEN_REMOTE_BROWSER_EVENT, onOpenEvent)
-    return () => window.removeEventListener(OPEN_REMOTE_BROWSER_EVENT, onOpenEvent)
+    window.addEventListener(CLOSE_REMOTE_BROWSER_EVENT, onCloseEvent)
+    return () => {
+      window.removeEventListener(OPEN_REMOTE_BROWSER_EVENT, onOpenEvent)
+      window.removeEventListener(CLOSE_REMOTE_BROWSER_EVENT, onCloseEvent)
+    }
   }, [status?.available])
 
   return (
@@ -297,7 +370,10 @@ export function RemoteBrowserModalHost({
       open={open}
       title={meta.title}
       reason={meta.reason}
-      onClose={() => setOpen(false)}
+      onClose={() => {
+        activeTokenRef.current = undefined
+        setOpen(false)
+      }}
       onStatusChange={onStatusChange}
     />
   )

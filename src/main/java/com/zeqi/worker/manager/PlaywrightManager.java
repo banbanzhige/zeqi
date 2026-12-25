@@ -3529,11 +3529,14 @@ public class PlaywrightManager {
         ResolvedBrowser resolved = session.browser();
         try {
             verifyCustomBrowserTarget(resolved);
-            ProcessBuilder pb = new ProcessBuilder(
-                    resolved.executablePath().toString(),
-                    "--user-data-dir=" + session.profileDir(),
-                    url
-            );
+            List<String> cmd = new ArrayList<>();
+            cmd.add(resolved.executablePath().toString());
+            if (!isChromiumSandboxEnabled()) {
+                cmd.add("--no-sandbox");
+            }
+            cmd.add("--user-data-dir=" + session.profileDir());
+            cmd.add(url);
+            ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
             Process proc = pb.start();

@@ -359,6 +359,12 @@ export default function Sidebar({
           if (upd) {
             syncUpdateStatus(upd)
           }
+        } else if (authPhase === 'unlocked') {
+          void fetchRemoteBrowserStatus(signal).then((st) => {
+            if (st) {
+              setRemoteBrowserStatus(st)
+            }
+          })
         }
         if (!isInitialRun) {
           void fetchOffersBadge()
@@ -391,12 +397,13 @@ export default function Sidebar({
       window.clearTimeout(fastUpdateTimer)
       clearInterval(interval)
     }
-  }, [syncUpdateStatus, fetchOffersBadge, authStatus?.runMode])
+  }, [syncUpdateStatus, fetchOffersBadge, authStatus?.runMode, authPhase])
 
-  // 1.5 检测容器内单端口认证远程浏览器画布是否可用（仅解锁后查询，桌面/开发态返回 available=false 零额外开销）
+  // 1.5 检测容器内单端口认证远程浏览器画布是否可用（仅 SERVER 模式解锁后查询，桌面/开发态零请求开销）
   useEffect(() => {
     if (authPhase !== 'unlocked') return
-    if (backendRunMode && backendRunMode !== 'SERVER') return
+    const isServer = authStatus?.runMode === 'SERVER' || backendRunMode === 'SERVER'
+    if (!isServer) return
     let active = true
     void fetchRemoteBrowserStatus().then((st) => {
       if (active && st) {
@@ -406,7 +413,7 @@ export default function Sidebar({
     return () => {
       active = false
     }
-  }, [authPhase, backendRunMode])
+  }, [authPhase, authStatus?.runMode, backendRunMode])
 
   // 2. 订阅全局工作台 SSE（复用单条连接同步平台登录态 + AI 深度分析队列摘要，释放 1 条常驻 HTTP/1.1 槽位）
   useEffect(() => {

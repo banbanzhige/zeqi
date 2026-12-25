@@ -440,6 +440,11 @@ public class DiagnosticsController {
                 && !playwrightManager.isInitialized()) {
             details.put("probeSkipped", true);
             details.put("reason", "SERVER_MODE_STANDBY");
+            if (runtimeProperties.isRemoteBrowserActive()) {
+                suggestions.add("当前为容器服务模式（已启用远程浏览器画布，浏览器保持按需懒启动以节省内存），完成首次平台登录或采集后可再次体检获取实时请求头与指纹校验结果");
+                return checkItem("fingerprint", "真实请求头与指纹一致性", "OK",
+                        "容器内置浏览器按需待命中，已自动跳过冷启动探针", details, suggestions);
+            }
             suggestions.add("当前为无头服务端模式（SERVER），为避免弹出图形窗口已跳过主动探针");
             return checkItem("fingerprint", "真实请求头与指纹一致性", "OK",
                     "服务端模式且浏览器待命中，已自动跳过图形窗口探针", details, suggestions);

@@ -20,7 +20,13 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
-import { fetchRemoteBrowserStatus, requestOpenRemoteBrowser } from '@/lib/remote-browser'
+import { useAuthLock } from '@/app/components/AuthLockProvider'
+import {
+  createRemoteBrowserRequestToken,
+  fetchRemoteBrowserStatus,
+  requestCloseRemoteBrowser,
+  requestOpenRemoteBrowser,
+} from '@/lib/remote-browser'
 import { effectiveDetailClickLimit, formatScanQuotaPhrase } from '@/lib/collection-limits'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { resolveWorkbenchLocation } from '@/lib/track-location'
@@ -199,10 +205,12 @@ export default function PlatformWorkbenchShell({
 
   const [notice, setNotice] = useState<{ success: boolean; tone?: 'success' | 'info' | 'error'; text: string } | null>(null)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
+  const { status: authStatus } = useAuthLock()
+  const isServerMode = authStatus?.runMode === 'SERVER'
   const [remoteBrowserAvailable, setRemoteBrowserAvailable] = useState(false)
 
   useEffect(() => {
-    if (!desc.requiresLogin) return
+    if (!desc.requiresLogin || !isServerMode) return
     let active = true
     void fetchRemoteBrowserStatus().then((st) => {
       if (active && st) setRemoteBrowserAvailable(Boolean(st.available))
@@ -210,7 +218,7 @@ export default function PlatformWorkbenchShell({
     return () => {
       active = false
     }
-  }, [desc.requiresLogin])
+  }, [desc.requiresLogin, isServerMode])
   const [loggingOut, setLoggingOut] = useState(false)
   const [showAccountMenu, setShowAccountMenu] = useState(false)
   const [accountMenuPos, setAccountMenuPos] = useState<{ top: number; left: number } | null>(null)
@@ -555,19 +563,22 @@ export default function PlatformWorkbenchShell({
   )
 
   const handleOpenLogin = async () => {
+    const loginModalToken = createRemoteBrowserRequestToken(`${desc.apiPrefix}-login`)
     try {
       setOpeningLogin(true)
       setNotice(null)
-      // SERVER 模式下立即打开容器远程浏览器画布，让用户实时看到受控 Chromium 启动与二维码加载，不必等待页面导航完成
-      if (remoteBrowserAvailable) {
-        requestOpenRemoteBrowser({
-          title: `${desc.displayName} 远程扫码登录`,
-          reason: '正在容器内置浏览器中打开登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。',
-        })
-      }
+      // SERVER 模式下立即打开容器远程浏览器画布（桌面端/开发态由 Host 安全忽略）
+      requestOpenRemoteBrowser({
+        token: loginModalToken,
+        title: `${desc.displayName} 远程扫码登录`,
+        reason: '正在容器内置浏览器中打开登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。',
+      })
       const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/login`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
       const isCancelled = Boolean(data.cancelled)
+      if (!res.ok || !data.success || data.alreadyLoggedIn || isCancelled) {
+        requestCloseRemoteBrowser(loginModalToken)
+      }
       setNotice({
         success: Boolean(res.ok && data.success),
         tone: isCancelled ? 'info' : res.ok && data.success ? 'success' : 'error',
@@ -579,6 +590,7 @@ export default function PlatformWorkbenchShell({
       }
       triggerMonitorRefresh()
     } catch {
+      requestCloseRemoteBrowser(loginModalToken)
       setNotice({ success: false, text: `触发 ${desc.displayName} 登录失败，请检查后端服务状态` })
     } finally {
       setOpeningLogin(false)

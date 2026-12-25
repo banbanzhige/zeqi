@@ -8,7 +8,11 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick, openInControlledBrowser } from '@/lib/controlled-browser'
-import { requestOpenRemoteBrowser } from '@/lib/remote-browser'
+import {
+  createRemoteBrowserRequestToken,
+  requestCloseRemoteBrowser,
+  requestOpenRemoteBrowser,
+} from '@/lib/remote-browser'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { maskVetoReasonForPrivacy } from '@/lib/veto-display'
 import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
@@ -735,12 +739,14 @@ export default function HomeOverviewPage() {
     scanTrackIds?: number[]
   ) => {
     const desc = getPlatformDescriptor(platform.code)
+    const loginModalToken = action === 'login' ? createRemoteBrowserRequestToken(`${desc.apiPrefix}-home-login`) : undefined
     try {
       setBusyPlatform(platform.code)
       setActionNotice(null)
       // SERVER 模式下点击首页卡片或新手引导的「去登录」时，立即唤起容器远程浏览器画布（桌面端/开发态为安全空操作）
       if (action === 'login') {
         requestOpenRemoteBrowser({
+          token: loginModalToken,
           title: `${desc.displayName} 远程扫码登录`,
           reason: `正在容器内置浏览器中打开 ${desc.displayName} 登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。`,
         })
@@ -781,6 +787,9 @@ export default function HomeOverviewPage() {
       const body = await res.json().catch(() => ({}))
       const isCancelled = Boolean(body.cancelled)
       const isOk = res.ok && Boolean(body.success ?? !forcePureCollect)
+      if (action === 'login' && (!isOk || isCancelled || Boolean(body.alreadyLoggedIn))) {
+        requestCloseRemoteBrowser(loginModalToken)
+      }
       setActionNotice({
         success: isOk,
         tone: isCancelled ? 'info' : isOk ? 'success' : 'error',
@@ -795,6 +804,9 @@ export default function HomeOverviewPage() {
       await fetchOverview(true)
       return isOk && !isCancelled
     } catch {
+      if (action === 'login') {
+        requestCloseRemoteBrowser(loginModalToken)
+      }
       setActionNotice({ success: false, text: `${desc.displayName} 操作失败，请检查后端服务状态` })
       return false
     } finally {

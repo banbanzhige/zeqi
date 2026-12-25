@@ -15,15 +15,30 @@ export interface RemoteBrowserStatusDto {
 }
 
 export interface OpenRemoteBrowserDetail {
+  token?: string
   title?: string
   reason?: string
 }
 
+export interface CloseRemoteBrowserDetail {
+  token?: string
+}
+
 export const OPEN_REMOTE_BROWSER_EVENT = 'zeqi:open-remote-browser'
+export const CLOSE_REMOTE_BROWSER_EVENT = 'zeqi:close-remote-browser'
+
+export function createRemoteBrowserRequestToken(prefix = 'rb'): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
 
 export function requestOpenRemoteBrowser(detail?: OpenRemoteBrowserDetail) {
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent<OpenRemoteBrowserDetail>(OPEN_REMOTE_BROWSER_EVENT, { detail }))
+}
+
+export function requestCloseRemoteBrowser(token?: string) {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<CloseRemoteBrowserDetail>(CLOSE_REMOTE_BROWSER_EVENT, { detail: { token } }))
 }
 
 export async function fetchRemoteBrowserStatus(signal?: AbortSignal): Promise<RemoteBrowserStatusDto | null> {

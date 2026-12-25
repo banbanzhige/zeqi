@@ -371,12 +371,18 @@ WORKDIR /app
 COPY --from=backend-builder --chown=1000:1000 /workspace/zeqi.jar /app/zeqi.jar
 COPY --from=backend-builder --chown=1000:1000 --chmod=0444 /workspace/template/zeqi.db /app/template/zeqi.db
 COPY --from=browser-runtime-builder --chown=1000:1000 /opt/runtime /app/runtime
+COPY --chown=1000:1000 --chmod=0644 docker/CHROMIUM-LICENSE /tmp/chromium-license
 COPY --chown=1000:1000 LICENSE NOTICE THIRD_PARTY_NOTICES.md /app/
 COPY --chmod=0755 docker/entrypoint.sh /app/entrypoint.sh
 
 # 构建期合规门禁（延续 scripts/package-desktop.ps1 约束）：
-# 校验内置浏览器为开源 Chromium、主版本与 patchright-core browsers.json 一致，且携带 BSD-3-Clause LICENSE（绝不分发专有 Google Chrome）
+# 校验内置浏览器为开源 Chromium、主版本与 patchright-core browsers.json 一致，且必须随附 BSD-3-Clause LICENSE（绝不分发专有 Google Chrome）
 RUN bash -euo pipefail <<'EOF'
+if [ ! -f /app/runtime/chrome/LICENSE ]; then
+  install -m 0644 -o 1000 -g 1000 /tmp/chromium-license /app/runtime/chrome/LICENSE
+fi
+rm -f /tmp/chromium-license
+
 REQUIRED_MAJOR="$(/app/runtime/node/bin/node -e 'const b=require("/app/runtime/patchright-driver/package/browsers.json").browsers.find(x=>x.name==="chromium"); console.log(String(b.browserVersion).split(".")[0])')"
 VER_OUT="$(/app/runtime/chrome/chrome --version)"
 echo "[docker-build] 内置浏览器版本校验: ${VER_OUT} (期望主版本 ${REQUIRED_MAJOR})"
@@ -388,10 +394,14 @@ if printf '%s\n' "${VER_OUT}" | grep -Eiq "Google Chrome"; then
   echo "[docker-build] 合规门禁失败：禁止分发专有 Google Chrome" >&2
   exit 1
 fi
-if [ -f /app/runtime/chrome/LICENSE ]; then
-  grep -qi "Chromium Authors" /app/runtime/chrome/LICENSE
-  echo "[docker-build] 开源 Chromium BSD-3-Clause LICENSE 校验通过"
+if [ ! -s /app/runtime/chrome/LICENSE ]; then
+  echo "[docker-build] 合规门禁失败：镜像缺少 /app/runtime/chrome/LICENSE" >&2
+  exit 1
 fi
+grep -qi "Chromium Authors" /app/runtime/chrome/LICENSE
+grep -qi "Redistribution and use in source and binary forms" /app/runtime/chrome/LICENSE
+grep -qi "THIS SOFTWARE IS PROVIDED" /app/runtime/chrome/LICENSE
+echo "[docker-build] 开源 Chromium BSD-3-Clause LICENSE 校验通过"
 EOF
 
 # 严禁暴露 5900/6080 等 VNC/noVNC 端口：容器外唯一入口为 9527 认证端口

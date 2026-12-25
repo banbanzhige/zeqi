@@ -227,7 +227,7 @@ git pull && docker compose build && docker compose up -d
 | `SERVER_PORT` | `9527` | 容器内监听端口 |
 | `ZEQI_DATA_DIR` | `/data` | 容器内统一数据根目录 |
 | `ZEQI_DB_URL` | `jdbc:sqlite:/data/db/zeqi.db?busy_timeout=5000&journal_mode=WAL` | SQLite 连接串 |
-| `ZEQI_REMOTE_BROWSER_ENABLED` | `true` | 开启单端口 `9527` 认证远程浏览器扫码画布 |
+| `ZEQI_REMOTE_BROWSER_ENABLED` | `true` | 开启单端口 `9527` 认证远程浏览器扫码画布及容器内 `Xvfb` 虚拟显示（设为 `false` 时将同时停用 `Xvfb` 与商业平台浏览器采集，仅保留纯 HTTP 央国企源与本地分析） |
 | `ZEQI_SCREEN_RESOLUTION` | `1366x860x24` | `Xvfb` 虚拟画布分辨率 |
 | `ZEQI_REMOTE_BROWSER_IDLE_MINUTES` | `15` | 远程画布无操作自动停止投屏（`x11vnc`/`websockify`）的空闲分钟数 |
 | `ZEQI_BROWSER_NO_SANDBOX` | `false` | 显式关闭 Chromium 沙箱的兜底开关（默认关闭保留原生沙箱；仅封闭 NAS 面板按需设为 `true`） |

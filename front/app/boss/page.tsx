@@ -31,7 +31,13 @@ import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterline
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
 import { API_BASE } from '@/lib/api'
-import { fetchRemoteBrowserStatus, requestOpenRemoteBrowser } from '@/lib/remote-browser'
+import { useAuthLock } from '@/app/components/AuthLockProvider'
+import {
+  createRemoteBrowserRequestToken,
+  fetchRemoteBrowserStatus,
+  requestCloseRemoteBrowser,
+  requestOpenRemoteBrowser,
+} from '@/lib/remote-browser'
 import { parseTagStringCaseInsensitive } from '@/lib/tag-input'
 import { getPlatformDescriptor, mergeAutoEnabledExpectFeed, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { resolveWorkbenchLocation } from '@/lib/track-location'
@@ -187,9 +193,12 @@ export default function BossPage() {
     pendingQueueResumeLimit: 90,
   })
   const savedExpectFeedRef = useRef(config.enableExpectFeed)
+  const { status: authStatus } = useAuthLock()
+  const isServerMode = authStatus?.runMode === 'SERVER'
   const [remoteBrowserAvailable, setRemoteBrowserAvailable] = useState(false)
 
   useEffect(() => {
+    if (!isServerMode) return
     let active = true
     void fetchRemoteBrowserStatus().then((st) => {
       if (active && st) setRemoteBrowserAvailable(Boolean(st.available))
@@ -197,7 +206,7 @@ export default function BossPage() {
     return () => {
       active = false
     }
-  }, [])
+  }, [isServerMode])
   const applyAutoEnabledExpectFeed = useCallback(() => {
     const previousSaved = savedExpectFeedRef.current
     savedExpectFeedRef.current = 1
@@ -1157,29 +1166,32 @@ export default function BossPage() {
   }
 
   const handleOpenBossLogin = async () => {
+    const loginModalToken = createRemoteBrowserRequestToken('boss-login')
     try {
       setOpeningLogin(true)
-      // SERVER 模式下立即唤起容器远程浏览器画布，让用户实时看到受控 Chromium 启动与二维码加载
-      if (remoteBrowserAvailable) {
-        requestOpenRemoteBrowser({
-          title: 'Boss直聘 远程扫码登录',
-          reason: '正在容器内置浏览器中打开 Boss直聘 登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。',
-        })
-      }
+      // SERVER 模式下立即唤起容器远程浏览器画布（桌面端/开发态或未启用远程画布时由 Host 安全忽略）
+      requestOpenRemoteBrowser({
+        token: loginModalToken,
+        title: 'Boss直聘 远程扫码登录',
+        reason: '正在容器内置浏览器中打开 Boss直聘 登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。',
+      })
       const response = await fetch(`${API_BASE}/api/boss/login`, { method: 'POST' })
       const data = await response.json().catch(() => ({}))
       if (data.alreadyLoggedIn) {
         applyLoginStatus(true, performance.now())
         triggerMonitorRefresh()
       }
-      if (remoteBrowserAvailable && data.success && !data.alreadyLoggedIn && !data.cancelled) {
+      if (!response.ok || !data.success || data.alreadyLoggedIn || data.cancelled) {
+        requestCloseRemoteBrowser(loginModalToken)
+      }
+      if (remoteBrowserAvailable && response.ok && data.success && !data.alreadyLoggedIn && !data.cancelled) {
         return
       }
       setSaveResult({
-        success: Boolean(data.success),
+        success: Boolean(response.ok && data.success),
         title: data.cancelled
           ? '已取消登录'
-          : !data.success
+          : !response.ok || !data.success
           ? '打开受控浏览器失败'
           : data.alreadyLoggedIn
           ? '已登录 Boss'
@@ -1188,6 +1200,7 @@ export default function BossPage() {
       })
       setShowSaveDialog(true)
     } catch (error) {
+      requestCloseRemoteBrowser(loginModalToken)
       console.error('Failed to open Boss login:', error)
       setSaveResult({
         success: false,

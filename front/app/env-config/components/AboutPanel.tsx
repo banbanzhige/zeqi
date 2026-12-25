@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
+import { useAuthLock } from '@/app/components/AuthLockProvider'
 import AnonymousPresenceRow from './AnonymousPresenceRow'
 import DiagnosticsModal, { type DiagnosticsModalTab } from './DiagnosticsModal'
 import FeedbackModal from './FeedbackModal'
@@ -288,6 +289,7 @@ function WindowsShortcutRow() {
 }
 
 export default function AboutPanel() {
+  const { status: authStatus } = useAuthLock()
   const [changelogOpen, setChangelogOpen] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusDto | null>(null)
@@ -347,7 +349,7 @@ export default function AboutPanel() {
   const backendTag = backendVersion ? formatVersionTag(backendVersion) : null
   const formattedBuildTime = formatBuildTime(backendBuildTime)
 
-  const isServerMode = backendRunMode === 'SERVER'
+  const isServerMode = authStatus?.runMode === 'SERVER' || backendRunMode === 'SERVER'
 
   const healthLabel =
     health === 'up'

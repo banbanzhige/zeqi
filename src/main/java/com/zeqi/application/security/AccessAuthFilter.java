@@ -67,13 +67,13 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         }
 
         String path = normalizePath(request);
-        boolean protectedPath = path.startsWith("/api/")
-                || "/remote-browser".equals(path)
-                || path.startsWith("/remote-browser/");
+        String servletResolved = normalizeServletPath(request);
+        boolean protectedPath = isProtectedPath(path) || isProtectedPath(servletResolved);
         if (!protectedPath) {
             filterChain.doFilter(request, response);
             return;
         }
+        String effectivePath = isProtectedPath(path) ? path : servletResolved;
 
         // 显式通过 ZEQI_AUTH_MODE=off 关闭密码锁：SERVER 模式交由前置反代鉴权并解锁 LocalAccessGuard
         if (authLockService.isAuthDisabledByConfig()) {
@@ -85,7 +85,7 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         }
 
         // 公共与系统基础设施白名单
-        if (isPublicApiEndpoint(method, path, request)) {
+        if (isPublicApiEndpoint(method, effectivePath, request)) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -186,6 +186,22 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         return false;
     }
 
+    private static boolean isProtectedPath(String path) {
+        return path != null && (path.startsWith("/api/")
+                || "/remote-browser".equals(path)
+                || path.startsWith("/remote-browser/"));
+    }
+
+    private static String normalizeServletPath(HttpServletRequest request) {
+        String servletPath = request.getServletPath();
+        String pathInfo = request.getPathInfo();
+        if ((servletPath == null || servletPath.isEmpty()) && (pathInfo == null || pathInfo.isEmpty())) {
+            return null;
+        }
+        String combined = (servletPath != null ? servletPath : "") + (pathInfo != null ? pathInfo : "");
+        return canonicalizePath(combined);
+    }
+
     private static String normalizePath(HttpServletRequest request) {
         String uri = request.getRequestURI();
         if (uri == null || uri.isEmpty()) {
@@ -195,7 +211,82 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         if (contextPath != null && !contextPath.isEmpty() && uri.startsWith(contextPath)) {
             uri = uri.substring(contextPath.length());
         }
-        return uri;
+        return canonicalizePath(uri);
+    }
+
+    /**
+     * 对请求路径做与 Spring MVC / Tomcat 对齐的规范化（百分号解码 + 剥离分号矩阵参数 + 合并重复斜杠 + 归约点段），
+     * 防止 /%72emote-browser、/remote-browser;a=1、/%61pi/... 或 //api/... 绕过过滤器前缀匹配。
+     */
+    public static String canonicalizePath(String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) {
+            return "/";
+        }
+        String decoded = decodePercentUtf8(rawPath);
+        StringBuilder cleaned = new StringBuilder(decoded.length() + 1);
+        java.util.Deque<String> segments = new java.util.ArrayDeque<>();
+        int len = decoded.length();
+        int i = 0;
+        while (i < len) {
+            while (i < len && decoded.charAt(i) == '/') {
+                i++;
+            }
+            if (i >= len) {
+                break;
+            }
+            int start = i;
+            while (i < len && decoded.charAt(i) != '/') {
+                i++;
+            }
+            String seg = decoded.substring(start, i);
+            int semi = seg.indexOf(';');
+            if (semi >= 0) {
+                seg = seg.substring(0, semi);
+            }
+            if (seg.isEmpty() || ".".equals(seg)) {
+                continue;
+            }
+            if ("..".equals(seg)) {
+                if (!segments.isEmpty()) {
+                    segments.removeLast();
+                }
+                continue;
+            }
+            segments.addLast(seg);
+        }
+        if (segments.isEmpty()) {
+            return "/";
+        }
+        for (String seg : segments) {
+            cleaned.append('/').append(seg);
+        }
+        if (decoded.endsWith("/") && cleaned.length() > 1) {
+            cleaned.append('/');
+        }
+        return cleaned.toString();
+    }
+
+    private static String decodePercentUtf8(String input) {
+        if (input.indexOf('%') < 0) {
+            return input;
+        }
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(input.length());
+        int len = input.length();
+        for (int i = 0; i < len; i++) {
+            char c = input.charAt(i);
+            if (c == '%' && i + 2 < len) {
+                int hi = Character.digit(input.charAt(i + 1), 16);
+                int lo = Character.digit(input.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            byte[] utf8 = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+            out.write(utf8, 0, utf8.length);
+        }
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     private static void writeJsonError(

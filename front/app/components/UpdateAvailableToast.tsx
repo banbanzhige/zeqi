@@ -78,7 +78,8 @@ export default function UpdateAvailableToast() {
 
   const latestVer = status?.latestVersion || null
   const shouldRender = Boolean(
-    readyToShow &&
+    !isServerMode &&
+      readyToShow &&
       !modalConflict &&
       status?.updateAvailable &&
       latestVer &&

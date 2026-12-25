@@ -114,7 +114,7 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/zeqi-xdg-${TARGET_UID}/cache}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/zeqi-xdg-${TARGET_UID}/runtime}"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR" || true
-if [ "$IS_ROOT" -eq 1 ]; then
+if [ "$IS_ROOT" -eq 1 ] && [ -d "/tmp/zeqi-xdg-${TARGET_UID}" ]; then
   chown -Rh "${TARGET_UID}:${TARGET_GID}" "/tmp/zeqi-xdg-${TARGET_UID}"
 fi
 

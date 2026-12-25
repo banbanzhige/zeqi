@@ -1,6 +1,7 @@
 package com.zeqi.application.remotebrowser;
 
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.security.AccessAuthFilter;
 import com.zeqi.application.security.LocalAccessGuard;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
@@ -34,6 +35,9 @@ import java.util.Map;
 @RestController
 @RequiredArgsConstructor
 public class RemoteBrowserController {
+
+    static final String NOVNC_CSP =
+            "frame-ancestors 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'";
 
     private final ZeQiRuntimeProperties runtimeProperties;
     private final RemoteBrowserProcessManager processManager;
@@ -78,13 +82,23 @@ public class RemoteBrowserController {
             rawUri = rawUri.substring(contextPath.length());
         }
         if (containsUnsafeTraversal(rawUri)) {
-            log.warn("拦截疑似路径穿越请求: uri={}", rawUri);
+            log.warn("拦截疑似路径穿越请求: uri={}", sanitizeForLog(rawUri));
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
         }
 
-        String subPath = rawUri.startsWith("/remote-browser")
-                ? rawUri.substring("/remote-browser".length())
-                : "";
+        // 严禁对未严格匹配 /remote-browser 前缀的畸形/编码/双斜杠路径静默回退到 vnc.html
+        if (!"/remote-browser".equals(rawUri) && !rawUri.startsWith("/remote-browser/")) {
+            log.warn("拦截非规范远程画布路径: uri={}", sanitizeForLog(rawUri));
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+        }
+
+        String canonical = AccessAuthFilter.canonicalizePath(rawUri);
+        if (!"/remote-browser".equals(canonical) && !canonical.startsWith("/remote-browser/")) {
+            log.warn("拦截规范化后越界远程画布路径: uri={}", sanitizeForLog(rawUri));
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+        }
+
+        String subPath = canonical.substring("/remote-browser".length());
         while (subPath.startsWith("/")) {
             subPath = subPath.substring(1);
         }
@@ -94,7 +108,7 @@ public class RemoteBrowserController {
 
         Path resolved = resolveSafeAssetPath(novncRoot, subPath);
         if (resolved == null) {
-            log.warn("拦截非法远程画布静态资源路径: subPath={}", subPath);
+            log.warn("拦截非法远程画布静态资源路径: subPath={}", sanitizeForLog(subPath));
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
         if (!Files.isRegularFile(resolved) || !Files.isReadable(resolved)) {
@@ -105,7 +119,7 @@ public class RemoteBrowserController {
         ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
                 .contentType(mediaType)
                 .header("X-Frame-Options", "SAMEORIGIN")
-                .header("Content-Security-Policy", "frame-ancestors 'self'")
+                .header("Content-Security-Policy", NOVNC_CSP)
                 .header("X-Content-Type-Options", "nosniff");
 
         if (MediaType.TEXT_HTML.equals(mediaType)) {
@@ -123,9 +137,13 @@ public class RemoteBrowserController {
         String lower = rawUri.toLowerCase(Locale.ROOT);
         return rawUri.indexOf('\0') >= 0
                 || rawUri.indexOf('\\') >= 0
+                || rawUri.indexOf(';') >= 0
                 || rawUri.contains("..")
+                || rawUri.contains("//")
                 || lower.contains("%2e")
+                || lower.contains("%2f")
                 || lower.contains("%5c")
+                || lower.contains("%3b")
                 || lower.contains("%00");
     }
 
@@ -153,6 +171,19 @@ public class RemoteBrowserController {
         } catch (IOException | IllegalArgumentException e) {
             return null;
         }
+    }
+
+    private static String sanitizeForLog(String value) {
+        if (value == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(Math.min(value.length(), 160));
+        int limit = Math.min(value.length(), 160);
+        for (int i = 0; i < limit; i++) {
+            char c = value.charAt(i);
+            sb.append(c < 0x20 || c == 0x7f ? '_' : c);
+        }
+        return sb.toString();
     }
 
     private static MediaType detectMediaType(String fileName) {
