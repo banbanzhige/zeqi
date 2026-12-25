@@ -23,7 +23,7 @@
 | **10 维规则评分 & 市场行情大盘** | 开箱即用 | 0-Key 独立可用，完整支持行情图表、商圈分布、星标看护、存活核验与 3 层清理 |
 | **简历中心 & PDF / MD 转图片简历** | 开箱即用 | 镜像内置 `fonts-noto-cjk` 与 `fonts-wqy-zenhei` 中文字体，Markdown 与 PDF 渲染均无方框乱码 |
 | **AI 参谋、Offer 决策台 & 多通道推送** | 开箱即用 | 支持微信 / 飞书 / 钉钉 / 邮件 / Bark / PushPlus 与 `Alt + P` 全局隐私打码（同步遮蔽远程画布） |
-| **版本升级方式** | 容器形态差异 | 不走桌面端应用内热更新，统一通过 `docker compose pull && docker compose up -d` 升级 |
+| **版本升级方式** | 容器形态差异 | 不走桌面端应用内热更新，统一通过 `git pull && docker compose build && docker compose up -d` 升级（后续使用预构建镜像时可执行 `docker compose pull && docker compose up -d`） |
 
 ---
 
@@ -81,8 +81,8 @@ curl -fsS http://127.0.0.1:9527/api/health
 
 1. **单端口认证远程扫码（零暴露 VNC 端口）**：
    - 解锁工作台后，点击商业平台「去登录 / 扫码」或左侧边栏底部「远程浏览器」图标，即可在网页弹窗中打开内嵌远程画布（兼容桌面鼠标与手机触屏）；
-   - `x11vnc`（`127.0.0.1:5900`）与 `websockify`（`127.0.0.1:6080`）仅监听容器回环并按需拉起，**无操作 15 分钟自动停止投屏**以节省资源，且绝不中断后台抓岗与 `Xvfb`；
-   - 按 `Alt + P` 开启隐私演示模式时，远程画布画面会立即被毛玻璃遮蔽，防止屏幕共享泄露简历或聊天记录；
+   - `x11vnc`（`127.0.0.1:5900`）与 `websockify`（`127.0.0.1:6080`）仅监听容器回环并按需拉起，**无操作 15 分钟自动停止投屏**以节省资源，且绝不中断后台抓岗与 `Xvfb`；**请保持默认容器桥接网络，切勿使用 `--network=host` / `network_mode: host`**，以免宿主机其他进程共享容器回环端口；
+   - 按 `Alt + P`（macOS 支持 `Option + P`）开启隐私演示模式时，远程画布画面会立即彻底隐藏并锁定键盘输入，防止屏幕共享泄露简历或聊天记录；
    - 浏览器登录态持久化在 `/data/browser-data*`，关闭弹窗或重启容器均不丢失；异常断电/强杀重启时入口脚本会自动清理孤儿 `Singleton*` 锁文件恢复浏览器启动。
 2. **Chromium 原生沙箱与封闭 NAS 兜底**：
    - `docker-compose.yml` 默认通过 `security_opt: [seccomp:unconfined]` 保留 Chromium 原生沙箱（不附加 `--no-sandbox`），尽量避免暴露自动化特征；
@@ -102,7 +102,7 @@ curl -fsS http://127.0.0.1:9527/api/health
    - **方式 B（触发文件）**：在宿主机创建 `./zeqi-data/reset-password.txt`（写入 8–64 位新密码直接改密，或留空以清空旧密码重新设密），重启容器生效后该文件会自动销毁；
    - **方式 C（环境变量）**：在 `docker-compose.yml` 中临时设置 `ZEQI_RESET_PASSWORD=true`（可同时配合新的 `ZEQI_ACCESS_PASSWORD`），执行 `docker compose up -d`（或 `docker compose up -d --force-recreate`，注意 `docker compose restart` 不会重新加载修改后的环境变量）完成重置；重置完成后从 `docker-compose.yml` 移除 `ZEQI_RESET_PASSWORD=true` 并再次执行 `docker compose up -d`。
 3. **反向代理与关闭开关**：
-   - 通过 Nginx / Caddy / Traefik 等 HTTPS 反代访问时，请设置 `ZEQI_TRUST_PROXY=true`，确保会话 Cookie、来源 IP 限流与远程画布 WebSocket 同源校验识别准确；
+   - 通过 Nginx / Caddy / Traefik 等 HTTPS 反代访问时，请设置 `ZEQI_TRUST_PROXY=true`，并确保反代层**覆写（而非追加）** `X-Forwarded-Host` 与 `X-Forwarded-Proto`，以保证会话 Cookie、来源 IP 限流与远程画布 WebSocket 同源校验识别准确；
    - 仅在完全受信任的隔离局域网中如需关闭密码锁，可显式设置 `ZEQI_AUTH_MODE=off`（不推荐）。
 
 ---
@@ -204,14 +204,14 @@ docker compose up -d
 
 ### 3. 升级新版本
 
-拉取最新镜像或源码并替换容器即可，`/data` 挂载卷内的数据与平台登录态会自动保留并完成增量表结构兼容：
+拉取最新源码重新构建并替换容器即可，`/data` 挂载卷内的数据与平台登录态会自动保留并完成增量表结构兼容：
 
 ```bash
-# 使用预构建镜像时：
-docker compose pull && docker compose up -d
-
-# 源码本地构建时：
+# 当前默认源码本地构建升级：
 git pull && docker compose build && docker compose up -d
+
+# 后续若切换为官方预构建镜像：
+# docker compose pull && docker compose up -d
 ```
 
 ---
@@ -238,4 +238,4 @@ git pull && docker compose build && docker compose up -d
 | `ZEQI_TRUST_PROXY` | `false` | 经 HTTPS 反向代理接入时设为 `true` |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
 | `PUID` / `PGID` | `1000` / `1000` | 降权运行与 `/data` 归属 UID / GID |
-| `JAVA_OPTS` | `-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0` | JVM 参数，启用浏览器采集建议宿主机预留 ≥ 2 GB 内存 |
+| `JAVA_OPTS` | `-XX:+UseContainerSupport -XX:MaxRAMPercentage=45.0` | JVM 参数，为容器内 Chromium + Xvfb 预留内存（建议宿主机预留 ≥ 2 GB 可用内存） |

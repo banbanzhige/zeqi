@@ -34,6 +34,7 @@
 gradlew text eol=lf
 Dockerfile text eol=lf
 .dockerignore text eol=lf
+docker/CHROMIUM-LICENSE text eol=lf
 
 # Windows scripts
 *.bat text eol=crlf

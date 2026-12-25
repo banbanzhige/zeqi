@@ -90,6 +90,10 @@ export function useSpotlightTourOnce(
       return
     }
     const timer = window.setTimeout(() => {
+      // 避让已打开的模态弹窗（例如远程浏览器扫码画布 / 登录确认框），避免抢层盖住当前操作
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        return
+      }
       setOpen(true)
     }, delayMs)
     return () => window.clearTimeout(timer)

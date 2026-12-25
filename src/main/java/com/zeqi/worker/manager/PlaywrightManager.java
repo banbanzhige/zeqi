@@ -1588,6 +1588,19 @@ public class PlaywrightManager {
             }
         }
 
+        // 容器远程浏览器模式下兜底 DISPLAY，防止外部未显式导出环境变量时 Chromium 无法连接 Xvfb
+        if (props.isRemoteBrowserActive()) {
+            String currentDisplay = System.getenv("DISPLAY");
+            if (currentDisplay == null || currentDisplay.isBlank()) {
+                String fallbackDisplay = props.getRemoteBrowser() != null
+                        && props.getRemoteBrowser().getDisplay() != null
+                        && !props.getRemoteBrowser().getDisplay().isBlank()
+                        ? props.getRemoteBrowser().getDisplay().trim()
+                        : ":99";
+                env.put("DISPLAY", fallbackDisplay);
+            }
+        }
+
         return env.isEmpty()
                 ? Playwright.create()
                 : Playwright.create(new Playwright.CreateOptions().setEnv(env));

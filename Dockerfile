@@ -11,15 +11,22 @@
 FROM node:20-bookworm-slim AS frontend-builder
 
 ARG PNPM_VERSION=12.29.0
+ARG NPM_REGISTRY=""
 
 WORKDIR /workspace/front
 
-RUN corepack enable \
+RUN if [ -n "${NPM_REGISTRY}" ]; then \
+      export COREPACK_NPM_REGISTRY="${NPM_REGISTRY}"; \
+    fi \
+    && corepack enable \
     && corepack prepare "pnpm@${PNPM_VERSION}" --activate
 
 COPY front/package.json front/pnpm-lock.yaml front/pnpm-workspace.yaml ./
 # pnpm 可能因忽略 sharp/unrs-resolver 构建脚本返回非零退出码，安装后显式校验 next 是否就绪
-RUN (pnpm install --frozen-lockfile || true) \
+RUN if [ -n "${NPM_REGISTRY}" ]; then \
+      export npm_config_registry="${NPM_REGISTRY}"; \
+    fi \
+    && (pnpm install --frozen-lockfile || true) \
     && test -d node_modules/next
 
 COPY front/ ./
@@ -165,7 +172,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN bash -euo pipefail <<'EOF'
-ARCH="${TARGETARCH:-amd64}"
+ARCH="${TARGETARCH:-$(dpkg --print-architecture)}"
 case "${ARCH}" in
   amd64)
     NODE_ARCH="x64"
@@ -298,7 +305,7 @@ ENV TZ=Asia/Shanghai \
     ZEQI_SCREEN_RESOLUTION=1366x860x24 \
     ZEQI_REMOTE_BROWSER_ENABLED=true \
     ZEQI_BROWSER_NO_SANDBOX=false \
-    JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0"
+    JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=45.0"
 
 # 安装运行所需最小依赖：
 # - tini: 容器 PID 1，负责回收 Chromium/Xvfb/x11vnc 僵尸子进程并透传停机信号
@@ -324,6 +331,7 @@ RUN apt-get update \
         libasound2 \
         libatk-bridge2.0-0 \
         libatk1.0-0 \
+        libatspi2.0-0 \
         libcairo2 \
         libcups2 \
         libdbus-1-3 \
@@ -334,6 +342,7 @@ RUN apt-get update \
         libnspr4 \
         libnss3 \
         libpango-1.0-0 \
+        libwayland-client0 \
         libx11-6 \
         libx11-xcb1 \
         libxcb1 \

@@ -45,6 +45,7 @@ export interface BrowserSettingsDto {
   runMode: string
   sandboxDisabled?: boolean
   remoteBrowserEnabled?: boolean
+  remoteBrowserAvailable?: boolean
   customPathExample: string
   envOverrideActive: boolean
   envOverridePath: string
@@ -417,13 +418,26 @@ export default function BrowserEngineSettingsCard() {
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/75 bg-background/75 p-3.5 text-xs">
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="font-medium text-foreground">
-                      统一使用容器内置开源 Chromium（Xvfb 虚拟图形模式）
+                      {data?.remoteBrowserEnabled
+                        ? '统一使用容器内置开源 Chromium（Xvfb 虚拟图形模式）'
+                        : '容器远程浏览器与 Xvfb 虚拟显示已关闭'}
                     </div>
                     <p className="text-[11.5px] leading-5 text-muted-foreground">
-                      浏览器按需懒启动，登录态持久化在 <code className="font-mono text-[11px]">/data/browser-data</code>。需要扫码登录或处理滑块验证时，可通过网页内嵌的「单端口认证远程浏览器画布」完成操作。
+                      {data?.remoteBrowserEnabled ? (
+                        <>
+                          浏览器按需懒启动，登录态持久化在 <code className="font-mono text-[11px]">/data/browser-data</code>。
+                          {data?.remoteBrowserAvailable
+                            ? '需要扫码登录或处理滑块验证时，可通过网页内嵌的「单端口认证远程浏览器画布」完成操作。'
+                            : '当前未检测到容器内 noVNC 静态资源，请确认镜像已完整构建。'}
+                        </>
+                      ) : (
+                        <>
+                          当前通过 <code className="font-mono text-[11px]">ZEQI_REMOTE_BROWSER_ENABLED=false</code> 关闭了远程画布与 Xvfb，商业平台浏览器采集已停用，仅保留免登录央国企源与本地分析。
+                        </>
+                      )}
                     </p>
                   </div>
-                  {data?.remoteBrowserEnabled && (
+                  {data?.remoteBrowserAvailable && (
                     <Button
                       type="button"
                       size="sm"

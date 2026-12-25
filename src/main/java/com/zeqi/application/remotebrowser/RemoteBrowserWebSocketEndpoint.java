@@ -19,12 +19,18 @@ import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -34,10 +40,11 @@ import java.util.concurrent.atomic.AtomicReference;
  * 零重依赖：基于内置 Tomcat {@code jakarta.websocket} 与 JDK 21 原生 {@code java.net.http.WebSocket}，
  * 仅在 {@code SERVER} 模式且 {@code ZEQI_REMOTE_BROWSER_ENABLED=true} 时注册。
  * <ul>
- *     <li>握手复用 {@link AuthLockService} 校验 {@code ZEQI_SESSION} Cookie（Fail-Closed）并做严格同源校验；</li>
- *     <li>连接建立后立即向 {@link AuthLockService#registerSessionCloseable} 登记，锁屏/改密/下线全部设备/过期时异步秒级断开；</li>
- *     <li>客户端上行帧通过有界 FIFO 队列严格串行发送至本地 websockify，遵守 JDK 21 {@code WebSocket.sendBinary} 单发约束并缓冲建连首帧；</li>
- *     <li>服务端下行分片直接流式透传，零无界内存积压。</li>
+ *     <li>握手与前置过滤器共享严格同源校验（防 CSWSH、userinfo/path 注入、重复头、TLS 降级与未授信反代头）；</li>
+ *     <li>连接建立后向 {@link AuthLockService#registerSessionCloseable} 原子登记，撤销时同步置位 {@code closed} 并卸载阻塞关闭至虚拟线程；</li>
+ *     <li>客户端上行帧经有界 FIFO 迭代蹦床队列严格串行发送（O(1) 栈深），缓冲建连首帧；</li>
+ *     <li>服务端下行分片卸载至虚拟线程流式透传（绝不阻塞 {@code HttpClient} 共享 {@code SelectorManager}），保留单分片背压；</li>
+ *     <li>30 秒轻量 Ping 保活探测半开僵尸连接（不刷新空闲计时），避免手机切后台耗尽并发槽位。</li>
  * </ul>
  */
 @Slf4j
@@ -54,6 +61,15 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
     private static final int MAX_OUTBOUND_QUEUE_BYTES = 4 * 1024 * 1024;
     private static final long TOMCAT_BLOCKING_SEND_TIMEOUT_MS = 5_000L;
     private static final long TOMCAT_SESSION_CLOSE_TIMEOUT_MS = 2_000L;
+    private static final long CLIENT_PING_INTERVAL_SECONDS = 30L;
+
+    private static final Executor VIRTUAL_EXECUTOR = Thread::startVirtualThread;
+
+    private static final ScheduledExecutorService PING_SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "remote-browser-ws-ping");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static final HttpClient WS_HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
@@ -66,6 +82,7 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
     private final AtomicReference<WebSocket> upstreamSocketRef = new AtomicReference<>();
     private final AtomicReference<CompletableFuture<WebSocket>> connectFutureRef = new AtomicReference<>();
     private final AtomicReference<AutoCloseable> unregisterAuthHandleRef = new AtomicReference<>(() -> {});
+    private final AtomicReference<ScheduledFuture<?>> pingTaskRef = new AtomicReference<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean countedConnection = new AtomicBoolean(false);
 
@@ -137,6 +154,9 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             return;
         }
 
+        // 启动 30 秒轻量 Ping 保活（不刷新 processManager 空闲计时），快速回收手机半开僵尸连接
+        startClientPingKeepalive(clientSession);
+
         // 先挂载上行处理器：建连完成前到达的 RFB 帧进入有界 FIFO 队列，避免丢弃客户端首帧
         clientSession.addMessageHandler(new MessageHandler.Whole<ByteBuffer>() {
             @Override
@@ -161,7 +181,7 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             if (err != null) {
                 if (!closed.get()) {
                     log.warn("连接本地 websockify 隧道失败: {}", err.getMessage());
-                    teardown(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "无法连接本地远程画布隧道");
+                    teardownAsync(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "无法连接本地远程画布隧道");
                 }
                 return;
             }
@@ -173,6 +193,46 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             }
             drainOutboundQueue(clientSession);
         });
+    }
+
+    private void startClientPingKeepalive(Session clientSession) {
+        ScheduledFuture<?> task = PING_SCHEDULER.scheduleAtFixedRate(
+                () -> VIRTUAL_EXECUTOR.execute(() -> sendClientPing(clientSession)),
+                CLIENT_PING_INTERVAL_SECONDS,
+                CLIENT_PING_INTERVAL_SECONDS,
+                TimeUnit.SECONDS
+        );
+        ScheduledFuture<?> prev = pingTaskRef.getAndSet(task);
+        if (prev != null) {
+            prev.cancel(false);
+        }
+        if (closed.get() || !clientSession.isOpen()) {
+            cancelPingTask();
+        }
+    }
+
+    private void sendClientPing(Session clientSession) {
+        if (closed.get() || !clientSession.isOpen()) {
+            return;
+        }
+        synchronized (clientSession) {
+            if (closed.get() || !clientSession.isOpen()) {
+                return;
+            }
+            try {
+                clientSession.getBasicRemote().sendPing(ByteBuffer.wrap(new byte[]{1}));
+            } catch (IOException | IllegalStateException e) {
+                log.debug("远程浏览器客户端保活探测失败，回收连接: {}", e.getMessage());
+                teardownAsync(clientSession, CloseReason.CloseCodes.GOING_AWAY, "客户端连接已断开");
+            }
+        }
+    }
+
+    private void cancelPingTask() {
+        ScheduledFuture<?> task = pingTaskRef.getAndSet(null);
+        if (task != null) {
+            task.cancel(false);
+        }
     }
 
     void enqueueClientBinary(Session clientSession, ByteBuffer message) {
@@ -199,54 +259,75 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
         }
         if (overflow) {
             log.warn("远程浏览器上行缓冲队列超限，断开连接以保护内存");
-            teardown(clientSession, CloseReason.CloseCodes.TRY_AGAIN_LATER, "远程画布发送缓冲拥塞，请重试");
+            teardownAsync(clientSession, CloseReason.CloseCodes.TRY_AGAIN_LATER, "远程画布发送缓冲拥塞，请重试");
             return;
         }
         drainOutboundQueue(clientSession);
     }
 
+    /**
+     * 迭代蹦床方式冲刷有界上行队列：对本机回环同步完成的 {@code sendBinary} 保持 O(1) 栈深，
+     * 防止连续鼠标/滑块输入在调用栈上深度递归导致 {@link StackOverflowError}。
+     */
     private void drainOutboundQueue(Session clientSession) {
-        ByteBuffer next;
-        WebSocket upstream;
-        synchronized (outboundLock) {
-            if (closed.get() || outboundSending) {
-                return;
+        while (true) {
+            ByteBuffer next;
+            WebSocket upstream;
+            synchronized (outboundLock) {
+                if (closed.get() || outboundSending) {
+                    return;
+                }
+                upstream = upstreamSocketRef.get();
+                if (upstream == null || upstream.isOutputClosed()) {
+                    return;
+                }
+                next = outboundQueue.pollFirst();
+                if (next == null) {
+                    return;
+                }
+                outboundQueuedBytes = Math.max(0, outboundQueuedBytes - next.remaining());
+                outboundSending = true;
             }
-            upstream = upstreamSocketRef.get();
-            if (upstream == null || upstream.isOutputClosed()) {
-                return;
-            }
-            next = outboundQueue.pollFirst();
-            if (next == null) {
-                return;
-            }
-            outboundQueuedBytes = Math.max(0, outboundQueuedBytes - next.remaining());
-            outboundSending = true;
-        }
 
-        try {
-            upstream.sendBinary(next, true).whenComplete((ws, err) -> {
+            AtomicBoolean syncCompleted = new AtomicBoolean(false);
+            try {
+                CompletableFuture<WebSocket> cf = upstream.sendBinary(next, true);
+                cf.whenComplete((ws, err) -> {
+                    synchronized (outboundLock) {
+                        outboundSending = false;
+                    }
+                    if (err != null) {
+                        if (!closed.get()) {
+                            log.debug("转发远程浏览器上行帧失败: {}", err.getMessage());
+                            teardownAsync(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "本地远程画布隧道写入失败");
+                        }
+                        return;
+                    }
+                    // 仅当调用方已经退出循环（真正异步完成）时由回调继续拉起下一轮；同步完成时由外层 while 迭代
+                    if (!syncCompleted.compareAndSet(false, true) && !closed.get()) {
+                        drainOutboundQueue(clientSession);
+                    }
+                });
+                if (!syncCompleted.compareAndSet(false, true)) {
+                    // whenComplete 已同步触发 -> 在当前循环中迭代发送下一帧
+                    if (closed.get()) {
+                        return;
+                    }
+                    continue;
+                }
+                return;
+            } catch (Throwable t) {
                 synchronized (outboundLock) {
                     outboundSending = false;
                 }
-                if (err != null) {
-                    if (!closed.get()) {
-                        log.debug("转发远程浏览器上行帧失败: {}", err.getMessage());
-                        teardown(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "本地远程画布隧道写入失败");
-                    }
-                    return;
-                }
                 if (!closed.get()) {
-                    drainOutboundQueue(clientSession);
+                    log.debug("调用上游 WebSocket 发送异常: {}", t.getMessage());
+                    teardownAsync(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "本地远程画布隧道写入异常");
                 }
-            });
-        } catch (Exception e) {
-            synchronized (outboundLock) {
-                outboundSending = false;
-            }
-            if (!closed.get()) {
-                log.debug("调用上游 WebSocket 发送异常: {}", e.getMessage());
-                teardown(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "本地远程画布隧道写入异常");
+                if (t instanceof Error err) {
+                    throw err;
+                }
+                return;
             }
         }
     }
@@ -258,24 +339,32 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
 
     @Override
     public void onClose(Session session, CloseReason closeReason) {
-        teardown(session, closeReason != null ? closeReason.getCloseCode() : CloseReason.CloseCodes.NORMAL_CLOSURE, "连接已关闭");
+        teardownAsync(session, closeReason != null ? closeReason.getCloseCode() : CloseReason.CloseCodes.NORMAL_CLOSURE, "连接已关闭");
     }
 
     @Override
     public void onError(Session session, Throwable thr) {
         log.debug("远程浏览器 WebSocket 异常: {}", thr != null ? thr.getMessage() : "unknown");
-        teardown(session, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "连接异常");
+        teardownAsync(session, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "连接异常");
     }
 
     private void teardownAsync(Session clientSession, CloseReason.CloseCode code, String reason) {
-        // 避免慢客户端或半开 TCP 连接阻塞 AuthLockService.logout*/改密/单线程定时过期清理
-        Thread.startVirtualThread(() -> teardown(clientSession, code, reason));
+        teardown(clientSession, code, reason, true);
     }
 
     private void teardown(Session clientSession, CloseReason.CloseCode code, String reason) {
+        teardown(clientSession, code, reason, false);
+    }
+
+    /**
+     * 同步翻转 {@code closed} 状态并完成全部非阻塞清理（反注册、释槽、停 Ping、清队列、取消建连、摘除上游引用），
+     * 防止已撤销会话在虚拟线程调度前继续闯过 {@code onOpen} 或转发帧；阻塞式网络关闭按需卸载至虚拟线程。
+     */
+    private void teardown(Session clientSession, CloseReason.CloseCode code, String reason, boolean asyncIo) {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        cancelPingTask();
         closeQuietly(unregisterAuthHandleRef.getAndSet(() -> {}));
         releaseConnectionSlotOnce();
         synchronized (outboundLock) {
@@ -288,8 +377,16 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             pending.cancel(true);
         }
         WebSocket upstream = upstreamSocketRef.getAndSet(null);
-        closeUpstreamQuietly(upstream);
-        closeClientQuietly(clientSession, code, reason);
+
+        Runnable closeIo = () -> {
+            closeUpstreamQuietly(upstream);
+            closeClientQuietly(clientSession, code, reason);
+        };
+        if (asyncIo) {
+            VIRTUAL_EXECUTOR.execute(closeIo);
+        } else {
+            closeIo.run();
+        }
     }
 
     private void releaseConnectionSlotOnce() {
@@ -308,17 +405,30 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
         }
     }
 
+    private static void abortUpstreamQuietly(WebSocket ws) {
+        if (ws == null) {
+            return;
+        }
+        try {
+            ws.abort();
+        } catch (Exception ignored) {
+        }
+    }
+
     private static void closeUpstreamQuietly(WebSocket ws) {
         if (ws == null) {
             return;
         }
         try {
-            ws.sendClose(WebSocket.NORMAL_CLOSURE, "closed");
-        } catch (Exception ignored) {
-            try {
-                ws.abort();
-            } catch (Exception ignored2) {
+            CompletableFuture<WebSocket> closeFuture = ws.sendClose(WebSocket.NORMAL_CLOSURE, "closed");
+            if (closeFuture != null) {
+                closeFuture.orTimeout(1, TimeUnit.SECONDS)
+                        .whenComplete((ignored, err) -> abortUpstreamQuietly(ws));
+            } else {
+                abortUpstreamQuietly(ws);
             }
+        } catch (Exception ignored) {
+            abortUpstreamQuietly(ws);
         }
     }
 
@@ -328,7 +438,7 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
         }
         try {
             session.close(new CloseReason(code, reason != null ? reason : ""));
-        } catch (IOException ignored) {
+        } catch (IOException | IllegalStateException ignored) {
         }
     }
 
@@ -341,36 +451,48 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
 
         @Override
         public void onOpen(WebSocket webSocket) {
+            if (closed.get() || !clientSession.isOpen()) {
+                abortUpstreamQuietly(webSocket);
+                return;
+            }
             webSocket.request(1);
         }
 
         @Override
         public CompletionStage<?> onBinary(WebSocket webSocket, ByteBuffer data, boolean last) {
             if (closed.get() || !clientSession.isOpen()) {
-                webSocket.abort();
-                return null;
+                abortUpstreamQuietly(webSocket);
+                return CompletableFuture.completedFuture(null);
             }
             processManager.touchActivity();
-            // 直接流式转发二进制分片，避免无界 ByteArrayOutputStream 缓冲大帧导致堆膨胀
+            // 立即复制分片并将阻塞发送卸载到虚拟线程，绝不在 HttpClient 共享 SelectorManager 线程上阻塞写客户端；
+            // 通过返回 CompletableFuture 并在写完后再 request(1)，完整保留单分片背压与 RFB 字节流顺序。
             byte[] chunk = new byte[data.remaining()];
             data.get(chunk);
-            if (!sendBinaryFragmentToClient(ByteBuffer.wrap(chunk), last)) {
-                webSocket.abort();
-                return null;
-            }
-            webSocket.request(1);
-            return null;
+            return CompletableFuture.runAsync(() -> {
+                if (closed.get() || !clientSession.isOpen()) {
+                    abortUpstreamQuietly(webSocket);
+                    return;
+                }
+                if (!sendBinaryFragmentToClient(ByteBuffer.wrap(chunk), last)) {
+                    abortUpstreamQuietly(webSocket);
+                    return;
+                }
+                if (!closed.get()) {
+                    webSocket.request(1);
+                }
+            }, VIRTUAL_EXECUTOR);
         }
 
         @Override
         public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
-            teardown(clientSession, CloseReason.CloseCodes.NORMAL_CLOSURE, "远程画布流已结束");
-            return null;
+            teardownAsync(clientSession, CloseReason.CloseCodes.NORMAL_CLOSURE, "远程画布流已结束");
+            return CompletableFuture.completedFuture(null);
         }
 
         @Override
         public void onError(WebSocket webSocket, Throwable error) {
-            teardown(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "本地隧道中断");
+            teardownAsync(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "本地隧道中断");
         }
 
         private boolean sendBinaryFragmentToClient(ByteBuffer payload, boolean isLast) {
@@ -381,8 +503,8 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
                 try {
                     clientSession.getBasicRemote().sendBinary(payload, isLast);
                     return true;
-                } catch (IOException e) {
-                    teardown(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "写入客户端失败");
+                } catch (IOException | IllegalStateException e) {
+                    teardownAsync(clientSession, CloseReason.CloseCodes.UNEXPECTED_CONDITION, "写入客户端失败");
                     return false;
                 }
             }
@@ -442,22 +564,18 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             }
 
             Map<String, List<String>> headers = request.getHeaders();
-            if (countHeaderValuesIgnoreCase(headers, "Origin") != 1
-                    || countHeaderValuesIgnoreCase(headers, "Host") > 1) {
-                log.warn("拦截重复或缺失 Origin/Host 头的远程浏览器 WebSocket 握手");
-                props.put(PROP_REJECT_REASON, "拒绝非法来源头 WebSocket 连接");
-                return;
-            }
-
-            String origin = firstHeaderIgnoreCase(headers, "Origin");
-            String host = firstHeaderIgnoreCase(headers, "Host");
-            String forwardedHost = firstHeaderIgnoreCase(headers, "X-Forwarded-Host");
-            String forwardedProto = firstHeaderIgnoreCase(headers, "X-Forwarded-Proto");
             String requestScheme = request.getRequestURI() != null ? request.getRequestURI().getScheme() : null;
             boolean trustProxy = runtimeProperties.getAuth() != null && runtimeProperties.getAuth().isTrustProxy();
 
-            if (!isOriginAllowed(origin, host, forwardedHost, forwardedProto, trustProxy, requestScheme)) {
-                log.warn("拦截跨源远程浏览器 WebSocket 握手");
+            if (!validateHandshakeOrigin(
+                    allHeaderValuesIgnoreCase(headers, "Origin"),
+                    allHeaderValuesIgnoreCase(headers, "Host"),
+                    allHeaderValuesIgnoreCase(headers, "X-Forwarded-Host"),
+                    allHeaderValuesIgnoreCase(headers, "X-Forwarded-Proto"),
+                    trustProxy,
+                    requestScheme
+            )) {
+                log.warn("拦截跨源或非法来源头的远程浏览器 WebSocket 握手");
                 props.put(PROP_REJECT_REASON, "拒绝跨源 WebSocket 连接");
                 return;
             }
@@ -473,6 +591,37 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             if (outcome.sessionTokenHash() != null) {
                 props.put(PROP_SESSION_HASH, outcome.sessionTokenHash());
             }
+        }
+
+        /**
+         * 统一校验 WebSocket 握手来源头集合（供 {@code AccessAuthFilter} 前置 403 拦截与本端点纵深防御复用）。
+         */
+        public static boolean validateHandshakeOrigin(
+                List<String> originHeaders,
+                List<String> hostHeaders,
+                List<String> forwardedHostHeaders,
+                List<String> forwardedProtoHeaders,
+                boolean trustProxy,
+                String requestScheme
+        ) {
+            List<String> origins = nonBlankValues(originHeaders);
+            List<String> hosts = nonBlankValues(hostHeaders);
+            if (origins.size() != 1 || hosts.size() > 1) {
+                return false;
+            }
+            List<String> fwdHosts = nonBlankValues(forwardedHostHeaders);
+            List<String> fwdProtos = nonBlankValues(forwardedProtoHeaders);
+            if (trustProxy && (fwdHosts.size() > 1 || fwdProtos.size() > 1)) {
+                return false;
+            }
+            return isOriginAllowed(
+                    origins.get(0),
+                    hosts.isEmpty() ? null : hosts.get(0),
+                    fwdHosts.isEmpty() ? null : fwdHosts.get(0),
+                    fwdProtos.isEmpty() ? null : fwdProtos.get(0),
+                    trustProxy,
+                    requestScheme
+            );
         }
 
         /**
@@ -511,11 +660,11 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             }
             String expectedProto = null;
             if (trustProxy && forwardedProto != null && !forwardedProto.isBlank()) {
-                String firstProto = forwardedProto.split(",")[0].trim().toLowerCase(Locale.ROOT);
-                if (!"http".equals(firstProto) && !"https".equals(firstProto)) {
+                String normalizedProto = normalizeForwardedProto(forwardedProto.split(",")[0].trim());
+                if (normalizedProto == null) {
                     return false;
                 }
-                expectedProto = firstProto;
+                expectedProto = normalizedProto;
             } else if ("https".equalsIgnoreCase(requestScheme) || "wss".equalsIgnoreCase(requestScheme)) {
                 // 直连 HTTPS/WSS 严禁接受 http:// Origin 协议降级
                 expectedProto = "https";
@@ -548,6 +697,18 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             }
         }
 
+        private static String normalizeForwardedProto(String rawProto) {
+            if (rawProto == null || rawProto.isBlank()) {
+                return null;
+            }
+            String lower = rawProto.trim().toLowerCase(Locale.ROOT);
+            return switch (lower) {
+                case "http", "ws" -> "http";
+                case "https", "wss" -> "https";
+                default -> null;
+            };
+        }
+
         private static String formatHostPort(String host, int port, String scheme) {
             int effectivePort = port > 0 ? port : ("https".equalsIgnoreCase(scheme) ? 443 : 80);
             String cleanHost = host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
@@ -571,36 +732,30 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             return formatHostPort(synthetic.getHost(), synthetic.getPort(), scheme);
         }
 
-        private static int countHeaderValuesIgnoreCase(Map<String, List<String>> headers, String name) {
-            if (headers == null) {
-                return 0;
+        private static List<String> nonBlankValues(List<String> values) {
+            if (values == null || values.isEmpty()) {
+                return List.of();
             }
-            int count = 0;
-            for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
-                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name) && entry.getValue() != null) {
-                    for (String v : entry.getValue()) {
-                        if (v != null && !v.isBlank()) {
-                            count++;
-                        }
-                    }
+            List<String> out = new ArrayList<>(values.size());
+            for (String v : values) {
+                if (v != null && !v.isBlank()) {
+                    out.add(v.trim());
                 }
             }
-            return count;
+            return out;
         }
 
-        private static String firstHeaderIgnoreCase(Map<String, List<String>> headers, String name) {
-            if (headers == null) {
-                return null;
+        private static List<String> allHeaderValuesIgnoreCase(Map<String, List<String>> headers, String name) {
+            if (headers == null || headers.isEmpty()) {
+                return List.of();
             }
+            List<String> out = new ArrayList<>();
             for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
-                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name)) {
-                    List<String> values = entry.getValue();
-                    if (values != null && !values.isEmpty()) {
-                        return values.get(0);
-                    }
+                if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name) && entry.getValue() != null) {
+                    out.addAll(entry.getValue());
                 }
             }
-            return null;
+            return out;
         }
 
         private static String joinHeadersIgnoreCase(Map<String, List<String>> headers, String name) {

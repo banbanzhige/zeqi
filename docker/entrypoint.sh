@@ -98,7 +98,7 @@ if [ "$IS_ROOT" -eq 1 ]; then
   if [ -z "$TARGET_HOME" ] || [ ! -d "$TARGET_HOME" ] || ! gosu "${TARGET_UID}:${TARGET_GID}" test -w "$TARGET_HOME" 2>/dev/null; then
     export HOME="/tmp/zeqi-home-${TARGET_UID}"
     mkdir -p "$HOME"
-    chown -h "${TARGET_UID}:${TARGET_GID}" "$HOME"
+    chown -Rh "${TARGET_UID}:${TARGET_GID}" "$HOME"
   else
     export HOME="$TARGET_HOME"
   fi
@@ -114,8 +114,15 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/zeqi-xdg-${TARGET_UID}/cache}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/zeqi-xdg-${TARGET_UID}/runtime}"
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR" || true
-if [ "$IS_ROOT" -eq 1 ] && [ -d "/tmp/zeqi-xdg-${TARGET_UID}" ]; then
-  chown -Rh "${TARGET_UID}:${TARGET_GID}" "/tmp/zeqi-xdg-${TARGET_UID}"
+if [ "$IS_ROOT" -eq 1 ]; then
+  if [ -d "/tmp/zeqi-xdg-${TARGET_UID}" ] && [ ! -L "/tmp/zeqi-xdg-${TARGET_UID}" ]; then
+    chown -Rh "${TARGET_UID}:${TARGET_GID}" "/tmp/zeqi-xdg-${TARGET_UID}"
+  fi
+  for xdg_dir in "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"; do
+    if [ -d "$xdg_dir" ] && [ ! -L "$xdg_dir" ]; then
+      chown -Rh "${TARGET_UID}:${TARGET_GID}" "$xdg_dir"
+    fi
+  done
 fi
 
 # 4. 启动虚拟图形显示 Xvfb + 极简窗口管理器 openbox（Chromium 与 x11vnc/websockify 保持按需懒启动）
@@ -134,31 +141,47 @@ start_virtual_display() {
   local disp="${DISPLAY:-:99}"
   local disp_num="${disp#:}"
   disp_num="${disp_num%%.*}"
+  if ! [[ "$disp_num" =~ ^[0-9]+$ ]]; then
+    echo "[zeqi-docker] 警告：非法 DISPLAY (${disp})，自动回落为 :99" >&2
+    disp=":99"
+    disp_num="99"
+  fi
+  export DISPLAY="$disp"
   local resolution="${ZEQI_SCREEN_RESOLUTION:-1366x860x24}"
 
   mkdir -p /tmp/.X11-unix
-  chmod 1777 /tmp/.X11-unix || true
-  rm -f "/tmp/.X${disp_num}-lock" "/tmp/.X11-unix/X${disp_num}"
+  chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+  rm -f "/tmp/.X${disp_num}-lock" "/tmp/.X11-unix/X${disp_num}" 2>/dev/null || true
 
   echo "[zeqi-docker] 启动虚拟显示 Xvfb ${disp} (${resolution})（浏览器与投屏保持按需懒启动）"
+  local xvfb_pid=""
   if [ "$IS_ROOT" -eq 1 ]; then
     gosu "${TARGET_UID}:${TARGET_GID}" Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp >/dev/null 2>&1 &
+    xvfb_pid=$!
   else
     Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp >/dev/null 2>&1 &
+    xvfb_pid=$!
   fi
 
   local waited=0
   while [ ! -S "/tmp/.X11-unix/X${disp_num}" ] && [ "$waited" -lt 50 ]; do
+    if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+      break
+    fi
     sleep 0.1
     waited=$((waited + 1))
   done
 
-  if [ -S "/tmp/.X11-unix/X${disp_num}" ] && command -v openbox >/dev/null 2>&1; then
-    if [ "$IS_ROOT" -eq 1 ]; then
-      DISPLAY="$disp" gosu "${TARGET_UID}:${TARGET_GID}" openbox --config-file /etc/xdg/openbox/rc.xml >/dev/null 2>&1 &
-    else
-      DISPLAY="$disp" openbox --config-file /etc/xdg/openbox/rc.xml >/dev/null 2>&1 &
+  if [ -S "/tmp/.X11-unix/X${disp_num}" ] && kill -0 "$xvfb_pid" 2>/dev/null; then
+    if command -v openbox >/dev/null 2>&1; then
+      if [ "$IS_ROOT" -eq 1 ]; then
+        DISPLAY="$disp" gosu "${TARGET_UID}:${TARGET_GID}" openbox --config-file /etc/xdg/openbox/rc.xml >/dev/null 2>&1 &
+      else
+        DISPLAY="$disp" openbox --config-file /etc/xdg/openbox/rc.xml >/dev/null 2>&1 &
+      fi
     fi
+  else
+    echo "[zeqi-docker] 警告：Xvfb ${disp} 未就绪或已异常退出，远程扫码画布与容器内置浏览器可能不可用" >&2
   fi
 }
 

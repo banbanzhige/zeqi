@@ -108,8 +108,12 @@ class RemoteBrowserSecurityTest {
         RemoteBrowserProcessManager manager = new RemoteBrowserProcessManager(props);
         RemoteBrowserController controller = new RemoteBrowserController(props, manager);
 
-        // 1. 编码、分号矩阵参数、双斜杠与点段变体绝不可绕过 AccessAuthFilter
+        // 1. 编码、分号矩阵参数、%3b 编码分号、双斜杠、精确 /api 与点段变体绝不可绕过 AccessAuthFilter
         for (String bypassUri : new String[]{
+                "/api",
+                "/api/config/..%3b",
+                "/api/x/..%3b/health",
+                "/remote-browser/..%3b",
                 "/%72emote-browser",
                 "/%72emote-browser/vnc.html",
                 "/remote-browser;a=1",
@@ -122,12 +126,23 @@ class RemoteBrowserSecurityTest {
                 "/foo/../api/remote-browser/status"
         }) {
             MockHttpServletRequest req = new MockHttpServletRequest("GET", bypassUri);
+            if ("/api/config/..%3b".equals(bypassUri)) {
+                // 模拟 Tomcat 已将 %3b 解码为字面 ';' 后写入 servletPath，验证不会二次剥离成 /api
+                req.setServletPath("/api/config/..;");
+            } else if ("/api/x/..%3b/health".equals(bypassUri)) {
+                req.setServletPath("/api/x/..;/health");
+            }
             MockHttpServletResponse resp = new MockHttpServletResponse();
             AtomicBoolean passed = new AtomicBoolean(false);
             filter.doFilter(req, resp, (r, s) -> passed.set(true));
             assertFalse(passed.get(), "畸形/编码路径绝不可绕过鉴权过滤器: " + bypassUri);
             assertEquals(401, resp.getStatus(), "未登录访问必须返回 401: " + bypassUri);
         }
+
+        // 验证 canonicalizePath 严格对齐 Tomcat：先剥离未编码 ';' 再解码 %3b，保留字面 '..;' 绝不误弹段
+        assertEquals("/api/config/..;", AccessAuthFilter.canonicalizePath("/api/config/..%3b"));
+        assertEquals("/api/x/..;/health", AccessAuthFilter.canonicalizePath("/api/x/..%3b/health"));
+        assertEquals("/api/health", AccessAuthFilter.canonicalizePath("/api;v=1/health;foo=bar"));
 
         // 2. RemoteBrowserController 对非规范前缀严禁静默回退到 vnc.html
         for (String malformedUri : new String[]{
@@ -271,13 +286,36 @@ class RemoteBrowserSecurityTest {
         // 未开启 trustProxy 时，忽略伪造的 X-Forwarded-Host / X-Forwarded-Proto
         assertFalse(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
                 "https://nas.example.com", "127.0.0.1:9527", "nas.example.com", "https", false));
-        // 开启 trustProxy 时，按 X-Forwarded-Host + X-Forwarded-Proto 放行同源反代并拒绝协议降级或非法值
+        // 开启 trustProxy 时，按 X-Forwarded-Host + X-Forwarded-Proto（兼容 ws/wss 归一）放行同源反代并拒绝协议降级或非法值
         assertTrue(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
                 "https://nas.example.com", "127.0.0.1:9527", "nas.example.com", "https", true));
+        assertTrue(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
+                "https://nas.example.com", "127.0.0.1:9527", "nas.example.com", "wss", true));
+        assertTrue(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
+                "http://nas.example.com", "127.0.0.1:9527", "nas.example.com", "ws", true));
+        assertFalse(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
+                "http://nas.example.com", "127.0.0.1:9527", "nas.example.com", "wss", true));
         assertFalse(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
                 "http://nas.example.com", "127.0.0.1:9527", "nas.example.com", "https", true));
         assertFalse(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
                 "https://nas.example.com", "127.0.0.1:9527", "nas.example.com", "javascript", true));
+        // trustProxy=true 时拒绝重复 X-Forwarded-Host / X-Forwarded-Proto 头
+        assertFalse(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.validateHandshakeOrigin(
+                List.of("https://nas.example.com"),
+                List.of("127.0.0.1:9527"),
+                List.of("nas.example.com", "evil.example.com"),
+                List.of("https"),
+                true,
+                "http"
+        ));
+        assertFalse(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.validateHandshakeOrigin(
+                List.of("https://nas.example.com"),
+                List.of("127.0.0.1:9527"),
+                List.of("nas.example.com"),
+                List.of("https", "http"),
+                true,
+                "http"
+        ));
 
         // 直连 HTTPS/WSS 严禁 http:// Origin 协议降级
         assertFalse(RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.isOriginAllowed(
@@ -361,6 +399,96 @@ class RemoteBrowserSecurityTest {
         manager.stopStreamingIfIdle();
         assertFalse(fakeX11vnc.isAlive(), "超过空闲阈值必须停止 x11vnc");
         assertFalse(fakeWebsockify.isAlive(), "超过空闲阈值必须停止 websockify");
+
+        // 4. 端口已被非受管进程占用时必须快速失败（绝不静默复用未知服务）
+        try (java.net.ServerSocket occupied = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            ZeQiRuntimeProperties portConflictProps = serverProps(tempDir.resolve("port-conflict"), true);
+            portConflictProps.getRemoteBrowser().setVncPort(occupied.getLocalPort());
+            RemoteBrowserProcessManager conflictMgr = new RemoteBrowserProcessManager(portConflictProps, mutableClock, 2);
+            java.io.IOException ex = assertThrows(java.io.IOException.class, conflictMgr::ensureStreamingReady);
+            assertTrue(ex.getMessage().contains("已被其他进程占用") || ex.getMessage().contains("Xvfb"),
+                    "端口占用必须明确失败而不静默复用: " + ex.getMessage());
+        } catch (java.io.IOException e) {
+            fail("分配临时端口失败: " + e.getMessage());
+        }
+
+        // 5. shutdown 后禁止再申请连接槽或重启投屏进程
+        manager.shutdown();
+        assertFalse(manager.tryAcquireConnectionSlot(), "shutdown 后不得再分配连接槽位");
+        assertThrows(IllegalStateException.class, manager::ensureStreamingReady, "shutdown 后不得复活投屏进程");
+    }
+
+    @Test
+    void authLockRegisterAndRemoveSessionCloseableNeverDropsConcurrentBucket(@TempDir Path tempDir) throws Exception {
+        ZeQiRuntimeProperties props = serverProps(tempDir, true);
+        AuthLockService authService = fastAuthService(props, Clock.systemUTC());
+        authService.initialize();
+        String setupToken = Files.readString(props.resolveAuthSetupTokenFile(), StandardCharsets.UTF_8).trim();
+        assertTrue(authService.setupInitialPassword("ConcurrentPass123!", true, setupToken, "127.0.0.1").success());
+        AuthLockService.LoginOutcome login = authService.login("ConcurrentPass123!", true, "127.0.0.1");
+        AuthLockService.AuthRequestOutcome out = authService.authenticateCookieHeader(
+                AuthLockService.SESSION_COOKIE_NAME + "=" + login.sessionToken());
+        assertTrue(out.authenticated());
+        String hash = out.sessionTokenHash();
+
+        // 模拟多轮「重连画布」：并发注销旧句柄 + 登记新句柄，最后保留的活跃连接在 logoutAll 时必须 100% 被断开
+        List<AtomicBoolean> survivors = new ArrayList<>();
+        for (int round = 0; round < 50; round++) {
+            AutoCloseable oldHandle = authService.registerSessionCloseable(hash, () -> {});
+            AtomicBoolean survivorClosed = new AtomicBoolean(false);
+            survivors.add(survivorClosed);
+
+            CompletableFuture<Void> removeOld = CompletableFuture.runAsync(() -> {
+                try {
+                    oldHandle.close();
+                } catch (Exception ignored) {
+                }
+            });
+            CompletableFuture<AutoCloseable> addNew = CompletableFuture.supplyAsync(
+                    () -> authService.registerSessionCloseable(hash, () -> survivorClosed.set(true))
+            );
+            CompletableFuture.allOf(removeOld, addNew).join();
+        }
+
+        authService.logoutAllSessions();
+        for (int i = 0; i < survivors.size(); i++) {
+            assertTrue(survivors.get(i).get(), "第 " + i + " 轮重连后的活跃连接不得因并发丢桶而脱离撤销");
+        }
+    }
+
+    @Test
+    void outboundQueueHandlesSyncCompletedBurstWithoutStackOverflow(@TempDir Path tempDir) {
+        ZeQiRuntimeProperties props = serverProps(tempDir, true);
+        AuthLockService authService = fastAuthService(props, Clock.systemUTC());
+        RemoteBrowserProcessManager processManager = new RemoteBrowserProcessManager(props);
+        RemoteBrowserWebSocketEndpoint endpoint = new RemoteBrowserWebSocketEndpoint(props, authService, processManager);
+
+        AtomicInteger sentCount = new AtomicInteger(0);
+        AtomicInteger maxStackDepth = new AtomicInteger(0);
+        AtomicInteger currentDepth = new AtomicInteger(0);
+        WebSocket syncUpstream = (WebSocket) Proxy.newProxyInstance(
+                WebSocket.class.getClassLoader(),
+                new Class<?>[]{WebSocket.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "isOutputClosed" -> false;
+                    case "sendBinary" -> {
+                        int depth = currentDepth.incrementAndGet();
+                        maxStackDepth.accumulateAndGet(depth, Math::max);
+                        sentCount.incrementAndGet();
+                        currentDepth.decrementAndGet();
+                        yield CompletableFuture.completedFuture((WebSocket) proxy);
+                    }
+                    default -> null;
+                }
+        );
+
+        // 预先积压 256 帧（满队列），再挂载同步完成的回环上游，验证迭代蹦床冲刷栈深为 1（O(1)）
+        for (int i = 0; i < 256; i++) {
+            endpoint.enqueueClientBinary(null, ByteBuffer.wrap(new byte[]{(byte) i}));
+        }
+        endpoint.attachUpstreamForTest(syncUpstream, null);
+        assertEquals(256, sentCount.get());
+        assertEquals(1, maxStackDepth.get(), "同步完成的上游 sendBinary 必须以 O(1) 迭代冲刷而非递归调用栈");
     }
 
     @Test
@@ -525,24 +653,34 @@ class RemoteBrowserSecurityTest {
                 assertEquals(401, ((WebSocketHandshakeException) unauthEx.getCause()).getResponse().statusCode());
             }
 
-            // 2. 已登录但跨源 Origin 必须在端点内以 1008 VIOLATED_POLICY 拒绝关闭
-            CompletableFuture<Integer> evilCloseCode = new CompletableFuture<>();
-            WebSocket evilWs = client.newWebSocketBuilder()
-                    .header("Origin", "https://evil.example.com")
-                    .header("Cookie", AuthLockService.SESSION_COOKIE_NAME + "=" + login.sessionToken())
-                    .subprotocols("binary")
-                    .buildAsync(wsUri, new WebSocket.Listener() {
-                        @Override
-                        public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
-                            evilCloseCode.complete(statusCode);
-                            return null;
-                        }
-                    })
-                    .get(5, TimeUnit.SECONDS);
-            assertEquals(1008, evilCloseCode.get(5, TimeUnit.SECONDS), "跨源握手必须返回 1008 策略拒绝");
-            evilWs.abort();
+            // 2. 已登录但跨源 Origin 必须在 AccessAuthFilter 前置以 HTTP 403 拒绝（不再先完成 101 升级）
+            CompletionException evilEx = assertThrows(CompletionException.class, () ->
+                    client.newWebSocketBuilder()
+                            .header("Origin", "https://evil.example.com")
+                            .header("Cookie", AuthLockService.SESSION_COOKIE_NAME + "=" + login.sessionToken())
+                            .subprotocols("binary")
+                            .buildAsync(wsUri, new WebSocket.Listener() {})
+                            .join()
+            );
+            assertInstanceOf(WebSocketHandshakeException.class, evilEx.getCause());
+            assertEquals(403, ((WebSocketHandshakeException) evilEx.getCause()).getResponse().statusCode(),
+                    "跨源 WebSocket 握手必须在 101 升级前直接返回 HTTP 403");
 
-            // 3. 已登录同源握手必须成功 101 升级并进入端点（测试环境无 x11vnc 时以 1011 预期退出，且槽位归零无泄漏）
+            // 3. ZEQI_AUTH_MODE=off 下跨源 WebSocket 握手依然必须在 Filter 层被 HTTP 403 拦截
+            ZeQiRuntimeProperties offProps = serverProps(tempDir.resolve("auth-off"), true);
+            offProps.getAuth().setMode("off");
+            AuthLockService offAuth = fastAuthService(offProps, Clock.systemUTC());
+            offAuth.initialize();
+            AccessAuthFilter offFilter = new AccessAuthFilter(offAuth);
+            MockHttpServletRequest offCrossOriginWs = new MockHttpServletRequest("GET", RemoteBrowserWebSocketEndpoint.WS_PATH);
+            offCrossOriginWs.addHeader("Upgrade", "websocket");
+            offCrossOriginWs.addHeader("Origin", "https://evil.example.com");
+            offCrossOriginWs.addHeader("Host", "127.0.0.1:9527");
+            MockHttpServletResponse offResp = new MockHttpServletResponse();
+            offFilter.doFilter(offCrossOriginWs, offResp, new MockFilterChain());
+            assertEquals(403, offResp.getStatus(), "ZEQI_AUTH_MODE=off 下仍必须拦截跨源 WebSocket 握手");
+
+            // 4. 已登录同源握手必须成功 101 升级并进入端点（测试环境无 x11vnc 时以 1011 预期退出，且槽位归零无泄漏）
             CompletableFuture<Integer> okCloseCode = new CompletableFuture<>();
             WebSocket okWs = client.newWebSocketBuilder()
                     .header("Origin", "http://127.0.0.1:" + port)

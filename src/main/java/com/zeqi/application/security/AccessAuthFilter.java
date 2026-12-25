@@ -1,6 +1,7 @@
 package com.zeqi.application.security;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.remotebrowser.RemoteBrowserWebSocketEndpoint;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -75,6 +76,16 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         }
         String effectivePath = isProtectedPath(path) ? path : servletResolved;
 
+        // 远程浏览器 WebSocket 升级前置同源门禁：在会话校验与 HTTP 101 升级前直接以 403 拒绝对端跨源/降级握手
+        // （同时覆盖 ZEQI_AUTH_MODE=off，杜绝同站跨源探测登录态或提前触发滑动续期）
+        if (RemoteBrowserWebSocketEndpoint.WS_PATH.equals(effectivePath)
+                && isWebSocketUpgradeRequest(request)
+                && !isRemoteBrowserWsOriginAllowed(request)) {
+            writeJsonError(response, HttpServletResponse.SC_FORBIDDEN, "WS_ORIGIN_FORBIDDEN",
+                    "拒绝跨源或非法的远程浏览器 WebSocket 连接", false, false, false, false);
+            return;
+        }
+
         // 显式通过 ZEQI_AUTH_MODE=off 关闭密码锁：SERVER 模式交由前置反代鉴权并解锁 LocalAccessGuard
         if (authLockService.isAuthDisabledByConfig()) {
             if (authLockService.isServerMode()) {
@@ -84,8 +95,10 @@ public class AccessAuthFilter extends OncePerRequestFilter {
             return;
         }
 
-        // 公共与系统基础设施白名单
-        if (isPublicApiEndpoint(method, effectivePath, request)) {
+        // 公共与系统基础设施白名单（必须同时匹配原始规范路径与 Servlet 已解码路径，杜绝双口径分歧绕过）
+        boolean publicEndpoint = isPublicApiEndpoint(method, path, request)
+                && (servletResolved == null || isPublicApiEndpoint(method, servletResolved, request));
+        if (publicEndpoint) {
             filterChain.doFilter(request, response);
             return;
         }
@@ -186,8 +199,33 @@ public class AccessAuthFilter extends OncePerRequestFilter {
         return false;
     }
 
+    private static boolean isWebSocketUpgradeRequest(HttpServletRequest request) {
+        String upgrade = request.getHeader("Upgrade");
+        return upgrade != null && "websocket".equalsIgnoreCase(upgrade.trim());
+    }
+
+    private boolean isRemoteBrowserWsOriginAllowed(HttpServletRequest request) {
+        return RemoteBrowserWebSocketEndpoint.AuthHandshakeConfigurator.validateHandshakeOrigin(
+                headerValues(request, "Origin"),
+                headerValues(request, "Host"),
+                headerValues(request, "X-Forwarded-Host"),
+                headerValues(request, "X-Forwarded-Proto"),
+                authLockService.isTrustProxyEnabled(),
+                request.getScheme()
+        );
+    }
+
+    private static java.util.List<String> headerValues(HttpServletRequest request, String name) {
+        java.util.Enumeration<String> values = request.getHeaders(name);
+        if (values == null) {
+            return java.util.List.of();
+        }
+        return java.util.Collections.list(values);
+    }
+
     private static boolean isProtectedPath(String path) {
-        return path != null && (path.startsWith("/api/")
+        return path != null && ("/api".equals(path)
+                || path.startsWith("/api/")
                 || "/remote-browser".equals(path)
                 || path.startsWith("/remote-browser/"));
     }
@@ -199,7 +237,8 @@ public class AccessAuthFilter extends OncePerRequestFilter {
             return null;
         }
         String combined = (servletPath != null ? servletPath : "") + (pathInfo != null ? pathInfo : "");
-        return canonicalizePath(combined);
+        // Servlet API 的 getServletPath/getPathInfo 已由容器完成去分号与解码，严禁二次解码或再剥离字面 ';'
+        return normalizePathSegments(combined, false);
     }
 
     private static String normalizePath(HttpServletRequest request) {
@@ -215,55 +254,76 @@ public class AccessAuthFilter extends OncePerRequestFilter {
     }
 
     /**
-     * 对请求路径做与 Spring MVC / Tomcat 对齐的规范化（百分号解码 + 剥离分号矩阵参数 + 合并重复斜杠 + 归约点段），
-     * 防止 /%72emote-browser、/remote-browser;a=1、/%61pi/... 或 //api/... 绕过过滤器前缀匹配。
+     * 对原始请求 URI 做与 Tomcat / Spring MVC 一致的规范化：
+     * 先按 '/' 分段并剥离未编码 ';' 矩阵参数，再对各段做 UTF-8 百分号解码并归约点段。
+     * 严禁先解码 '%3b' 再截断 ';'，避免 /api/config/..%3b 或 /api/x/..%3b/health 产生口径漂移。
      */
     public static String canonicalizePath(String rawPath) {
-        if (rawPath == null || rawPath.isEmpty()) {
+        return normalizePathSegments(rawPath, true);
+    }
+
+    private static String normalizePathSegments(String input, boolean rawEncodedUri) {
+        if (input == null || input.isEmpty()) {
             return "/";
         }
-        String decoded = decodePercentUtf8(rawPath);
-        StringBuilder cleaned = new StringBuilder(decoded.length() + 1);
         java.util.Deque<String> segments = new java.util.ArrayDeque<>();
-        int len = decoded.length();
+        int len = input.length();
         int i = 0;
         while (i < len) {
-            while (i < len && decoded.charAt(i) == '/') {
+            while (i < len && input.charAt(i) == '/') {
                 i++;
             }
             if (i >= len) {
                 break;
             }
             int start = i;
-            while (i < len && decoded.charAt(i) != '/') {
+            while (i < len && input.charAt(i) != '/') {
                 i++;
             }
-            String seg = decoded.substring(start, i);
-            int semi = seg.indexOf(';');
-            if (semi >= 0) {
-                seg = seg.substring(0, semi);
-            }
-            if (seg.isEmpty() || ".".equals(seg)) {
-                continue;
-            }
-            if ("..".equals(seg)) {
-                if (!segments.isEmpty()) {
-                    segments.removeLast();
+            String rawSeg = input.substring(start, i);
+            if (rawEncodedUri) {
+                // 对齐 Tomcat CoyoteAdapter：仅剥离未编码的 ';' 矩阵参数，保留编码后的 %3b 为字面 ';'
+                int semi = rawSeg.indexOf(';');
+                if (semi >= 0) {
+                    rawSeg = rawSeg.substring(0, semi);
                 }
-                continue;
+                String decodedSeg = decodePercentUtf8(rawSeg);
+                // 若段内包含 %2f 解码出的 '/'，继续拆分归约
+                if (decodedSeg.indexOf('/') >= 0) {
+                    for (String sub : decodedSeg.split("/", -1)) {
+                        appendNormalizedSegment(segments, sub);
+                    }
+                } else {
+                    appendNormalizedSegment(segments, decodedSeg);
+                }
+            } else {
+                appendNormalizedSegment(segments, rawSeg);
             }
-            segments.addLast(seg);
         }
         if (segments.isEmpty()) {
             return "/";
         }
+        StringBuilder cleaned = new StringBuilder(input.length() + 1);
         for (String seg : segments) {
             cleaned.append('/').append(seg);
         }
-        if (decoded.endsWith("/") && cleaned.length() > 1) {
+        if (input.endsWith("/") && cleaned.length() > 1) {
             cleaned.append('/');
         }
         return cleaned.toString();
+    }
+
+    private static void appendNormalizedSegment(java.util.Deque<String> segments, String seg) {
+        if (seg == null || seg.isEmpty() || ".".equals(seg)) {
+            return;
+        }
+        if ("..".equals(seg)) {
+            if (!segments.isEmpty()) {
+                segments.removeLast();
+            }
+            return;
+        }
+        segments.addLast(seg);
     }
 
     private static String decodePercentUtf8(String input) {

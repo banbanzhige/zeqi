@@ -1170,7 +1170,7 @@ export default function BossPage() {
     try {
       setOpeningLogin(true)
       // SERVER 模式下立即唤起容器远程浏览器画布（桌面端/开发态或未启用远程画布时由 Host 安全忽略）
-      requestOpenRemoteBrowser({
+      const openedRemoteCanvas = requestOpenRemoteBrowser({
         token: loginModalToken,
         title: 'Boss直聘 远程扫码登录',
         reason: '正在容器内置浏览器中打开 Boss直聘 登录页，请在下方画布完成扫码或滑块验证，登录完成后直接关闭弹窗即可。',
@@ -1184,7 +1184,7 @@ export default function BossPage() {
       if (!response.ok || !data.success || data.alreadyLoggedIn || data.cancelled) {
         requestCloseRemoteBrowser(loginModalToken)
       }
-      if (remoteBrowserAvailable && response.ok && data.success && !data.alreadyLoggedIn && !data.cancelled) {
+      if ((openedRemoteCanvas || remoteBrowserAvailable) && response.ok && data.success && !data.alreadyLoggedIn && !data.cancelled) {
         return
       }
       setSaveResult({

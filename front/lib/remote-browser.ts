@@ -18,6 +18,7 @@ export interface OpenRemoteBrowserDetail {
   token?: string
   title?: string
   reason?: string
+  handled?: boolean
 }
 
 export interface CloseRemoteBrowserDetail {
@@ -31,9 +32,14 @@ export function createRemoteBrowserRequestToken(prefix = 'rb'): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
 
-export function requestOpenRemoteBrowser(detail?: OpenRemoteBrowserDetail) {
-  if (typeof window === 'undefined') return
-  window.dispatchEvent(new CustomEvent<OpenRemoteBrowserDetail>(OPEN_REMOTE_BROWSER_EVENT, { detail }))
+/**
+ * 请求打开全局远程浏览器扫码画布；若当前环境由 RemoteBrowserModalHost 同步接管打开，则返回 true。
+ */
+export function requestOpenRemoteBrowser(detail?: OpenRemoteBrowserDetail): boolean {
+  if (typeof window === 'undefined') return false
+  const payload: OpenRemoteBrowserDetail = { ...(detail || {}), handled: false }
+  window.dispatchEvent(new CustomEvent<OpenRemoteBrowserDetail>(OPEN_REMOTE_BROWSER_EVENT, { detail: payload }))
+  return Boolean(payload.handled)
 }
 
 export function requestCloseRemoteBrowser(token?: string) {

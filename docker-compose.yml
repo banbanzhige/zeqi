@@ -4,8 +4,8 @@
 # 【安全与访问提醒】
 # 1. v1.2.1 起在 ZEQI_RUN_MODE=server 下已默认强制开启 Web 访问密码锁：
 #    首次启动会自动生成一次性初始化口令（同时写入 /data/setup-token.txt 并打印到 docker logs）。
-# 2. 容器外仅暴露唯一 9527 端口（严禁裸露 VNC/noVNC 端口）；默认仅绑定宿主机回环地址 127.0.0.1:9527。
-#    如需在 NAS / 局域网内访问，请将下方 ports 改为 "${ZEQI_HOST_PORT:-9527}:9527"（或指定内网网卡 IP）。
+# 2. 容器外仅暴露唯一 9527 端口（严禁裸露 VNC/noVNC 端口，且禁止使用 network_mode: host 共享宿主机回环）；
+#    默认仅绑定宿主机回环地址 127.0.0.1:9527。如需在 NAS / 局域网内访问，请将下方 ports 改为 "${ZEQI_HOST_PORT:-9527}:9527"。
 # 3. 如需公网远程访问，仍强烈建议通过 Tailscale / WireGuard 或 HTTPS 反向代理（开启 ZEQI_TRUST_PROXY=true）接入，
 #    切勿明文 HTTP 直接暴露公网。
 # ==============================================================================
@@ -50,7 +50,7 @@ services:
       ZEQI_DATA_DIR: "/data"
       ZEQI_DB_URL: "jdbc:sqlite:/data/db/zeqi.db?busy_timeout=5000&journal_mode=WAL"
       ZEQI_LOG_FILE: "/data/logs/zeqi.log"
-      # 容器内关闭面向桌面便携版的应用内差量自更新（升级请通过 docker compose pull && docker compose up -d 完成）
+      # 容器内关闭面向桌面便携版的应用内差量自更新（源码构建升级请执行 git pull && docker compose build && docker compose up -d）
       ZEQI_UPDATE_ENABLED: "false"
       ZEQI_UPDATER_PROTOCOL: "0"
       # 单端口 9527 认证远程扫码画布（内置开源 Chromium + Xvfb + 按需 noVNC，闲置 15 分钟自动停止投屏）
@@ -68,8 +68,8 @@ services:
       # NAS 宿主机文件权限映射（默认 1000:1000；群晖/飞牛/Unraid 可按实际用户调整，如 1026/100 或 99/100）
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
-      # JVM 内存与容器参数（启用浏览器采集建议宿主机预留 >= 2GB 可用内存；低配 NAS 可按需调小堆上限）
-      JAVA_OPTS: "${JAVA_OPTS:--XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0}"
+      # JVM 内存与容器参数（2GB 容器需为内置 Chromium + Xvfb 预留内存，默认堆上限 45%；低配 NAS 也可显式指定 -Xmx512m）
+      JAVA_OPTS: "${JAVA_OPTS:--XX:+UseContainerSupport -XX:MaxRAMPercentage=45.0}"
     volumes:
       # 单卷持久化：首次启动空目录时自动从内置脱敏模板库初始化，重建容器零数据丢失
       - "${ZEQI_HOST_DATA_DIR:-./zeqi-data}:/data"

@@ -401,7 +401,7 @@ export default function ChangelogModal({
                       容器服务模式（Docker / NAS）
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-                      服务端部署请通过拉取新版镜像升级，业务数据持久化于 <code className="font-mono">/data</code> 数据卷。
+                      服务端部署请通过更新源码重新构建镜像升级（后续切换预构建镜像时可执行 <code className="font-mono">docker compose pull &amp;&amp; docker compose up -d</code>），业务数据持久化于 <code className="font-mono">/data</code> 数据卷。
                     </p>
                   </div>
                 </div>
@@ -416,7 +416,7 @@ export default function ChangelogModal({
                 </a>
               </div>
               <pre className="overflow-x-auto rounded-lg border border-slate-200/80 dark:border-white/10 bg-white dark:bg-[#0e131d] px-3 py-2 font-mono text-[11px] text-slate-700 dark:text-slate-200">
-{`docker compose pull && docker compose up -d`}
+{`git pull && docker compose build && docker compose up -d`}
               </pre>
             </div>
           ) : (

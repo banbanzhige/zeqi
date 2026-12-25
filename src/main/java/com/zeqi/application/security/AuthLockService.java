@@ -419,8 +419,11 @@ public class AuthLockService {
         String key = (sessionTokenHash != null && !sessionTokenHash.isBlank())
                 ? sessionTokenHash
                 : UNLOCKED_STREAM_KEY;
-        Set<AsyncContext> bucket = activeAsyncStreams.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
-        bucket.add(asyncContext);
+        activeAsyncStreams.compute(key, (k, existing) -> {
+            Set<AsyncContext> bucket = existing != null ? existing : ConcurrentHashMap.newKeySet();
+            bucket.add(asyncContext);
+            return bucket;
+        });
         try {
             asyncContext.addListener(new AsyncListener() {
                 private void cleanup() {
@@ -481,13 +484,10 @@ public class AuthLockService {
     }
 
     private void removeAsyncStream(String key, AsyncContext ctx) {
-        Set<AsyncContext> bucket = activeAsyncStreams.get(key);
-        if (bucket != null) {
+        activeAsyncStreams.computeIfPresent(key, (k, bucket) -> {
             bucket.remove(ctx);
-            if (bucket.isEmpty()) {
-                activeAsyncStreams.remove(key, bucket);
-            }
-        }
+            return bucket.isEmpty() ? null : bucket;
+        });
     }
 
     private void revokeAsyncStreamsForSessions(List<String> sessionTokenHashes) {
@@ -512,8 +512,11 @@ public class AuthLockService {
         String key = (sessionTokenHash != null && !sessionTokenHash.isBlank())
                 ? sessionTokenHash
                 : UNLOCKED_STREAM_KEY;
-        Set<AutoCloseable> bucket = activeSessionCloseables.computeIfAbsent(key, k -> ConcurrentHashMap.newKeySet());
-        bucket.add(resource);
+        activeSessionCloseables.compute(key, (k, existing) -> {
+            Set<AutoCloseable> bucket = existing != null ? existing : ConcurrentHashMap.newKeySet();
+            bucket.add(resource);
+            return bucket;
+        });
 
         if (!isStreamKeyStillAuthorized(key)) {
             removeSessionCloseable(key, resource);
@@ -524,13 +527,10 @@ public class AuthLockService {
     }
 
     private void removeSessionCloseable(String key, AutoCloseable resource) {
-        Set<AutoCloseable> bucket = activeSessionCloseables.get(key);
-        if (bucket != null) {
+        activeSessionCloseables.computeIfPresent(key, (k, bucket) -> {
             bucket.remove(resource);
-            if (bucket.isEmpty()) {
-                activeSessionCloseables.remove(key, bucket);
-            }
-        }
+            return bucket.isEmpty() ? null : bucket;
+        });
     }
 
     private static void closeQuietly(AutoCloseable resource) {

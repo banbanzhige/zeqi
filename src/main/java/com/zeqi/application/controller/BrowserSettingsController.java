@@ -1,6 +1,7 @@
 package com.zeqi.application.controller;
 
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.remotebrowser.RemoteBrowserProcessManager;
 import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.ConfigService.BrowserSettingsSnapshot;
@@ -43,16 +44,27 @@ public class BrowserSettingsController {
     private final ConfigService configService;
     private final PlaywrightManager playwrightManager;
     private final ZeQiRuntimeProperties runtimeProperties;
+    private final RemoteBrowserProcessManager remoteBrowserProcessManager;
 
     @Autowired
     public BrowserSettingsController(
             ConfigService configService,
             PlaywrightManager playwrightManager,
-            @Autowired(required = false) ZeQiRuntimeProperties runtimeProperties
+            @Autowired(required = false) ZeQiRuntimeProperties runtimeProperties,
+            @Autowired(required = false) RemoteBrowserProcessManager remoteBrowserProcessManager
     ) {
         this.configService = configService;
         this.playwrightManager = playwrightManager;
         this.runtimeProperties = runtimeProperties != null ? runtimeProperties : new ZeQiRuntimeProperties();
+        this.remoteBrowserProcessManager = remoteBrowserProcessManager;
+    }
+
+    public BrowserSettingsController(
+            ConfigService configService,
+            PlaywrightManager playwrightManager,
+            ZeQiRuntimeProperties runtimeProperties
+    ) {
+        this(configService, playwrightManager, runtimeProperties, null);
     }
 
     @GetMapping("/settings")
@@ -227,6 +239,9 @@ public class BrowserSettingsController {
         out.put("runMode", runtimeProperties.getResolvedRunMode().name());
         out.put("sandboxDisabled", runtimeProperties.getBrowser() != null && runtimeProperties.getBrowser().isNoSandbox());
         out.put("remoteBrowserEnabled", runtimeProperties.isRemoteBrowserActive());
+        out.put("remoteBrowserAvailable", remoteBrowserProcessManager != null
+                ? remoteBrowserProcessManager.isAvailable()
+                : false);
         out.put("customPathExample", customPathExampleForOs(osFamily));
         out.put("envOverrideActive", envOverrideActive);
         out.put("envOverridePath", envOverridePath);

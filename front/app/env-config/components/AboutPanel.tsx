@@ -540,9 +540,9 @@ export default function AboutPanel() {
               <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
                 容器形态不走桌面端应用内热更新，升级请执行{' '}
                 <code className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-200">
-                  docker compose pull &amp;&amp; docker compose up -d
+                  git pull &amp;&amp; docker compose build &amp;&amp; docker compose up -d
                 </code>
-                （源码自构建请先 <code className="font-mono text-[11px]">git pull &amp;&amp; docker compose build</code>），挂载卷 <code className="font-mono text-[11px]">/data</code> 内数据自动保留。
+                （后续使用预构建镜像时可执行 <code className="font-mono text-[11px]">docker compose pull &amp;&amp; docker compose up -d</code>），挂载卷 <code className="font-mono text-[11px]">/data</code> 内数据自动保留。
               </p>
             </div>
           </div>

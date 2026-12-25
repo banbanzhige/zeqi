@@ -16,19 +16,22 @@ import java.nio.file.Paths;
 import java.time.Clock;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 容器内远程浏览器投屏进程（x11vnc + websockify）按需懒启动与空闲自动回收管理器。
  * <p>
  * <ul>
  *     <li>严禁对外暴露 VNC/noVNC 端口：x11vnc 仅监听 IPv4 回环 127.0.0.1:5900（显式附带 {@code -localhost -no6}），
- *         websockify 仅监听 127.0.0.1:6080；</li>
+ *         websockify 仅监听 127.0.0.1:6080，拒绝静默复用非受管端口监听进程；</li>
  *     <li>按需拉起：未打开远程扫码画布时不启动 x11vnc 与 websockify；</li>
  *     <li>空闲 15 分钟自动回收：使用独立轻量守护线程巡检，不阻塞 Spring 公共单线程调度器，
  *         且仅停止投屏进程，绝不关闭 Xvfb 与正在后台抓岗的 Chromium。</li>
@@ -39,6 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class RemoteBrowserProcessManager {
 
     static final int DEFAULT_MAX_CONCURRENT_CONNECTIONS = 4;
+    private static final Pattern DISPLAY_NUM_PATTERN = Pattern.compile("^:([0-9]+)(?:\\.[0-9]+)?$");
 
     private final ZeQiRuntimeProperties runtimeProperties;
     private final Clock clock;
@@ -48,8 +52,9 @@ public class RemoteBrowserProcessManager {
     private final AtomicLong lastActivityMs = new AtomicLong(0L);
 
     private volatile ScheduledExecutorService idleReaper;
-    private Process x11vncProcess;
-    private Process websockifyProcess;
+    private volatile boolean shuttingDown = false;
+    private volatile Process x11vncProcess;
+    private volatile Process websockifyProcess;
 
     @Autowired
     public RemoteBrowserProcessManager(ZeQiRuntimeProperties runtimeProperties) {
@@ -128,6 +133,9 @@ public class RemoteBrowserProcessManager {
      * 原子申请一个远程浏览器画布并发连接槽位，超限时返回 {@code false} 防连接耗尽。
      */
     public boolean tryAcquireConnectionSlot() {
+        if (shuttingDown) {
+            return false;
+        }
         while (true) {
             int current = activeConnections.get();
             if (current >= maxConcurrentConnections) {
@@ -158,16 +166,20 @@ public class RemoteBrowserProcessManager {
         return activeConnections.get();
     }
 
+    /**
+     * 无锁读取当前受控投屏进程存活状态，避免启动阻塞期间拖慢状态查询接口。
+     */
     public boolean isStreamingActive() {
-        synchronized (processLock) {
-            return isAlive(x11vncProcess) && isAlive(websockifyProcess);
-        }
+        return isAlive(x11vncProcess) && isAlive(websockifyProcess);
     }
 
     /**
      * 按需拉起本机 IPv4 回环 x11vnc + websockify 并等待端口就绪。
      */
     public void ensureStreamingReady() throws IOException {
+        if (shuttingDown) {
+            throw new IllegalStateException("远程浏览器投屏服务正在关闭");
+        }
         if (!runtimeProperties.isRemoteBrowserActive()) {
             throw new IllegalStateException("当前非 SERVER 远程浏览器模式，未启用投屏服务");
         }
@@ -179,23 +191,39 @@ public class RemoteBrowserProcessManager {
         int wsPort = cfg.getWebsockifyPort() > 0 ? cfg.getWebsockifyPort() : 6080;
 
         synchronized (processLock) {
+            if (shuttingDown) {
+                throw new IllegalStateException("远程浏览器投屏服务正在关闭");
+            }
             touchActivity();
             boolean startedX11vnc = false;
-            if (!isAlive(x11vncProcess) && !isPortOpen(vncHost, vncPort, 200)) {
+            if (!isAlive(x11vncProcess)) {
+                verifyLinuxXvfbSocketReady(display);
+                // 禁止静默复用非本进程管理的端口占用者，防止 --network=host 或端口冲突时桥接到未知本机服务
+                if (isPortOpen(vncHost, vncPort, 200)) {
+                    throw new IOException("本地 VNC 端口 " + vncHost + ":" + vncPort + " 已被其他进程占用，拒绝静默复用");
+                }
                 log.info("按需启动容器内回环 x11vnc (display={}, listen={}:{})", display, vncHost, vncPort);
                 ProcessBuilder pb = new ProcessBuilder(buildX11vncCommand(display, vncHost, vncPort));
                 pb.redirectErrorStream(true);
                 pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-                x11vncProcess = pb.start();
+                Process launched = pb.start();
+                x11vncProcess = launched;
                 startedX11vnc = true;
-                if (!waitForPort(vncHost, vncPort, 5000, x11vncProcess)) {
-                    stopProcessQuietly(x11vncProcess);
+                if (!waitForPort(vncHost, vncPort, 5000, launched)) {
+                    stopProcessQuietly(launched);
                     x11vncProcess = null;
                     throw new IOException("x11vnc 启动超时，请确认 Xvfb (" + display + ") 正常运行");
                 }
             }
 
-            if (!isAlive(websockifyProcess) && !isPortOpen(wsHost, wsPort, 200)) {
+            if (!isAlive(websockifyProcess)) {
+                if (isPortOpen(wsHost, wsPort, 200)) {
+                    if (startedX11vnc) {
+                        stopProcessQuietly(x11vncProcess);
+                        x11vncProcess = null;
+                    }
+                    throw new IOException("本地 websockify 端口 " + wsHost + ":" + wsPort + " 已被其他进程占用，拒绝静默复用");
+                }
                 log.info("按需启动容器内回环 websockify ({}:{} -> {}:{})", wsHost, wsPort, vncHost, vncPort);
                 ProcessBuilder pb = new ProcessBuilder(
                         "websockify",
@@ -204,8 +232,10 @@ public class RemoteBrowserProcessManager {
                 );
                 pb.redirectErrorStream(true);
                 pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
+                Process launched;
                 try {
-                    websockifyProcess = pb.start();
+                    launched = pb.start();
+                    websockifyProcess = launched;
                 } catch (IOException e) {
                     if (startedX11vnc) {
                         stopProcessQuietly(x11vncProcess);
@@ -213,8 +243,8 @@ public class RemoteBrowserProcessManager {
                     }
                     throw e;
                 }
-                if (!waitForPort(wsHost, wsPort, 5000, websockifyProcess)) {
-                    stopProcessQuietly(websockifyProcess);
+                if (!waitForPort(wsHost, wsPort, 5000, launched)) {
+                    stopProcessQuietly(launched);
                     websockifyProcess = null;
                     if (startedX11vnc) {
                         stopProcessQuietly(x11vncProcess);
@@ -244,12 +274,27 @@ public class RemoteBrowserProcessManager {
         );
     }
 
+    private static void verifyLinuxXvfbSocketReady(String display) throws IOException {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("linux")) {
+            return;
+        }
+        Matcher m = DISPLAY_NUM_PATTERN.matcher(display != null ? display.trim() : "");
+        if (!m.matches()) {
+            return;
+        }
+        Path socketPath = Path.of("/tmp/.X11-unix/X" + m.group(1));
+        if (!Files.exists(socketPath)) {
+            throw new IOException("容器内虚拟显示 Xvfb (" + display + ") 未运行或已退出，请重启容器并检查日志");
+        }
+    }
+
     /**
      * 定期检查投屏空闲时长：闲置超过 idleTimeoutMinutes（默认 15 分钟）自动停止 x11vnc 与 websockify，
      * 绝不关闭 Xvfb 或正在后台抓岗的 Chromium。
      */
     public void stopStreamingIfIdle() {
-        if (!runtimeProperties.isRemoteBrowserActive()) {
+        if (shuttingDown || !runtimeProperties.isRemoteBrowserActive()) {
             return;
         }
         long idleLimitMs = TimeUnit.MINUTES.toMillis(getIdleTimeoutMinutes());
@@ -283,6 +328,7 @@ public class RemoteBrowserProcessManager {
 
     @PreDestroy
     public void shutdown() {
+        shuttingDown = true;
         ScheduledExecutorService executor = this.idleReaper;
         this.idleReaper = null;
         if (executor != null) {
@@ -320,13 +366,15 @@ public class RemoteBrowserProcessManager {
     }
 
     private void stopStreamingLocked() {
-        if (websockifyProcess != null) {
-            stopProcessQuietly(websockifyProcess);
-            websockifyProcess = null;
+        Process ws = this.websockifyProcess;
+        this.websockifyProcess = null;
+        if (ws != null) {
+            stopProcessQuietly(ws);
         }
-        if (x11vncProcess != null) {
-            stopProcessQuietly(x11vncProcess);
-            x11vncProcess = null;
+        Process vnc = this.x11vncProcess;
+        this.x11vncProcess = null;
+        if (vnc != null) {
+            stopProcessQuietly(vnc);
         }
     }
 
@@ -357,11 +405,14 @@ public class RemoteBrowserProcessManager {
         }
     }
 
-    private static boolean waitForPort(String host, int port, long maxWaitMs, Process proc) {
-        long deadline = System.currentTimeMillis() + maxWaitMs;
-        while (System.currentTimeMillis() < deadline) {
+    private boolean waitForPort(String host, int port, long maxWaitMs, Process proc) {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(maxWaitMs);
+        while (System.nanoTime() < deadlineNanos) {
+            if (shuttingDown || (proc != null && !proc.isAlive())) {
+                return false;
+            }
             if (isPortOpen(host, port, 250)) {
-                return true;
+                return !shuttingDown && (proc == null || proc.isAlive());
             }
             if (proc != null && !proc.isAlive()) {
                 return false;
@@ -373,7 +424,7 @@ public class RemoteBrowserProcessManager {
                 return false;
             }
         }
-        return isPortOpen(host, port, 250);
+        return !shuttingDown && (proc == null || proc.isAlive()) && isPortOpen(host, port, 250);
     }
 
     private static void stopProcessQuietly(Process p) {
