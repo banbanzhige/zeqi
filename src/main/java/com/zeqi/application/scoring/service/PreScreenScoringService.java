@@ -1818,13 +1818,13 @@ public class PreScreenScoringService {
     }
 
     private static final String NON_WORK_REMOTE_SUFFIX =
-            "(?!\\s*(?:进行|参加|完成)?\\s*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))";
+            "(?![ \\t]*(?:进行|参加|完成)?[ \\t]*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))";
     private static final Pattern REMOTE_WORK_PATTERN = Pattern.compile(
             "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
     private static final Pattern HYBRID_WORK_PATTERN = Pattern.compile(
-            "(?<!(?:cloud|multi|plug-in|plugin)-)\\bhybrid\\b(?![\\s-]+(?:"
-                    + "(?:video\\s+)?(?:interview|screening|test|assessment)s?"
-                    + "|cloud|multi[-\\s]?cloud|app|apps|application|applications|mobile|web|native"
+            "(?<!(?:cloud|multi|plug-in|plugin)-)\\bhybrid\\b(?![ \\t-]+(?:"
+                    + "(?:video[ \\t]+)?(?:interview|screening|test|assessment)s?"
+                    + "|cloud|multi[- \\t]?cloud|app|apps|application|applications|mobile|web|native"
                     + "|architecture|system|systems|infrastructure|network|networks|networking|storage|database|databases|db"
                     + "|deployment|deployments|environment|environments|platform|platforms|solution|solutions|integration|mesh|cluster|clusters"
                     + "|search|retrieval|rag|recommendation|recommendations|index|indexing|query|ai|llm|ml|algorithm|algorithms|engine|engines"
@@ -1833,20 +1833,37 @@ public class PreScreenScoringService {
                     + "|event|events|conference|conferences|meeting|meetings|classroom|learning|training"
                     + ")\\b)");
     private static final Pattern FULL_REMOTE_WORK_PATTERN = Pattern.compile(
-            "(?:全|纯|完全|100\\s*[%％])\\s*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX
-                    + "|\\b(?:fully[ -]+|100\\s*%\\s*)remote\\b"
-                    + "(?!\\s+(?:video\\s+)?(?:interview|screening|test|assessment|technical support))");
+            "(?:全|纯|完全|100[ \\t]*[%％])[ \\t]*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX
+                    + "|\\b(?:fully[ -]+|100[ \\t]*%[ \\t]*)remote\\b"
+                    + "(?![ \\t]+(?:video[ \\t]+)?(?:interview|screening|test|assessment|technical[ \\t]+support))");
+    private static final String EN_REMOTE_VERB =
+            "(?:support|offer|allow|permit|provide|accept|have|include|enable|consider|adopt|practice|be|become)"
+                    + "(?:[ \\t]+(?:or|and)[ \\t]+(?:support|offer|allow|permit|provide|accept|have|include|enable|consider|adopt|practice|be|become))?";
+    private static final String EN_REMOTE_TARGET_LEAD =
+            "(?:(?:currently|generally|usually|typically|officially|strictly|truly|really|actually)[ \\t]+)*"
+                    + "(?:(?:any|a|an|the)[ \\t]+)?"
+                    + "(?:(?:remote|wfh|hybrid|onsite|on-site)[ \\t]+or[ \\t]+)?";
     private static final Pattern EN_PREFIX_NEGATION_PATTERN = Pattern.compile(
-            "(?:\\b(?:not|no|never|without|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|unable\\s+to|fail\\s+to|rather\\s+than|instead\\s+of)\\b[a-z0-9'\\s-]{0,36}|\\bnon[-\\s]+)$",
+            "(?:"
+                    + "\\b(?:not(?![ \\t]+(?:only|just)\\b)|no|never|without|rather[ \\t]+than|instead[ \\t]+of)\\b[ \\t]+" + EN_REMOTE_TARGET_LEAD
+                    + "|\\b(?:(?:do|does|did|will|would|can|could|may|might)[ \\t]+not|don't|doesn't|didn't|won't|wouldn't|can't|cannot|couldn't|never|unable[ \\t]+to|fail(?:s|ed|ing)?[ \\t]+to|refuse(?:s|d)?[ \\t]+to|decline(?:s|d)?[ \\t]+to)\\b[ \\t]+"
+                    + "(?:(?:currently|generally|usually|typically|officially|strictly)[ \\t]+)*"
+                    + EN_REMOTE_VERB + "[ \\t]+" + EN_REMOTE_TARGET_LEAD
+                    + "|\\b(?:(?:is|are|was|were)[ \\t]+(?:not(?![ \\t]+(?:only|just)\\b)|no[ \\t]+longer)|(?:isn't|aren't|wasn't|weren't)(?![ \\t]+(?:only|just)\\b))\\b[ \\t]+"
+                    + "(?:(?:currently|strictly|generally|officially)[ \\t]+)*"
+                    + "(?:(?:open[ \\t]+to|eligible[ \\t]+for|available[ \\t]+for|suitable[ \\t]+for|supporting|offering|allowing|permitting)[ \\t]+)?"
+                    + EN_REMOTE_TARGET_LEAD
+                    + "|\\bnon[- \\t]+"
+                    + ")$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern EN_SUFFIX_NEGATION_PATTERN = Pattern.compile(
-            "^\\s*(?:(?:work(?:ing)?|role|position|job|option|arrangement|schedule|policy|mode|model|office)\\s+){0,2}"
+            "^[ \\t]*(?:(?:work(?:ing)?|roles?|positions?|jobs?|options?|arrangements?|schedules?|polic(?:y|ies)|modes?|models?|offices?|opportunit(?:y|ies))[ \\t]+){0,2}"
                     + "(?:"
-                    + "(?:is|are|will\\s+be|may\\s+be)\\s+(?:currently\\s+|strictly\\s+|explicitly\\s+)?(?:not\\b|no\\s+longer\\b|unavailable\\b|unsupported\\b|disallowed\\b|prohibited\\b|denied\\b)"
-                    + "|(?:isn't|aren't)\\b"
-                    + "|not\\s+(?:available|supported|offered|allowed|permitted|provided|possible|applicable|open)\\b"
+                    + "(?:is|are|will[ \\t]+be|may[ \\t]+be)[ \\t]+(?:currently[ \\t]+|strictly[ \\t]+|explicitly[ \\t]+)?(?:not(?![ \\t]+(?:only|just)\\b)\\b|no[ \\t]+longer\\b|unavailable\\b|unsupported\\b|disallowed\\b|prohibited\\b|denied\\b)"
+                    + "|(?:isn't|aren't)(?![ \\t]+(?:only|just)\\b)\\b"
+                    + "|not[ \\t]+(?:available|supported|offered|allowed|permitted|provided|possible|applicable|open)\\b"
                     + "|(?:unavailable|unsupported)\\b"
-                    + "|[:：]\\s*(?:no|none|n/a|false|不支持|否)\\b"
+                    + "|[:：][ \\t]*(?:no|none|n/a|false|不支持|否)\\b"
                     + ")",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern EN_CLAUSE_CONTRAST_BREAK = Pattern.compile("(?i)\\b(?:but|however)\\b");
@@ -1861,10 +1878,15 @@ public class PreScreenScoringService {
 
     private static boolean isNegatedRemoteWork(String text, int matchStart, int matchEnd) {
         if (isPrecededByNegation(text, matchStart)) return true;
-        String before = extractClauseBefore(text, matchStart);
+        String before = normalizeEnglishApostrophes(extractClauseBefore(text, matchStart));
         if (EN_PREFIX_NEGATION_PATTERN.matcher(before).find()) return true;
-        String after = extractClauseAfter(text, matchEnd);
+        String after = normalizeEnglishApostrophes(extractClauseAfter(text, matchEnd));
         return EN_SUFFIX_NEGATION_PATTERN.matcher(after).find();
+    }
+
+    private static String normalizeEnglishApostrophes(String text) {
+        if (text == null || text.isEmpty()) return "";
+        return text.replace('\u2019', '\'').replace('\u2018', '\'').replace('\u02BC', '\'');
     }
 
     private static String extractClauseBefore(String text, int matchStart) {

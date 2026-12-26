@@ -86,11 +86,15 @@ class CrossPlatformMetadataAndScoringTest {
                     .get(ScoringModels.DIM_LOCATION_FIT).getScore(), mode);
         }
 
-        // 英文前置/后置否定不得误判为全远程或混合办公
+        // 英文前置/后置否定（含弯引号与复数名词）不得误判为全远程或混合办公
         for (String negatedJd : List.of(
                 "We do not support fully remote work. On-site only.",
                 "We don't offer fully remote roles.",
+                "We don\u2019t offer fully remote work.",
+                "We do not support remote or hybrid work.",
                 "Fully remote is not available.",
+                "Fully remote roles are not available.",
+                "Fully remote positions aren\u2019t supported.",
                 "Fully remote work is unsupported for this position.",
                 "This is not a Hybrid position.",
                 "Hybrid work is not offered.",
@@ -103,11 +107,14 @@ class CrossPlatformMetadataAndScoringTest {
             assertFalse(PreScreenScoringService.isExplicitlyFullRemote(job), negatedJd);
         }
 
-        // 技术名词中的 Hybrid（如 Hybrid Cloud / Hybrid App）不得压掉明确的全远程信号，跨句否定也不得误伤后句肯定
+        // 技术名词中的 Hybrid、无关前缀否定、not only 递进肯定均不得压掉全远程信号
         for (String fullRemoteCase : List.of(
                 "Hybrid Cloud Engineer，明确全远程办公",
                 "Hybrid App Developer (Fully Remote)",
+                "We do not require relocation and offer fully remote work.",
                 "We do not require relocation. Fully remote work is supported.",
+                "Fully remote is not only allowed but encouraged.",
+                "Not only fully remote, we also provide home office stipend.",
                 "Not onsite, but fully remote.")) {
             job.setJobName("Engineer");
             job.setJobDescription(fullRemoteCase);
@@ -115,6 +122,20 @@ class CrossPlatformMetadataAndScoringTest {
                     .get(ScoringModels.DIM_LOCATION_FIT).getScore(), fullRemoteCase);
             assertTrue(PreScreenScoringService.isExplicitlyFullRemote(job), fullRemoteCase);
         }
+
+        // 跨字段边界：标题末尾 Hybrid 与 JD 开头 Cloud 不得跨换行误合并为 Hybrid Cloud
+        job.setJobName("Software Engineer - Hybrid");
+        job.setJobLabels(null);
+        job.setJobDescription("Cloud infrastructure experience required");
+        assertEquals(50.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                .get(ScoringModels.DIM_LOCATION_FIT).getScore(), "跨字段 Hybrid + Cloud 仍应识别为混合办公");
+        assertFalse(PreScreenScoringService.isExplicitlyFullRemote(job));
+
+        // 后置 not just 递进肯定同样保留混合办公识别
+        job.setJobName("Software Engineer");
+        job.setJobDescription("Hybrid work isn't just allowed, it's standard.");
+        assertEquals(50.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                .get(ScoringModels.DIM_LOCATION_FIT).getScore());
 
         profile.setRemotePreference("ONSITE_ONLY");
         job.setJobName("Engineer (Fully Remote)");
