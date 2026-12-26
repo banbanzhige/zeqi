@@ -11,6 +11,7 @@ import com.zeqi.application.entity.ZhilianJobDataEntity;
 import com.zeqi.application.scoring.controller.OfferIntelController;
 import com.zeqi.application.scoring.dto.M3DecisionModels.*;
 import com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto;
+import com.zeqi.application.scoring.dto.Phase3Models.RejectionReviewDto;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.PlatformCommSnapshotEntity;
 import com.zeqi.application.scoring.mapper.*;
@@ -30,6 +31,8 @@ import com.zeqi.worker.manager.PlaywrightManager;
 import org.apache.ibatis.mapping.Environment;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.springframework.http.HttpStatus;
@@ -1678,6 +1681,52 @@ class PlatformCommSyncTest {
         var verify = fetcher.fetchSingleJobDetail("zhilian", jobUrl, jobKey);
         assertEquals(PlatformCommFetcher.STATUS_RISK_PAUSED, verify.status());
         verify(cooldown).recordPause(eq("zhilian"), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void bindingLocalTrackerKeepsRejectionReview(boolean claimHasReview, @TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        var job = sampleJob(502L, "boss", "enc502", "示例公司", "后端开发", "10-15K");
+        h.registerPlatformJobs("boss", job);
+        var claimed = h.trackerService.upsertOffDbTracker("boss", "comm:enc502", job.getCompanyName(),
+                job.getJobName(), ApplicationTrackerService.STAGE_REPLIED);
+        var local = h.trackerService.upsertRejectionReviewByJob("boss", job.getId(),
+                RejectionReviewDto.builder().stoppedRound("ROUND_1").reasonTags(List.of("项目深度"))
+                        .stumbledQuestions("如何验证性能提升").reflectionSummary("补齐指标").build());
+        var expected = local.getRejectionReview();
+        if (claimHasReview) {
+            expected = h.trackerService.upsertRejectionReviewByTrackerId(claimed.getId(),
+                    RejectionReviewDto.builder().reflectionSummary("认领时已填写").build()).getRejectionReview();
+        }
+        assertNotNull(expected);
+
+        ReflectionTestUtils.invokeMethod(h.trackerService, "bindCommTrackerToLocalJob",
+                "boss", claimed.getJobKey(), local.getJobKey(), job.getId(), job.getCompanyName(), job.getJobName());
+
+        var merged = h.trackerService.getTrackerByJobKey("boss", local.getJobKey());
+        assertEquals(claimed.getId(), merged.getId());
+        assertEquals(expected, merged.getRejectionReview(), "合并时应保留复盘内容与原更新时间");
+    }
+
+    @Test
+    void deliveryUndoKeepsReviewAfterMovingBackToApplied(@TempDir Path tempDir) {
+        TestHarness h = createHarness(tempDir);
+        var job = sampleJob(503L, "boss", "enc503", "示例公司", "产品经理", "10-15K");
+        h.registerPlatformJobs("boss", job);
+        var tracked = h.trackerService.upsertRejectionReviewByJob("boss", job.getId(),
+                RejectionReviewDto.builder().reflectionSummary("下次补充业务背景").build());
+        h.trackerService.updateTrackerById(tracked.getId(), ApplicationTrackerService.STAGE_APPLIED,
+                null, null, null, null);
+
+        assertEquals(ApplicationTrackerService.UndoTrackerOutcome.PRESERVED_HAS_PROGRESS,
+                h.trackerService.cleanupTrackerForDeliveryUndo("boss", job.getId()));
+        assertEquals(tracked.getRejectionReview(),
+                h.trackerService.getTrackerByJobKey("boss", tracked.getJobKey()).getRejectionReview());
+
+        h.trackerService.upsertRejectionReviewByJob("boss", job.getId(), null);
+        assertEquals(ApplicationTrackerService.UndoTrackerOutcome.DELETED,
+                h.trackerService.cleanupTrackerForDeliveryUndo("boss", job.getId()), "清空复盘后可正常撤销空记录");
     }
 
     @Test

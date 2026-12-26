@@ -733,7 +733,12 @@ public class ApplicationTrackerService implements ApplicationRunner {
         return (entity.getInterviewRound() != null && !entity.getInterviewRound().isBlank())
                 || (entity.getNextActionAt() != null && !entity.getNextActionAt().isBlank())
                 || (entity.getSalaryNotes() != null && !entity.getSalaryNotes().isBlank())
-                || (entity.getUserNotes() != null && !entity.getUserNotes().isBlank());
+                || (entity.getUserNotes() != null && !entity.getUserNotes().isBlank())
+                || hasRejectionReview(entity);
+    }
+
+    private static boolean hasRejectionReview(JobApplicationTrackerEntity entity) {
+        return entity.getRejectionReviewJson() != null && !entity.getRejectionReviewJson().isBlank();
     }
 
     /**
@@ -1099,6 +1104,10 @@ public class ApplicationTrackerService implements ApplicationRunner {
             update.set("next_action_at", claimed.getNextActionAt() != null ? claimed.getNextActionAt() : duplicate.getNextActionAt());
             update.set("salary_notes", mergeTrackerText(claimed.getSalaryNotes(), duplicate.getSalaryNotes(), "\n"));
             update.set("user_notes", mergeTrackerText(claimed.getUserNotes(), duplicate.getUserNotes(), "\n"));
+            // 复盘是独立的结构化记录，认领侧为空时原样保留本地复盘及其更新时间。
+            if (!hasRejectionReview(claimed) && hasRejectionReview(duplicate)) {
+                update.set("rejection_review_json", duplicate.getRejectionReviewJson());
+            }
             String mergedResumeSent = resumeSentRank(duplicate.getResumeSentStatus()) > resumeSentRank(claimed.getResumeSentStatus())
                     ? duplicate.getResumeSentStatus()
                     : claimed.getResumeSentStatus();
