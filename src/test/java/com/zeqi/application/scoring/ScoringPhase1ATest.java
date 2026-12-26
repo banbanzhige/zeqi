@@ -767,6 +767,43 @@ class ScoringPhase1ATest {
     }
 
     @Test
+    void roundingMustNotReactivateAZeroStarAxis() {
+        var stars = ScoringModels.orderedStars(1, 0, 0, 0, 0, 0, 0, 1, 1, 0);
+        var weights = ScoringModels.starsToWeights(stars);
+        // 公司稳定性、项目资金暂无证据。行业前景虽然有分，但用户给了 0 星。
+        var dims = Map.of(
+                ScoringModels.DIM_ROLE_SKILL_FIT, DimensionScore.builder().status(ScoringModels.STATUS_SCORED)
+                        .score(90.0).build(),
+                ScoringModels.DIM_INDUSTRY_OUTLOOK, DimensionScore.builder().status(ScoringModels.STATUS_SCORED)
+                        .score(15.0).build());
+
+        var result = ScoringAggregator.aggregate(dims, weights, 0.0, false, List.of(), ScoringModels.STAGE_AI_DEEP);
+
+        assertEquals(90.0, result.getTotalScore());
+        assertNull(result.getObjectiveScore());
+        assertEquals(0.0, weights.get(ScoringModels.DIM_INDUSTRY_OUTLOOK));
+    }
+
+    @Test
+    void normalizedWeightsPreserveZeroesAndTotalForRepeatingFractions() {
+        for (int count : List.of(3, 6)) {
+            Map<String, Integer> stars = new LinkedHashMap<>();
+            Map<String, Double> raw = new LinkedHashMap<>();
+            for (String key : ScoringModels.ALL_DIMENSION_KEYS.subList(0, count)) {
+                stars.put(key, 1);
+                raw.put(key, 1.0);
+            }
+            var weights = ScoringModels.starsToWeights(stars);
+            assertEquals(100.0, weights.values().stream().mapToDouble(Double::doubleValue).sum(), 1e-9);
+            assertEquals(weights, ScoringAggregator.normalizeWeights(raw));
+            assertEquals(weights, ScoringAggregator.normalizeWeights(weights));
+            for (String key : ScoringModels.ALL_DIMENSION_KEYS) {
+                assertEquals(stars.containsKey(key), weights.get(key) > 0.0, key);
+            }
+        }
+    }
+
+    @Test
     void axisNormalizedAggregationPreservesSubjectiveObjectiveRatioAndRejectsZeroStarPromotion() {
         // 主观总权 60%，客观总权 40%（但客观仅有 1 维有分=0，其余 3 维 UNKNOWN）
         Map<String, Double> weights6040 = ScoringModels.orderedWeights(
