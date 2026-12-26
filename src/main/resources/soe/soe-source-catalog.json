@@ -471,6 +471,7 @@
       "homeUrl": "https://www.cjtouzi.com/jrwm/rczp/",
       "listUrl": "https://www.cjtouzi.com/jrwm/rczp/",
       "defaultEnabled": false,
+      "autoEnableByProvince": false,
       "supportsKeywordQuery": false,
       "description": "湖北省属产业投资集团官网人才招聘专栏，含集团校招与所属企业社招公告"
     },
@@ -488,6 +489,7 @@
       "homeUrl": "https://www.hbhtgroup.com/rcfz/zxns/",
       "listUrl": "https://www.hbhtgroup.com/rcfz/zxns/",
       "defaultEnabled": false,
+      "autoEnableByProvince": false,
       "supportsKeywordQuery": false,
       "description": "湖北省属金融服务类集团官网招贤纳士专栏，含总部及所属企业招聘公告"
     },
@@ -505,6 +507,7 @@
       "homeUrl": "http://www.hbairport.com/xxgk/rlzy/",
       "listUrl": "http://www.hbairport.com/xxgk/rlzy/",
       "defaultEnabled": false,
+      "autoEnableByProvince": false,
       "supportsKeywordQuery": false,
       "description": "湖北机场集团官网信息公开-人才招聘专栏，含集团及所属公司校招社招公告"
     },
@@ -522,6 +525,7 @@
       "homeUrl": "http://www.hbctic.com/xwzx_1/gqgg/",
       "listUrl": "http://www.hbctic.com/xwzx_1/gqgg/",
       "defaultEnabled": false,
+      "autoEnableByProvince": false,
       "supportsKeywordQuery": false,
       "description": "湖北文旅集团官网公示公告专栏，含集团及所属企业公开招聘公告"
     }

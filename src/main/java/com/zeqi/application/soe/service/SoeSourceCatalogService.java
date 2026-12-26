@@ -146,9 +146,10 @@ public class SoeSourceCatalogService {
                         && def.getProvince() != null
                         && !"全国".equals(def.getProvince())
                         && matchedProvinces.contains(def.getProvince());
+                boolean autoEnableForCity = matchedByCity && !Boolean.FALSE.equals(def.getAutoEnableByProvince());
                 boolean enabled = sub != null && !Integer.valueOf(INHERIT_SUBSCRIPTION).equals(sub.getEnabled())
                         ? Integer.valueOf(1).equals(sub.getEnabled())
-                        : (def.isDefaultEnabled() || matchedByCity);
+                        : (def.isDefaultEnabled() || autoEnableForCity);
                 views.add(SourceItemView.builder()
                         .id(def.getId())
                         .name(def.getName())

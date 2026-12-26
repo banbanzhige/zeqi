@@ -88,6 +88,8 @@ public final class SoeModels {
         private String linkRegex;
         private String baseUrl;
         private boolean defaultEnabled;
+        /** 省市/省级汇总公告源默认允许随定位省份自动勾选；单家企业官网公告源可显式设为 false（仍标同省推荐但不自动开启） */
+        private Boolean autoEnableByProvince;
         private boolean supportsKeywordQuery;
         private String description;
     }

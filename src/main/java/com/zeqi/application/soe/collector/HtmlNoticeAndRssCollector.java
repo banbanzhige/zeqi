@@ -61,9 +61,18 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
     private static final Pattern TITLE_ATTR_PATTERN = Pattern.compile("title\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
     private static final Pattern POSITIVE_RECRUIT = Pattern.compile("(招聘|招录|招考|选聘|校招|社招|人才引进|博士后|管培生|实习生|诚聘|纳贤|英培计划)");
     private static final Pattern NEGATIVE_PROCUREMENT = Pattern.compile(
-            "(招标|中标|采购|成交公告|竞价|竞争性谈判|磋商|询价|拍卖|比选|审计中介|评估机构|施工工程|行政决策|停车泊位|资产转让|产权交易|公示结果|拟聘用人员公示|拟录用人员公示|成绩公示|笔试成绩|面试成绩)"
+            "(招标|中标|采购|成交公告|竞价|竞争性谈判|磋商|询价|拍卖|比选|审计中介|评估机构|施工工程|行政决策|停车泊位|资产转让|产权交易|公示结果|拟(?:聘用|录用|聘|录)(?:人员|人选|名单)?公示|录用公示|聘用公示|成绩公示|笔试成绩|面试成绩|资格审查结果|资格复审|面试公告|面试通知|面试名单|笔试名单|笔试公告|笔试通知|入围名单|体检公告|考察公告|递补公告)"
+    );
+    private static final Pattern CARD_LEADING_DATE_BOX = Pattern.compile(
+            "^(?:\\d{1,2}\\s+20\\d{2}[./-]\\d{1,2}|20\\d{2}[./-]\\d{1,2}\\s+\\d{1,2}|20\\d{2}[./-]\\d{1,2}[./-]\\d{1,2})\\s+"
+    );
+    private static final Pattern CARD_TRAILING_ACTION = Pattern.compile(
+            "(?:\\s+(?:查看详情|点击查看|了解详情|阅读全文|查看全文|详情(?:>>|&gt;&gt;)?)|\\s*[\\[\\(（]?20\\d{2}[./-]\\d{1,2}[./-]\\d{1,2}[\\]\\)）]?)+$"
     );
     private static final Pattern DATE_IN_TEXT = Pattern.compile("(20\\d{2})[-/年.](\\d{1,2})[-/月.](\\d{1,2})");
+    private static final Pattern DAY_YEAR_MONTH_PREFIX = Pattern.compile("^\\s*(\\d{1,2})\\s+(20\\d{2})[./-](\\d{1,2})(?=\\s|$)");
+    private static final Pattern YEAR_MONTH_DAY_PREFIX = Pattern.compile("^\\s*(20\\d{2})[./-](\\d{1,2})\\s+(\\d{1,2})(?=\\s|$)");
+    private static final Pattern DATE_IN_URL_FULL = Pattern.compile("/t?(20\\d{2})(\\d{2})(\\d{2})[_.-]");
     private static final Pattern DATE_IN_URL = Pattern.compile("/(20\\d{2})(\\d{2})/");
 
     private final HttpClient httpClient;
@@ -345,8 +354,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             }
             String innerText = cleanHtmlText(m.group(2));
             String titleAttr = extractTitleAttr(fullTag);
-            String title = titleAttr != null && (innerText == null || titleAttr.length() > innerText.length())
-                    ? titleAttr : innerText;
+            String title = resolveNoticeTitle(titleAttr, innerText);
             if (title == null || title.length() < 8 || title.length() > 120) continue;
             if (!isValidRecruitmentNoticeTitle(title)) continue;
 
@@ -370,7 +378,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             String company = inferCompanyFromNoticeTitle(title, subPlatform);
             String recType = inferNoticeRecruitType(title);
             if (allowedTypes != null && !allowedTypes.isEmpty() && !allowedTypes.contains(recType)) continue;
-            LocalDateTime pubDate = extractDateHint(title, finalUrl);
+            LocalDateTime pubDate = extractDateHint(innerText, title, finalUrl);
 
             List<String> labels = new ArrayList<>();
             labels.add("官方公告");
@@ -512,22 +520,73 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         return SoeModels.RECRUIT_GENERAL;
     }
 
-    private static LocalDateTime extractDateHint(String title, String url) {
-        if (title != null) {
-            Matcher m = DATE_IN_TEXT.matcher(title);
-            if (m.find()) {
+    static String resolveNoticeTitle(String titleAttr, String innerText) {
+        String cleanAttr = cleanNoticeCardNoise(titleAttr);
+        String cleanInner = cleanNoticeCardNoise(innerText);
+        if (cleanAttr != null && cleanAttr.length() >= 8 && !endsWithEllipsis(cleanAttr)) {
+            if (cleanInner == null || isValidRecruitmentNoticeTitle(cleanAttr) || cleanAttr.length() >= cleanInner.length()) {
+                return cleanAttr;
+            }
+        }
+        if (cleanInner != null && !cleanInner.isBlank()) {
+            return cleanInner;
+        }
+        return cleanAttr;
+    }
+
+    private static boolean endsWithEllipsis(String text) {
+        return text.endsWith("...") || text.endsWith("…") || text.endsWith("……");
+    }
+
+    private static String cleanNoticeCardNoise(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String s = raw.trim();
+        s = CARD_LEADING_DATE_BOX.matcher(s).replaceFirst("");
+        s = CARD_TRAILING_ACTION.matcher(s).replaceFirst("").trim();
+        return s.isEmpty() ? null : s;
+    }
+
+    private static LocalDateTime extractDateHint(String rawAnchorText, String title, String url) {
+        LocalDateTime fromTitle = parseDateFromText(title);
+        if (fromTitle != null) return fromTitle;
+        LocalDateTime fromAnchor = parseDateFromText(rawAnchorText);
+        if (fromAnchor != null) return fromAnchor;
+        if (url != null) {
+            Matcher full = DATE_IN_URL_FULL.matcher(url);
+            if (full.find()) {
                 try {
-                    return LocalDate.of(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3))).atStartOfDay();
+                    return LocalDate.of(Integer.parseInt(full.group(1)), Integer.parseInt(full.group(2)), Integer.parseInt(full.group(3))).atStartOfDay();
+                } catch (Exception ignored) {}
+            }
+            Matcher ym = DATE_IN_URL.matcher(url);
+            if (ym.find()) {
+                try {
+                    return LocalDate.of(Integer.parseInt(ym.group(1)), Integer.parseInt(ym.group(2)), 1).atStartOfDay();
                 } catch (Exception ignored) {}
             }
         }
-        if (url != null) {
-            Matcher m = DATE_IN_URL.matcher(url);
-            if (m.find()) {
-                try {
-                    return LocalDate.of(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), 1).atStartOfDay();
-                } catch (Exception ignored) {}
-            }
+        return null;
+    }
+
+    private static LocalDateTime parseDateFromText(String text) {
+        if (text == null || text.isBlank()) return null;
+        Matcher standard = DATE_IN_TEXT.matcher(text);
+        if (standard.find()) {
+            try {
+                return LocalDate.of(Integer.parseInt(standard.group(1)), Integer.parseInt(standard.group(2)), Integer.parseInt(standard.group(3))).atStartOfDay();
+            } catch (Exception ignored) {}
+        }
+        Matcher dym = DAY_YEAR_MONTH_PREFIX.matcher(text);
+        if (dym.find()) {
+            try {
+                return LocalDate.of(Integer.parseInt(dym.group(2)), Integer.parseInt(dym.group(3)), Integer.parseInt(dym.group(1))).atStartOfDay();
+            } catch (Exception ignored) {}
+        }
+        Matcher ymd = YEAR_MONTH_DAY_PREFIX.matcher(text);
+        if (ymd.find()) {
+            try {
+                return LocalDate.of(Integer.parseInt(ymd.group(1)), Integer.parseInt(ymd.group(2)), Integer.parseInt(ymd.group(3))).atStartOfDay();
+            } catch (Exception ignored) {}
         }
         return null;
     }

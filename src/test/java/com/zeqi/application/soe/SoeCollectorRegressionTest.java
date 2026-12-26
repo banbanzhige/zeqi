@@ -143,6 +143,51 @@ class SoeCollectorRegressionTest {
     }
 
     @Test
+    void noticeCardCleanupExtractsCleanTitleExactDateAndRejectsOutcomeNotices() {
+        String html = """
+                <a href="./202612/t20261223_183709.shtml" title="示例金融集团有限公司总部一般员工公开招聘公告">
+                  <div><i>23</i><em>2026.12</em></div>
+                  <div><b>示例金融集团有限公司总部一般员工公开招聘公告</b></div>
+                </a>
+                <a href="./202612/t20261211_183233.shtml">
+                  <div><p>11</p><p>2026.12</p></div>
+                  <div>示例空港投资有限公司市场化选聘公告</div>
+                  <span>查看详情</span>
+                </a>
+                <a href="./202612/t20261209_36704.shtml">示例化工集团股份有限公司2026年校园招聘公告（免笔试直接面试）</a>
+                <a href="./202611/t20261110_181676.shtml">
+                  <div><p>10</p><p>2026.11</p></div>
+                  <div>示例科技公司招聘拟录用人选公示</div>
+                  <span>查看详情</span>
+                </a>
+                <a href="./202611/t20261105_181506.shtml">
+                  <div><p>05</p><p>2026.11</p></div>
+                  <div>示例服务公司2026年度秋季校园公开招聘资格审查结果及面试公告</div>
+                  <span>查看详情</span>
+                </a>
+                """;
+        var source = SourceItemView.builder()
+                .id("demo_soe_notice")
+                .name("示例省属国企 · 人才招聘")
+                .engine(SoeModels.ENGINE_HTML_NOTICE)
+                .province("湖北")
+                .build();
+        var items = HtmlNoticeAndRssCollector.parseNoticeHtml(html, URI.create("https://example.test/rczp/"), source);
+        assertEquals(3, items.size(), "应过滤拟录用人选公示与资格审查结果及面试公告");
+
+        assertEquals("示例金融集团有限公司总部一般员工公开招聘公告", items.get(0).getJobName());
+        assertEquals("示例金融集团", items.get(0).getCompanyName());
+        assertEquals(LocalDateTime.of(2026, 12, 23, 0, 0), items.get(0).getPublishedAt());
+
+        assertEquals("示例空港投资有限公司市场化选聘公告", items.get(1).getJobName());
+        assertEquals("示例空港投资有限公司", items.get(1).getCompanyName());
+        assertEquals(LocalDateTime.of(2026, 12, 11, 0, 0), items.get(1).getPublishedAt());
+
+        assertEquals("示例化工集团股份有限公司2026年校园招聘公告（免笔试直接面试）", items.get(2).getJobName());
+        assertEquals(LocalDateTime.of(2026, 12, 9, 0, 0), items.get(2).getPublishedAt());
+    }
+
+    @Test
     void dayeeBusinessErrorIsDifferentFromARealEmptyPage() throws Exception {
         assertThrows(IllegalStateException.class, () -> DayeeWecruitSoeCollector.parsePositionList(
                 "{\"code\":500,\"data\":{\"pageData\":[]}}", "unused", null, null));

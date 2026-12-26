@@ -210,6 +210,24 @@ class SoePlatformM1Test {
                 .filter(s -> "gzw_gx_recruit".equals(s.getId())).findFirst().orElseThrow();
         assertFalse(afterOptOut.isEnabled(), "手动取消订阅后必须尊重关闭态");
         assertTrue(afterOptOut.isRecommendedByCity());
+
+        // 定位武汉时：湖北单家省属国企公告源显式标注 autoEnableByProvince=false，
+        // 仅在列表置顶标「随定位推荐」供按需一键勾选，默认不替用户全自动开启。
+        when(mockSoeService.getConfig()).thenReturn(SoeModels.SoeConfigDto.builder()
+                .targetCities(List.of("武汉"))
+                .build());
+        List<SoeModels.SourceItemView> wuhanSources = catalog.listAllSources();
+        for (String hubeiId : List.of("hubei_cjcy_recruit", "hubei_hongtai_recruit",
+                "hubei_airport_recruit", "hubei_wenlv_recruit")) {
+            SoeModels.SourceItemView item = wuhanSources.stream()
+                    .filter(s -> hubeiId.equals(s.getId())).findFirst().orElseThrow();
+            assertTrue(item.isRecommendedByCity(), hubeiId + " 在武汉定位下应标记同省推荐");
+            assertFalse(item.isEnabled(), hubeiId + " 单企静态公告源默认不应随城市自动开启");
+        }
+        catalog.saveSubscriptions(Map.of("hubei_cjcy_recruit", true));
+        SoeModels.SourceItemView optedIn = catalog.listAllSources().stream()
+                .filter(s -> "hubei_cjcy_recruit".equals(s.getId())).findFirst().orElseThrow();
+        assertTrue(optedIn.isEnabled(), "用户手动勾选单企公告源后应正常生效");
     }
 
     @Test
