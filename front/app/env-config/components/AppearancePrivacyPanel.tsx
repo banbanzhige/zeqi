@@ -503,7 +503,11 @@ export default function AppearancePrivacyPanel() {
                 <p className="text-[11.5px]">
                   {isServerMode ? (
                     <>
-                      全部岗位记录、AI 报告、简历档案与密钥均统一持久化在容器单卷 <code className="font-mono text-[11px]">/data</code>（<code className="font-mono text-[11px]">/data/db/zeqi.db</code>），并由 Web 访问密码锁保护；外部联网仅限你主动启用的自备大模型与可选在线状态。
+                      全部岗位记录、AI 报告、简历档案与密钥均统一持久化在容器单卷 <code className="font-mono text-[11px]">/data</code>（<code className="font-mono text-[11px]">/data/db/zeqi.db</code>），
+                      {authStatus?.authDisabledByEnv || authStatus?.lockEnabled === false
+                        ? '当前已通过环境变量关闭内置 Web 访问密码锁（请确保由前置反代或隔离内网保护）；'
+                        : '并由 Web 访问密码锁保护；'}
+                      外部联网仅限你主动启用的自备大模型与可选在线状态。
                     </>
                   ) : (
                     <>

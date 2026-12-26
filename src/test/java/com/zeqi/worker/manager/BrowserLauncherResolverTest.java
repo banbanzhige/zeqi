@@ -411,6 +411,65 @@ class BrowserLauncherResolverTest {
                 BrowserLauncherResolver.resolvePatchrightDriver(props).orElseThrow());
     }
 
+    @Test
+    void serverModeFallsBackToBundledChromiumWhenLegacyDesktopEngineUnavailable() throws Exception {
+        Path runtimeLinux = tempDir.resolve("docker-runtime");
+        Path bundledLinuxChrome = createFakeFile(runtimeLinux.resolve("chrome/chrome"));
+        Path explicitLinuxChrome = createFakeFile(tempDir.resolve("explicit/chromium"));
+
+        ZeQiRuntimeProperties serverProps = new ZeQiRuntimeProperties();
+        serverProps.setRunMode("server");
+        serverProps.setRuntimeDir(runtimeLinux.toString());
+
+        // 桌面端迁移到 Docker SERVER 后，旧的 SYSTEM_CHROME / SYSTEM_EDGE / Windows 自定义路径在容器内不可用，
+        // 必须自动回退至容器内置开源 Chromium，避免无 UI 入口可恢复
+        for (BrowserLauncherResolver.BrowserEngineMode legacyMode : new BrowserLauncherResolver.BrowserEngineMode[]{
+                BrowserLauncherResolver.BrowserEngineMode.SYSTEM_CHROME,
+                BrowserLauncherResolver.BrowserEngineMode.SYSTEM_EDGE,
+                BrowserLauncherResolver.BrowserEngineMode.CUSTOM
+        }) {
+            var candidates = BrowserLauncherResolver.resolveBrowserCandidates(
+                    serverProps,
+                    legacyMode,
+                    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                    "Linux",
+                    Map.of()
+            );
+            assertEquals(1, candidates.size(), "SERVER 模式下 " + legacyMode + " 应回退到容器内置 Chromium");
+            assertEquals(BrowserLauncherResolver.BrowserSource.BUNDLED_CHROME, candidates.get(0).source());
+            assertEquals(bundledLinuxChrome.toAbsolutePath().normalize(), candidates.get(0).executablePath());
+        }
+
+        // 显式 ZEQI_BROWSER_EXECUTABLE 在 SERVER 模式下仍然保持最高优先级
+        serverProps.getBrowser().setExecutable(explicitLinuxChrome.toString());
+        var withExplicit = BrowserLauncherResolver.resolveBrowserCandidates(
+                serverProps,
+                BrowserLauncherResolver.BrowserEngineMode.SYSTEM_CHROME,
+                "",
+                "Linux",
+                Map.of()
+        );
+        assertEquals(1, withExplicit.size());
+        assertEquals(BrowserLauncherResolver.BrowserSource.EXPLICIT, withExplicit.get(0).source());
+        assertEquals(explicitLinuxChrome.toAbsolutePath().normalize(), withExplicit.get(0).executablePath());
+
+        // DESKTOP 模式下锁定策略保持严格语义，不静默回退
+        ZeQiRuntimeProperties desktopProps = new ZeQiRuntimeProperties();
+        desktopProps.setRunMode("desktop");
+        desktopProps.setRuntimeDir(runtimeLinux.toString());
+        assertTrue(BrowserLauncherResolver.resolveBrowserCandidates(
+                desktopProps, BrowserLauncherResolver.BrowserEngineMode.SYSTEM_CHROME, "", "Linux", Map.of()).isEmpty());
+        assertTrue(BrowserLauncherResolver.resolveBrowserCandidates(
+                desktopProps, BrowserLauncherResolver.BrowserEngineMode.SYSTEM_EDGE, "", "Linux", Map.of()).isEmpty());
+        assertTrue(BrowserLauncherResolver.resolveBrowserCandidates(
+                desktopProps,
+                BrowserLauncherResolver.BrowserEngineMode.CUSTOM,
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                "Linux",
+                Map.of()
+        ).isEmpty());
+    }
+
     private static Path createFakeFile(Path path) throws Exception {
         Files.createDirectories(path.getParent());
         return Files.writeString(path, "stub");

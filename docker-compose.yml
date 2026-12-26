@@ -53,9 +53,10 @@ services:
       # 容器内关闭面向桌面便携版的应用内差量自更新（源码构建升级请执行 git pull && docker compose build && docker compose up -d）
       ZEQI_UPDATE_ENABLED: "false"
       ZEQI_UPDATER_PROTOCOL: "0"
-      # 单端口 9527 认证远程扫码画布（内置开源 Chromium + Xvfb + 按需 noVNC，闲置 15 分钟自动停止投屏）
+      # 单端口 9527 认证远程扫码画布（内置开源 Chromium + Xvfb + 按需 noVNC，闲置默认 15 分钟自动停止投屏）
       ZEQI_REMOTE_BROWSER_ENABLED: "${ZEQI_REMOTE_BROWSER_ENABLED:-true}"
       ZEQI_SCREEN_RESOLUTION: "${ZEQI_SCREEN_RESOLUTION:-1366x860x24}"
+      ZEQI_REMOTE_BROWSER_IDLE_MINUTES: "${ZEQI_REMOTE_BROWSER_IDLE_MINUTES:-15}"
       # Chromium 沙箱兜底开关：默认 false 保留原生沙箱；仅在无法配置 security_opt: [seccomp:unconfined] 的封闭 NAS 面板下显式设为 true
       ZEQI_BROWSER_NO_SANDBOX: "${ZEQI_BROWSER_NO_SANDBOX:-false}"
       # 访问密码锁配置（server 模式默认强制开启，首次启动自动生成一次性口令 /data/setup-token.txt）：

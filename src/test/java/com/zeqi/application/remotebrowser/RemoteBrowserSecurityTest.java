@@ -419,6 +419,111 @@ class RemoteBrowserSecurityTest {
     }
 
     @Test
+    void processManagerAvailabilityRequiresReadableVncHtmlAndReadyDisplay(@TempDir Path tempDir) throws Exception {
+        Path novncDir = tempDir.resolve("novnc");
+        Files.createDirectories(novncDir);
+        ZeQiRuntimeProperties props = serverProps(tempDir, true);
+        props.getRemoteBrowser().setNovncDir(novncDir.toString());
+
+        AtomicBoolean displayReady = new AtomicBoolean(true);
+        RemoteBrowserProcessManager manager = new RemoteBrowserProcessManager(
+                props, Clock.systemUTC(), 2, displayReady::get);
+
+        // 1. 仅有目录但缺少 vnc.html 时不可用
+        assertFalse(manager.isViewerReady());
+        assertTrue(manager.isDisplayReady());
+        assertFalse(manager.isAvailable());
+        Map<String, Object> snapNoHtml = manager.getStatusSnapshot();
+        assertEquals(false, snapNoHtml.get("available"));
+        assertEquals(false, snapNoHtml.get("viewerReady"));
+        assertEquals(true, snapNoHtml.get("displayReady"));
+        assertNull(snapNoHtml.get("viewerUrl"));
+        assertNull(snapNoHtml.get("wsPath"));
+
+        // 2. 存在 vnc.html 但 Xvfb Socket 未就绪时同样不可用
+        Files.writeString(novncDir.resolve("vnc.html"), "<html>ok</html>", StandardCharsets.UTF_8);
+        displayReady.set(false);
+        assertTrue(manager.isViewerReady());
+        assertFalse(manager.isDisplayReady());
+        assertFalse(manager.isAvailable());
+        Map<String, Object> snapNoDisplay = manager.getStatusSnapshot();
+        assertEquals(false, snapNoDisplay.get("available"));
+        assertEquals(true, snapNoDisplay.get("viewerReady"));
+        assertEquals(false, snapNoDisplay.get("displayReady"));
+        assertNull(snapNoDisplay.get("viewerUrl"));
+        assertNull(snapNoDisplay.get("wsPath"));
+
+        // 3. 两者同时就绪时对外可用
+        displayReady.set(true);
+        assertTrue(manager.isAvailable());
+        Map<String, Object> snapReady = manager.getStatusSnapshot();
+        assertEquals(true, snapReady.get("available"));
+        assertEquals(true, snapReady.get("viewerReady"));
+        assertEquals(true, snapReady.get("displayReady"));
+        assertNotNull(snapReady.get("viewerUrl"));
+        assertEquals(RemoteBrowserWebSocketEndpoint.WS_PATH, snapReady.get("wsPath"));
+    }
+
+    @Test
+    void rfbIdleActivityTracksOnlyUserInteractionFrames(@TempDir Path tempDir) {
+        // 1. 静态 RFB 帧分类判定：仅真实键鼠/触屏/剪贴板/缩放输入算用户交互
+        assertFalse(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(null));
+        assertFalse(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.allocate(0)));
+        assertFalse(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[10]))); // SetPixelFormat (0)
+        assertFalse(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{3, 1, 0, 0, 0, 0, 0, 10, 0, 10}))); // FramebufferUpdateRequest (3)
+        assertFalse(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{(byte) 248, 0, 0, 0, 0, 0, 0, 0}))); // Fence (248)
+        assertFalse(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{4, 1, 0, 0}))); // 截断 KeyEvent
+        assertFalse(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{5, 1, 0}))); // 截断 PointerEvent
+
+        assertTrue(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{4, 1, 0, 0, 0, 0, 0, 65}))); // KeyEvent (4)
+        assertTrue(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{5, 1, 0, 10, 0, 20}))); // PointerEvent (5)
+        assertTrue(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{6, 0, 0, 0, 0, 0, 0, 0}))); // ClientCutText (6)
+        assertTrue(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{(byte) 251, 0, 0, 0, 0, 0, 0, 0}))); // SetDesktopSize (251)
+        assertTrue(RemoteBrowserWebSocketEndpoint.isUserInteractionRfbFrame(ByteBuffer.wrap(new byte[]{(byte) 255, 0}))); // QEMU ExtendedKeyEvent (255)
+
+        // 2. 端到端空闲回收验证：仅收 FramebufferUpdateRequest / Fence 不得续命，真实 PointerEvent 必须刷新空闲计时
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-20T00:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public Instant instant() { return nowRef.get(); }
+        };
+        ZeQiRuntimeProperties props = serverProps(tempDir, true);
+        props.getRemoteBrowser().setIdleTimeoutMinutes(15);
+        AuthLockService authService = fastAuthService(props, mutableClock);
+        RemoteBrowserProcessManager manager = new RemoteBrowserProcessManager(props, mutableClock, 2, () -> true);
+        RemoteBrowserWebSocketEndpoint endpoint = new RemoteBrowserWebSocketEndpoint(props, authService, manager);
+
+        FakeProcess vnc1 = new FakeProcess();
+        FakeProcess ws1 = new FakeProcess();
+        manager.attachProcessesForTest(vnc1, ws1);
+        manager.touchActivity();
+
+        nowRef.set(nowRef.get().plusSeconds(10 * 60L));
+        endpoint.enqueueClientBinary(null, ByteBuffer.wrap(new byte[]{3, 1, 0, 0, 0, 0, 0, 10, 0, 10}));
+        endpoint.enqueueClientBinary(null, ByteBuffer.wrap(new byte[]{(byte) 248, 0, 0, 0, 0, 0, 0, 0}));
+
+        nowRef.set(nowRef.get().plusSeconds(6 * 60L));
+        manager.stopStreamingIfIdle();
+        assertFalse(vnc1.isAlive(), "非交互 RFB 帧不应阻止闲置自动停流 (x11vnc)");
+        assertFalse(ws1.isAlive(), "非交互 RFB 帧不应阻止闲置自动停流 (websockify)");
+
+        // 发送真实 PointerEvent 鼠标/触屏交互帧应刷新空闲计时
+        FakeProcess vnc2 = new FakeProcess();
+        FakeProcess ws2 = new FakeProcess();
+        manager.attachProcessesForTest(vnc2, ws2);
+        manager.touchActivity();
+
+        nowRef.set(nowRef.get().plusSeconds(10 * 60L));
+        endpoint.enqueueClientBinary(null, ByteBuffer.wrap(new byte[]{5, 1, 0, 10, 0, 20}));
+
+        nowRef.set(nowRef.get().plusSeconds(10 * 60L));
+        manager.stopStreamingIfIdle();
+        assertTrue(vnc2.isAlive(), "真实键鼠/触屏交互应刷新空闲计时 (x11vnc)");
+        assertTrue(ws2.isAlive(), "真实键鼠/触屏交互应刷新空闲计时 (websockify)");
+    }
+
+    @Test
     void authLockRegisterAndRemoveSessionCloseableNeverDropsConcurrentBucket(@TempDir Path tempDir) throws Exception {
         ZeQiRuntimeProperties props = serverProps(tempDir, true);
         AuthLockService authService = fastAuthService(props, Clock.systemUTC());

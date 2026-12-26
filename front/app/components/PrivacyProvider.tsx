@@ -5,6 +5,22 @@ import { useLocalStorageValue } from "@/lib/useLocalStorageValue"
 
 const PRIVACY_STORAGE_KEY = "zeqi-privacy-mode-v1"
 
+/**
+ * 统一判断全局隐私演示快捷键（Windows/Linux 为 Alt + P，macOS 为 Option + P 兼容 KeyP）。
+ * 供全局监听与同源远程画布 iframe 复用，避免双端逻辑分叉。
+ */
+export function isPrivacyShortcutEvent(
+  event: Pick<KeyboardEvent, "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "key" | "code">
+): boolean {
+  return (
+    event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.shiftKey &&
+    ((event.key || "").toLowerCase() === "p" || event.code === "KeyP")
+  )
+}
+
 type PrivacyContextValue = {
   privacyMode: boolean
   setPrivacyMode: (next: boolean) => void
@@ -37,17 +53,17 @@ export function PrivacyProvider({ children }: { children: React.ReactNode }) {
     setSavedPrivacyMode((current) => current === "1" ? "0" : "1")
   }, [setSavedPrivacyMode])
 
-  // 全局快捷键 Alt+P 一键切换隐私模式（输入文本时不抢焦点）
+  // 全局快捷键 Alt+P（macOS Option+P）一键切换隐私模式（输入文本时不抢焦点；长按重复事件仅拦截默认行为不重复翻转）
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-      if (event.key.toLowerCase() !== "p") return
+      if (!isPrivacyShortcutEvent(event)) return
       const target = event.target as HTMLElement | null
       const tag = target?.tagName?.toLowerCase()
       if (tag === "input" || tag === "textarea" || target?.isContentEditable) {
         return
       }
       event.preventDefault()
+      if (event.repeat) return
       togglePrivacyMode()
     }
     window.addEventListener("keydown", onKeyDown)

@@ -53,7 +53,31 @@ mkdir -p \
   "$DATA_DIR/boss/resume" \
   "$DATA_DIR/intel-images"
 
-# 1.5 异常断电/强杀自愈：清理所有 browser-data* 目录下的残留 Chromium Singleton* 孤儿锁文件（跳过目录符号链接避免越界）
+# 1.2 数据卷单实例互斥锁：防止误启两个容器同时挂载同一 /data 破坏 SQLite 与正在使用的 Chromium 资料
+# 锁文件句柄（fd 9）将由 exec 后的 Java 主进程持续持有，正常退出或 SIGKILL 崩溃时由内核自动释放
+INSTANCE_LOCK_FILE="$DATA_DIR/.zeqi-instance.lock"
+if [ -L "$INSTANCE_LOCK_FILE" ]; then
+  echo "[zeqi-docker] 错误：检测到实例锁路径为符号链接 (${INSTANCE_LOCK_FILE})，已拒绝启动" >&2
+  exit 1
+fi
+if command -v flock >/dev/null 2>&1; then
+  exec 9>>"$INSTANCE_LOCK_FILE"
+  set +e
+  flock -E 75 -n 9
+  lock_rc=$?
+  set -e
+  if [ "$lock_rc" -eq 75 ]; then
+    echo "[zeqi-docker] 错误：检测到已有另一个择栖容器实例正在使用数据目录 ${DATA_DIR}，已拒绝启动以防数据库与浏览器登录态损坏" >&2
+    exit 1
+  elif [ "$lock_rc" -ne 0 ]; then
+    echo "[zeqi-docker] 警告：当前挂载卷文件系统不支持 flock 文件锁 (code=${lock_rc})，跳过多实例互斥锁检测" >&2
+    exec 9>&-
+  else
+    chmod 0600 "$INSTANCE_LOCK_FILE" 2>/dev/null || true
+  fi
+fi
+
+# 1.5 异常断电/强杀自愈（仅在获取单实例互斥锁后执行）：清理所有 browser-data* 目录下的残留 Chromium Singleton* 孤儿锁文件（跳过目录符号链接避免越界）
 for bdir in "$DATA_DIR"/browser-data "$DATA_DIR"/browser-data-*; do
   if [ -d "$bdir" ] && [ ! -L "$bdir" ]; then
     rm -f "$bdir/SingletonLock" "$bdir/SingletonSocket" "$bdir/SingletonCookie"
@@ -156,10 +180,10 @@ start_virtual_display() {
   echo "[zeqi-docker] 启动虚拟显示 Xvfb ${disp} (${resolution})（浏览器与投屏保持按需懒启动）"
   local xvfb_pid=""
   if [ "$IS_ROOT" -eq 1 ]; then
-    gosu "${TARGET_UID}:${TARGET_GID}" Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp >/dev/null 2>&1 &
+    gosu "${TARGET_UID}:${TARGET_GID}" Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp 9>&- >/dev/null 2>&1 &
     xvfb_pid=$!
   else
-    Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp >/dev/null 2>&1 &
+    Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp 9>&- >/dev/null 2>&1 &
     xvfb_pid=$!
   fi
 
@@ -175,9 +199,9 @@ start_virtual_display() {
   if [ -S "/tmp/.X11-unix/X${disp_num}" ] && kill -0 "$xvfb_pid" 2>/dev/null; then
     if command -v openbox >/dev/null 2>&1; then
       if [ "$IS_ROOT" -eq 1 ]; then
-        DISPLAY="$disp" gosu "${TARGET_UID}:${TARGET_GID}" openbox --config-file /etc/xdg/openbox/rc.xml >/dev/null 2>&1 &
+        DISPLAY="$disp" gosu "${TARGET_UID}:${TARGET_GID}" openbox --config-file /etc/xdg/openbox/rc.xml 9>&- >/dev/null 2>&1 &
       else
-        DISPLAY="$disp" openbox --config-file /etc/xdg/openbox/rc.xml >/dev/null 2>&1 &
+        DISPLAY="$disp" openbox --config-file /etc/xdg/openbox/rc.xml 9>&- >/dev/null 2>&1 &
       fi
     fi
   else

@@ -46,6 +46,7 @@ export interface BrowserSettingsDto {
   sandboxDisabled?: boolean
   remoteBrowserEnabled?: boolean
   remoteBrowserAvailable?: boolean
+  remoteBrowserDisplayReady?: boolean
   customPathExample: string
   envOverrideActive: boolean
   envOverridePath: string
@@ -428,7 +429,9 @@ export default function BrowserEngineSettingsCard() {
                           浏览器按需懒启动，登录态持久化在 <code className="font-mono text-[11px]">/data/browser-data</code>。
                           {data?.remoteBrowserAvailable
                             ? '需要扫码登录或处理滑块验证时，可通过网页内嵌的「单端口认证远程浏览器画布」完成操作。'
-                            : '当前未检测到容器内 noVNC 静态资源，请确认镜像已完整构建。'}
+                            : data?.remoteBrowserDisplayReady === false
+                            ? '当前检测到容器虚拟显示 Xvfb 未就绪，请检查容器日志并重启容器。'
+                            : '当前未检测到容器内 noVNC 静态资源（vnc.html），请确认镜像已完整构建。'}
                         </>
                       ) : (
                         <>

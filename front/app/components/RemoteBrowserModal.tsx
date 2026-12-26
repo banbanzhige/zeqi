@@ -2,10 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Eye, EyeOff, Maximize2, Minimize2, MonitorPlay, PowerOff, RefreshCw, ShieldCheck, X } from 'lucide-react'
+import { AlertCircle, Eye, EyeOff, Maximize2, Minimize2, MonitorPlay, PowerOff, RefreshCw, ShieldCheck, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
-import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { isPrivacyShortcutEvent, usePrivacy } from '@/app/components/PrivacyProvider'
 import {
   CLOSE_REMOTE_BROWSER_EVENT,
   OPEN_REMOTE_BROWSER_EVENT,
@@ -45,6 +45,7 @@ export default function RemoteBrowserModal({
   const [reloadKey, setReloadKey] = useState(0)
   const [fullscreen, setFullscreen] = useState(false)
   const [stoppingStream, setStoppingStream] = useState(false)
+  const [stopError, setStopError] = useState<string | null>(null)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const restoreButtonRef = useRef<HTMLButtonElement | null>(null)
   const iframeKeyCleanupRef = useRef<(() => void) | null>(null)
@@ -83,20 +84,14 @@ export default function RemoteBrowserModal({
     }
   }, [])
 
-  // 同源 noVNC iframe 获得焦点时，仍确保 Alt + P / macOS Option + P 立即触发全局隐私遮蔽，并过滤长按重复事件
+  // 同源 noVNC iframe 获得焦点时，复用全局快捷键判定确保 Alt + P / macOS Option + P 立即触发隐私遮蔽并过滤长按重复事件
   const bindIframeKeyListener = useCallback(() => {
     detachIframeKeyListener()
     try {
       const win = iframeRef.current?.contentWindow
       if (!win) return
-      const isAltP = (event: KeyboardEvent) =>
-        event.altKey &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.shiftKey &&
-        (event.key.toLowerCase() === 'p' || event.code === 'KeyP')
       const onIframeKeyDown = (event: KeyboardEvent) => {
-        if (isAltP(event)) {
+        if (isPrivacyShortcutEvent(event)) {
           event.preventDefault()
           event.stopImmediatePropagation()
           if (!event.repeat) {
@@ -105,7 +100,7 @@ export default function RemoteBrowserModal({
         }
       }
       const onIframeKeyUp = (event: KeyboardEvent) => {
-        if (isAltP(event)) {
+        if (isPrivacyShortcutEvent(event)) {
           event.preventDefault()
           event.stopImmediatePropagation()
         }
@@ -128,6 +123,7 @@ export default function RemoteBrowserModal({
   useEffect(() => {
     if (!visible) {
       detachIframeKeyListener()
+      setStopError(null)
     }
     return detachIframeKeyListener
   }, [visible, reloadKey, detachIframeKeyListener])
@@ -202,13 +198,18 @@ export default function RemoteBrowserModal({
   const handleStopStreamAndClose = useCallback(async () => {
     if (stoppingStream) return
     setStoppingStream(true)
+    setStopError(null)
     try {
-      await stopRemoteBrowserStream()
+      const stopped = await stopRemoteBrowserStream()
       await syncRemoteStatus()
+      if (!stopped) {
+        setStopError('停止投屏请求未成功，请检查服务连接后重试，或点击右上角关闭按钮仅收起弹窗。')
+        return
+      }
       skipNextCloseSyncRef.current = true
+      onClose()
     } finally {
       setStoppingStream(false)
-      onClose()
     }
   }, [stoppingStream, syncRemoteStatus, onClose])
 
@@ -309,6 +310,25 @@ export default function RemoteBrowserModal({
           </div>
         </div>
 
+        {stopError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 border-b border-rose-500/25 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{stopError}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setStopError(null)}
+              className="shrink-0 text-[11px] font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+            >
+              忽略
+            </button>
+          </div>
+        )}
+
         {/* 画布主体（接入全局 Alt + P 隐私遮蔽，开启时彻底隐藏并失焦） */}
         <div className="relative flex-1 bg-slate-950 overflow-hidden">
           <iframe
@@ -374,12 +394,33 @@ export function RemoteBrowserModalHost({
   const [open, setOpen] = useState(false)
   const [meta, setMeta] = useState<OpenRemoteBrowserDetail>({})
   const activeTokenRef = useRef<string | undefined>(undefined)
+  const pendingOpenSeqRef = useRef(0)
+  const mountedRef = useRef(true)
+  const authPhaseRef = useRef(authPhase)
+  authPhaseRef.current = authPhase
   const statusRef = useRef(status)
   statusRef.current = status
   const onStatusChangeRef = useRef(onStatusChange)
   onStatusChangeRef.current = onStatusChange
 
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      pendingOpenSeqRef.current += 1
+    }
+  }, [])
+
+  useEffect(() => {
+    if (authPhase !== 'unlocked') {
+      pendingOpenSeqRef.current += 1
+      activeTokenRef.current = undefined
+      setOpen(false)
+    }
+  }, [authPhase])
+
   const handleClose = useCallback(() => {
+    pendingOpenSeqRef.current += 1
     activeTokenRef.current = undefined
     setOpen(false)
   }, [])
@@ -389,31 +430,43 @@ export function RemoteBrowserModalHost({
       const detail = (event as CustomEvent<OpenRemoteBrowserDetail>).detail || {}
       const currentStatus = statusRef.current
       if (currentStatus?.available) {
+        pendingOpenSeqRef.current += 1
         detail.handled = true
         activeTokenRef.current = detail.token
         setMeta(detail)
         setOpen(true)
         return
       }
-      // 仅在 SERVER 模式解锁且初始状态尚未返回时按需补拉一次，避免首屏抢点无响应
-      if (currentStatus === null && authPhase === 'unlocked' && authStatus?.runMode === 'SERVER') {
+      // 仅在 SERVER 模式解锁且初始状态尚未返回时按需补拉一次，先登记请求序号与 token，避免登录失败后旧回调延迟弹出
+      if (currentStatus === null && authPhaseRef.current === 'unlocked' && authStatus?.runMode === 'SERVER') {
+        const seq = ++pendingOpenSeqRef.current
+        activeTokenRef.current = detail.token
         void fetchRemoteBrowserStatus().then((fresh) => {
-          if (!fresh) return
+          if (!mountedRef.current || authPhaseRef.current !== 'unlocked') return
+          if (!fresh) {
+            if (seq === pendingOpenSeqRef.current) {
+              activeTokenRef.current = undefined
+            }
+            return
+          }
           onStatusChangeRef.current?.(fresh)
+          if (seq !== pendingOpenSeqRef.current) return
           if (fresh.available) {
-            activeTokenRef.current = detail.token
             setMeta(detail)
             setOpen(true)
+          } else {
+            activeTokenRef.current = undefined
           }
         })
       }
     }
     const onCloseEvent = (event: Event) => {
       const detail = (event as CustomEvent<CloseRemoteBrowserDetail>).detail || {}
-      // 若带 token 关闭，必须精确匹配当前画布 token（防止早先登录请求误关用户手动打开的无 token 画布）
+      // 若带 token 关闭，必须精确匹配当前画布/待定请求的 token（防止早先登录请求误关用户手动打开的无 token 画布）
       if (detail.token && detail.token !== activeTokenRef.current) {
         return
       }
+      pendingOpenSeqRef.current += 1
       activeTokenRef.current = undefined
       setOpen(false)
     }
@@ -423,7 +476,7 @@ export function RemoteBrowserModalHost({
       window.removeEventListener(OPEN_REMOTE_BROWSER_EVENT, onOpenEvent)
       window.removeEventListener(CLOSE_REMOTE_BROWSER_EVENT, onCloseEvent)
     }
-  }, [authPhase, authStatus?.runMode])
+  }, [authStatus?.runMode])
 
   return (
     <RemoteBrowserModal

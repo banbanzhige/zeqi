@@ -498,7 +498,13 @@ export default function AboutPanel() {
               {formattedBuildTime && (
                 <span className="font-mono text-[11.5px] tabular-nums">构建 {formattedBuildTime}</span>
               )}
-              <span>{isServerMode ? '/data 单卷存储 · 访问密码锁保护' : '127.0.0.1 本地存储'}</span>
+              <span>
+                {isServerMode
+                  ? authStatus?.authDisabledByEnv || authStatus?.lockEnabled === false
+                    ? '/data 单卷存储 · 已关闭内置密码锁'
+                    : '/data 单卷存储 · 访问密码锁保护'
+                  : '127.0.0.1 本地存储'}
+              </span>
             </div>
           </div>
 

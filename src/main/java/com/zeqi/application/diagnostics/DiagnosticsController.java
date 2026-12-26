@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.TextNode;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.options.WaitUntilState;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.remotebrowser.RemoteBrowserProcessManager;
 import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.ConfigService.BrowserSettingsSnapshot;
@@ -342,6 +343,8 @@ public class DiagnosticsController {
         boolean sandboxEnabled = runtimeProperties.getBrowser() == null
                 || !runtimeProperties.getBrowser().isNoSandbox();
         boolean remoteBrowserActive = runtimeProperties.isRemoteBrowserActive();
+        boolean remoteDisplayReady = !remoteBrowserActive
+                || RemoteBrowserProcessManager.isDisplaySocketReady(runtimeProperties);
 
         String status = "OK";
         List<String> suggestions = new ArrayList<>();
@@ -362,6 +365,12 @@ public class DiagnosticsController {
                 status = "WARN";
             }
             suggestions.add("当前显式开启了 ZEQI_BROWSER_NO_SANDBOX=true（已关闭 Chromium 原生沙箱），可能增加招聘平台滑块验证概率；如宿主机支持 security_opt: [seccomp:unconfined]，建议关闭该选项以恢复原生沙箱");
+        }
+        if (remoteBrowserActive && !remoteDisplayReady) {
+            if ("OK".equals(status)) {
+                status = "WARN";
+            }
+            suggestions.add("容器虚拟显示 Xvfb 未就绪，远程扫码画布与内置浏览器可能无法启动，请检查容器日志并重启容器");
         }
 
         List<Map<String, Object>> browserSummaryList = new ArrayList<>();
@@ -386,6 +395,7 @@ public class DiagnosticsController {
         details.put("nodeRuntimeReady", nodePresent);
         details.put("chromiumSandboxEnabled", sandboxEnabled);
         details.put("remoteBrowserEnabled", remoteBrowserActive);
+        details.put("remoteBrowserDisplayReady", remoteDisplayReady);
         details.put("configuredEngineMode", engineMode.name());
         details.put("configuredEngineModeLabel", engineMode.getLabel());
         details.put("configuredProxyMode", settings.proxyMode().name());

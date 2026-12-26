@@ -23,6 +23,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -47,6 +48,7 @@ public class RemoteBrowserProcessManager {
     private final ZeQiRuntimeProperties runtimeProperties;
     private final Clock clock;
     private final int maxConcurrentConnections;
+    private final BooleanSupplier displayReadyProbe;
     private final Object processLock = new Object();
     private final AtomicInteger activeConnections = new AtomicInteger(0);
     private final AtomicLong lastActivityMs = new AtomicLong(0L);
@@ -58,11 +60,11 @@ public class RemoteBrowserProcessManager {
 
     @Autowired
     public RemoteBrowserProcessManager(ZeQiRuntimeProperties runtimeProperties) {
-        this(runtimeProperties, Clock.systemUTC(), DEFAULT_MAX_CONCURRENT_CONNECTIONS);
+        this(runtimeProperties, Clock.systemUTC(), DEFAULT_MAX_CONCURRENT_CONNECTIONS, null);
     }
 
     RemoteBrowserProcessManager(ZeQiRuntimeProperties runtimeProperties, Clock clock) {
-        this(runtimeProperties, clock, DEFAULT_MAX_CONCURRENT_CONNECTIONS);
+        this(runtimeProperties, clock, DEFAULT_MAX_CONCURRENT_CONNECTIONS, null);
     }
 
     RemoteBrowserProcessManager(
@@ -70,9 +72,21 @@ public class RemoteBrowserProcessManager {
             Clock clock,
             int maxConcurrentConnections
     ) {
+        this(runtimeProperties, clock, maxConcurrentConnections, null);
+    }
+
+    RemoteBrowserProcessManager(
+            ZeQiRuntimeProperties runtimeProperties,
+            Clock clock,
+            int maxConcurrentConnections,
+            BooleanSupplier displayReadyProbe
+    ) {
         this.runtimeProperties = runtimeProperties != null ? runtimeProperties : new ZeQiRuntimeProperties();
         this.clock = clock != null ? clock : Clock.systemUTC();
         this.maxConcurrentConnections = Math.max(1, maxConcurrentConnections);
+        this.displayReadyProbe = displayReadyProbe != null
+                ? displayReadyProbe
+                : () -> isDisplaySocketReady(this.runtimeProperties);
     }
 
     @PostConstruct
@@ -96,11 +110,38 @@ public class RemoteBrowserProcessManager {
     }
 
     public boolean isAvailable() {
-        if (!runtimeProperties.isRemoteBrowserActive()) {
+        return runtimeProperties.isRemoteBrowserActive()
+                && isViewerReady()
+                && isDisplayReady();
+    }
+
+    public boolean isViewerReady() {
+        Path novncRoot = resolveNovncRoot();
+        Path vncHtml = novncRoot.resolve("vnc.html");
+        return Files.isDirectory(novncRoot)
+                && Files.isRegularFile(vncHtml)
+                && Files.isReadable(vncHtml);
+    }
+
+    public boolean isDisplayReady() {
+        return displayReadyProbe.getAsBoolean();
+    }
+
+    public static boolean isDisplaySocketReady(ZeQiRuntimeProperties props) {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("linux")) {
+            return true;
+        }
+        String display = (props != null && props.getRemoteBrowser() != null
+                && props.getRemoteBrowser().getDisplay() != null
+                && !props.getRemoteBrowser().getDisplay().isBlank())
+                ? props.getRemoteBrowser().getDisplay().trim()
+                : ":99";
+        Matcher m = DISPLAY_NUM_PATTERN.matcher(display);
+        if (!m.matches()) {
             return false;
         }
-        Path novncRoot = resolveNovncRoot();
-        return Files.isDirectory(novncRoot);
+        return Files.exists(Path.of("/tmp/.X11-unix/X" + m.group(1)));
     }
 
     public Path resolveNovncRoot() {
@@ -341,20 +382,24 @@ public class RemoteBrowserProcessManager {
 
     public Map<String, Object> getStatusSnapshot() {
         boolean active = runtimeProperties.isRemoteBrowserActive();
-        boolean novncReady = active && Files.isDirectory(resolveNovncRoot());
+        boolean viewerReady = active && isViewerReady();
+        boolean displayReady = active && isDisplayReady();
+        boolean available = viewerReady && displayReady;
         ZeQiRuntimeProperties.RemoteBrowserProperties cfg = runtimeProperties.getRemoteBrowser();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("success", true);
-        out.put("available", novncReady);
+        out.put("available", available);
         out.put("enabled", active);
+        out.put("viewerReady", viewerReady);
+        out.put("displayReady", displayReady);
         out.put("runMode", runtimeProperties.getResolvedRunMode().name());
         out.put("streamingActive", active && isStreamingActive());
         out.put("activeConnections", activeConnections.get());
         out.put("idleTimeoutMinutes", getIdleTimeoutMinutes());
         out.put("screenResolution", cfg != null ? cfg.getScreenResolution() : "1366x860x24");
         out.put("sandboxDisabled", runtimeProperties.getBrowser() != null && runtimeProperties.getBrowser().isNoSandbox());
-        out.put("viewerUrl", novncReady ? "/remote-browser/vnc.html?path=api/remote-browser/ws&autoconnect=1&resize=scale&show_dot=1&reconnect=0" : null);
-        out.put("wsPath", novncReady ? "/api/remote-browser/ws" : null);
+        out.put("viewerUrl", available ? "/remote-browser/vnc.html?path=api/remote-browser/ws&autoconnect=1&resize=scale&show_dot=1&reconnect=0" : null);
+        out.put("wsPath", available ? "/api/remote-browser/ws" : null);
         return out;
     }
 

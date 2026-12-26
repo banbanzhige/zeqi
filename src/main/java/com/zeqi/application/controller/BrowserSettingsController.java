@@ -240,8 +240,9 @@ public class BrowserSettingsController {
         out.put("sandboxDisabled", runtimeProperties.getBrowser() != null && runtimeProperties.getBrowser().isNoSandbox());
         out.put("remoteBrowserEnabled", runtimeProperties.isRemoteBrowserActive());
         out.put("remoteBrowserAvailable", remoteBrowserProcessManager != null
-                ? remoteBrowserProcessManager.isAvailable()
-                : false);
+                && remoteBrowserProcessManager.isAvailable());
+        out.put("remoteBrowserDisplayReady", remoteBrowserProcessManager != null
+                && remoteBrowserProcessManager.isDisplayReady());
         out.put("customPathExample", customPathExampleForOs(osFamily));
         out.put("envOverrideActive", envOverrideActive);
         out.put("envOverridePath", envOverridePath);

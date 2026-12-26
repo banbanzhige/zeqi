@@ -239,10 +239,12 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
         if (closed.get() || message == null || !message.hasRemaining()) {
             return;
         }
-        processManager.touchActivity();
         ByteBuffer copy = ByteBuffer.allocate(message.remaining());
         copy.put(message);
         copy.flip();
+        if (isUserInteractionRfbFrame(copy)) {
+            processManager.touchActivity();
+        }
 
         boolean overflow = false;
         synchronized (outboundLock) {
@@ -330,6 +332,26 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
                 return;
             }
         }
+    }
+
+    /**
+     * 仅在识别到客户端真实键鼠/触屏/剪贴板/窗口缩放等 RFB 交互帧时刷新空闲计时，
+     * 忽略 noVNC 自动响应画面变化发出的 FramebufferUpdateRequest (3) / Fence (248) 等非交互帧。
+     */
+    static boolean isUserInteractionRfbFrame(ByteBuffer frame) {
+        if (frame == null || !frame.hasRemaining()) {
+            return false;
+        }
+        int len = frame.remaining();
+        int msgType = Byte.toUnsignedInt(frame.get(frame.position()));
+        return switch (msgType) {
+            case 4 -> len >= 8;      // KeyEvent
+            case 5 -> len >= 6;      // PointerEvent (mouse / touch)
+            case 6 -> len >= 8;      // ClientCutText (clipboard)
+            case 251 -> len >= 8;    // SetDesktopSize
+            case 255 -> len >= 2;    // QEMU ExtendedKeyEvent
+            default -> false;
+        };
     }
 
     void attachUpstreamForTest(WebSocket upstream, Session clientSession) {
@@ -464,7 +486,7 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
                 abortUpstreamQuietly(webSocket);
                 return CompletableFuture.completedFuture(null);
             }
-            processManager.touchActivity();
+            // 不因服务端下行画面更新刷新空闲计时，避免后台采集或页面动画令无人值守投屏永不自动停止；
             // 立即复制分片并将阻塞发送卸载到虚拟线程，绝不在 HttpClient 共享 SelectorManager 线程上阻塞写客户端；
             // 通过返回 CompletableFuture 并在写完后再 request(1)，完整保留单分片背压与 RFB 字节流顺序。
             byte[] chunk = new byte[data.remaining()];

@@ -318,6 +318,18 @@ public final class BrowserLauncherResolver {
                 }
             }
         }
+
+        // SERVER 模式（Docker / NAS）迁移自桌面端的旧数据库可能保留 SYSTEM_CHROME / SYSTEM_EDGE / Windows 自定义路径；
+        // 当既定策略未命中任何候选时，自动兜底容器内置开源 Chromium，避免迁移后无界面入口可恢复
+        if (result.isEmpty() && effective.getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.SERVER) {
+            findFirstBundledChrome(effective, isWindows, isMac)
+                    .ifPresent(p -> {
+                        log.info("SERVER 模式下原浏览器内核策略（{}）无可用候选，已自动回退至容器内置开源 Chromium", effectiveMode);
+                        addCandidate(result, seenPaths, BrowserSource.BUNDLED_CHROME, p);
+                    });
+            findFirstSystemChromium(isWindows, isMac, env)
+                    .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_CHROMIUM, p));
+        }
         return result;
     }
 

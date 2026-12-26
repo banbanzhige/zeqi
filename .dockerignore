@@ -32,6 +32,7 @@ src/main/java/boss/data.json
 **/.auth-sessions.json
 **/reset-password.txt
 **/setup-token.txt
+**/.zeqi-instance.lock
 config.yaml
 src/main/resources/resume*
 plans/

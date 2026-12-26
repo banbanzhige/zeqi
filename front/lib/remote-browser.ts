@@ -4,6 +4,8 @@ export interface RemoteBrowserStatusDto {
   success: boolean
   available: boolean
   enabled: boolean
+  viewerReady?: boolean
+  displayReady?: boolean
   runMode: string
   streamingActive: boolean
   activeConnections: number
