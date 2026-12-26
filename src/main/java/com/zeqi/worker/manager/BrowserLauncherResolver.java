@@ -252,6 +252,11 @@ public final class BrowserLauncherResolver {
         );
     }
 
+    private static boolean isRegularBrowserFile(Path candidate) {
+        // Windows 的 NIO Files.isRegularFile 会误判带 WOF/CompactOS 存储重解析属性的合法可执行文件，统一使用 File.isFile()
+        return candidate != null && candidate.toFile().isFile();
+    }
+
     static List<ResolvedBrowser> resolveBrowserCandidates(
             ZeQiRuntimeProperties props,
             BrowserEngineMode mode,
@@ -259,7 +264,7 @@ public final class BrowserLauncherResolver {
             String osName,
             Map<String, String> env
     ) {
-        return resolveBrowserCandidates(props, mode, customPath, osName, env, Files::isRegularFile);
+        return resolveBrowserCandidates(props, mode, customPath, osName, env, BrowserLauncherResolver::isRegularBrowserFile);
     }
 
     static List<ResolvedBrowser> resolveBrowserCandidates(
@@ -272,7 +277,7 @@ public final class BrowserLauncherResolver {
     ) {
         ZeQiRuntimeProperties effective = props != null ? props : new ZeQiRuntimeProperties();
         BrowserEngineMode effectiveMode = mode != null ? mode : BrowserEngineMode.BUNDLED_FIRST;
-        Predicate<Path> existsCheck = fileExists != null ? fileExists : Files::isRegularFile;
+        Predicate<Path> existsCheck = fileExists != null ? fileExists : BrowserLauncherResolver::isRegularBrowserFile;
         String osFamily = detectOsFamily(osName);
         boolean isWindows = "windows".equals(osFamily);
         boolean isMac = "macos".equals(osFamily);
@@ -486,7 +491,7 @@ public final class BrowserLauncherResolver {
             boolean isWindows,
             boolean isMac
     ) {
-        return findFirstBundledChrome(effective, isWindows, isMac, Files::isRegularFile);
+        return findFirstBundledChrome(effective, isWindows, isMac, BrowserLauncherResolver::isRegularBrowserFile);
     }
 
     private static Optional<Path> findFirstBundledChrome(
@@ -506,7 +511,7 @@ public final class BrowserLauncherResolver {
     }
 
     private static Optional<Path> findFirstSystemChrome(boolean isWindows, boolean isMac, Map<String, String> env) {
-        return findFirstSystemChrome(isWindows, isMac, env, Files::isRegularFile);
+        return findFirstSystemChrome(isWindows, isMac, env, BrowserLauncherResolver::isRegularBrowserFile);
     }
 
     private static Optional<Path> findFirstSystemChrome(
@@ -524,7 +529,7 @@ public final class BrowserLauncherResolver {
     }
 
     private static Optional<Path> findFirstSystemEdge(boolean isWindows, boolean isMac, Map<String, String> env) {
-        return findFirstSystemEdge(isWindows, isMac, env, Files::isRegularFile);
+        return findFirstSystemEdge(isWindows, isMac, env, BrowserLauncherResolver::isRegularBrowserFile);
     }
 
     private static Optional<Path> findFirstSystemEdge(
@@ -542,7 +547,7 @@ public final class BrowserLauncherResolver {
     }
 
     private static Optional<Path> findFirstSystemChromium(boolean isWindows, boolean isMac, Map<String, String> env) {
-        return findFirstSystemChromium(isWindows, isMac, env, Files::isRegularFile);
+        return findFirstSystemChromium(isWindows, isMac, env, BrowserLauncherResolver::isRegularBrowserFile);
     }
 
     private static Optional<Path> findFirstSystemChromium(

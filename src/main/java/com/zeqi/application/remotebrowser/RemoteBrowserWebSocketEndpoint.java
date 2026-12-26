@@ -7,6 +7,7 @@ import jakarta.websocket.Endpoint;
 import jakarta.websocket.EndpointConfig;
 import jakarta.websocket.HandshakeResponse;
 import jakarta.websocket.MessageHandler;
+import jakarta.websocket.PongMessage;
 import jakarta.websocket.Session;
 import jakarta.websocket.server.HandshakeRequest;
 import jakarta.websocket.server.ServerEndpointConfig;
@@ -32,6 +33,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -62,6 +64,7 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
     private static final long TOMCAT_BLOCKING_SEND_TIMEOUT_MS = 5_000L;
     private static final long TOMCAT_SESSION_CLOSE_TIMEOUT_MS = 2_000L;
     private static final long CLIENT_PING_INTERVAL_SECONDS = 30L;
+    private static final int MAX_MISSED_PONGS = 2;
 
     private static final Executor VIRTUAL_EXECUTOR = Thread::startVirtualThread;
 
@@ -83,6 +86,7 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
     private final AtomicReference<CompletableFuture<WebSocket>> connectFutureRef = new AtomicReference<>();
     private final AtomicReference<AutoCloseable> unregisterAuthHandleRef = new AtomicReference<>(() -> {});
     private final AtomicReference<ScheduledFuture<?>> pingTaskRef = new AtomicReference<>();
+    private final AtomicInteger missedPongs = new AtomicInteger(0);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicBoolean countedConnection = new AtomicBoolean(false);
 
@@ -154,6 +158,14 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
             return;
         }
 
+        // 追踪对端 Pong 响应（绝不刷新空闲停流计时），识别 TCP 黑洞半开断连并及时回收槽位
+        clientSession.addMessageHandler(new MessageHandler.Whole<PongMessage>() {
+            @Override
+            public void onMessage(PongMessage message) {
+                onClientPongReceived();
+            }
+        });
+
         // 启动 30 秒轻量 Ping 保活（不刷新 processManager 空闲计时），快速回收手机半开僵尸连接
         startClientPingKeepalive(clientSession);
 
@@ -211,8 +223,17 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
         }
     }
 
-    private void sendClientPing(Session clientSession) {
-        if (closed.get() || !clientSession.isOpen()) {
+    void onClientPongReceived() {
+        missedPongs.set(0);
+    }
+
+    void sendClientPing(Session clientSession) {
+        if (closed.get() || clientSession == null || !clientSession.isOpen()) {
+            return;
+        }
+        if (missedPongs.incrementAndGet() > MAX_MISSED_PONGS) {
+            log.debug("远程浏览器客户端连续 {} 次 Ping 无 Pong 回应，判定为半开连接并回收槽位", MAX_MISSED_PONGS);
+            teardownAsync(clientSession, CloseReason.CloseCodes.GOING_AWAY, "客户端连接超时无响应");
             return;
         }
         synchronized (clientSession) {
@@ -239,6 +260,7 @@ public class RemoteBrowserWebSocketEndpoint extends Endpoint {
         if (closed.get() || message == null || !message.hasRemaining()) {
             return;
         }
+        missedPongs.set(0);
         ByteBuffer copy = ByteBuffer.allocate(message.remaining());
         copy.put(message);
         copy.flip();

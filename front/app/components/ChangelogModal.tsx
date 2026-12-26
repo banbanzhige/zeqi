@@ -864,7 +864,7 @@ export default function ChangelogModal({
               </span>
             ) : (
               <span>
-                本机服务运行正常
+                {isServerMode ? '容器服务运行正常' : '本机服务运行正常'}
                 {compactBuildTime ? (
                   <span className="ml-2 font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
                     构建 {compactBuildTime}

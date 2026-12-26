@@ -74,11 +74,11 @@ public class AccessAuthFilter extends OncePerRequestFilter {
             filterChain.doFilter(request, response);
             return;
         }
-        String effectivePath = isProtectedPath(path) ? path : servletResolved;
-
         // 远程浏览器 WebSocket 升级前置同源门禁：在会话校验与 HTTP 101 升级前直接以 403 拒绝对端跨源/降级握手
         // （同时覆盖 ZEQI_AUTH_MODE=off，杜绝同站跨源探测登录态或提前触发滑动续期）
-        if (RemoteBrowserWebSocketEndpoint.WS_PATH.equals(effectivePath)
+        boolean isRemoteBrowserWsPath = RemoteBrowserWebSocketEndpoint.WS_PATH.equals(path)
+                || RemoteBrowserWebSocketEndpoint.WS_PATH.equals(servletResolved);
+        if (isRemoteBrowserWsPath
                 && isWebSocketUpgradeRequest(request)
                 && !isRemoteBrowserWsOriginAllowed(request)) {
             writeJsonError(response, HttpServletResponse.SC_FORBIDDEN, "WS_ORIGIN_FORBIDDEN",
@@ -200,8 +200,22 @@ public class AccessAuthFilter extends OncePerRequestFilter {
     }
 
     private static boolean isWebSocketUpgradeRequest(HttpServletRequest request) {
-        String upgrade = request.getHeader("Upgrade");
-        return upgrade != null && "websocket".equalsIgnoreCase(upgrade.trim());
+        java.util.Enumeration<String> headers = request.getHeaders("Upgrade");
+        if (headers == null) {
+            return false;
+        }
+        while (headers.hasMoreElements()) {
+            String value = headers.nextElement();
+            if (value == null) {
+                continue;
+            }
+            for (String token : value.split(",")) {
+                if ("websocket".equalsIgnoreCase(token.trim())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private boolean isRemoteBrowserWsOriginAllowed(HttpServletRequest request) {

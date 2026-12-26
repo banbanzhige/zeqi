@@ -74,6 +74,9 @@ jobs:
       - name: TypeScript Typecheck
         run: node node_modules/typescript/bin/tsc --noEmit
 
+      - name: Frontend Unit Tests
+        run: node --test tests/*.test.mjs
+
       - name: Next.js Static Export Build
         run: node node_modules/next/dist/bin/next build
 

@@ -56,12 +56,15 @@ export default function RemoteBrowserModal({
   const iframeKeyCleanupRef = useRef<(() => void) | null>(null)
   const mountedRef = useRef(true)
   const authPhaseRef = useRef(authPhase)
-  authPhaseRef.current = authPhase
   const skipNextCloseSyncRef = useRef(false)
   const togglePrivacyRef = useRef(togglePrivacyMode)
-  togglePrivacyRef.current = togglePrivacyMode
   const onStatusChangeRef = useRef(onStatusChange)
-  onStatusChangeRef.current = onStatusChange
+
+  useEffect(() => {
+    authPhaseRef.current = authPhase
+    togglePrivacyRef.current = togglePrivacyMode
+    onStatusChangeRef.current = onStatusChange
+  }, [authPhase, togglePrivacyMode, onStatusChange])
 
   const canStream = Boolean(open && status?.available && status.viewerUrl)
   const showUnavailableNotice = Boolean(open && allowUnavailable && !canStream && isRemoteBrowserDegraded(status))
@@ -255,7 +258,7 @@ export default function RemoteBrowserModal({
         role="dialog"
         aria-modal="true"
         aria-label="远程浏览器画布状态异常"
-        className="fixed inset-0 z-[10020] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4 overscroll-contain"
+        className="fixed inset-0 z-[10055] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4 overscroll-contain"
       >
         <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-amber-500/35 bg-white dark:bg-[#111622] shadow-2xl">
           <div className="flex items-center justify-between gap-3 border-b border-slate-200/80 dark:border-white/10 bg-amber-500/[0.08] px-5 py-3.5">
@@ -350,7 +353,7 @@ export default function RemoteBrowserModal({
       role="dialog"
       aria-modal="true"
       aria-label={title || '远程浏览器扫码画布'}
-      className="fixed inset-0 z-[10020] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-2 sm:p-4 overscroll-contain"
+      className="fixed inset-0 z-[10055] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-2 sm:p-4 overscroll-contain"
     >
       <div
         className={`flex flex-col overflow-hidden rounded-2xl border border-slate-200/80 dark:border-white/15 bg-white dark:bg-[#111622] shadow-2xl transition-all overscroll-contain ${
@@ -517,15 +520,26 @@ export function RemoteBrowserModalHost({
   const { status: authStatus, phase: authPhase } = useAuthLock()
   const [open, setOpen] = useState(false)
   const [meta, setMeta] = useState<OpenRemoteBrowserDetail>({})
+  const [prevAuthPhase, setPrevAuthPhase] = useState(authPhase)
   const activeTokenRef = useRef<string | undefined>(undefined)
   const pendingOpenSeqRef = useRef(0)
   const mountedRef = useRef(true)
   const authPhaseRef = useRef(authPhase)
-  authPhaseRef.current = authPhase
   const statusRef = useRef(status)
-  statusRef.current = status
   const onStatusChangeRef = useRef(onStatusChange)
-  onStatusChangeRef.current = onStatusChange
+
+  if (prevAuthPhase !== authPhase) {
+    setPrevAuthPhase(authPhase)
+    if (authPhase !== 'unlocked' && open) {
+      setOpen(false)
+    }
+  }
+
+  useEffect(() => {
+    authPhaseRef.current = authPhase
+    statusRef.current = status
+    onStatusChangeRef.current = onStatusChange
+  }, [authPhase, status, onStatusChange])
 
   useEffect(() => {
     mountedRef.current = true
@@ -539,7 +553,6 @@ export function RemoteBrowserModalHost({
     if (authPhase !== 'unlocked') {
       pendingOpenSeqRef.current += 1
       activeTokenRef.current = undefined
-      setOpen(false)
     }
   }, [authPhase])
 

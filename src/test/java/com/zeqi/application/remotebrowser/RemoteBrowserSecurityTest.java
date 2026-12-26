@@ -400,13 +400,13 @@ class RemoteBrowserSecurityTest {
         assertFalse(fakeX11vnc.isAlive(), "超过空闲阈值必须停止 x11vnc");
         assertFalse(fakeWebsockify.isAlive(), "超过空闲阈值必须停止 websockify");
 
-        // 4. 端口已被非受管进程占用时必须快速失败（绝不静默复用未知服务）
+        // 4. 端口已被非受管进程占用时必须快速失败（绝不静默复用未知服务；注入 displayReady=true 保证在无 Xvfb 的 CI 上必测端口占用分支）
         try (java.net.ServerSocket occupied = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
             ZeQiRuntimeProperties portConflictProps = serverProps(tempDir.resolve("port-conflict"), true);
             portConflictProps.getRemoteBrowser().setVncPort(occupied.getLocalPort());
-            RemoteBrowserProcessManager conflictMgr = new RemoteBrowserProcessManager(portConflictProps, mutableClock, 2);
+            RemoteBrowserProcessManager conflictMgr = new RemoteBrowserProcessManager(portConflictProps, mutableClock, 2, () -> true);
             java.io.IOException ex = assertThrows(java.io.IOException.class, conflictMgr::ensureStreamingReady);
-            assertTrue(ex.getMessage().contains("已被其他进程占用") || ex.getMessage().contains("Xvfb"),
+            assertTrue(ex.getMessage().contains("已被其他进程占用"),
                     "端口占用必须明确失败而不静默复用: " + ex.getMessage());
         } catch (java.io.IOException e) {
             fail("分配临时端口失败: " + e.getMessage());
@@ -521,6 +521,78 @@ class RemoteBrowserSecurityTest {
         manager.stopStreamingIfIdle();
         assertTrue(vnc2.isAlive(), "真实键鼠/触屏交互应刷新空闲计时 (x11vnc)");
         assertTrue(ws2.isAlive(), "真实键鼠/触屏交互应刷新空闲计时 (websockify)");
+    }
+
+    @Test
+    void pingKeepaliveTracksPongAndReclaimsHalfOpenClientWithoutRefreshingIdle(@TempDir Path tempDir) throws Exception {
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-20T00:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override public ZoneOffset getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public Instant instant() { return nowRef.get(); }
+        };
+        ZeQiRuntimeProperties props = serverProps(tempDir, true);
+        props.getRemoteBrowser().setIdleTimeoutMinutes(15);
+        AuthLockService authService = fastAuthService(props, mutableClock);
+        RemoteBrowserProcessManager manager = new RemoteBrowserProcessManager(props, mutableClock, 2, () -> true);
+        RemoteBrowserWebSocketEndpoint endpoint = new RemoteBrowserWebSocketEndpoint(props, authService, manager);
+
+        AtomicBoolean sessionOpen = new AtomicBoolean(true);
+        AtomicInteger pingsSent = new AtomicInteger(0);
+        CompletableFuture<Boolean> closedSignal = new CompletableFuture<>();
+
+        jakarta.websocket.RemoteEndpoint.Basic fakeBasic = (jakarta.websocket.RemoteEndpoint.Basic) Proxy.newProxyInstance(
+                jakarta.websocket.RemoteEndpoint.Basic.class.getClassLoader(),
+                new Class<?>[]{jakarta.websocket.RemoteEndpoint.Basic.class},
+                (proxy, method, args) -> {
+                    if ("sendPing".equals(method.getName())) {
+                        pingsSent.incrementAndGet();
+                    }
+                    return null;
+                }
+        );
+        jakarta.websocket.Session fakeSession = (jakarta.websocket.Session) Proxy.newProxyInstance(
+                jakarta.websocket.Session.class.getClassLoader(),
+                new Class<?>[]{jakarta.websocket.Session.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "isOpen" -> sessionOpen.get();
+                    case "getBasicRemote" -> fakeBasic;
+                    case "close" -> {
+                        sessionOpen.set(false);
+                        closedSignal.complete(true);
+                        yield null;
+                    }
+                    default -> null;
+                }
+        );
+
+        // 1. 收到 Pong 应重置失联计数，且不得延长空闲自动停流计时
+        FakeProcess vnc = new FakeProcess();
+        FakeProcess ws = new FakeProcess();
+        manager.attachProcessesForTest(vnc, ws);
+        manager.touchActivity();
+
+        endpoint.sendClientPing(fakeSession);
+        endpoint.sendClientPing(fakeSession);
+        assertEquals(2, pingsSent.get());
+        assertTrue(sessionOpen.get());
+
+        nowRef.set(nowRef.get().plusSeconds(10 * 60L));
+        endpoint.onClientPongReceived();
+        nowRef.set(nowRef.get().plusSeconds(6 * 60L));
+        manager.stopStreamingIfIdle();
+        assertFalse(vnc.isAlive(), "收到保活 Pong 不应延长 15 分钟无操作停流计时 (x11vnc)");
+        assertFalse(ws.isAlive(), "收到保活 Pong 不应延长 15 分钟无操作停流计时 (websockify)");
+
+        // 2. 重置后再次连续 2 次 Ping 无回应，第 3 次触发半开超时回收关闭客户端会话
+        endpoint.sendClientPing(fakeSession);
+        endpoint.sendClientPing(fakeSession);
+        assertEquals(4, pingsSent.get());
+        assertTrue(sessionOpen.get());
+
+        endpoint.sendClientPing(fakeSession);
+        assertTrue(closedSignal.get(3, TimeUnit.SECONDS), "连续 2 次 Ping 无 Pong 回应必须回收半开客户端会话");
+        assertFalse(sessionOpen.get());
     }
 
     @Test
@@ -771,19 +843,19 @@ class RemoteBrowserSecurityTest {
             assertEquals(403, ((WebSocketHandshakeException) evilEx.getCause()).getResponse().statusCode(),
                     "跨源 WebSocket 握手必须在 101 升级前直接返回 HTTP 403");
 
-            // 3. ZEQI_AUTH_MODE=off 下跨源 WebSocket 握手依然必须在 Filter 层被 HTTP 403 拦截
+            // 3. ZEQI_AUTH_MODE=off 下跨源 WebSocket 握手（含逗号多值 Upgrade 头）依然必须在 Filter 层被 HTTP 403 拦截
             ZeQiRuntimeProperties offProps = serverProps(tempDir.resolve("auth-off"), true);
             offProps.getAuth().setMode("off");
             AuthLockService offAuth = fastAuthService(offProps, Clock.systemUTC());
             offAuth.initialize();
             AccessAuthFilter offFilter = new AccessAuthFilter(offAuth);
             MockHttpServletRequest offCrossOriginWs = new MockHttpServletRequest("GET", RemoteBrowserWebSocketEndpoint.WS_PATH);
-            offCrossOriginWs.addHeader("Upgrade", "websocket");
+            offCrossOriginWs.addHeader("Upgrade", "h2c, websocket");
             offCrossOriginWs.addHeader("Origin", "https://evil.example.com");
             offCrossOriginWs.addHeader("Host", "127.0.0.1:9527");
             MockHttpServletResponse offResp = new MockHttpServletResponse();
             offFilter.doFilter(offCrossOriginWs, offResp, new MockFilterChain());
-            assertEquals(403, offResp.getStatus(), "ZEQI_AUTH_MODE=off 下仍必须拦截跨源 WebSocket 握手");
+            assertEquals(403, offResp.getStatus(), "ZEQI_AUTH_MODE=off 下仍必须拦截跨源 WebSocket 握手（含多值 Upgrade 头）");
 
             // 4. 已登录同源握手必须成功 101 升级并进入端点（测试环境无 x11vnc 时以 1011 预期退出，且槽位归零无泄漏）
             CompletableFuture<Integer> okCloseCode = new CompletableFuture<>();

@@ -196,12 +196,21 @@ export default function BossPage() {
   const { status: authStatus } = useAuthLock()
   const isServerMode = authStatus?.runMode === 'SERVER'
   const [remoteBrowserAvailable, setRemoteBrowserAvailable] = useState(false)
+  const remoteBrowserAvailableRef = useRef(false)
+
+  useEffect(() => {
+    remoteBrowserAvailableRef.current = remoteBrowserAvailable
+  }, [remoteBrowserAvailable])
 
   useEffect(() => {
     if (!isServerMode) return
     let active = true
     void fetchRemoteBrowserStatus().then((st) => {
-      if (active && st) setRemoteBrowserAvailable(Boolean(st.available))
+      if (active && st) {
+        const available = Boolean(st.available)
+        remoteBrowserAvailableRef.current = available
+        setRemoteBrowserAvailable(available)
+      }
     })
     return () => {
       active = false
@@ -1184,7 +1193,8 @@ export default function BossPage() {
       if (!response.ok || !data.success || data.alreadyLoggedIn || data.cancelled) {
         requestCloseRemoteBrowser(loginModalToken)
       }
-      if ((openedRemoteCanvas || remoteBrowserAvailable) && response.ok && data.success && !data.alreadyLoggedIn && !data.cancelled) {
+      if ((openedRemoteCanvas || remoteBrowserAvailable || remoteBrowserAvailableRef.current)
+        && response.ok && data.success && !data.alreadyLoggedIn && !data.cancelled) {
         return
       }
       setSaveResult({

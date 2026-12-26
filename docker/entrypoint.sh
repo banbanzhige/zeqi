@@ -175,13 +175,15 @@ start_virtual_display() {
   fi
 
   local disp="${DISPLAY:-:99}"
-  local disp_num="${disp#:}"
-  disp_num="${disp_num%%.*}"
-  if ! [[ "$disp_num" =~ ^[0-9]+$ ]]; then
+  local disp_num="99"
+  if [[ "$disp" =~ ^:([0-9]+)(\.[0-9]+)?$ ]]; then
+    disp_num="${BASH_REMATCH[1]}"
+  else
     echo "[zeqi-docker] 警告：非法 DISPLAY (${disp})，自动回落为 :99" >&2
     disp=":99"
     disp_num="99"
   fi
+  local xvfb_disp=":${disp_num}"
   export DISPLAY="$disp"
   local resolution="${ZEQI_SCREEN_RESOLUTION:-1366x860x24}"
 
@@ -189,13 +191,13 @@ start_virtual_display() {
   chmod 1777 /tmp/.X11-unix 2>/dev/null || true
   rm -f "/tmp/.X${disp_num}-lock" "/tmp/.X11-unix/X${disp_num}" 2>/dev/null || true
 
-  echo "[zeqi-docker] 启动虚拟显示 Xvfb ${disp} (${resolution})（浏览器与投屏保持按需懒启动）"
+  echo "[zeqi-docker] 启动虚拟显示 Xvfb ${xvfb_disp} (${resolution})（浏览器与投屏保持按需懒启动）"
   local xvfb_pid=""
   if [ "$IS_ROOT" -eq 1 ]; then
-    gosu "${TARGET_UID}:${TARGET_GID}" Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp 9>&- >/dev/null 2>&1 &
+    gosu "${TARGET_UID}:${TARGET_GID}" Xvfb "$xvfb_disp" -screen 0 "$resolution" -ac -nolisten tcp 9>&- >/dev/null 2>&1 &
     xvfb_pid=$!
   else
-    Xvfb "$disp" -screen 0 "$resolution" -ac -nolisten tcp 9>&- >/dev/null 2>&1 &
+    Xvfb "$xvfb_disp" -screen 0 "$resolution" -ac -nolisten tcp 9>&- >/dev/null 2>&1 &
     xvfb_pid=$!
   fi
 
