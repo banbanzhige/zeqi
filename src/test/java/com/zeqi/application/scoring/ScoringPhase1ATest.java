@@ -905,6 +905,62 @@ class ScoringPhase1ATest {
     }
 
     @Test
+    void aiScoreSortCountsOnlyGradesThatCanAppearInTheList() {
+        var boss = mock(BossService.class);
+        var profiles = mock(PreferenceProfileService.class);
+        var mapper = mock(JobEvaluationMapper.class);
+        when(profiles.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .profileInputHash("profile").hardVetoRules(new HardVetoRules()).build());
+        List<BossJobDataEntity> jobs = new ArrayList<>();
+        List<JobEvaluationEntity> rules = new ArrayList<>();
+        for (long id : List.of(1L, 2L)) {
+            var job = new BossJobDataEntity();
+            job.setId(id);
+            job.setEncryptId("grade-" + id);
+            job.setJobName("工程师");
+            job.setCompanyName("测试公司" + id);
+            job.setObservationStatus(BossService.OBS_ACTIVE);
+            jobs.add(job);
+            var rule = new JobEvaluationEntity();
+            rule.setJobKey(BossService.buildBossJobKey(job));
+            rule.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+            rule.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+            rule.setProfileInputHash("profile");
+            rule.setGrade("S");
+            rule.setTotalScore(90.0);
+            rules.add(rule);
+        }
+        var ai = new JobEvaluationEntity();
+        ai.setJobKey(rules.getFirst().getJobKey());
+        ai.setEvalStage(ScoringModels.STAGE_AI_DEEP);
+        ai.setTotalScore(80.0);
+        ai.setGrade("A");
+        when(boss.listAllBossJobs()).thenReturn(jobs);
+        when(mapper.selectList(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> query = inv.getArgument(0);
+            query.getSqlSegment();
+            return query.getParamNameValuePairs().containsValue(ScoringModels.STAGE_AI_DEEP) ? List.of(ai) : rules;
+        });
+        var service = new BossRecommendationService(boss, profiles, mock(PreScreenScoringService.class), mapper);
+
+        var all = service.listRecommendations(null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, "score", 1, 10);
+        assertEquals(2, all.getTotal());
+        assertEquals(1L, all.getGradeCounts().get("S"));
+        assertEquals(1L, all.getGradeCounts().get("A"));
+
+        var deep = service.listRecommendations(null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, "ai_score", 1, 10);
+        assertEquals(1, deep.getTotal());
+        assertEquals(1L, deep.getGradeCounts().get("A"));
+        assertEquals(0L, deep.getGradeCounts().get("S"));
+        var filtered = service.listRecommendations(null, null, null, null, null, null, null, false,
+                List.of("S"), "DEFAULT", false, "ai_score", 1, 10);
+        assertEquals(0, filtered.getTotal());
+        assertEquals(deep.getGradeCounts(), filtered.getGradeCounts());
+    }
+
+    @Test
     void liveBlacklistGuardBlocksHiddenVetoedJobsAndClampsOutOfRangePage() {
         BossService mockBossService = mock(BossService.class);
         PreferenceProfileService mockProfileService = mock(PreferenceProfileService.class);
@@ -1687,7 +1743,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.3", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.4", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))
