@@ -640,11 +640,8 @@ public class JobIntelService {
                 sb.append("\n");
             }
             if (isNonBlank(merged.getWorkSchedule()) || merged.getWeeklyWorkHours() != null) {
-                sb.append("- 实际作息：").append(M3DecisionModels.workScheduleLabel(merged.getWorkSchedule()));
-                if (merged.getWeeklyWorkHours() != null) {
-                    sb.append("（约 ").append(merged.getWeeklyWorkHours()).append(" 小时/周）");
-                }
-                sb.append("\n");
+                sb.append("- 实际作息：").append(M3DecisionModels.workScheduleLabel(
+                        merged.getWorkSchedule(), merged.getWeeklyWorkHours())).append("\n");
             }
             if (merged.getCommuteMinutesOneWay() != null) {
                 sb.append("- 单程通勤：约 ").append(merged.getCommuteMinutesOneWay()).append(" 分钟\n");
