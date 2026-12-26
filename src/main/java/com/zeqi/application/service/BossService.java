@@ -2260,7 +2260,7 @@ public class BossService {
      * 跨平台统一薪资解析器，兼容 Boss / 智联 / 猎聘 / 51job 常见格式：
      *  - 20-40K、35-65K·16薪、30K·15薪、20k-35k·14薪
      *  - 1.5-2.5万、1.5-2.5万/月、8千-1.2万、8-12千
-     *  - 20-35万/年、30万/年（按 12 个月折算月薪 K）
+     *  - 20-35万/年、年薪30万元（按薪数折算月薪 K，默认 12 个月）
      *  - 8000-15000元/月
      *  - 面议 / 按天按小时实习薪资（返回 null，不污染月薪统计）
      */
@@ -2274,7 +2274,8 @@ public class BossService {
         info.minK = minK;
         info.maxK = maxK;
         info.months = range.months();
-        info.medianK = (minK + maxK) / 2.0;
+        // 整数边界仅供兼容展示，中位数和年包保留原始区间的精度。
+        info.medianK = (range.minK() + range.maxK()) / 2.0;
         info.annualTotal = Math.round(info.medianK * 1000 * info.months);
         return info;
     }
@@ -2408,9 +2409,10 @@ public class BossService {
             s = s.substring(0, mMonths.start());
         }
 
-        boolean isAnnual = s.contains("/年") || s.endsWith("年");
+        boolean isAnnual = s.contains("/年") || s.endsWith("年") || s.startsWith("年薪") || s.startsWith("每年");
+        int divisor = isAnnual ? months : 1;
         // 先归并复合中文单位（万元→万、千元→千），保留独立“元”作为显式单位，避免 “950元-1.2千元/月” 丢失元单位后错继承“千”
-        s = s.replace("/月", "").replace("/年", "")
+        s = s.replaceFirst("^(?:年薪|每年)[:：]?", "").replace("/月", "").replace("/年", "")
                 .replace("每月", "").replace("每年", "")
                 .replace("以上", "").replace("起步", "").replace("起", "").replace("+", "")
                 .replace("万元", "万").replace("千元", "千");
@@ -2435,13 +2437,13 @@ public class BossService {
             if (u1.isEmpty() && !u2.isEmpty() && v1 < 1000) {
                 u1 = u2;
             }
-            minValK = toMonthlyK(v1, u1, isAnnual);
-            maxValK = toMonthlyK(v2, u2, isAnnual);
+            minValK = toMonthlyK(v1, u1, divisor);
+            maxValK = toMonthlyK(v2, u2, divisor);
         } else if (mFlexSingle.find()) {
             double v1 = Double.parseDouble(mFlexSingle.group(1));
             String u1 = mFlexSingle.group(2);
             if (!u1.isEmpty() || v1 >= 1000) {
-                minValK = toMonthlyK(v1, u1, isAnnual);
+                minValK = toMonthlyK(v1, u1, divisor);
                 maxValK = minValK;
             }
         } else {
@@ -2457,10 +2459,10 @@ public class BossService {
                 double v2 = Double.parseDouble(mFallbackRange.group(3));
                 String u2 = mFallbackRange.group(4);
                 if (u1.isEmpty() && !u2.isEmpty() && v1 < 1000) u1 = u2;
-                minValK = toMonthlyK(v1, u1, isAnnual);
-                maxValK = toMonthlyK(v2, u2, isAnnual);
+                minValK = toMonthlyK(v1, u1, divisor);
+                maxValK = toMonthlyK(v2, u2, divisor);
             } else if (mFallbackSingle.find()) {
-                minValK = toMonthlyK(Double.parseDouble(mFallbackSingle.group(1)), mFallbackSingle.group(2), isAnnual);
+                minValK = toMonthlyK(Double.parseDouble(mFallbackSingle.group(1)), mFallbackSingle.group(2), divisor);
                 maxValK = minValK;
             }
         }
@@ -2475,7 +2477,7 @@ public class BossService {
         return new MonthlySalaryRange(minValK, maxValK, months);
     }
 
-    private static Double toMonthlyK(double value, String unit, boolean isAnnual) {
+    private static Double toMonthlyK(double value, String unit, int divisor) {
         if (value <= 0) return null;
         double valK;
         if ("万".equals(unit)) {
@@ -2494,7 +2496,7 @@ public class BossService {
         } else {
             return null;
         }
-        return isAnnual ? (valK / 12.0) : valK;
+        return valK / divisor;
     }
 
     /** KPI 指标 */

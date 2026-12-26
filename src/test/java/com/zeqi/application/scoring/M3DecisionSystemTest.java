@@ -378,6 +378,55 @@ class M3DecisionSystemTest {
     }
 
     @Test
+    void offerUsesExactListedSalaryBeforeRoundingForDisplay() {
+        var job = sampleJob(302L, "合成企业", "分析师", "20万/年", "上海");
+        var listed = OfferDecisionService.computeCompensation(job, null);
+        assertEquals(20.0, listed.annualCashMidWan());
+        assertEquals(16.7, listed.monthlySalaryK());
+        var confirmed = OfferDecisionService.computeCompensation(job, StructuredIntelFactsDto.builder()
+                .monthlySalaryK(16.25).salaryMonths(14.0).build());
+        assertEquals(16.25, confirmed.monthlySalaryK());
+        assertEquals(22.75, confirmed.annualCashMidWan());
+    }
+
+    @Test
+    void listedSalaryDoesNotOverrideConfirmedWorkSchedule(@TempDir Path tempDir) {
+        var sql = m3Database(tempDir);
+        var job = sampleJob(303L, "合成企业", "分析师", "15K", "上海");
+        var registry = new PlatformJobAdapterRegistry(List.of(mockBossAdapter(job)));
+        var intel = new JobIntelService(sql.getMapper(JobIntelLogMapper.class), null, null, null);
+        intel.setAdapterRegistry(registry);
+        var offer = new OfferDecisionService(intel, sql.getMapper(JobApplicationTrackerMapper.class), null, null);
+        offer.setAdapterRegistry(registry);
+        intel.addIntelLog("boss", job.getId(), IntelUpsertRequest.builder()
+                .structuredFacts(StructuredIntelFactsDto.builder().workSchedule("996").build()).build());
+
+        var card = offer.buildNegotiationCard("boss", job.getId(), 1L);
+        var summary = offer.compareOffers(OfferCompareRequest.builder().useAi(false)
+                .items(List.of(OfferJobRef.builder().platform("boss").jobId(job.getId()).trackId(1L).build()))
+                .build()).getDecisionSummary();
+        assertEquals("LISTED_ESTIMATE", card.getCompensationSource());
+        assertEquals(63.0, card.getWeeklyWorkHours());
+        assertTrue(card.getWorkScheduleLabel().contains("996"));
+        assertTrue(card.getNegotiationTips().stream().noneMatch(t -> t.contains("965")));
+        assertTrue(summary.getBlindSpotWarnings().stream().noneMatch(t -> t.contains("965")));
+        assertTrue(summary.getBlindSpotWarnings().stream().anyMatch(t -> t.contains("挂牌")));
+
+        var custom = OfferDecisionService.computeCompensation(job, StructuredIntelFactsDto.builder()
+                .weeklyWorkHours(48.0).build());
+        assertTrue(custom.workScheduleLabel().contains("48"));
+        assertFalse(custom.workScheduleLabel().contains("965"));
+
+        intel.addIntelLog("boss", job.getId(), IntelUpsertRequest.builder()
+                .structuredFacts(StructuredIntelFactsDto.builder().weeklyWorkHours(55.0).build()).build());
+        var label = offer.buildNegotiationCard("boss", job.getId(), 1L).getWorkScheduleLabel();
+        assertTrue(label.contains("996") && label.contains("55"));
+        assertFalse(label.contains("63"));
+        assertTrue(intel.buildSanitizedIntelContext("boss", BossService.buildBossJobKey(job))
+                .promptBlock().contains(label));
+    }
+
+    @Test
     void negotiationKeepsEstimatesApartFromConfirmedTermsAndParsesSalaryMonths(@TempDir Path tempDir) {
         var sql = m3Database(tempDir);
         var job = sampleJob(301L, "合成企业", "分析师", "15K·14个月", "上海");
