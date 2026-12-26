@@ -165,7 +165,8 @@ function Assert-RepoHygiene {
     $issues = New-Object System.Collections.Generic.List[string]
 
     # 1. 敏感文件/目录零跟踪
-    $trackedFiles = @(git -C $RepoRoot ls-files)
+    # 后续按实际文件名检查路径，避免 Git 将中文路径输出为带引号的八进制转义串。
+    $trackedFiles = @(git -C $RepoRoot -c core.quotePath=false ls-files)
     if ($LASTEXITCODE -ne 0) {
         throw '无法读取 git ls-files 以执行仓库卫生扫描'
     }
@@ -212,7 +213,7 @@ function Assert-RepoHygiene {
     }
 
     # 4. 公开文档零系统 Emoji（README.md 与 doc/**/*.md）
-    $publicDocs = @(git -C $RepoRoot ls-files 'README.md' 'doc/*.md')
+    $publicDocs = @(git -C $RepoRoot -c core.quotePath=false ls-files 'README.md' 'doc/*.md')
     if ($LASTEXITCODE -ne 0) {
         throw '无法读取公开文档列表'
     }
