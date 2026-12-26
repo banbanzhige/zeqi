@@ -146,7 +146,7 @@ test('RemoteBrowserModalHost ignores stale cancelled status callback so it canno
     {
       react: reactMock,
       'react-dom': { createPortal: (node) => node },
-      'react/jsx-runtime': { jsx: (_t, p) => p, jsxs: (_t, p) => p },
+      'react/jsx-runtime': { Fragment: 'Fragment', jsx: (_t, p) => p, jsxs: (_t, p) => p },
       'next/link': { default: () => null },
       'lucide-react': {},
       '@/components/ui/button': { Button: () => null },
@@ -196,4 +196,5 @@ test('RemoteBrowserModalHost ignores stale cancelled status callback so it canno
   await Promise.resolve()
   assert.equal(statusUpdates.length, 1, '已取消的旧请求不得回调 onStatusChange 覆盖新状态')
   assert.equal(stateValues[0], true, '已取消的旧请求不得关闭新打开的画布')
+  assert.equal(stateValues[3], false, '新打开的画布必须处于展开态（minimized=false）')
 })

@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertCircle, AlertTriangle, Eye, EyeOff, Maximize2, Minimize2, MonitorPlay, PowerOff, RefreshCw, Settings2, ShieldCheck, X } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Eye, EyeOff, Maximize2, Minimize2, Minus, MonitorPlay, PowerOff, RefreshCw, Settings2, ShieldCheck, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
 import { isPrivacyShortcutEvent, usePrivacy } from '@/app/components/PrivacyProvider'
@@ -18,12 +18,28 @@ import {
   stopRemoteBrowserStream,
 } from '@/lib/remote-browser'
 
+const MIN_MODAL_WIDTH = 640
+const MIN_MODAL_HEIGHT = 420
+
+type ResizeDirection = 'right' | 'bottom' | 'corner'
+
+function clampModalSize(width: number, height: number): { width: number; height: number } {
+  const maxW = Math.max(MIN_MODAL_WIDTH, window.innerWidth - 24)
+  const maxH = Math.max(MIN_MODAL_HEIGHT, window.innerHeight - 24)
+  return {
+    width: Math.round(Math.min(maxW, Math.max(MIN_MODAL_WIDTH, width))),
+    height: Math.round(Math.min(maxH, Math.max(MIN_MODAL_HEIGHT, height))),
+  }
+}
+
 interface RemoteBrowserModalProps {
   status: RemoteBrowserStatusDto | null
   open: boolean
+  minimized?: boolean
   title?: string
   reason?: string
   allowUnavailable?: boolean
+  onMinimizedChange?: (next: boolean) => void
   onClose: () => void
   onStatusChange?: (next: RemoteBrowserStatusDto | null) => void
 }
@@ -38,9 +54,11 @@ interface RemoteBrowserModalProps {
 export default function RemoteBrowserModal({
   status,
   open,
+  minimized = false,
   title,
   reason,
   allowUnavailable = false,
+  onMinimizedChange,
   onClose,
   onStatusChange,
 }: RemoteBrowserModalProps) {
@@ -48,12 +66,16 @@ export default function RemoteBrowserModal({
   const { privacyMode, togglePrivacyMode } = usePrivacy()
   const [reloadKey, setReloadKey] = useState(0)
   const [fullscreen, setFullscreen] = useState(false)
+  const [customSize, setCustomSize] = useState<{ width: number; height: number } | null>(null)
+  const [resizing, setResizing] = useState(false)
   const [stoppingStream, setStoppingStream] = useState(false)
   const [recheckingStatus, setRecheckingStatus] = useState(false)
   const [stopError, setStopError] = useState<string | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const restoreButtonRef = useRef<HTMLButtonElement | null>(null)
   const iframeKeyCleanupRef = useRef<(() => void) | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
   const mountedRef = useRef(true)
   const authPhaseRef = useRef(authPhase)
   const skipNextCloseSyncRef = useRef(false)
@@ -69,11 +91,14 @@ export default function RemoteBrowserModal({
   const canStream = Boolean(open && status?.available && status.viewerUrl)
   const showUnavailableNotice = Boolean(open && allowUnavailable && !canStream && isRemoteBrowserDegraded(status))
   const modalVisible = canStream || showUnavailableNotice
+  const interactiveModalOpen = (canStream && !minimized) || showUnavailableNotice
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      resizeCleanupRef.current?.()
+      resizeCleanupRef.current = null
     }
   }, [])
 
@@ -94,10 +119,18 @@ export default function RemoteBrowserModal({
     }
   }, [])
 
-  // 同源 noVNC iframe 获得焦点时，复用全局快捷键判定确保 Alt + P / macOS Option + P 立即触发隐私遮蔽并过滤长按重复事件
+  // 同源 noVNC iframe 加载后：1）修复 noVNC 1.0.0 在 Windows DPI 缩放下的 1px 假滚动条；2）绑定 Alt + P 隐私快捷键
   const bindIframeKeyListener = useCallback(() => {
     detachIframeKeyListener()
     try {
+      const doc = iframeRef.current?.contentDocument
+      if (doc?.head && !doc.getElementById('zeqi-novnc-fit')) {
+        const style = doc.createElement('style')
+        style.id = 'zeqi-novnc-fit'
+        // 仅隐藏外层 _screen 的子像素假滚动条，不改 <canvas> 自身宽高，确保鼠标与滑块拖拽坐标 100% 精准
+        style.textContent = 'html, body, #noVNC_container, #noVNC_container > div { overflow: hidden !important; }'
+        doc.head.appendChild(style)
+      }
       const win = iframeRef.current?.contentWindow
       if (!win) return
       const onIframeKeyDown = (event: KeyboardEvent) => {
@@ -130,6 +163,46 @@ export default function RemoteBrowserModal({
     }
   }, [detachIframeKeyListener])
 
+  // 拖拽右边缘 / 底边缘 / 右下角手柄自由缩放画布窗口（因窗口居中，按 2x 位移让边缘紧贴光标）
+  const startWindowResize = useCallback((direction: ResizeDirection, event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !panelRef.current) return
+    event.preventDefault()
+    event.stopPropagation()
+
+    const rect = panelRef.current.getBoundingClientRect()
+    const startX = event.clientX
+    const startY = event.clientY
+    const startW = rect.width
+    const startH = rect.height
+
+    setFullscreen(false)
+    setResizing(true)
+
+    const onPointerMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX
+      const dy = moveEvent.clientY - startY
+      const nextW = direction === 'bottom' ? startW : startW + dx * 2
+      const nextH = direction === 'right' ? startH : startH + dy * 2
+      setCustomSize(clampModalSize(nextW, nextH))
+    }
+
+    const stopResize = () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', stopResize)
+      window.removeEventListener('pointercancel', stopResize)
+      resizeCleanupRef.current = null
+      if (mountedRef.current) {
+        setResizing(false)
+      }
+    }
+
+    resizeCleanupRef.current?.()
+    resizeCleanupRef.current = stopResize
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', stopResize)
+    window.addEventListener('pointercancel', stopResize)
+  }, [])
+
   useEffect(() => {
     if (!canStream) {
       detachIframeKeyListener()
@@ -145,26 +218,28 @@ export default function RemoteBrowserModal({
     }
   }, [open, status, canStream, showUnavailableNotice, onClose])
 
-  // 开启隐私模式时强制将焦点移出 noVNC iframe，杜绝盲打透传至远程 Chromium 且恢复 Escape 关窗
+  // 开启隐私模式或临时收起时强制将焦点移出 noVNC iframe，杜绝盲打透传至远程 Chromium
   useEffect(() => {
-    if (!canStream || !privacyMode) return
+    if (!canStream || (!privacyMode && !minimized)) return
     try {
       iframeRef.current?.blur()
     } catch {
       // 忽略焦点异常
     }
-    restoreButtonRef.current?.focus()
-  }, [canStream, privacyMode])
+    if (privacyMode && !minimized) {
+      restoreButtonRef.current?.focus()
+    }
+  }, [canStream, privacyMode, minimized])
 
-  // 弹窗可见期间锁定页面背景滚动（防止手机触屏或长页面穿透滚动）
+  // 仅在弹窗展开可见期间锁定页面背景滚动；临时收起时释放主页面滚动与点击
   useEffect(() => {
-    if (!modalVisible || typeof document === 'undefined') return
+    if (!interactiveModalOpen || typeof document === 'undefined') return
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     return () => {
       document.body.style.overflow = prevOverflow
     }
-  }, [modalVisible])
+  }, [interactiveModalOpen])
 
   // 弹窗打开建连后及关闭时刷新侧栏投屏状态徽标（「按需」<->「投屏中」）；锁屏/卸载或已手动停流时跳过避免 401 重入与重复请求
   useEffect(() => {
@@ -191,9 +266,9 @@ export default function RemoteBrowserModal({
     }
   }, [open, authPhase, onClose])
 
-  // Escape 关闭弹窗（捕获阶段阻断冒泡，避免同时关闭下方的岗位抽屉或新手引导弹窗）
+  // Escape 关闭展开态弹窗（收起态不拦截主页面 Escape）
   useEffect(() => {
-    if (!modalVisible) return
+    if (!interactiveModalOpen) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -203,7 +278,7 @@ export default function RemoteBrowserModal({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [modalVisible, onClose])
+  }, [interactiveModalOpen, onClose])
 
   const handleRecheckStatus = useCallback(async () => {
     if (recheckingStatus) return
@@ -347,162 +422,264 @@ export default function RemoteBrowserModal({
   const idleMinutes = status.idleTimeoutMinutes || 15
   const sep = status.viewerUrl.includes('?') ? '&' : '?'
   const iframeSrc = `${status.viewerUrl}${sep}_r=${reloadKey}`
+  const panelStyle = !fullscreen && customSize
+    ? {
+        width: `${customSize.width}px`,
+        height: `${customSize.height}px`,
+        maxWidth: 'calc(100vw - 1.5rem)',
+        maxHeight: 'calc(100vh - 1.5rem)',
+      }
+    : undefined
 
   return createPortal(
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={title || '远程浏览器扫码画布'}
-      className="fixed inset-0 z-[10055] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-2 sm:p-4 overscroll-contain"
-    >
+    <>
       <div
-        className={`flex flex-col overflow-hidden rounded-2xl border border-slate-200/80 dark:border-white/15 bg-white dark:bg-[#111622] shadow-2xl transition-all overscroll-contain ${
-          fullscreen ? 'h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]' : 'h-[min(86vh,860px)] w-[min(96vw,1280px)]'
-        }`}
+        role={minimized ? undefined : 'dialog'}
+        aria-modal={minimized ? undefined : true}
+        aria-hidden={minimized ? true : undefined}
+        aria-label={title || '远程浏览器扫码画布'}
+        className={
+          minimized
+            ? 'fixed inset-0 -z-10 flex items-center justify-center p-2 sm:p-4 opacity-0 invisible pointer-events-none select-none'
+            : 'fixed inset-0 z-[10055] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-2 sm:p-4 overscroll-contain'
+        }
       >
-        {/* 顶部工具栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/90 dark:bg-[#161c2a] px-4 py-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-primary">
-              <MonitorPlay className="h-4 w-4" />
-            </span>
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-sm font-semibold text-foreground truncate">
-                  {title || '远程浏览器扫码画布'}
-                </h2>
-                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-                  <ShieldCheck className="h-3 w-3" />
-                  单端口认证隧道
-                </span>
-              </div>
-              <p className="text-[11px] text-muted-foreground truncate">
-                {reason || `支持电脑鼠标与手机触屏完成扫码登录或滑块验证；关闭画布不中断后台抓岗，闲置 ${idleMinutes} 分钟自动停止投屏`}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={togglePrivacyMode}
-              className={`h-7 px-2.5 text-xs ${
-                privacyMode ? 'border-amber-500/45 bg-amber-500/12 text-amber-700 dark:text-amber-300' : ''
-              }`}
-              title="一键隐私遮蔽（快捷键 Alt + P / Option + P）"
-            >
-              {privacyMode ? <EyeOff className="h-3.5 w-3.5 mr-1" /> : <Eye className="h-3.5 w-3.5 mr-1" />}
-              {privacyMode ? '恢复画面' : '隐私遮蔽'}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => setReloadKey((k) => k + 1)}
-              className="h-7 px-2.5 text-xs"
-            >
-              <RefreshCw className="h-3.5 w-3.5 mr-1" />
-              重连画布
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={stoppingStream}
-              onClick={() => void handleStopStreamAndClose()}
-              className="h-7 px-2.5 text-xs"
-              title="立即停止投屏进程（不影响后台正在运行的抓岗任务）"
-            >
-              <PowerOff className="h-3.5 w-3.5 mr-1" />
-              停止投屏
-            </Button>
-            <button
-              type="button"
-              onClick={() => setFullscreen((f) => !f)}
-              aria-label={fullscreen ? '退出全屏' : '全屏画布'}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
-            >
-              {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭远程画布"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-
-        {stopError && (
-          <div
-            role="alert"
-            className="flex items-center justify-between gap-2 border-b border-rose-500/25 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
-          >
-            <span className="inline-flex items-center gap-1.5 min-w-0">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{stopError}</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => setStopError(null)}
-              className="shrink-0 text-[11px] font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
-            >
-              忽略
-            </button>
-          </div>
-        )}
-
-        {/* 画布主体（接入全局 Alt + P 隐私遮蔽，开启时彻底隐藏并失焦） */}
-        <div className="relative flex-1 bg-slate-950 overflow-hidden">
-          <iframe
-            ref={iframeRef}
-            key={reloadKey}
-            src={iframeSrc}
-            onLoad={bindIframeKeyListener}
-            title="择栖远程浏览器画布"
-            tabIndex={privacyMode ? -1 : 0}
-            aria-hidden={privacyMode}
-            className={`h-full w-full border-0 transition-opacity duration-150 ${
-              privacyMode ? 'privacy-mask-strong opacity-0 invisible pointer-events-none select-none' : ''
-            }`}
-            allow="clipboard-read; clipboard-write"
-          />
-
-          {privacyMode && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-slate-950 px-6 text-center text-white"
-            >
-              <span className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/20 text-amber-300 border border-amber-400/30">
-                <EyeOff className="h-6 w-6" />
+        <div
+          ref={panelRef}
+          style={panelStyle}
+          className={`relative flex flex-col overflow-hidden rounded-2xl border border-slate-200/80 dark:border-white/15 bg-white dark:bg-[#111622] shadow-2xl overscroll-contain ${
+            resizing ? 'select-none' : 'transition-all'
+          } ${
+            fullscreen
+              ? 'h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]'
+              : customSize
+              ? ''
+              : 'h-[min(86vh,860px)] w-[min(96vw,1280px)]'
+          }`}
+        >
+          {/* 顶部工具栏 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/90 dark:bg-[#161c2a] px-4 py-2.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/12 text-primary">
+                <MonitorPlay className="h-4 w-4" />
               </span>
-              <div className="space-y-1 max-w-md">
-                <div className="text-sm font-semibold">隐私演示模式已开启 · 远程浏览器画面已遮蔽</div>
-                <p className="text-xs text-slate-300 leading-5">
-                  为防止屏幕共享或录屏泄露招聘账号、简历与沟通记录，画布已彻底隐藏并锁定键盘输入。按{' '}
-                  <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[11px]">Alt + P</kbd> 或点击下方按钮可立即恢复画面。
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-foreground truncate">
+                    {title || '远程浏览器扫码画布'}
+                  </h2>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <ShieldCheck className="h-3 w-3" />
+                    单端口认证隧道
+                  </span>
+                </div>
+                <p className="text-[11px] text-muted-foreground truncate">
+                  {reason || `可拖拽右下角自由调大小；点「收起」缩到右下角随时秒开，关窗不中断抓岗，闲置 ${idleMinutes} 分钟自动停流`}
                 </p>
               </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
               <Button
-                ref={restoreButtonRef}
                 type="button"
                 size="sm"
                 variant="outline"
                 onClick={togglePrivacyMode}
-                className="border-white/25 bg-white/10 text-white hover:bg-white/20 text-xs"
+                className={`h-7 px-2.5 text-xs ${
+                  privacyMode ? 'border-amber-500/45 bg-amber-500/12 text-amber-700 dark:text-amber-300' : ''
+                }`}
+                title="一键隐私遮蔽（快捷键 Alt + P / Option + P）"
               >
-                暂时关闭隐私遮蔽并恢复画布
+                {privacyMode ? <EyeOff className="h-3.5 w-3.5 mr-1" /> : <Eye className="h-3.5 w-3.5 mr-1" />}
+                {privacyMode ? '恢复画面' : '隐私遮蔽'}
               </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setReloadKey((k) => k + 1)}
+                className="h-7 px-2.5 text-xs"
+                title="重新连接远程画布隧道"
+              >
+                <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                重连
+              </Button>
+              {onMinimizedChange && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onMinimizedChange(true)}
+                  className="h-7 px-2.5 text-xs border-primary/35 text-primary hover:bg-primary/10"
+                  title="临时收起到右下角悬浮条（保持画布热连接，随时 0 秒展开）"
+                >
+                  <Minus className="h-3.5 w-3.5 mr-1" />
+                  收起
+                </Button>
+              )}
+              <button
+                type="button"
+                disabled={stoppingStream}
+                onClick={() => void handleStopStreamAndClose()}
+                aria-label="停止投屏并关闭"
+                title="立即停止容器投屏进程释放资源（不影响后台抓岗任务；平时只需点「收起」或「×」）"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <PowerOff className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setFullscreen((f) => !f)}
+                aria-label={fullscreen ? '退出全屏' : '全屏画布'}
+                title={fullscreen ? '退出全屏' : '全屏画布'}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+              >
+                {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭远程画布"
+                title="关闭画布窗口（释放前端带宽，后台抓岗不受影响，容器投屏待命 15 分钟）"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
+          </div>
+
+          {stopError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 border-b border-rose-500/25 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-300"
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{stopError}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setStopError(null)}
+                className="shrink-0 text-[11px] font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+              >
+                忽略
+              </button>
+            </div>
+          )}
+
+          {/* 画布主体（接入全局 Alt + P 隐私遮蔽，开启时彻底隐藏并失焦） */}
+          <div className="relative flex-1 bg-slate-950 overflow-hidden">
+            <iframe
+              ref={iframeRef}
+              key={reloadKey}
+              src={iframeSrc}
+              onLoad={bindIframeKeyListener}
+              title="择栖远程浏览器画布"
+              tabIndex={privacyMode || minimized ? -1 : 0}
+              aria-hidden={privacyMode || minimized}
+              className={`h-full w-full border-0 transition-opacity duration-150 ${
+                privacyMode ? 'privacy-mask-strong opacity-0 invisible pointer-events-none select-none' : ''
+              }`}
+              allow="clipboard-read; clipboard-write"
+            />
+
+            {/* 拖拽缩放期间覆盖透明捕获层，防止 iframe 吞掉 pointermove 事件 */}
+            {resizing && <div className="absolute inset-0 z-30 cursor-nwse-resize" />}
+
+            {privacyMode && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-slate-950 px-6 text-center text-white"
+              >
+                <span className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/20 text-amber-300 border border-amber-400/30">
+                  <EyeOff className="h-6 w-6" />
+                </span>
+                <div className="space-y-1 max-w-md">
+                  <div className="text-sm font-semibold">隐私演示模式已开启 · 远程浏览器画面已遮蔽</div>
+                  <p className="text-xs text-slate-300 leading-5">
+                    为防止屏幕共享或录屏泄露招聘账号、简历与沟通记录，画布已彻底隐藏并锁定键盘输入。按{' '}
+                    <kbd className="rounded bg-white/15 px-1.5 py-0.5 font-mono text-[11px]">Alt + P</kbd> 或点击下方按钮可立即恢复画面。
+                  </p>
+                </div>
+                <Button
+                  ref={restoreButtonRef}
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={togglePrivacyMode}
+                  className="border-white/25 bg-white/10 text-white hover:bg-white/20 text-xs"
+                >
+                  暂时关闭隐私遮蔽并恢复画布
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {/* 自由缩放拖拽手柄（非全屏、展开态生效；双击右下角一键恢复默认尺寸） */}
+          {!fullscreen && !minimized && (
+            <>
+              <div
+                role="presentation"
+                onPointerDown={(e) => startWindowResize('right', e)}
+                className="absolute top-12 bottom-4 right-0 z-30 w-1.5 cursor-ew-resize hover:bg-primary/25 transition-colors"
+                title="左右拖拽调整画布宽度"
+              />
+              <div
+                role="presentation"
+                onPointerDown={(e) => startWindowResize('bottom', e)}
+                className="absolute left-4 right-4 bottom-0 z-30 h-1.5 cursor-ns-resize hover:bg-primary/25 transition-colors"
+                title="上下拖拽调整画布高度"
+              />
+              <div
+                role="presentation"
+                onPointerDown={(e) => startWindowResize('corner', e)}
+                onDoubleClick={() => setCustomSize(null)}
+                className="absolute right-0 bottom-0 z-40 h-5 w-5 cursor-nwse-resize flex items-end justify-end p-1 group"
+                title="拖拽自由调整画布大小（双击恢复默认比例）"
+              >
+                <span className="block h-2.5 w-2.5 rounded-br border-r-2 border-b-2 border-slate-400/75 group-hover:border-primary transition-colors" />
+              </div>
+            </>
           )}
         </div>
       </div>
-    </div>,
+
+      {/* 临时收起态右下角悬浮胶囊（保持热连接，点击 0 秒展开） */}
+      {minimized && (
+        <div
+          role="region"
+          aria-label="已收起的远程浏览器画布"
+          className="fixed bottom-5 right-5 z-[10045] flex items-center gap-2 rounded-2xl border border-primary/35 bg-white/95 dark:bg-[#161c2a]/95 px-3.5 py-2 shadow-xl backdrop-blur-md"
+        >
+          <span className="relative flex h-2 w-2 shrink-0">
+            <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${privacyMode ? 'bg-amber-400' : 'bg-emerald-400'}`} />
+            <span className={`relative inline-flex h-2 w-2 rounded-full ${privacyMode ? 'bg-amber-500' : 'bg-emerald-500'}`} />
+          </span>
+          <MonitorPlay className="h-4 w-4 text-primary shrink-0" />
+          <span className="text-xs font-medium text-foreground max-w-[160px] truncate">
+            {privacyMode ? '远程画布 · 已隐私遮蔽' : title || '远程画布 · 保持中'}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => onMinimizedChange?.(false)}
+            className="h-7 px-2.5 text-xs ml-1"
+          >
+            展开画布
+          </Button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭远程画布"
+            title="关闭画布窗口（不影响后台抓岗，容器投屏待命 15 分钟）"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </>,
     document.body
   )
 }
@@ -521,6 +698,7 @@ export function RemoteBrowserModalHost({
   const [open, setOpen] = useState(false)
   const [meta, setMeta] = useState<OpenRemoteBrowserDetail>({})
   const [prevAuthPhase, setPrevAuthPhase] = useState(authPhase)
+  const [minimized, setMinimized] = useState(false)
   const activeTokenRef = useRef<string | undefined>(undefined)
   const pendingOpenSeqRef = useRef(0)
   const mountedRef = useRef(true)
@@ -530,8 +708,9 @@ export function RemoteBrowserModalHost({
 
   if (prevAuthPhase !== authPhase) {
     setPrevAuthPhase(authPhase)
-    if (authPhase !== 'unlocked' && open) {
-      setOpen(false)
+    if (authPhase !== 'unlocked') {
+      if (open) setOpen(false)
+      if (minimized) setMinimized(false)
     }
   }
 
@@ -559,6 +738,7 @@ export function RemoteBrowserModalHost({
   const handleClose = useCallback(() => {
     pendingOpenSeqRef.current += 1
     activeTokenRef.current = undefined
+    setMinimized(false)
     setOpen(false)
   }, [])
 
@@ -573,6 +753,7 @@ export function RemoteBrowserModalHost({
           detail.handled = true
           activeTokenRef.current = detail.token
           setMeta(detail)
+          setMinimized(false)
           setOpen(true)
         }
         return
@@ -592,6 +773,7 @@ export function RemoteBrowserModalHost({
           const canOpenFresh = fresh.available || Boolean(detail.allowUnavailable && isRemoteBrowserDegraded(fresh))
           if (canOpenFresh) {
             setMeta(detail)
+            setMinimized(false)
             setOpen(true)
           } else {
             activeTokenRef.current = undefined
@@ -607,6 +789,7 @@ export function RemoteBrowserModalHost({
       }
       pendingOpenSeqRef.current += 1
       activeTokenRef.current = undefined
+      setMinimized(false)
       setOpen(false)
     }
     window.addEventListener(OPEN_REMOTE_BROWSER_EVENT, onOpenEvent)
@@ -621,9 +804,11 @@ export function RemoteBrowserModalHost({
     <RemoteBrowserModal
       status={status}
       open={open}
+      minimized={minimized}
       title={meta.title}
       reason={meta.reason}
       allowUnavailable={Boolean(meta.allowUnavailable)}
+      onMinimizedChange={setMinimized}
       onClose={handleClose}
       onStatusChange={onStatusChange}
     />
