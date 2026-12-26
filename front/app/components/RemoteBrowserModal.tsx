@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { AlertCircle, AlertTriangle, Eye, EyeOff, Maximize2, Minimize2, Minus, MonitorPlay, PowerOff, RefreshCw, Settings2, ShieldCheck, X } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Eye, EyeOff, Loader2, Maximize2, Minimize2, Minus, MonitorPlay, Play, PowerOff, RefreshCw, Settings2, ShieldCheck, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
 import { isPrivacyShortcutEvent, usePrivacy } from '@/app/components/PrivacyProvider'
@@ -15,6 +15,7 @@ import {
   type RemoteBrowserStatusDto,
   fetchRemoteBrowserStatus,
   isRemoteBrowserDegraded,
+  launchRemoteBrowserWindow,
   stopRemoteBrowserStream,
 } from '@/lib/remote-browser'
 
@@ -70,7 +71,19 @@ export default function RemoteBrowserModal({
   const [resizing, setResizing] = useState(false)
   const [stoppingStream, setStoppingStream] = useState(false)
   const [recheckingStatus, setRecheckingStatus] = useState(false)
+  const [launchingBrowser, setLaunchingBrowser] = useState(false)
+  const [launchError, setLaunchError] = useState<string | null>(null)
+  const [standbyDismissed, setStandbyDismissed] = useState(false)
+  const [prevOpen, setPrevOpen] = useState(open)
   const [stopError, setStopError] = useState<string | null>(null)
+
+  if (prevOpen !== open) {
+    setPrevOpen(open)
+    if (!open) {
+      setStandbyDismissed(false)
+      setLaunchError(null)
+    }
+  }
   const panelRef = useRef<HTMLDivElement | null>(null)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const restoreButtonRef = useRef<HTMLButtonElement | null>(null)
@@ -128,9 +141,11 @@ export default function RemoteBrowserModal({
         const style = doc.createElement('style')
         style.id = 'zeqi-novnc-fit'
         // 1) 隐藏外层 _screen 在 Windows DPI 缩放下的 1px 子像素假滚动条（不改 <canvas> 宽高以保持键鼠坐标精准）；
-        // 2) 重置 noVNC 1.0.0 base.css 自带的 #noVNC_container { border-bottom-right-radius: 800px 600px }，避免 overflow:hidden 裁出右下角大弧形黑边。
+        // 2) 重置 noVNC 1.0.0 base.css 自带的 #noVNC_container { border-bottom-right-radius: 800px 600px }，避免 overflow:hidden 裁出右下角大弧形黑边；
+        // 3) 隐藏正常连接态的繁体「未加密連線到 容器ID」提示条，保留 warn/error 真实异常报错条。
         style.textContent =
-          'html, body, #noVNC_container, #noVNC_container > div { overflow: hidden !important; border-radius: 0 !important; background-color: #020617 !important; }'
+          'html, body, #noVNC_container, #noVNC_container > div { overflow: hidden !important; border-radius: 0 !important; background-color: #020617 !important; } ' +
+          '#noVNC_status.noVNC_status_normal { display: none !important; }'
         doc.head.appendChild(style)
       }
       const win = iframeRef.current?.contentWindow
@@ -281,6 +296,37 @@ export default function RemoteBrowserModal({
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [interactiveModalOpen, onClose])
+
+  // 浏览器处于按需待命（browserRunning === false）且画布展开时，每 2 秒温和复查状态：
+  // 若用户通过某平台「去登录」正在启动浏览器，拉起完成后浮卡自动消散、停止轮询。
+  const showStandbyOverlay = Boolean(
+    canStream && !minimized && !privacyMode && status?.browserRunning === false && !standbyDismissed
+  )
+
+  useEffect(() => {
+    if (!showStandbyOverlay) return
+    const interval = window.setInterval(() => {
+      void syncRemoteStatus()
+    }, 2000)
+    return () => window.clearInterval(interval)
+  }, [showStandbyOverlay, syncRemoteStatus])
+
+  const handleLaunchBrowser = useCallback(async () => {
+    if (launchingBrowser) return
+    setLaunchingBrowser(true)
+    setLaunchError(null)
+    try {
+      const result = await launchRemoteBrowserWindow()
+      await syncRemoteStatus()
+      if (!result.ok && mountedRef.current) {
+        setLaunchError(result.message || '打开内置浏览器未成功，请稍后重试')
+      }
+    } finally {
+      if (mountedRef.current) {
+        setLaunchingBrowser(false)
+      }
+    }
+  }, [launchingBrowser, syncRemoteStatus])
 
   const handleRecheckStatus = useCallback(async () => {
     if (recheckingStatus) return
@@ -592,6 +638,67 @@ export default function RemoteBrowserModal({
 
             {/* 拖拽缩放期间覆盖透明捕获层，防止 iframe 吞掉 pointermove 事件 */}
             {resizing && <div className="absolute inset-0 z-30 cursor-nwse-resize" />}
+
+            {/* 内置浏览器按需待命引导浮卡：避免初次打开空画布看到纯黑屏误以为断连 */}
+            {showStandbyOverlay && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute inset-0 z-10 flex items-center justify-center bg-slate-950/70 backdrop-blur-[2px] px-6"
+              >
+                <div className="w-full max-w-md rounded-2xl border border-white/15 bg-slate-900/95 px-6 py-5 text-center text-white shadow-2xl">
+                  <span className="mx-auto inline-flex h-11 w-11 items-center justify-center rounded-2xl border border-emerald-400/30 bg-emerald-500/15 text-emerald-300">
+                    {launchingBrowser ? (
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    ) : (
+                      <MonitorPlay className="h-5 w-5" />
+                    )}
+                  </span>
+                  <div className="mt-3 text-sm font-semibold">
+                    {launchingBrowser
+                      ? '正在启动容器内置浏览器...'
+                      : reason
+                      ? '画布隧道已连接 · 正在等待浏览器窗口就绪'
+                      : '画布隧道已连接 · 内置浏览器按需待命中'}
+                  </div>
+                  <p className="mt-1.5 text-xs leading-5 text-slate-300">
+                    {reason
+                      ? '容器正在拉起开源 Chromium 窗口（通常需 3–8 秒），就绪后本提示会自动消失；如久未弹出可点下方按钮手动打开。'
+                      : '为节省容器内存，内置开源 Chromium 平时处于按需待命状态，点击各平台「去登录 / 开始采集」时会自动打开；您也可以先手动打开专用窗口。'}
+                  </p>
+                  {launchError && (
+                    <div className="mt-3 rounded-lg border border-rose-400/35 bg-rose-500/15 px-3 py-1.5 text-[11.5px] text-rose-200">
+                      {launchError}
+                    </div>
+                  )}
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={launchingBrowser}
+                      onClick={() => void handleLaunchBrowser()}
+                      className="h-8 px-3.5 text-xs"
+                    >
+                      {launchingBrowser ? (
+                        <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                      ) : (
+                        <Play className="h-3.5 w-3.5 mr-1.5" />
+                      )}
+                      {launchingBrowser ? '启动中...' : '立即打开浏览器窗口'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setStandbyDismissed(true)}
+                      className="h-8 border-white/20 bg-white/5 px-3 text-xs text-slate-200 hover:bg-white/15 hover:text-white"
+                    >
+                      查看原始画面
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {privacyMode && (
               <div

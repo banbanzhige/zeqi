@@ -85,6 +85,32 @@ test('stopRemoteBrowserStream propagates HTTP status and requestOpenRemoteBrowse
   shouldThrow = true
   assert.equal(await mod.stopRemoteBrowserStream(), false)
 
+  // launchRemoteBrowserWindow 透传成功/失败消息
+  shouldThrow = false
+  nextStatus = 200
+  const mod2 = loadTsModule(
+    '../lib/remote-browser.ts',
+    { '@/lib/api': { API_BASE: 'http://127.0.0.1:9527' } },
+    {
+      window: mockWin,
+      CustomEvent: FakeCustomEvent,
+      fetch: async () => ({
+        ok: nextStatus >= 200 && nextStatus < 300,
+        status: nextStatus,
+        json: async () => (nextStatus === 200
+          ? { success: true, browserRunning: true, message: '已打开择栖专用浏览器窗口' }
+          : { success: false, message: '虚拟显示未就绪' }),
+      }),
+    }
+  )
+  const launchOk = await mod2.launchRemoteBrowserWindow()
+  assert.equal(launchOk.ok, true)
+  assert.equal(launchOk.message, '已打开择栖专用浏览器窗口')
+  nextStatus = 503
+  const launchFail = await mod2.launchRemoteBrowserWindow()
+  assert.equal(launchFail.ok, false)
+  assert.equal(launchFail.message, '虚拟显示未就绪')
+
   // 未接管时返回 false，接管后同步返回 true
   assert.equal(mod.requestOpenRemoteBrowser({ token: 't1' }), false)
   mockWin.addEventListener(mod.OPEN_REMOTE_BROWSER_EVENT, (ev) => {
@@ -162,6 +188,7 @@ test('RemoteBrowserModalHost ignores stale cancelled status callback so it canno
         CLOSE_REMOTE_BROWSER_EVENT: 'zeqi:close-remote-browser',
         fetchRemoteBrowserStatus: () => new Promise((resolve) => deferredResolvers.push(resolve)),
         isRemoteBrowserDegraded: (s) => Boolean(s && s.enabled && s.runMode === 'SERVER' && !s.available),
+        launchRemoteBrowserWindow: async () => ({ ok: true }),
         stopRemoteBrowserStream: async () => true,
       },
     },

@@ -466,6 +466,19 @@ class RemoteBrowserSecurityTest {
         assertEquals(true, snapReady.get("displayReady"));
         assertNotNull(snapReady.get("viewerUrl"));
         assertEquals(RemoteBrowserWebSocketEndpoint.WS_PATH, snapReady.get("wsPath"));
+
+        // 4. RemoteBrowserController status 接口透出 browserRunning 字段，且未启用远程画布时 launch-browser 返回 404
+        RemoteBrowserController readyCtrl = new RemoteBrowserController(props, manager);
+        var statusResp = readyCtrl.status();
+        assertEquals(HttpStatus.OK, statusResp.getStatusCode());
+        assertEquals(false, statusResp.getBody().get("browserRunning"));
+
+        ZeQiRuntimeProperties disabledProps = serverProps(tempDir.resolve("disabled"), false);
+        RemoteBrowserController disabledCtrl = new RemoteBrowserController(
+                disabledProps, new RemoteBrowserProcessManager(disabledProps, Clock.systemUTC(), 2, () -> true));
+        MockHttpServletRequest launchReq = new MockHttpServletRequest("POST", "/api/remote-browser/launch-browser");
+        launchReq.setRemoteAddr("127.0.0.1");
+        assertEquals(HttpStatus.NOT_FOUND, disabledCtrl.launchBrowser(launchReq).getStatusCode());
     }
 
     @Test

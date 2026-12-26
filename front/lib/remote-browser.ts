@@ -9,6 +9,7 @@ export interface RemoteBrowserStatusDto {
   runMode: string
   streamingActive: boolean
   activeConnections: number
+  browserRunning?: boolean
   idleTimeoutMinutes: number
   screenResolution?: string
   sandboxDisabled?: boolean
@@ -91,5 +92,22 @@ export async function stopRemoteBrowserStream(): Promise<boolean> {
     return res.ok
   } catch {
     return false
+  }
+}
+
+export async function launchRemoteBrowserWindow(): Promise<{ ok: boolean; message?: string }> {
+  try {
+    const res = await fetch(`${API_BASE}/api/remote-browser/launch-browser`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'X-ZeQi-Request': '1' },
+    })
+    const data = await res.json().catch(() => null)
+    return {
+      ok: Boolean(res.ok && data?.success !== false),
+      message: typeof data?.message === 'string' ? data.message : undefined,
+    }
+  } catch {
+    return { ok: false, message: '无法连接后端服务，请检查容器运行状态后重试' }
   }
 }
