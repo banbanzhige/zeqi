@@ -91,4 +91,109 @@ test('stopRemoteBrowserStream propagates HTTP status and requestOpenRemoteBrowse
     ev.detail.handled = true
   })
   assert.equal(mod.requestOpenRemoteBrowser({ token: 't2' }), true)
+
+  // 侧栏入口与故障降级判定：仅 SERVER 已启用但不可用时进入降级提示，DESKTOP 与未启用模式不展示
+  assert.equal(mod.shouldShowRemoteBrowserEntry(null), false)
+  assert.equal(mod.shouldShowRemoteBrowserEntry({ enabled: false, available: false, runMode: 'SERVER' }), false)
+  assert.equal(mod.shouldShowRemoteBrowserEntry({ enabled: true, available: false, runMode: 'DESKTOP' }), false)
+  assert.equal(mod.shouldShowRemoteBrowserEntry({ enabled: true, available: false, runMode: 'SERVER', displayReady: false }), true)
+  assert.equal(mod.isRemoteBrowserDegraded({ enabled: true, available: false, runMode: 'SERVER', displayReady: false }), true)
+  assert.equal(mod.shouldShowRemoteBrowserEntry({ enabled: true, available: true, runMode: 'SERVER', displayReady: true }), true)
+  assert.equal(mod.isRemoteBrowserDegraded({ enabled: true, available: true, runMode: 'SERVER', displayReady: true }), false)
+})
+
+test('RemoteBrowserModalHost ignores stale cancelled status callback so it cannot overwrite newer canvas state', async () => {
+  const listeners = new Map()
+  const mockWin = {
+    addEventListener(name, fn) {
+      listeners.set(name, fn)
+    },
+    removeEventListener(name, fn) {
+      if (listeners.get(name) === fn) listeners.delete(name)
+    },
+    dispatchEvent(event) {
+      const fn = listeners.get(event.type)
+      if (fn) fn(event)
+      return true
+    },
+  }
+  const deferredResolvers = []
+  const stateValues = []
+  const refs = []
+  const effects = []
+  let stateIdx = 0
+  let refIdx = 0
+
+  const reactMock = {
+    useState(initial) {
+      const idx = stateIdx++
+      if (stateValues.length <= idx) stateValues.push(initial)
+      return [stateValues[idx], (next) => {
+        stateValues[idx] = typeof next === 'function' ? next(stateValues[idx]) : next
+      }]
+    },
+    useRef(initial) {
+      const idx = refIdx++
+      if (refs.length <= idx) refs.push({ current: initial })
+      return refs[idx]
+    },
+    useCallback(fn) { return fn },
+    useEffect(fn) { effects.push(fn) },
+  }
+
+  const mod = loadTsModule(
+    '../app/components/RemoteBrowserModal.tsx',
+    {
+      react: reactMock,
+      'react-dom': { createPortal: (node) => node },
+      'react/jsx-runtime': { jsx: (_t, p) => p, jsxs: (_t, p) => p },
+      'next/link': { default: () => null },
+      'lucide-react': {},
+      '@/components/ui/button': { Button: () => null },
+      '@/app/components/AuthLockProvider': {
+        useAuthLock: () => ({ status: { runMode: 'SERVER' }, phase: 'unlocked' }),
+      },
+      '@/app/components/PrivacyProvider': {
+        isPrivacyShortcutEvent: () => false,
+        usePrivacy: () => ({ privacyMode: false, togglePrivacyMode: () => {} }),
+      },
+      '@/lib/remote-browser': {
+        OPEN_REMOTE_BROWSER_EVENT: 'zeqi:open-remote-browser',
+        CLOSE_REMOTE_BROWSER_EVENT: 'zeqi:close-remote-browser',
+        fetchRemoteBrowserStatus: () => new Promise((resolve) => deferredResolvers.push(resolve)),
+        isRemoteBrowserDegraded: (s) => Boolean(s && s.enabled && s.runMode === 'SERVER' && !s.available),
+        stopRemoteBrowserStream: async () => true,
+      },
+    },
+    { window: mockWin }
+  )
+
+  const statusUpdates = []
+  mod.RemoteBrowserModalHost({
+    status: null,
+    onStatusChange: (next) => statusUpdates.push(next),
+  })
+  for (const eff of effects) eff()
+
+  // 1. 请求 A 发出 -> 挂起状态查询 A
+  mockWin.dispatchEvent({ type: 'zeqi:open-remote-browser', detail: { token: 'req-A' } })
+  assert.equal(deferredResolvers.length, 1)
+
+  // 2. 请求 A 被取消
+  mockWin.dispatchEvent({ type: 'zeqi:close-remote-browser', detail: { token: 'req-A' } })
+
+  // 3. 请求 B 发出 -> 查询 B 返回可用并打开画布
+  mockWin.dispatchEvent({ type: 'zeqi:open-remote-browser', detail: { token: 'req-B' } })
+  assert.equal(deferredResolvers.length, 2)
+  deferredResolvers[1]({ available: true, enabled: true, runMode: 'SERVER', viewerUrl: '/remote-browser/vnc.html' })
+  await Promise.resolve()
+  assert.equal(statusUpdates.length, 1)
+  assert.equal(statusUpdates[0].available, true)
+  assert.equal(stateValues[0], true)
+
+  // 4. 迟到的旧查询 A 返回不可用 -> 绝不可覆盖 B 已写入的可用状态或关闭新画布
+  deferredResolvers[0]({ available: false, enabled: true, runMode: 'SERVER', viewerUrl: null })
+  await Promise.resolve()
+  assert.equal(statusUpdates.length, 1, '已取消的旧请求不得回调 onStatusChange 覆盖新状态')
+  assert.equal(stateValues[0], true, '已取消的旧请求不得关闭新打开的画布')
 })

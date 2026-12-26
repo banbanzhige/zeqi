@@ -37,7 +37,9 @@ import PresenceStatusBadge from '@/app/components/PresenceStatusBadge'
 import {
   type RemoteBrowserStatusDto,
   fetchRemoteBrowserStatus,
+  isRemoteBrowserDegraded,
   requestOpenRemoteBrowser,
+  shouldShowRemoteBrowserEntry,
 } from '@/lib/remote-browser'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
@@ -1249,31 +1251,40 @@ export default function Sidebar({
         </div>
       )}
 
-      {/* 3.5 SERVER 模式远程浏览器画布快捷入口（展开态独立一行，避免挤压底部状态/版本栏） */}
-      {mounted && !collapsed && remoteBrowserStatus?.available && (
-        <div className="shrink-0 px-2.5 pb-2">
-          <button
-            type="button"
-            onClick={() => requestOpenRemoteBrowser({ title: '远程浏览器扫码画布' })}
-            aria-label="打开远程浏览器扫码画布"
-            className="flex w-full items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/[0.08] px-3 py-2 text-xs font-medium text-primary hover:bg-primary/[0.15] transition-colors cursor-pointer"
-          >
-            <span className="flex items-center gap-2 min-w-0">
-              <MonitorPlay className="h-4 w-4 shrink-0" />
-              <span className="truncate">远程浏览器画布</span>
-            </span>
-            <span
-              className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${
-                remoteBrowserStatus.streamingActive
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-primary/12 text-primary/80'
+      {/* 3.5 SERVER 模式远程浏览器画布快捷入口（展开态独立一行；已启用但 Xvfb/noVNC 故障时保留异常入口以便点击排查） */}
+      {mounted && !collapsed && shouldShowRemoteBrowserEntry(remoteBrowserStatus) && (() => {
+        const degraded = isRemoteBrowserDegraded(remoteBrowserStatus)
+        return (
+          <div className="shrink-0 px-2.5 pb-2">
+            <button
+              type="button"
+              onClick={() => requestOpenRemoteBrowser({ title: '远程浏览器扫码画布', allowUnavailable: degraded })}
+              aria-label={degraded ? '远程浏览器画布当前异常，点击查看原因与排查建议' : '打开远程浏览器扫码画布'}
+              className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-colors cursor-pointer ${
+                degraded
+                  ? 'border-amber-500/35 bg-amber-500/[0.08] text-amber-700 dark:text-amber-300 hover:bg-amber-500/[0.15]'
+                  : 'border-primary/30 bg-primary/[0.08] text-primary hover:bg-primary/[0.15]'
               }`}
             >
-              {remoteBrowserStatus.streamingActive ? '投屏中' : '按需'}
-            </span>
-          </button>
-        </div>
-      )}
+              <span className="flex items-center gap-2 min-w-0">
+                <MonitorPlay className="h-4 w-4 shrink-0" />
+                <span className="truncate">远程浏览器画布</span>
+              </span>
+              <span
+                className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                  degraded
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : remoteBrowserStatus?.streamingActive
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-primary/12 text-primary/80'
+                }`}
+              >
+                {degraded ? '异常' : remoteBrowserStatus?.streamingActive ? '投屏中' : '按需'}
+              </span>
+            </button>
+          </div>
+        )
+      })()}
 
       {/* 4. 底部紧凑状态、版本日志入口与主题工具栏 */}
       <div
@@ -1359,21 +1370,32 @@ export default function Sidebar({
           const currentTheme = THEME_OPTIONS.find((t) => t.id === currentThemeId) || THEME_OPTIONS[0]
           return (
             <div className={collapsed ? 'flex flex-col items-center gap-1.5 shrink-0' : 'flex items-center gap-1.5 shrink-0'}>
-              {collapsed && remoteBrowserStatus?.available && (
-                <Tooltip
-                  content="打开容器内远程浏览器画布（用于扫码登录商业平台或处理滑块验证）"
-                  side="right"
-                >
-                  <button
-                    type="button"
-                    onClick={() => requestOpenRemoteBrowser({ title: '远程浏览器扫码画布' })}
-                    aria-label="打开远程浏览器扫码画布"
-                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-primary/35 bg-primary/10 text-primary hover:bg-primary/20 transition-colors cursor-pointer"
+              {collapsed && shouldShowRemoteBrowserEntry(remoteBrowserStatus) && (() => {
+                const degraded = isRemoteBrowserDegraded(remoteBrowserStatus)
+                return (
+                  <Tooltip
+                    content={
+                      degraded
+                        ? '远程浏览器画布当前异常（虚拟显示或画布组件未就绪），点击查看原因与排查建议'
+                        : '打开容器内远程浏览器画布（用于扫码登录商业平台或处理滑块验证）'
+                    }
+                    side="right"
                   >
-                    <MonitorPlay className="h-3.5 w-3.5" />
-                  </button>
-                </Tooltip>
-              )}
+                    <button
+                      type="button"
+                      onClick={() => requestOpenRemoteBrowser({ title: '远程浏览器扫码画布', allowUnavailable: degraded })}
+                      aria-label={degraded ? '远程浏览器画布当前异常，点击查看排查建议' : '打开远程浏览器扫码画布'}
+                      className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                        degraded
+                          ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                          : 'border-primary/35 bg-primary/10 text-primary hover:bg-primary/20'
+                      }`}
+                    >
+                      <MonitorPlay className="h-3.5 w-3.5" />
+                    </button>
+                  </Tooltip>
+                )
+              })()}
 
               <Tooltip
                 content={

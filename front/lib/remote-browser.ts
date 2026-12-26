@@ -20,7 +20,24 @@ export interface OpenRemoteBrowserDetail {
   token?: string
   title?: string
   reason?: string
+  /** 手动点击侧栏等显式入口时设为 true：若远程画布已启用但当前故障（如 Xvfb 异常），仍打开诊断说明弹窗而非静默无响应 */
+  allowUnavailable?: boolean
   handled?: boolean
+}
+
+/**
+ * 侧栏是否展示远程浏览器入口：除正常可用外，在 SERVER 模式已启用但运行态异常（如 Xvfb 退出）时也保留入口以便用户一键排查。
+ */
+export function shouldShowRemoteBrowserEntry(status: RemoteBrowserStatusDto | null | undefined): boolean {
+  if (!status) return false
+  return Boolean(status.available || (status.enabled && status.runMode === 'SERVER'))
+}
+
+/**
+ * 远程浏览器已配置启用，但当前因虚拟显示（Xvfb）或 noVNC 组件缺失处于不可连接故障态。
+ */
+export function isRemoteBrowserDegraded(status: RemoteBrowserStatusDto | null | undefined): boolean {
+  return Boolean(shouldShowRemoteBrowserEntry(status) && !status?.available)
 }
 
 export interface CloseRemoteBrowserDetail {

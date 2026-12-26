@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -416,6 +417,11 @@ class BrowserLauncherResolverTest {
         Path runtimeLinux = tempDir.resolve("docker-runtime");
         Path bundledLinuxChrome = createFakeFile(runtimeLinux.resolve("chrome/chrome"));
         Path explicitLinuxChrome = createFakeFile(tempDir.resolve("explicit/chromium"));
+        // 严格限定仅识别 tempDir 下的受控文件，避免在预装 Chrome/Edge 的 ubuntu-latest GitHub CI runner 上误命中宿主机路径
+        Path isolatedRoot = tempDir.toAbsolutePath().normalize();
+        Predicate<Path> isolatedExists = p -> p != null
+                && p.toAbsolutePath().normalize().startsWith(isolatedRoot)
+                && Files.isRegularFile(p);
 
         ZeQiRuntimeProperties serverProps = new ZeQiRuntimeProperties();
         serverProps.setRunMode("server");
@@ -433,7 +439,8 @@ class BrowserLauncherResolverTest {
                     legacyMode,
                     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
                     "Linux",
-                    Map.of()
+                    Map.of(),
+                    isolatedExists
             );
             assertEquals(1, candidates.size(), "SERVER 模式下 " + legacyMode + " 应回退到容器内置 Chromium");
             assertEquals(BrowserLauncherResolver.BrowserSource.BUNDLED_CHROME, candidates.get(0).source());
@@ -447,7 +454,8 @@ class BrowserLauncherResolverTest {
                 BrowserLauncherResolver.BrowserEngineMode.SYSTEM_CHROME,
                 "",
                 "Linux",
-                Map.of()
+                Map.of(),
+                isolatedExists
         );
         assertEquals(1, withExplicit.size());
         assertEquals(BrowserLauncherResolver.BrowserSource.EXPLICIT, withExplicit.get(0).source());
@@ -458,15 +466,16 @@ class BrowserLauncherResolverTest {
         desktopProps.setRunMode("desktop");
         desktopProps.setRuntimeDir(runtimeLinux.toString());
         assertTrue(BrowserLauncherResolver.resolveBrowserCandidates(
-                desktopProps, BrowserLauncherResolver.BrowserEngineMode.SYSTEM_CHROME, "", "Linux", Map.of()).isEmpty());
+                desktopProps, BrowserLauncherResolver.BrowserEngineMode.SYSTEM_CHROME, "", "Linux", Map.of(), isolatedExists).isEmpty());
         assertTrue(BrowserLauncherResolver.resolveBrowserCandidates(
-                desktopProps, BrowserLauncherResolver.BrowserEngineMode.SYSTEM_EDGE, "", "Linux", Map.of()).isEmpty());
+                desktopProps, BrowserLauncherResolver.BrowserEngineMode.SYSTEM_EDGE, "", "Linux", Map.of(), isolatedExists).isEmpty());
         assertTrue(BrowserLauncherResolver.resolveBrowserCandidates(
                 desktopProps,
                 BrowserLauncherResolver.BrowserEngineMode.CUSTOM,
                 "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
                 "Linux",
-                Map.of()
+                Map.of(),
+                isolatedExists
         ).isEmpty());
     }
 

@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * 跨平台浏览器与 Patchright 运行时解析器。
@@ -258,8 +259,20 @@ public final class BrowserLauncherResolver {
             String osName,
             Map<String, String> env
     ) {
+        return resolveBrowserCandidates(props, mode, customPath, osName, env, Files::isRegularFile);
+    }
+
+    static List<ResolvedBrowser> resolveBrowserCandidates(
+            ZeQiRuntimeProperties props,
+            BrowserEngineMode mode,
+            String customPath,
+            String osName,
+            Map<String, String> env,
+            Predicate<Path> fileExists
+    ) {
         ZeQiRuntimeProperties effective = props != null ? props : new ZeQiRuntimeProperties();
         BrowserEngineMode effectiveMode = mode != null ? mode : BrowserEngineMode.BUNDLED_FIRST;
+        Predicate<Path> existsCheck = fileExists != null ? fileExists : Files::isRegularFile;
         String osFamily = detectOsFamily(osName);
         boolean isWindows = "windows".equals(osFamily);
         boolean isMac = "macos".equals(osFamily);
@@ -272,7 +285,7 @@ public final class BrowserLauncherResolver {
         if (explicit != null && !explicit.isBlank()) {
             try {
                 Path explicitPath = Paths.get(explicit.trim()).toAbsolutePath().normalize();
-                if (explicitPath.toFile().isFile()) {
+                if (existsCheck.test(explicitPath)) {
                     addCandidate(result, seenPaths, BrowserSource.EXPLICIT, explicitPath);
                 } else {
                     log.warn("显式配置的浏览器可执行文件不存在，将自动尝试下一优先级: {}", explicitPath);
@@ -284,34 +297,36 @@ public final class BrowserLauncherResolver {
 
         switch (effectiveMode) {
             case BUNDLED_FIRST -> {
-                findFirstBundledChrome(effective, isWindows, isMac)
+                findFirstBundledChrome(effective, isWindows, isMac, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.BUNDLED_CHROME, p));
-                findFirstSystemChrome(isWindows, isMac, env)
+                findFirstSystemChrome(isWindows, isMac, env, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_CHROME, p));
-                findFirstSystemEdge(isWindows, isMac, env)
+                findFirstSystemEdge(isWindows, isMac, env, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_EDGE, p));
-                findFirstSystemChromium(isWindows, isMac, env)
+                findFirstSystemChromium(isWindows, isMac, env, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_CHROMIUM, p));
             }
             case SYSTEM_FIRST -> {
-                findFirstSystemChrome(isWindows, isMac, env)
+                findFirstSystemChrome(isWindows, isMac, env, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_CHROME, p));
-                findFirstSystemEdge(isWindows, isMac, env)
+                findFirstSystemEdge(isWindows, isMac, env, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_EDGE, p));
-                findFirstBundledChrome(effective, isWindows, isMac)
+                findFirstBundledChrome(effective, isWindows, isMac, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.BUNDLED_CHROME, p));
-                findFirstSystemChromium(isWindows, isMac, env)
+                findFirstSystemChromium(isWindows, isMac, env, existsCheck)
                         .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_CHROMIUM, p));
             }
-            case SYSTEM_CHROME -> findFirstSystemChrome(isWindows, isMac, env)
+            case SYSTEM_CHROME -> findFirstSystemChrome(isWindows, isMac, env, existsCheck)
                     .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_CHROME, p));
-            case SYSTEM_EDGE -> findFirstSystemEdge(isWindows, isMac, env)
+            case SYSTEM_EDGE -> findFirstSystemEdge(isWindows, isMac, env, existsCheck)
                     .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_EDGE, p));
             case CUSTOM -> {
                 if (customPath != null && !customPath.isBlank()) {
                     try {
                         Path validated = validateCustomBrowserPath(customPath, osName);
-                        addCandidate(result, seenPaths, BrowserSource.CUSTOM, validated);
+                        if (existsCheck.test(validated)) {
+                            addCandidate(result, seenPaths, BrowserSource.CUSTOM, validated);
+                        }
                     } catch (IllegalArgumentException e) {
                         log.warn("自定义浏览器路径校验未通过: {}", e.getMessage());
                     }
@@ -322,12 +337,12 @@ public final class BrowserLauncherResolver {
         // SERVER 模式（Docker / NAS）迁移自桌面端的旧数据库可能保留 SYSTEM_CHROME / SYSTEM_EDGE / Windows 自定义路径；
         // 当既定策略未命中任何候选时，自动兜底容器内置开源 Chromium，避免迁移后无界面入口可恢复
         if (result.isEmpty() && effective.getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.SERVER) {
-            findFirstBundledChrome(effective, isWindows, isMac)
+            findFirstBundledChrome(effective, isWindows, isMac, existsCheck)
                     .ifPresent(p -> {
                         log.info("SERVER 模式下原浏览器内核策略（{}）无可用候选，已自动回退至容器内置开源 Chromium", effectiveMode);
                         addCandidate(result, seenPaths, BrowserSource.BUNDLED_CHROME, p);
                     });
-            findFirstSystemChromium(isWindows, isMac, env)
+            findFirstSystemChromium(isWindows, isMac, env, existsCheck)
                     .ifPresent(p -> addCandidate(result, seenPaths, BrowserSource.SYSTEM_CHROMIUM, p));
         }
         return result;
@@ -471,9 +486,18 @@ public final class BrowserLauncherResolver {
             boolean isWindows,
             boolean isMac
     ) {
+        return findFirstBundledChrome(effective, isWindows, isMac, Files::isRegularFile);
+    }
+
+    private static Optional<Path> findFirstBundledChrome(
+            ZeQiRuntimeProperties effective,
+            boolean isWindows,
+            boolean isMac,
+            Predicate<Path> fileExists
+    ) {
         for (Path runtimeDir : effective.resolveRuntimeDirCandidates()) {
             for (Path candidate : bundledChromeCandidates(runtimeDir, isWindows, isMac)) {
-                if (Files.isRegularFile(candidate)) {
+                if (fileExists.test(candidate)) {
                     return Optional.of(candidate.toAbsolutePath().normalize());
                 }
             }
@@ -482,8 +506,17 @@ public final class BrowserLauncherResolver {
     }
 
     private static Optional<Path> findFirstSystemChrome(boolean isWindows, boolean isMac, Map<String, String> env) {
+        return findFirstSystemChrome(isWindows, isMac, env, Files::isRegularFile);
+    }
+
+    private static Optional<Path> findFirstSystemChrome(
+            boolean isWindows,
+            boolean isMac,
+            Map<String, String> env,
+            Predicate<Path> fileExists
+    ) {
         for (Path candidate : systemChromeCandidates(isWindows, isMac, env)) {
-            if (Files.isRegularFile(candidate)) {
+            if (fileExists.test(candidate)) {
                 return Optional.of(candidate.toAbsolutePath().normalize());
             }
         }
@@ -491,8 +524,17 @@ public final class BrowserLauncherResolver {
     }
 
     private static Optional<Path> findFirstSystemEdge(boolean isWindows, boolean isMac, Map<String, String> env) {
+        return findFirstSystemEdge(isWindows, isMac, env, Files::isRegularFile);
+    }
+
+    private static Optional<Path> findFirstSystemEdge(
+            boolean isWindows,
+            boolean isMac,
+            Map<String, String> env,
+            Predicate<Path> fileExists
+    ) {
         for (Path candidate : systemEdgeCandidates(isWindows, isMac, env)) {
-            if (Files.isRegularFile(candidate)) {
+            if (fileExists.test(candidate)) {
                 return Optional.of(candidate.toAbsolutePath().normalize());
             }
         }
@@ -500,8 +542,17 @@ public final class BrowserLauncherResolver {
     }
 
     private static Optional<Path> findFirstSystemChromium(boolean isWindows, boolean isMac, Map<String, String> env) {
+        return findFirstSystemChromium(isWindows, isMac, env, Files::isRegularFile);
+    }
+
+    private static Optional<Path> findFirstSystemChromium(
+            boolean isWindows,
+            boolean isMac,
+            Map<String, String> env,
+            Predicate<Path> fileExists
+    ) {
         for (Path candidate : systemChromiumCandidates(isWindows, isMac, env)) {
-            if (Files.isRegularFile(candidate)) {
+            if (fileExists.test(candidate)) {
                 return Optional.of(candidate.toAbsolutePath().normalize());
             }
         }

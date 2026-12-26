@@ -56,6 +56,7 @@ mkdir -p \
 # 1.2 数据卷单实例互斥锁：防止误启两个容器同时挂载同一 /data 破坏 SQLite 与正在使用的 Chromium 资料
 # 锁文件句柄（fd 9）将由 exec 后的 Java 主进程持续持有，正常退出或 SIGKILL 崩溃时由内核自动释放
 INSTANCE_LOCK_FILE="$DATA_DIR/.zeqi-instance.lock"
+INSTANCE_LOCK_ACQUIRED=0
 if [ -L "$INSTANCE_LOCK_FILE" ]; then
   echo "[zeqi-docker] 错误：检测到实例锁路径为符号链接 (${INSTANCE_LOCK_FILE})，已拒绝启动" >&2
   exit 1
@@ -70,19 +71,30 @@ if command -v flock >/dev/null 2>&1; then
     echo "[zeqi-docker] 错误：检测到已有另一个择栖容器实例正在使用数据目录 ${DATA_DIR}，已拒绝启动以防数据库与浏览器登录态损坏" >&2
     exit 1
   elif [ "$lock_rc" -ne 0 ]; then
-    echo "[zeqi-docker] 警告：当前挂载卷文件系统不支持 flock 文件锁 (code=${lock_rc})，跳过多实例互斥锁检测" >&2
+    echo "[zeqi-docker] 警告：当前挂载卷文件系统不支持 flock 文件锁 (code=${lock_rc})，跳过多实例互斥锁检测与浏览器锁自动清理" >&2
     exec 9>&-
   else
+    INSTANCE_LOCK_ACQUIRED=1
     chmod 0600 "$INSTANCE_LOCK_FILE" 2>/dev/null || true
   fi
+else
+  echo "[zeqi-docker] 警告：容器内未找到 flock 命令，跳过多实例互斥锁检测与浏览器锁自动清理" >&2
 fi
 
-# 1.5 异常断电/强杀自愈（仅在获取单实例互斥锁后执行）：清理所有 browser-data* 目录下的残留 Chromium Singleton* 孤儿锁文件（跳过目录符号链接避免越界）
-for bdir in "$DATA_DIR"/browser-data "$DATA_DIR"/browser-data-*; do
-  if [ -d "$bdir" ] && [ ! -L "$bdir" ]; then
-    rm -f "$bdir/SingletonLock" "$bdir/SingletonSocket" "$bdir/SingletonCookie"
-  fi
-done
+# 1.5 异常断电/强杀自愈（严格仅在获取单实例互斥锁后执行）：清理所有 browser-data* 目录下的残留 Chromium Singleton* 孤儿锁文件（跳过目录符号链接避免越界）
+if [ "$INSTANCE_LOCK_ACQUIRED" -eq 1 ]; then
+  for bdir in "$DATA_DIR"/browser-data "$DATA_DIR"/browser-data-*; do
+    if [ -d "$bdir" ] && [ ! -L "$bdir" ]; then
+      rm -f "$bdir/SingletonLock" "$bdir/SingletonSocket" "$bdir/SingletonCookie"
+    fi
+  done
+else
+  for bdir in "$DATA_DIR"/browser-data "$DATA_DIR"/browser-data-*; do
+    if [ -d "$bdir" ] && [ ! -L "$bdir" ] && { [ -e "$bdir/SingletonLock" ] || [ -L "$bdir/SingletonLock" ]; }; then
+      echo "[zeqi-docker] 提示：未获取数据卷互斥锁，已保留 ${bdir}/SingletonLock；若确认无其他实例运行且浏览器报资料目录占用，请手动删除后重启" >&2
+    fi
+  done
+fi
 
 # 2. 首次启动空库自动初始化（已有非空库绝不覆盖）
 if [ -f "$DB_FILE" ] && [ -s "$DB_FILE" ]; then
