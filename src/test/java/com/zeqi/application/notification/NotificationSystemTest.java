@@ -973,6 +973,65 @@ class NotificationSystemTest {
     }
 
     @Test
+    void digestPlanIncludesYesterdayThroughoutTheCatchUpWindow() {
+        var dispatch = mock(NotificationDispatchService.class);
+        var policy = NotificationPolicyDto.defaults();
+        policy.setDigestTimes(List.of("23:55", "00:05"));
+        when(dispatch.readStoredPolicy()).thenReturn(policy);
+        when(dispatch.hasEnabledChannelForScope(anyString())).thenReturn(true);
+        var rhythm = new NotificationRhythmService(dispatch, null, null, null, null);
+
+        var evening = LocalDateTime.of(2026, 12, 31, 23, 55);
+        var morning = evening.plusMinutes(10);
+        assertEquals(evening.toString(), rhythm.digestPlan(evening.plusMinutes(15)).nextAt());
+        assertEquals(morning.toString(), rhythm.digestPlan(evening.plusMinutes(15).plusSeconds(1)).nextAt());
+        assertEquals(evening.plusDays(1).toString(), rhythm.digestPlan(morning.plusMinutes(16)).nextAt());
+    }
+
+    @Test
+    void digestCatchesUpInChronologicalOrderAcrossMidnight() {
+        var dispatch = mock(NotificationDispatchService.class);
+        var policy = NotificationPolicyDto.defaults();
+        policy.setDigestTimes(List.of("00:05", "23:55"));
+        when(dispatch.getPolicy()).thenReturn(policy);
+        when(dispatch.readStoredPolicy()).thenReturn(policy);
+        when(dispatch.hasEnabledChannelForScope(anyString())).thenReturn(true);
+        List<NotificationMessage> sent = new ArrayList<>();
+        when(dispatch.hasProcessedDedupKey(anyString())).thenAnswer(inv ->
+                sent.stream().anyMatch(msg -> msg.getDedupKey().equals(inv.getArgument(0))));
+        when(dispatch.dispatch(any(NotificationMessage.class), eq(false))).thenAnswer(inv -> {
+            sent.add(inv.getArgument(0));
+            return DispatchSummary.builder().sentChannels(1).build();
+        });
+
+        var now = LocalDateTime.of(2026, 12, 1, 0, 6);
+        var before = notificationJob(1L, "晚间公司", now.minusMinutes(11));
+        var after = notificationJob(2L, "凌晨公司", now.minusMinutes(5));
+        var mapper = mock(JobEvaluationMapper.class);
+        when(mapper.selectList(any())).thenReturn(List.of(
+                evaluation(before, 1, ScoringModels.STAGE_PRE_SCREEN, "S", 91, false),
+                evaluation(after, 1, ScoringModels.STAGE_PRE_SCREEN, "S", 90, false)));
+        var rhythm = new NotificationRhythmService(dispatch,
+                new PlatformJobAdapterRegistry(List.of(bossAdapter(before, after))), mapper, null, null);
+
+        assertNotNull(rhythm.processScheduledDigestTick(now));
+        var nextAfterFirst = rhythm.digestPlan(now).nextAt();
+        assertNotNull(rhythm.processScheduledDigestTick(now));
+        assertNull(rhythm.processScheduledDigestTick(now));
+        assertEquals(2, sent.size());
+        assertAll(
+                () -> assertEquals("DIGEST:2026-11-30:23:55", sent.get(0).getDedupKey()),
+                () -> assertEquals("2026-12-01T00:05", nextAfterFirst),
+                () -> assertEquals("DIGEST:2026-12-01:00:05", sent.get(1).getDedupKey()),
+                () -> assertTrue(sent.get(0).getMarkdown().contains("晚间公司")),
+                () -> assertFalse(sent.get(0).getMarkdown().contains("凌晨公司")),
+                () -> assertFalse(sent.get(1).getMarkdown().contains("晚间公司")),
+                () -> assertTrue(sent.get(1).getMarkdown().contains("凌晨公司")),
+                () -> assertEquals(1, sent.stream().filter(msg -> msg.getMarkdown().contains("晚间公司")).count()));
+        assertEquals("2026-12-01T23:55", rhythm.digestPlan(now).nextAt());
+    }
+
+    @Test
     void scheduledDigestReturnsWhileTheChannelIsStillSending() throws Exception {
         var dispatch = mock(NotificationDispatchService.class);
         NotificationPolicyDto policy = NotificationPolicyDto.defaults();
