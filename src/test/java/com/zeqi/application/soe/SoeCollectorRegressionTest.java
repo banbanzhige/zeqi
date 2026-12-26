@@ -188,6 +188,35 @@ class SoeCollectorRegressionTest {
     }
 
     @Test
+    void titleAttrCannotBypassVisibleNegativeNoticeAndPublishDateIgnoresDeadlines() {
+        String html = """
+                <a href="./202612/n1.html" title="某集团公开招聘公告">某集团公开招聘公告（拟录用人员公示）</a>
+                <a href="./202612/n2.html" title="某集团公开招聘公告">某集团公开招聘公告（面试结果公示）</a>
+                <a href="./202612/n3.html" title="某集团公开招聘公告（报名截至2026-12-31）">2026-12-10 某集团公开招聘公告</a>
+                <a href="./202612/t20261212_1001.shtml" title="某集团社会招聘公告（截止日期：2026-12-31）">某集团社会招聘公告（截止日期：2026-12-31）</a>
+                <a href="/notice/1002.html">某集团公开招聘公告（报名截至2026-12-31）</a>
+                <a href="/notice/1003.html">某集团2026年12月08日公开招聘公告（2026-12-31截止）</a>
+                """;
+        var source = SourceItemView.builder()
+                .id("demo_soe_guard")
+                .name("示例国企 · 招聘")
+                .engine(SoeModels.ENGINE_HTML_NOTICE)
+                .province("湖北")
+                .build();
+        var items = HtmlNoticeAndRssCollector.parseNoticeHtml(html, URI.create("https://example.test/rczp/"), source);
+        assertEquals(4, items.size(), "title 属性不得绕过可见文本中的拟录用/面试结果负排");
+
+        assertEquals(LocalDateTime.of(2026, 12, 10, 0, 0), items.get(0).getPublishedAt(),
+                "卡片发布日期应优先于标题里的报名截止日");
+        assertEquals(LocalDateTime.of(2026, 12, 12, 0, 0), items.get(1).getPublishedAt(),
+                "URL 发布日期应优先于标题里的截止日期");
+        assertNull(items.get(2).getPublishedAt(),
+                "仅标题包含报名截止日且无卡片/URL发布日时，不得误把截止日当成发布日");
+        assertEquals(LocalDateTime.of(2026, 12, 8, 0, 0), items.get(3).getPublishedAt(),
+                "标题同时含发布日与截止日时应仅提取非截止的发布日");
+    }
+
+    @Test
     void dayeeBusinessErrorIsDifferentFromARealEmptyPage() throws Exception {
         assertThrows(IllegalStateException.class, () -> DayeeWecruitSoeCollector.parsePositionList(
                 "{\"code\":500,\"data\":{\"pageData\":[]}}", "unused", null, null));

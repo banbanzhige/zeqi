@@ -79,6 +79,7 @@ public class SoeSourceCatalogService {
                 SourceCatalogFile parsed = MAPPER.readValue(override.getCatalogJson(), SourceCatalogFile.class);
                 if (parsed != null && parsed.getSources() != null && !parsed.getSources().isEmpty()) {
                     validateOfficialPortals(parsed);
+                    inheritBuiltinDefaults(parsed);
                     return parsed;
                 }
             } catch (Exception e) {
@@ -86,6 +87,28 @@ public class SoeSourceCatalogService {
             }
         }
         return loadBuiltinCatalog();
+    }
+
+    /** 旧版本在线刷新保存的目录缓存可能缺失新增的可选元数据字段，加载时按内置同 ID 定义补齐默认值。 */
+    private void inheritBuiltinDefaults(SourceCatalogFile effective) {
+        if (effective == null || effective.getSources() == null || effective.getSources().isEmpty()) return;
+        SourceCatalogFile builtin = loadBuiltinCatalog();
+        if (builtin == null || builtin.getSources() == null || builtin.getSources().isEmpty()) return;
+        Map<String, CatalogSourceDef> builtinById = new HashMap<>();
+        for (CatalogSourceDef def : builtin.getSources()) {
+            if (def != null && def.getId() != null) {
+                builtinById.put(def.getId(), def);
+            }
+        }
+        for (CatalogSourceDef def : effective.getSources()) {
+            if (def == null || def.getId() == null) continue;
+            if (def.getAutoEnableByProvince() == null) {
+                CatalogSourceDef builtinDef = builtinById.get(def.getId());
+                if (builtinDef != null && builtinDef.getAutoEnableByProvince() != null) {
+                    def.setAutoEnableByProvince(builtinDef.getAutoEnableByProvince());
+                }
+            }
+        }
     }
 
     public SourceCatalogFile loadBuiltinCatalog() {

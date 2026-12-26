@@ -231,6 +231,67 @@ class SoePlatformM1Test {
     }
 
     @Test
+    void legacyCatalogOverrideInheritsBuiltinAutoEnableByProvinceFalse() {
+        var overrideMapper = mock(com.zeqi.application.soe.mapper.SoeCatalogOverrideMapper.class);
+        var overrideEntity = new com.zeqi.application.soe.entity.SoeCatalogOverrideEntity();
+        overrideEntity.setId(1L);
+        overrideEntity.setCatalogVersion("2026.12.2-legacy");
+        // 模拟旧版在线刷新缓存：未包含 autoEnableByProvince 字段
+        overrideEntity.setCatalogJson("""
+                {
+                  "catalogVersion": "2026.12.2-legacy",
+                  "sources": [
+                    {
+                      "id": "hubei_cjcy_recruit",
+                      "name": "长江产业投资集团 · 人才招聘",
+                      "engine": "HTML_NOTICE",
+                      "tier": "L4_OFFICIAL_NOTICE",
+                      "province": "湖北",
+                      "officialDomain": "www.cjtouzi.com",
+                      "homeUrl": "https://www.cjtouzi.com/jrwm/rczp/",
+                      "listUrl": "https://www.cjtouzi.com/jrwm/rczp/",
+                      "defaultEnabled": false
+                    },
+                    {
+                      "id": "gzw_gx_recruit",
+                      "name": "广西国资委 · 企业招聘信息",
+                      "engine": "HTML_NOTICE",
+                      "tier": "L4_OFFICIAL_NOTICE",
+                      "province": "广西",
+                      "officialDomain": "gzw.gxzf.gov.cn",
+                      "homeUrl": "http://gzw.gxzf.gov.cn/qyxx/qyzpxx/",
+                      "listUrl": "http://gzw.gxzf.gov.cn/qyxx/qyzpxx/",
+                      "defaultEnabled": false
+                    }
+                  ],
+                  "officialPortals": [],
+                  "calendarMilestones": []
+                }
+                """);
+        when(overrideMapper.selectById(1L)).thenReturn(overrideEntity);
+
+        SoeService mockSoeService = mock(SoeService.class);
+        when(mockSoeService.getConfig()).thenReturn(SoeModels.SoeConfigDto.builder()
+                .targetCities(List.of("武汉"))
+                .build());
+
+        SoeSourceCatalogService catalog = new SoeSourceCatalogService(null, overrideMapper);
+        ReflectionTestUtils.setField(catalog, "soeService", mockSoeService);
+
+        SoeModels.SourceItemView hubei = catalog.listAllSources().stream()
+                .filter(s -> "hubei_cjcy_recruit".equals(s.getId())).findFirst().orElseThrow();
+        assertTrue(hubei.isRecommendedByCity(), "旧目录缓存下湖北单企源仍应标同省推荐");
+        assertFalse(hubei.isEnabled(), "旧目录缓存缺失 autoEnableByProvince 时必须继承内置 false，不随武汉定位自动开启");
+
+        when(mockSoeService.getConfig()).thenReturn(SoeModels.SoeConfigDto.builder()
+                .targetCities(List.of("南宁"))
+                .build());
+        SoeModels.SourceItemView gx = catalog.listAllSources().stream()
+                .filter(s -> "gzw_gx_recruit".equals(s.getId())).findFirst().orElseThrow();
+        assertTrue(gx.isEnabled(), "省国资委汇总源在旧目录缓存下仍应正常随定位自动开启");
+    }
+
+    @Test
     void firstManualScanAutoEnablesMonitorUnlessUserExplicitlyConfigured() {
         AtomicReference<SoeConfigEntity> configRow = new AtomicReference<>();
         SoeConfigMapper cfgMapper = mock(SoeConfigMapper.class);

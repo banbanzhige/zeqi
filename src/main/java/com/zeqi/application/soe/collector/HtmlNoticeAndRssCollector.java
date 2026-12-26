@@ -61,7 +61,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
     private static final Pattern TITLE_ATTR_PATTERN = Pattern.compile("title\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
     private static final Pattern POSITIVE_RECRUIT = Pattern.compile("(招聘|招录|招考|选聘|校招|社招|人才引进|博士后|管培生|实习生|诚聘|纳贤|英培计划)");
     private static final Pattern NEGATIVE_PROCUREMENT = Pattern.compile(
-            "(招标|中标|采购|成交公告|竞价|竞争性谈判|磋商|询价|拍卖|比选|审计中介|评估机构|施工工程|行政决策|停车泊位|资产转让|产权交易|公示结果|拟(?:聘用|录用|聘|录)(?:人员|人选|名单)?公示|录用公示|聘用公示|成绩公示|笔试成绩|面试成绩|资格审查结果|资格复审|面试公告|面试通知|面试名单|笔试名单|笔试公告|笔试通知|入围名单|体检公告|考察公告|递补公告)"
+            "(招标|中标|采购|成交公告|竞价|竞争性谈判|磋商|询价|拍卖|比选|审计中介|评估机构|施工工程|行政决策|停车泊位|资产转让|产权交易|公示结果|拟(?:聘用|录用|聘|录)(?:人员|人选|名单)?公示|录用公示|聘用公示|成绩公示|笔试成绩|面试成绩|笔试结果|面试结果|招聘结果|招录结果|资格审查结果|资格复审|面试公告|面试通知|面试名单|笔试名单|笔试公告|笔试通知|入围名单|体检公告|考察公告|递补公告)"
     );
     private static final Pattern CARD_LEADING_DATE_BOX = Pattern.compile(
             "^(?:\\d{1,2}\\s+20\\d{2}[./-]\\d{1,2}|20\\d{2}[./-]\\d{1,2}\\s+\\d{1,2}|20\\d{2}[./-]\\d{1,2}[./-]\\d{1,2})\\s+"
@@ -70,6 +70,10 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             "(?:\\s+(?:查看详情|点击查看|了解详情|阅读全文|查看全文|详情(?:>>|&gt;&gt;)?)|\\s*[\\[\\(（]?20\\d{2}[./-]\\d{1,2}[./-]\\d{1,2}[\\]\\)）]?)+$"
     );
     private static final Pattern DATE_IN_TEXT = Pattern.compile("(20\\d{2})[-/年.](\\d{1,2})[-/月.](\\d{1,2})");
+    private static final Pattern LEADING_STANDARD_DATE = Pattern.compile("^\\s*(20\\d{2})[-/年.](\\d{1,2})[-/月.](\\d{1,2})日?(?=\\s|$)");
+    private static final Pattern TRAILING_STANDARD_DATE = Pattern.compile("(?:\\s|[\\[（(])(20\\d{2})[-/年.](\\d{1,2})[-/月.](\\d{1,2})日?[\\]）)]?\\s*$");
+    private static final Pattern DEADLINE_DATE_PREFIX = Pattern.compile("(?:截止|截至|止于|报满即止|报名至|时间至|日期至|至|[-~—–])\\s*(?:日期|时间)?\\s*[:：为到]?\\s*$");
+    private static final Pattern DEADLINE_DATE_SUFFIX = Pattern.compile("^\\s*日?\\s*(?:前|之前)?\\s*(?:截止|截至)");
     private static final Pattern DAY_YEAR_MONTH_PREFIX = Pattern.compile("^\\s*(\\d{1,2})\\s+(20\\d{2})[./-](\\d{1,2})(?=\\s|$)");
     private static final Pattern YEAR_MONTH_DAY_PREFIX = Pattern.compile("^\\s*(20\\d{2})[./-](\\d{1,2})\\s+(\\d{1,2})(?=\\s|$)");
     private static final Pattern DATE_IN_URL_FULL = Pattern.compile("/t?(20\\d{2})(\\d{2})(\\d{2})[_.-]");
@@ -354,6 +358,8 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             }
             String innerText = cleanHtmlText(m.group(2));
             String titleAttr = extractTitleAttr(fullTag);
+            // 任一来源文本命中招投标/拟录用/面试结果等负排词时直接跳过，防止旧 title 属性掩盖可见文本中的结果公示后缀。
+            if (containsNegativeNoticeSignal(titleAttr) || containsNegativeNoticeSignal(innerText)) continue;
             String title = resolveNoticeTitle(titleAttr, innerText);
             if (title == null || title.length() < 8 || title.length() > 120) continue;
             if (!isValidRecruitmentNoticeTitle(title)) continue;
@@ -520,11 +526,19 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         return SoeModels.RECRUIT_GENERAL;
     }
 
+    private static boolean containsNegativeNoticeSignal(String text) {
+        return text != null && !text.isBlank() && NEGATIVE_PROCUREMENT.matcher(text).find();
+    }
+
     static String resolveNoticeTitle(String titleAttr, String innerText) {
         String cleanAttr = cleanNoticeCardNoise(titleAttr);
         String cleanInner = cleanNoticeCardNoise(innerText);
         if (cleanAttr != null && cleanAttr.length() >= 8 && !endsWithEllipsis(cleanAttr)) {
-            if (cleanInner == null || isValidRecruitmentNoticeTitle(cleanAttr) || cleanAttr.length() >= cleanInner.length()) {
+            if (cleanInner == null) return cleanAttr;
+            if (cleanInner.startsWith(cleanAttr) && cleanInner.length() > cleanAttr.length()) {
+                return cleanInner;
+            }
+            if (isValidRecruitmentNoticeTitle(cleanAttr) || cleanAttr.length() >= cleanInner.length()) {
                 return cleanAttr;
             }
         }
@@ -547,48 +561,80 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
     }
 
     private static LocalDateTime extractDateHint(String rawAnchorText, String title, String url) {
-        LocalDateTime fromTitle = parseDateFromText(title);
-        if (fromTitle != null) return fromTitle;
-        LocalDateTime fromAnchor = parseDateFromText(rawAnchorText);
-        if (fromAnchor != null) return fromAnchor;
+        // 1. 优先读取卡片首尾的发布日期，避免被标题里的“报名截至”等截止日覆盖
+        LocalDateTime fromCard = parseCardDate(rawAnchorText);
+        if (fromCard != null) return fromCard;
+        // 2. 其次读取 URL 中精确到日的发布路径（如 TRS WCM 的 t20261210_xxx.shtml）
         if (url != null) {
             Matcher full = DATE_IN_URL_FULL.matcher(url);
             if (full.find()) {
-                try {
-                    return LocalDate.of(Integer.parseInt(full.group(1)), Integer.parseInt(full.group(2)), Integer.parseInt(full.group(3))).atStartOfDay();
-                } catch (Exception ignored) {}
+                LocalDateTime parsed = safeDate(full.group(1), full.group(2), full.group(3));
+                if (parsed != null) return parsed;
             }
+        }
+        // 3. 标题日期仅作后备，且显式排除“报名截至 / 截止日期 / ...截止”等截止日语境
+        LocalDateTime fromTitle = parseNonDeadlineDateFromText(title);
+        if (fromTitle != null) return fromTitle;
+        // 4. 兜底读取 URL 中的年月目录（当月 1 日）
+        if (url != null) {
             Matcher ym = DATE_IN_URL.matcher(url);
             if (ym.find()) {
-                try {
-                    return LocalDate.of(Integer.parseInt(ym.group(1)), Integer.parseInt(ym.group(2)), 1).atStartOfDay();
-                } catch (Exception ignored) {}
+                LocalDateTime parsed = safeDate(ym.group(1), ym.group(2), "1");
+                if (parsed != null) return parsed;
             }
         }
         return null;
     }
 
-    private static LocalDateTime parseDateFromText(String text) {
+    private static LocalDateTime parseCardDate(String text) {
         if (text == null || text.isBlank()) return null;
-        Matcher standard = DATE_IN_TEXT.matcher(text);
-        if (standard.find()) {
-            try {
-                return LocalDate.of(Integer.parseInt(standard.group(1)), Integer.parseInt(standard.group(2)), Integer.parseInt(standard.group(3))).atStartOfDay();
-            } catch (Exception ignored) {}
-        }
         Matcher dym = DAY_YEAR_MONTH_PREFIX.matcher(text);
         if (dym.find()) {
-            try {
-                return LocalDate.of(Integer.parseInt(dym.group(2)), Integer.parseInt(dym.group(3)), Integer.parseInt(dym.group(1))).atStartOfDay();
-            } catch (Exception ignored) {}
+            LocalDateTime parsed = safeDate(dym.group(2), dym.group(3), dym.group(1));
+            if (parsed != null) return parsed;
         }
         Matcher ymd = YEAR_MONTH_DAY_PREFIX.matcher(text);
         if (ymd.find()) {
-            try {
-                return LocalDate.of(Integer.parseInt(ymd.group(1)), Integer.parseInt(ymd.group(2)), Integer.parseInt(ymd.group(3))).atStartOfDay();
-            } catch (Exception ignored) {}
+            LocalDateTime parsed = safeDate(ymd.group(1), ymd.group(2), ymd.group(3));
+            if (parsed != null) return parsed;
+        }
+        Matcher leading = LEADING_STANDARD_DATE.matcher(text);
+        if (leading.find()) {
+            LocalDateTime parsed = safeDate(leading.group(1), leading.group(2), leading.group(3));
+            if (parsed != null) return parsed;
+        }
+        Matcher trailing = TRAILING_STANDARD_DATE.matcher(text);
+        if (trailing.find() && !isDeadlineContext(text, trailing.start(1), trailing.end(3))) {
+            LocalDateTime parsed = safeDate(trailing.group(1), trailing.group(2), trailing.group(3));
+            if (parsed != null) return parsed;
         }
         return null;
+    }
+
+    private static LocalDateTime parseNonDeadlineDateFromText(String text) {
+        if (text == null || text.isBlank()) return null;
+        Matcher m = DATE_IN_TEXT.matcher(text);
+        while (m.find()) {
+            if (isDeadlineContext(text, m.start(), m.end())) continue;
+            LocalDateTime parsed = safeDate(m.group(1), m.group(2), m.group(3));
+            if (parsed != null) return parsed;
+        }
+        return null;
+    }
+
+    private static boolean isDeadlineContext(String text, int start, int end) {
+        String before = text.substring(Math.max(0, start - 14), start);
+        if (DEADLINE_DATE_PREFIX.matcher(before).find()) return true;
+        String after = text.substring(end, Math.min(text.length(), end + 12));
+        return DEADLINE_DATE_SUFFIX.matcher(after).find();
+    }
+
+    private static LocalDateTime safeDate(String year, String month, String day) {
+        try {
+            return LocalDate.of(Integer.parseInt(year), Integer.parseInt(month), Integer.parseInt(day)).atStartOfDay();
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     private static LocalDateTime parseRssDate(String raw) {
