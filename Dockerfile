@@ -286,8 +286,9 @@ LABEL org.opencontainers.image.title="ZeQi (择栖)" \
       org.opencontainers.image.source="https://github.com/banbanzhige/zeqi"
 
 ENV TZ=Asia/Shanghai \
-    LANG=C.UTF-8 \
-    LC_ALL=C.UTF-8 \
+    LANG=zh_CN.UTF-8 \
+    LC_ALL=zh_CN.UTF-8 \
+    LANGUAGE=zh_CN:zh \
     ZEQI_RUN_MODE=server \
     SERVER_ADDRESS=0.0.0.0 \
     SERVER_PORT=9527 \
@@ -320,6 +321,7 @@ RUN apt-get update \
         fonts-noto-cjk \
         fonts-wqy-zenhei \
         gosu \
+        locales \
         tini \
         tzdata \
         xvfb \
@@ -355,6 +357,8 @@ RUN apt-get update \
         libxshmfence1 \
         libxss1 \
         libxtst6 \
+    && sed -i 's/^# *zh_CN\.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' /etc/locale.gen \
+    && locale-gen zh_CN.UTF-8 \
     && fc-cache -fv \
     && rm -rf /var/lib/apt/lists/* \
     && (getent group 1000 >/dev/null || groupadd -g 1000 zeqi) \

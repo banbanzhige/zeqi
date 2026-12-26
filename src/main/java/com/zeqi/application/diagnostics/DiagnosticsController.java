@@ -607,8 +607,10 @@ public class DiagnosticsController {
                     quickFixOut.put("recommendedMode", BrowserEngineMode.SYSTEM_FIRST.name());
                     quickFixOut.put("label", "一键切换为本机 Chrome / Edge 优先");
                     quickFixOut.put("availableTargets", hostCommercial.stream().map(DetectedBrowser::label).toList());
+                } else if (runtimeProperties.getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.SERVER) {
+                    suggestions.add("当前运行在 Docker / 服务端模式，统一使用容器内置开源 Chromium（缺少商业浏览器品牌标识属开源构建正常特征），一般不影响正常扫码与采集");
                 } else {
-                    suggestions.add("当前使用开源 Chromium 且未检测到本机 Chrome/Edge；如遇高频掉线，可安装正式版 Chrome 或 Edge 后在设置页切换");
+                    suggestions.add("当前使用开源 Chromium 且未检测到本机 Chrome/Edge；如遇高频掉线，可安装正式版 Chrome 或 Edge 后在「设置 → 采集与安全」切换");
                 }
             }
 
@@ -642,7 +644,7 @@ public class DiagnosticsController {
             if (configuredProxyMode == BrowserProxyMode.SYSTEM) {
                 suggestions.add("若代理工具拦截了本机 127.0.0.1 回环请求，请在代理软件的绕过列表中添加 127.0.0.1 和 localhost");
             } else {
-                suggestions.add("可尝试在「设置 → 外观与系统」中切换浏览器内核或检查本机安全软件是否拦截了浏览器进程");
+                suggestions.add("可尝试在「设置 → 采集与安全」中切换浏览器内核或检查本机安全软件是否拦截了浏览器进程");
             }
             return checkItem("fingerprint", "真实请求头与指纹一致性", "WARN",
                     "主动指纹探针执行失败：" + errMsg, details, suggestions);
@@ -688,7 +690,7 @@ public class DiagnosticsController {
             if (!bossOk || !job51Ok || !zhilianOk) {
                 status = "WARN";
                 summary = String.join("；", parts) + " · 当前策略：" + proxyMode.getLabel();
-                suggestions.add("部分招聘站点探测异常，请检查网络连接；若处于企业/校园代理网络，可在「设置 → 外观与系统」中尝试切换「跟随系统代理」");
+                suggestions.add("部分招聘站点探测异常，请检查网络连接；若处于企业/校园代理网络，可在「设置 → 采集与安全」中尝试切换「跟随系统代理」");
             } else {
                 summary = String.join("；", parts) + " · 当前策略：" + proxyMode.getLabel();
             }

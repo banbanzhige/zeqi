@@ -765,6 +765,26 @@ public class PlaywrightManager {
                     }
                 }
 
+                if (getRuntimeProperties().getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.SERVER) {
+                    ObjectNode intlNode = getOrCreateObject(rootNode, "intl");
+                    String selectedLangs = intlNode.path("selected_languages").asText("");
+                    if (selectedLangs.isBlank()
+                            || "en-US,en".equalsIgnoreCase(selectedLangs.trim())
+                            || "en-US".equalsIgnoreCase(selectedLangs.trim())) {
+                        intlNode.put("selected_languages", "zh-CN,zh");
+                        modified = true;
+                    }
+                    if (intlNode.has("accept_languages")) {
+                        String acceptLangs = intlNode.path("accept_languages").asText("");
+                        if (acceptLangs.isBlank()
+                                || "en-US,en".equalsIgnoreCase(acceptLangs.trim())
+                                || "en-US".equalsIgnoreCase(acceptLangs.trim())) {
+                            intlNode.put("accept_languages", "zh-CN,zh");
+                            modified = true;
+                        }
+                    }
+                }
+
                 if (modified) {
                     writeJsonSafely(mapper, preferences, rootNode);
                 }
@@ -1244,7 +1264,7 @@ public class PlaywrightManager {
         String detail = lastError != null && lastError.getMessage() != null ? lastError.getMessage() : "未知原因";
         if (effectiveMode.isLockedMode()) {
             throw new IllegalStateException("所选固定浏览器内核（" + effectiveMode.getLabel()
-                    + "）启动失败：" + detail + "。建议在「设置 → 外观与系统」中切回「内置浏览器优先」或「本机 Chrome / Edge 优先」");
+                    + "）启动失败：" + detail + "。建议在「设置 → 采集与安全」中切回「内置浏览器优先」或「本机 Chrome / Edge 优先」");
         }
         throw new RuntimeException("抓岗浏览器启动失败（已尝试全部可用内核）：" + detail, lastError);
     }
@@ -1356,10 +1376,10 @@ public class PlaywrightManager {
     private static String buildMissingBrowserMessage(BrowserLauncherResolver.BrowserEngineMode mode) {
         if (mode != null && mode.isLockedMode()) {
             return "未找到您指定的固定浏览器（" + mode.getLabel()
-                    + "）。请确认该浏览器已安装或路径有效，或在「设置 → 外观与系统」中切回「内置浏览器优先」或「本机 Chrome / Edge 优先」。";
+                    + "）。请确认该浏览器已安装或路径有效，或在「设置 → 采集与安全」中切回「内置浏览器优先」或「本机 Chrome / Edge 优先」。";
         }
         return "未找到可用的浏览器（已依次检测环境变量指定路径、内置 runtime/chrome、本机 Google Chrome、系统 Edge / Chromium）。"
-                + "请安装 Chrome/Edge，或在「设置 → 外观与系统」中指定自定义浏览器路径。";
+                + "请安装 Chrome/Edge，或在「设置 → 采集与安全」中指定自定义浏览器路径。";
     }
 
     private void ensurePlatformReadyInternal(String key, boolean directToLogin) {

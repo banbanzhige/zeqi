@@ -33,7 +33,7 @@
 
 - Docker 24+ 与 Docker Compose v2+（`docker compose version`）
 - 架构支持：首发正式支持并实测 **`linux/amd64`**（群晖 x86 / 飞牛 fnOS / Unraid / PVE / 主流 Linux），`linux/arm64` 待真机实测通过后再开放
-- 内存建议：不开商业平台浏览器时常驻占用低；**启用浏览器采集建议宿主机预留 ≥ 2 GB 可用内存**，并保持 `docker-compose.yml` 中的 `shm_size: "2gb"`
+- 内存建议：不开商业平台浏览器时常驻占用约 `500 MB`；**启用单/双商业平台采集建议宿主机预留 ≥ 2 GB 可用内存**，若同时登录并活跃采集 **4 个以上商业平台建议预留 3–4 GB 内存**（2 GB 内存机型建议将采集并发保持「单平台串行」或设置 `JAVA_OPTS="-Xmx512m"`），并始终保持 `docker-compose.yml` 中的 `shm_size: "2gb"`
 
 ### 2. 构建并启动
 
@@ -238,4 +238,4 @@ git pull && docker compose build && docker compose up -d
 | `ZEQI_TRUST_PROXY` | `false` | 经 HTTPS 反向代理接入时设为 `true` |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
 | `PUID` / `PGID` | `1000` / `1000` | 降权运行与 `/data` 归属 UID / GID |
-| `JAVA_OPTS` | `-XX:+UseContainerSupport -XX:MaxRAMPercentage=45.0` | JVM 参数，为容器内 Chromium + Xvfb 预留内存（建议宿主机预留 ≥ 2 GB 可用内存） |
+| `JAVA_OPTS` | `-XX:+UseContainerSupport -XX:MaxRAMPercentage=45.0` | JVM 参数，为容器内 Chromium + Xvfb 预留内存（单/双平台建议 ≥ 2 GB，4 平台同时在线建议 3–4 GB；2 GB 机型可设 `-Xmx512m`） |

@@ -69,7 +69,7 @@ services:
       # NAS 宿主机文件权限映射（默认 1000:1000；群晖/飞牛/Unraid 可按实际用户调整，如 1026/100 或 99/100）
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
-      # JVM 内存与容器参数（2GB 容器需为内置 Chromium + Xvfb 预留内存，默认堆上限 45%；低配 NAS 也可显式指定 -Xmx512m）
+      # JVM 内存与容器参数（为内置 Chromium + Xvfb 预留内存：单/双平台建议 ≥ 2 GB，4 平台同时在线建议 3-4 GB；2 GB 低配 NAS 可显式设 -Xmx512m）
       JAVA_OPTS: "${JAVA_OPTS:--XX:+UseContainerSupport -XX:MaxRAMPercentage=45.0}"
     volumes:
       # 单卷持久化：首次启动空目录时自动从内置脱敏模板库初始化，重建容器零数据丢失

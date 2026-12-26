@@ -86,12 +86,13 @@ public class AccessAuthFilter extends OncePerRequestFilter {
             return;
         }
 
-        // 显式通过 ZEQI_AUTH_MODE=off 关闭密码锁：SERVER 模式交由前置反代鉴权并解锁 LocalAccessGuard
+        // 显式通过 ZEQI_AUTH_MODE=off 关闭密码锁：SERVER 模式交由前置反代鉴权并解锁 LocalAccessGuard，同时追踪异步流以便停机快速释放
         if (authLockService.isAuthDisabledByConfig()) {
             if (authLockService.isServerMode()) {
                 request.setAttribute(LocalAccessGuard.AUTH_VERIFIED_ATTR, Boolean.TRUE);
             }
             filterChain.doFilter(request, response);
+            trackAsyncStreamIfStarted(request, null);
             return;
         }
 

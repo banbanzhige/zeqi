@@ -14,6 +14,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.http.ResponseCookie;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -112,6 +114,7 @@ public class AuthLockService {
     private final ConcurrentHashMap<String, Set<AsyncContext>> activeAsyncStreams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Set<AutoCloseable>> activeSessionCloseables = new ConcurrentHashMap<>();
     private volatile boolean initialized;
+    private volatile boolean shuttingDown = false;
 
     @Autowired
     public AuthLockService(ZeQiRuntimeProperties runtimeProperties) {
@@ -416,6 +419,10 @@ public class AuthLockService {
         if (asyncContext == null) {
             return;
         }
+        if (shuttingDown) {
+            completeAsyncQuietly(asyncContext);
+            return;
+        }
         String key = (sessionTokenHash != null && !sessionTokenHash.isBlank())
                 ? sessionTokenHash
                 : UNLOCKED_STREAM_KEY;
@@ -424,6 +431,11 @@ public class AuthLockService {
             bucket.add(asyncContext);
             return bucket;
         });
+        if (shuttingDown) {
+            removeAsyncStream(key, asyncContext);
+            completeAsyncQuietly(asyncContext);
+            return;
+        }
         try {
             asyncContext.addListener(new AsyncListener() {
                 private void cleanup() {
@@ -509,6 +521,10 @@ public class AuthLockService {
         if (resource == null) {
             return () -> {};
         }
+        if (shuttingDown) {
+            closeQuietly(resource);
+            return () -> {};
+        }
         String key = (sessionTokenHash != null && !sessionTokenHash.isBlank())
                 ? sessionTokenHash
                 : UNLOCKED_STREAM_KEY;
@@ -518,7 +534,7 @@ public class AuthLockService {
             return bucket;
         });
 
-        if (!isStreamKeyStillAuthorized(key)) {
+        if (shuttingDown || !isStreamKeyStillAuthorized(key)) {
             removeSessionCloseable(key, resource);
             closeQuietly(resource);
             return () -> {};
@@ -561,7 +577,22 @@ public class AuthLockService {
         }
     }
 
-    private void revokeAllAsyncStreams() {
+    /**
+     * 在 Spring 容器停机最早阶段（{@link ContextClosedEvent}，早于 Tomcat {@code WebServerGracefulShutdownLifecycle}）
+     * 主动释放所有活跃内存 SSE 异步流与远程画布 WebSocket，避免永不超时的 {@code SseEmitter(0L)} 阻塞优雅停机直至被容器强杀；
+     * 仅断开内存通道，绝不清除磁盘持久化登录会话，确保重启后免重新输入密码。
+     */
+    @EventListener(ContextClosedEvent.class)
+    public void onApplicationContextClosed() {
+        shuttingDown = true;
+        int released = revokeAllAsyncStreams();
+        if (released > 0) {
+            log.info("停机阶段已提前释放 {} 条活跃 SSE/WebSocket 长连接，确保优雅停机与浏览器/数据库正常收尾", released);
+        }
+    }
+
+    private int revokeAllAsyncStreams() {
+        int released = 0;
         List<AsyncContext> toClose = new ArrayList<>();
         for (String key : List.copyOf(activeAsyncStreams.keySet())) {
             Set<AsyncContext> contexts = activeAsyncStreams.remove(key);
@@ -571,6 +602,7 @@ public class AuthLockService {
         }
         for (AsyncContext ctx : toClose) {
             completeAsyncQuietly(ctx);
+            released++;
         }
         List<AutoCloseable> resourcesToClose = new ArrayList<>();
         for (String key : List.copyOf(activeSessionCloseables.keySet())) {
@@ -581,7 +613,9 @@ public class AuthLockService {
         }
         for (AutoCloseable resource : resourcesToClose) {
             closeQuietly(resource);
+            released++;
         }
+        return released;
     }
 
     private static void completeAsyncQuietly(AsyncContext ctx) {

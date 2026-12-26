@@ -757,6 +757,42 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         }
     }
 
+    @Test
+    void serverModeNormalizesDefaultEnglishBrowserLanguageToZhCnWhileDesktopUntouched(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+        // 1. SERVER 模式下将默认英文或空 intl.selected_languages 修正为 zh-CN,zh，避免容器发纯英文 Accept-Language
+        java.nio.file.Path serverProfile = tempDir.resolve("server-profile");
+        java.nio.file.Path serverPrefs = serverProfile.resolve("Default/Preferences");
+        java.nio.file.Files.createDirectories(serverPrefs.getParent());
+        java.nio.file.Files.writeString(serverPrefs,
+                "{\"intl\":{\"selected_languages\":\"en-US,en\",\"accept_languages\":\"en-US,en\"}}");
+
+        com.zeqi.application.config.ZeQiRuntimeProperties serverProps = new com.zeqi.application.config.ZeQiRuntimeProperties();
+        serverProps.setRunMode("server");
+        PlaywrightManager serverMgr = new PlaywrightManager();
+        ReflectionTestUtils.setField(serverMgr, "runtimeProperties", serverProps);
+        serverMgr.prepareControlledBrowserProfileVisualIdentity(serverProfile);
+
+        String updatedServerPrefs = java.nio.file.Files.readString(serverPrefs);
+        assertTrue(updatedServerPrefs.contains("\"selected_languages\":\"zh-CN,zh\""), updatedServerPrefs);
+        assertTrue(updatedServerPrefs.contains("\"accept_languages\":\"zh-CN,zh\""), updatedServerPrefs);
+
+        // 2. DESKTOP 模式下保持零侵入，不改写用户既有语言偏好
+        java.nio.file.Path desktopProfile = tempDir.resolve("desktop-profile");
+        java.nio.file.Path desktopPrefs = desktopProfile.resolve("Default/Preferences");
+        java.nio.file.Files.createDirectories(desktopPrefs.getParent());
+        java.nio.file.Files.writeString(desktopPrefs,
+                "{\"intl\":{\"selected_languages\":\"en-US,en\"}}");
+
+        com.zeqi.application.config.ZeQiRuntimeProperties desktopProps = new com.zeqi.application.config.ZeQiRuntimeProperties();
+        desktopProps.setRunMode("desktop");
+        PlaywrightManager desktopMgr = new PlaywrightManager();
+        ReflectionTestUtils.setField(desktopMgr, "runtimeProperties", desktopProps);
+        desktopMgr.prepareControlledBrowserProfileVisualIdentity(desktopProfile);
+
+        String updatedDesktopPrefs = java.nio.file.Files.readString(desktopPrefs);
+        assertTrue(updatedDesktopPrefs.contains("\"selected_languages\":\"en-US,en\""), updatedDesktopPrefs);
+    }
+
     private static BrowserContext initializeBrowser(PlaywrightManager manager) {
         BrowserContext context = mock(BrowserContext.class);
         ReflectionTestUtils.setField(manager, "playwright", mock(Playwright.class));

@@ -370,8 +370,11 @@ class RemoteBrowserSecurityTest {
         List<String> x11vncCmd = RemoteBrowserProcessManager.buildX11vncCommand(":99", "127.0.0.1", 5900);
         assertTrue(x11vncCmd.contains("-localhost"));
         assertTrue(x11vncCmd.contains("-no6"));
+        assertTrue(x11vncCmd.contains("-noipv6"));
         assertTrue(x11vncCmd.contains("-listen"));
         assertTrue(x11vncCmd.contains("127.0.0.1"));
+        assertTrue(RemoteBrowserProcessManager.STREAMING_PROCESS_START_TIMEOUT_MS >= 15_000L,
+                "x11vnc/websockify 端口等待超时须覆盖冷启动 Chromium 时的并发争抢");
 
         // 2. 并发连接槽位上限控制
         assertTrue(manager.tryAcquireConnectionSlot());
@@ -798,6 +801,51 @@ class RemoteBrowserSecurityTest {
         nowRef.set(nowRef.get().plusSeconds(25 * 3600L));
         authService.evictExpiredSessionsAndStreams();
         assertTrue(ws4Closed.get(), "会话过期清理时必须同步关闭活跃远程浏览器 WebSocket");
+    }
+
+    @Test
+    void contextClosedEventReleasesActiveSseAndWsWhileKeepingPersistedLoginSession(@TempDir Path tempDir) throws Exception {
+        ZeQiRuntimeProperties props = serverProps(tempDir, true);
+        AuthLockService authService = fastAuthService(props, Clock.systemUTC());
+        authService.initialize();
+        String setupToken = Files.readString(props.resolveAuthSetupTokenFile(), StandardCharsets.UTF_8).trim();
+        assertTrue(authService.setupInitialPassword("ShutdownPass123!", true, setupToken, "127.0.0.1").success());
+
+        AuthLockService.LoginOutcome login = authService.login("ShutdownPass123!", true, "127.0.0.1");
+        String cookieHeader = AuthLockService.SESSION_COOKIE_NAME + "=" + login.sessionToken();
+        AuthLockService.AuthRequestOutcome out = authService.authenticateCookieHeader(cookieHeader);
+        assertTrue(out.authenticated());
+
+        AtomicBoolean sseCompleted = new AtomicBoolean(false);
+        jakarta.servlet.AsyncContext fakeSse = (jakarta.servlet.AsyncContext) Proxy.newProxyInstance(
+                jakarta.servlet.AsyncContext.class.getClassLoader(),
+                new Class<?>[]{jakarta.servlet.AsyncContext.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "complete" -> {
+                        sseCompleted.set(true);
+                        yield null;
+                    }
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    case "toString" -> "fakeSse";
+                    default -> null;
+                }
+        );
+        AtomicBoolean wsClosed = new AtomicBoolean(false);
+        authService.registerAsyncStream(out.sessionTokenHash(), fakeSse);
+        authService.registerSessionCloseable(out.sessionTokenHash(), () -> wsClosed.set(true));
+
+        // 触发 Spring 停机最早事件 ContextClosedEvent：立即释放内存 SSE/WS，但绝不销毁持久化登录会话
+        authService.onApplicationContextClosed();
+        assertTrue(sseCompleted.get(), "ContextClosedEvent 必须立即完成所有活跃 SSE 异步流，防止阻塞 Tomcat 优雅停机");
+        assertTrue(wsClosed.get(), "ContextClosedEvent 必须立即关闭活跃远程画布 WebSocket");
+        assertTrue(authService.authenticateCookieHeader(cookieHeader).authenticated(),
+                "容器重启/优雅停机不得清除磁盘持久化登录会话");
+
+        // 停机阶段后续闯入的新流必须立即结束
+        AtomicBoolean lateWsClosed = new AtomicBoolean(false);
+        authService.registerSessionCloseable(out.sessionTokenHash(), () -> lateWsClosed.set(true));
+        assertTrue(lateWsClosed.get(), "停机期间新登记的长连接必须立即释放");
     }
 
     @Test

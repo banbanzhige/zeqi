@@ -43,6 +43,7 @@ import java.util.regex.Pattern;
 public class RemoteBrowserProcessManager {
 
     static final int DEFAULT_MAX_CONCURRENT_CONNECTIONS = 4;
+    static final long STREAMING_PROCESS_START_TIMEOUT_MS = 15_000L;
     private static final Pattern DISPLAY_NUM_PATTERN = Pattern.compile("^:([0-9]+)(?:\\.[0-9]+)?$");
 
     private final ZeQiRuntimeProperties runtimeProperties;
@@ -252,7 +253,7 @@ public class RemoteBrowserProcessManager {
                 Process launched = pb.start();
                 x11vncProcess = launched;
                 startedX11vnc = true;
-                if (!waitForPort(vncHost, vncPort, 5000, launched)) {
+                if (!waitForPort(vncHost, vncPort, STREAMING_PROCESS_START_TIMEOUT_MS, launched)) {
                     stopProcessQuietly(launched);
                     x11vncProcess = null;
                     throw new IOException("x11vnc 启动超时，请确认 Xvfb (" + display + ") 正常运行");
@@ -286,7 +287,7 @@ public class RemoteBrowserProcessManager {
                     }
                     throw e;
                 }
-                if (!waitForPort(wsHost, wsPort, 5000, launched)) {
+                if (!waitForPort(wsHost, wsPort, STREAMING_PROCESS_START_TIMEOUT_MS, launched)) {
                     stopProcessQuietly(launched);
                     websockifyProcess = null;
                     if (startedX11vnc) {
@@ -306,6 +307,7 @@ public class RemoteBrowserProcessManager {
                 "-display", display,
                 "-localhost",
                 "-no6",
+                "-noipv6",
                 "-listen", vncHost,
                 "-rfbport", String.valueOf(vncPort),
                 "-forever",

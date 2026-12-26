@@ -117,7 +117,11 @@ public class JobController {
         });
 
         emitter.onError(e -> {
-            log.error("51job进度SSE连接错误", e);
+            if (isClientDisconnect(e)) {
+                log.debug("51job进度SSE客户端已断开: {}", e.getMessage());
+            } else {
+                log.error("51job进度SSE连接错误", e);
+            }
             job51ProgressEmitters.remove(emitter);
         });
 
@@ -152,7 +156,11 @@ public class JobController {
         });
 
         emitter.onError(e -> {
-            log.error("登录状态SSE连接错误", e);
+            if (isClientDisconnect(e)) {
+                log.debug("登录状态SSE客户端已断开: {}", e.getMessage());
+            } else {
+                log.error("登录状态SSE连接错误", e);
+            }
             loginStatusEmitters.remove(emitter);
         });
         // 先订阅增量以免漏掉初始化期间的事件，初始化失败时移除连接。
@@ -335,6 +343,28 @@ public class JobController {
             try { emitter.complete(); } catch (Exception ignored) {}
         }
         job51ProgressEmitters.clear();
+    }
+
+    private static boolean isClientDisconnect(Throwable e) {
+        if (e == null) {
+            return false;
+        }
+        Throwable cur = e;
+        for (int depth = 0; cur != null && depth < 6; depth++, cur = cur.getCause()) {
+            if (cur instanceof AsyncRequestNotUsableException || cur instanceof ClientAbortException) {
+                return true;
+            }
+            if (cur instanceof IOException) {
+                String msg = String.valueOf(cur.getMessage()).toLowerCase();
+                if (msg.contains("broken pipe")
+                        || msg.contains("connection reset")
+                        || msg.contains("中止了一个已建立的连接")
+                        || msg.contains("远程主机强迫关闭")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // ==================== 51job 配置 / 登录 / Cookie / 任务 ====================
