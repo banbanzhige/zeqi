@@ -99,7 +99,7 @@ public class PresenceService {
             ZeQiRuntimeProperties runtimeProperties,
             ConfigService configService,
             ObjectProvider<BuildProperties> buildPropertiesProvider,
-            @Value("${spring.info.app.version:1.2.8}") String fallbackVersion
+            @Value("${spring.info.app.version:1.2.9-beta.1}") String fallbackVersion
     ) {
         this(
                 runtimeProperties,
