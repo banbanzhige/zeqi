@@ -59,6 +59,61 @@ class CrossPlatformMetadataAndScoringTest {
     }
 
     @Test
+    void locationFitRecognizesFullRemoteAndHybridWorkInEnglish() {
+        var scoring = new PreScreenScoringService(null, null);
+        var profile = PreferenceProfileDto.builder().homeCity("上海").remotePreference("PREFER_REMOTE")
+                .weights(ScoringModels.defaultPresets().getFirst().getWeights()).build();
+        var job = new BossJobDataEntity();
+        job.setEncryptId("work-mode");
+        job.setLocation("南宁");
+        var now = LocalDateTime.of(2026, 12, 8, 22, 0);
+
+        for (String mode : List.of("Fully Remote", "100% remote", "fully-remote")) {
+            job.setJobName("Engineer (" + mode + ")");
+            assertEquals(90.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                    .get(ScoringModels.DIM_LOCATION_FIT).getScore(), mode);
+        }
+        for (String mode : List.of("hybrid", "Hybrid", "HYBRID", "Hybrid / Fully Remote")) {
+            job.setJobName("Engineer (" + mode + ")");
+            assertEquals(50.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                    .get(ScoringModels.DIM_LOCATION_FIT).getScore(), mode);
+        }
+        for (String mode : List.of("Not fully remote", "Fully Remote Interview", "100% remote technical support",
+                "Not hybrid", "Hybrid interview")) {
+            job.setJobName("Engineer (" + mode + ")");
+            assertEquals(26.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                    .get(ScoringModels.DIM_LOCATION_FIT).getScore(), mode);
+        }
+
+        profile.setRemotePreference("ONSITE_ONLY");
+        job.setJobName("Engineer (Fully Remote)");
+        assertEquals(26.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                .get(ScoringModels.DIM_LOCATION_FIT).getScore());
+    }
+
+    @Test
+    void twoDescriptionHitsAreNotATitleMatch() {
+        var scoring = new PreScreenScoringService(null, null);
+        var profile = PreferenceProfileDto.builder().targetRoles(List.of("Java", "Python"))
+                .weights(ScoringModels.defaultPresets().getFirst().getWeights()).build();
+        var job = new BossJobDataEntity();
+        job.setEncryptId("role-evidence");
+        job.setJobName("研发工程师");
+        job.setJobDescription("负责 Java 和 Python 服务开发");
+        var now = LocalDateTime.of(2026, 12, 8, 22, 0);
+        var body = dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                .get(ScoringModels.DIM_ROLE_SKILL_FIT);
+        assertTrue(body.getReason().contains("JD关联目标方向"), body.getReason());
+        assertFalse(body.getReason().contains("标题直中"));
+
+        job.setJobName("Java 研发工程师");
+        var title = dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                .get(ScoringModels.DIM_ROLE_SKILL_FIT);
+        assertTrue(title.getReason().contains("标题直中目标方向"));
+        assertEquals(body.getScore(), title.getScore());
+    }
+
+    @Test
     void negatedAndSelfPaidBenefitsGiveNoWelfareBonus() {
         PreScreenScoringService scoring = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder().weights(ScoringModels.defaultPresets().getFirst().getWeights()).build();

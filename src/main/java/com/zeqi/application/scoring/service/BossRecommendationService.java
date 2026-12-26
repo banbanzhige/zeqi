@@ -859,8 +859,8 @@ public class BossRecommendationService {
                 continue;
             }
 
-            // 仅看已做过 AI 深度研判的岗位（置于 aiDeepCount 之后、gradeCounts 之前，保持两项计数均准确）
-            if (aiAnalyzedOnly && ai == null) {
+            // AI 深度分排序和「仅看已研判」展示相同的岗位范围，等级计数也应排除未研判岗位。
+            if ((aiAnalyzedOnly || "ai_score".equals(effectiveSort)) && ai == null) {
                 continue;
             }
 
@@ -879,11 +879,6 @@ public class BossRecommendationService {
             // 推荐等级过滤
             if (!gradeSet.isEmpty()) {
                 if (!gradeSet.contains(effectiveGrade)) continue;
-            }
-
-            // AI 深度视图时仅展示已跑过 AI 分析的岗位
-            if ("ai_score".equalsIgnoreCase(sortBy) && ai == null) {
-                continue;
             }
 
             if (checking) {
