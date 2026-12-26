@@ -5,7 +5,6 @@ import com.zeqi.application.scoring.dto.ScoringModels.DimensionScore;
 import com.zeqi.application.scoring.dto.ScoringModels.ScoreAggregationResult;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -24,39 +23,10 @@ public final class ScoringAggregator {
     private ScoringAggregator() {}
 
     /**
-     * 将任意 9 维权重归一化到总和 100.0；若非法或全 0 则回退到 BALANCED 预设。
+     * 将各维度权重归一化到总和 100.0；若非法或全 0 则回退到 BALANCED 预设。
      */
     public static Map<String, Double> normalizeWeights(Map<String, Double> rawWeights) {
-        Map<String, Double> defaults = ScoringModels.defaultPresets().get(0).getWeights();
-        Map<String, Double> cleaned = new LinkedHashMap<>();
-        double sum = 0.0;
-
-        for (String key : ScoringModels.ALL_DIMENSION_KEYS) {
-            Double v = rawWeights != null ? rawWeights.get(key) : null;
-            double safe = (v == null || Double.isNaN(v) || Double.isInfinite(v) || v < 0.0) ? 0.0 : v;
-            cleaned.put(key, safe);
-            sum += safe;
-        }
-
-        if (sum <= 0.0001) {
-            return new LinkedHashMap<>(defaults);
-        }
-
-        Map<String, Double> normalized = new LinkedHashMap<>();
-        double running = 0.0;
-        List<String> keys = ScoringModels.ALL_DIMENSION_KEYS;
-        for (int i = 0; i < keys.size(); i++) {
-            String key = keys.get(i);
-            if (i == keys.size() - 1) {
-                double remainder = Math.max(0.0, round2(100.0 - running));
-                normalized.put(key, remainder);
-            } else {
-                double val = round2(cleaned.get(key) * 100.0 / sum);
-                normalized.put(key, val);
-                running += val;
-            }
-        }
-        return normalized;
+        return ScoringModels.normalizeDimensionWeights(rawWeights);
     }
 
     /**

@@ -586,19 +586,35 @@ public final class ScoringModels {
         if (sum <= 0.0) {
             return orderedWeights(12.31, 10.77, 10.77, 9.23, 9.23, 7.69, 10.77, 10.77, 9.23, 9.23);
         }
-        Map<String, Double> normalized = new LinkedHashMap<>();
-        double running = 0.0;
-        for (int i = 0; i < ALL_DIMENSION_KEYS.size(); i++) {
-            String key = ALL_DIMENSION_KEYS.get(i);
-            if (i == ALL_DIMENSION_KEYS.size() - 1) {
-                normalized.put(key, Math.max(0.0, Math.round((100.0 - running) * 100.0) / 100.0));
-            } else {
-                double val = Math.round((raw.get(key) * 100.0 / sum) * 100.0) / 100.0;
-                normalized.put(key, val);
-                running += val;
-            }
+        return normalizeDimensionWeights(raw);
+    }
+
+    /** 星级换算与已有权重重算共用同一套百分比舍入规则。 */
+    public static Map<String, Double> normalizeDimensionWeights(Map<String, Double> raw) {
+        Map<String, Double> weights = new LinkedHashMap<>();
+        String lastPositive = null;
+        double sum = 0.0;
+        for (String key : ALL_DIMENSION_KEYS) {
+            Double value = raw != null ? raw.get(key) : null;
+            double weight = value != null && Double.isFinite(value) && value > 0 ? value : 0.0;
+            weights.put(key, weight);
+            if (weight > 0) lastPositive = key;
+            sum += weight;
         }
-        return normalized;
+        if (sum <= 0.0001 || !Double.isFinite(sum)) {
+            return new LinkedHashMap<>(defaultPresets().get(0).getWeights());
+        }
+
+        // 以 0.01% 为单位，尾差由最后一个启用维度承担，禁用维度始终为零。
+        long remaining = 10_000;
+        for (var entry : weights.entrySet()) {
+            long units = entry.getKey().equals(lastPositive)
+                    ? remaining
+                    : Math.min(remaining, Math.round(entry.getValue() / sum * 10_000));
+            entry.setValue(units / 100.0);
+            remaining -= units;
+        }
+        return weights;
     }
 
     public static Map<String, Integer> weightsToStars(Map<String, Double> weights) {
