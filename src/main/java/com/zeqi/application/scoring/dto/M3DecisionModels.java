@@ -97,8 +97,16 @@ public final class M3DecisionModels {
     }
 
     private static String hoursLabel(Double actual, String estimate) {
-        if (actual != null) return "（" + actual + "h/周）";
+        if (actual != null) return "（" + formatWeeklyHours(actual) + "h/周）";
         return estimate == null ? "" : "（约 " + estimate + "h/周）";
+    }
+
+    private static String formatWeeklyHours(double hours) {
+        double rounded = Math.round(hours * 10.0) / 10.0;
+        if (Math.abs(rounded - Math.rint(rounded)) < 1e-9) {
+            return String.valueOf((long) Math.rint(rounded));
+        }
+        return String.format(Locale.ROOT, "%.1f", rounded);
     }
 
     public static String normalizeFocusMode(String raw) {

@@ -1822,18 +1822,86 @@ public class PreScreenScoringService {
     private static final Pattern REMOTE_WORK_PATTERN = Pattern.compile(
             "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
     private static final Pattern HYBRID_WORK_PATTERN = Pattern.compile(
-            "(?<!not )(?<!no )\\bhybrid\\b(?!\\s+(?:video\\s+)?(?:interview|screening|test|assessment))");
+            "(?<!(?:cloud|multi|plug-in|plugin)-)\\bhybrid\\b(?![\\s-]+(?:"
+                    + "(?:video\\s+)?(?:interview|screening|test|assessment)s?"
+                    + "|cloud|multi[-\\s]?cloud|app|apps|application|applications|mobile|web|native"
+                    + "|architecture|system|systems|infrastructure|network|networks|networking|storage|database|databases|db"
+                    + "|deployment|deployments|environment|environments|platform|platforms|solution|solutions|integration|mesh|cluster|clusters"
+                    + "|search|retrieval|rag|recommendation|recommendations|index|indexing|query|ai|llm|ml|algorithm|algorithms|engine|engines"
+                    + "|compute|computing|core|cores|cache|encryption|graphics|data|pipeline|pipelines"
+                    + "|vehicle|vehicles|car|cars|electric|ev|power|powertrain|drive|energy|battery|batteries|solar|fiber|seed|seeds"
+                    + "|event|events|conference|conferences|meeting|meetings|classroom|learning|training"
+                    + ")\\b)");
     private static final Pattern FULL_REMOTE_WORK_PATTERN = Pattern.compile(
             "(?:全|纯|完全|100\\s*[%％])\\s*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX
-                    + "|(?<!not )(?<!not a )(?<!no )\\b(?:fully[ -]+|100\\s*%\\s*)remote\\b"
+                    + "|\\b(?:fully[ -]+|100\\s*%\\s*)remote\\b"
                     + "(?!\\s+(?:video\\s+)?(?:interview|screening|test|assessment|technical support))");
+    private static final Pattern EN_PREFIX_NEGATION_PATTERN = Pattern.compile(
+            "(?:\\b(?:not|no|never|without|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|unable\\s+to|fail\\s+to|rather\\s+than|instead\\s+of)\\b[a-z0-9'\\s-]{0,36}|\\bnon[-\\s]+)$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern EN_SUFFIX_NEGATION_PATTERN = Pattern.compile(
+            "^\\s*(?:(?:work(?:ing)?|role|position|job|option|arrangement|schedule|policy|mode|model|office)\\s+){0,2}"
+                    + "(?:"
+                    + "(?:is|are|will\\s+be|may\\s+be)\\s+(?:currently\\s+|strictly\\s+|explicitly\\s+)?(?:not\\b|no\\s+longer\\b|unavailable\\b|unsupported\\b|disallowed\\b|prohibited\\b|denied\\b)"
+                    + "|(?:isn't|aren't)\\b"
+                    + "|not\\s+(?:available|supported|offered|allowed|permitted|provided|possible|applicable|open)\\b"
+                    + "|(?:unavailable|unsupported)\\b"
+                    + "|[:：]\\s*(?:no|none|n/a|false|不支持|否)\\b"
+                    + ")",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern EN_CLAUSE_CONTRAST_BREAK = Pattern.compile("(?i)\\b(?:but|however)\\b");
 
     private static boolean hasRemoteWorkSignal(String text, Pattern pattern) {
         var matcher = pattern.matcher(text);
         while (matcher.find()) {
-            if (!isPrecededByNegation(text, matcher.start())) return true;
+            if (!isNegatedRemoteWork(text, matcher.start(), matcher.end())) return true;
         }
         return false;
+    }
+
+    private static boolean isNegatedRemoteWork(String text, int matchStart, int matchEnd) {
+        if (isPrecededByNegation(text, matchStart)) return true;
+        String before = extractClauseBefore(text, matchStart);
+        if (EN_PREFIX_NEGATION_PATTERN.matcher(before).find()) return true;
+        String after = extractClauseAfter(text, matchEnd);
+        return EN_SUFFIX_NEGATION_PATTERN.matcher(after).find();
+    }
+
+    private static String extractClauseBefore(String text, int matchStart) {
+        int start = Math.max(0, matchStart - 64);
+        for (int i = matchStart - 1; i >= start; i--) {
+            char c = text.charAt(i);
+            if (isRemoteClauseBoundary(c) || c == '/' || c == '(' || c == '（' || c == '[' || c == '【') {
+                start = i + 1;
+                break;
+            }
+        }
+        String slice = text.substring(start, matchStart);
+        var contrast = EN_CLAUSE_CONTRAST_BREAK.matcher(slice);
+        int lastBreakEnd = -1;
+        while (contrast.find()) {
+            lastBreakEnd = contrast.end();
+        }
+        return lastBreakEnd >= 0 ? slice.substring(lastBreakEnd) : slice;
+    }
+
+    private static String extractClauseAfter(String text, int matchEnd) {
+        int limit = Math.min(text.length(), matchEnd + 64);
+        int end = limit;
+        for (int i = matchEnd; i < limit; i++) {
+            char c = text.charAt(i);
+            if (isRemoteClauseBoundary(c) || c == ')' || c == '）' || c == ']' || c == '】') {
+                end = i;
+                break;
+            }
+        }
+        return text.substring(matchEnd, end);
+    }
+
+    private static boolean isRemoteClauseBoundary(char c) {
+        return c == '\n' || c == '\r' || c == '.' || c == '!' || c == '?' || c == ';' || c == ','
+                || c == '。' || c == '！' || c == '？' || c == '；' || c == '，'
+                || c == '|' || c == '—' || c == '–';
     }
 
     private static boolean listsRemoteLocation(String text) {
@@ -1842,7 +1910,7 @@ public class PreScreenScoringService {
                 .anyMatch(segment -> "远程".equals(segment) || "remote".equalsIgnoreCase(segment));
     }
 
-    static boolean isExplicitlyFullRemote(BossJobDataEntity job) {
+    public static boolean isExplicitlyFullRemote(BossJobDataEntity job) {
         String location = safe(job.getLocation());
         String address = safe(job.getCompanyAddress());
         String text = String.join("\n", location, address, safe(job.getJobName()),

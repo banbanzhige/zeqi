@@ -970,18 +970,27 @@ public class OfferDecisionService {
         boolean firstHandSalary = facts != null && facts.getMonthlySalaryK() != null && facts.getMonthlySalaryK() > 0;
         Double monthlyK = firstHandSalary ? facts.getMonthlySalaryK() : null;
         Double listedMonths = null;
+        Double listedAnnualTotalK = null;
 
         if (job != null && isNonBlank(job.getSalary())) {
             BossService.SalaryInfo si = BossService.parseSalary(job.getSalary());
-            if (monthlyK == null && si != null && si.medianK > 0) {
-                monthlyK = si.medianK;
-            }
             if (si != null && si.months != null) listedMonths = si.months.doubleValue();
+            if (monthlyK == null && si != null && si.medianK > 0) {
+                if (si.annualQuoted) {
+                    // 挂牌为年薪口径时先锁定原始年包，待确认发薪月数后再反推月薪，避免仅补填薪数时放大或缩小总包。
+                    listedAnnualTotalK = si.medianK * (listedMonths != null ? listedMonths : 12.0);
+                } else {
+                    monthlyK = si.medianK;
+                }
+            }
         }
 
-        double salaryMonths = facts != null && facts.getSalaryMonths() != null
+        double salaryMonths = facts != null && facts.getSalaryMonths() != null && facts.getSalaryMonths() > 0
                 ? facts.getSalaryMonths()
                 : (listedMonths != null ? listedMonths : 12.0);
+        if (monthlyK == null && listedAnnualTotalK != null) {
+            monthlyK = listedAnnualTotalK / salaryMonths;
+        }
         double bonusK = facts != null && facts.getAnnualBonusK() != null ? facts.getAnnualBonusK() : 0.0;
         Integer probPct = facts != null ? facts.getProbationDiscountPct() : null;
         Integer probMonths = facts != null ? facts.getProbationMonths() : null;
@@ -1037,6 +1046,10 @@ public class OfferDecisionService {
                 lowWan, midWan, highWan, normSchedule, scheduleLabel,
                 weeklyWorkHours, commuteOneWay, effectiveWeeklyHours, effectiveHourly, workOnlyHourly
         );
+    }
+
+    private static boolean isDefaultScheduleEstimate(String workScheduleLabel) {
+        return workScheduleLabel == null || workScheduleLabel.isBlank() || workScheduleLabel.startsWith("默认");
     }
 
     private static double defaultWeeklyHours(String schedule) {
@@ -1140,7 +1153,10 @@ public class OfferDecisionService {
         List<String> blindSpots = new ArrayList<>();
         for (OfferCompareItemDto it : items) {
             if (!"FIRST_HAND".equals(it.getCompensationSource())) {
-                blindSpots.add(shortOfferLabel(it) + " 仍按挂牌薪资估算，建议先核实实际薪资和发薪月数再拍板");
+                boolean defaultSchedule = isDefaultScheduleEstimate(it.getWorkScheduleLabel());
+                blindSpots.add(shortOfferLabel(it) + (defaultSchedule
+                        ? " 仍按挂牌薪资与默认 965 估算，建议先回填一手薪资/作息再拍板"
+                        : " 仍按挂牌薪资估算，建议先核实实际薪资和发薪月数再拍板"));
             } else if (it.getCoverageRatio() != null && it.getCoverageRatio() < 0.6) {
                 blindSpots.add(String.format(Locale.ROOT, "%s 维度证据覆盖率仅 %d%%，存在较多待核实盲区",
                         shortOfferLabel(it), Math.round(it.getCoverageRatio() * 100)));
@@ -1258,7 +1274,10 @@ public class OfferDecisionService {
     ) {
         List<String> tips = new ArrayList<>();
         if (!"FIRST_HAND".equals(comp.source())) {
-            tips.add("当前按挂牌薪资估算，建议在「一手情报」中补充实聊月薪和发薪月数，以便计算有效时薪。");
+            boolean defaultSchedule = isDefaultScheduleEstimate(comp.workScheduleLabel());
+            tips.add(defaultSchedule
+                    ? "当前按挂牌薪资与双休 965 估算，建议在「一手情报」中补充实聊月薪、发薪月数与作息，以便计算有效时薪。"
+                    : "当前按挂牌薪资估算，建议在「一手情报」中补充实聊月薪和发薪月数，以便计算有效时薪。");
         }
         if (comp.monthlySalaryK() != null && bm != null && bm.getP50K() != null) {
             if (comp.monthlySalaryK() < bm.getP50K()) {

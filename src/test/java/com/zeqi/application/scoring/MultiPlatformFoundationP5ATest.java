@@ -101,12 +101,19 @@ class MultiPlatformFoundationP5ATest {
     @Test
     void annualPrefixesAndSuffixesGiveTheSameMonthlyRange() {
         var expected = BossService.parseMonthlySalaryRange("24-36万/年");
+        assertTrue(expected.annualQuoted());
         for (String salary : List.of("年薪24-36万元", "年薪：24 万至 36 万", "每年24-36万")) {
             assertEquals(expected, BossService.parseMonthlySalaryRange(salary), salary);
-            assertEquals(300_000L, BossService.parseSalary(salary).annualTotal, salary);
+            var parsed = BossService.parseSalary(salary);
+            assertTrue(parsed.annualQuoted, salary);
+            assertEquals(300_000L, parsed.annualTotal, salary);
         }
-        assertEquals(260_000L, BossService.parseSalary("26万/年·13薪").annualTotal);
-        assertEquals(240_000L, BossService.parseSalary("月薪2万元").annualTotal);
+        var annual13 = BossService.parseSalary("26万/年·13薪");
+        assertTrue(annual13.annualQuoted);
+        assertEquals(260_000L, annual13.annualTotal);
+        var monthly = BossService.parseSalary("月薪2万元");
+        assertFalse(monthly.annualQuoted);
+        assertEquals(240_000L, monthly.annualTotal);
     }
 
     @Test

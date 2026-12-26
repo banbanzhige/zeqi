@@ -79,14 +79,46 @@ class CrossPlatformMetadataAndScoringTest {
                     .get(ScoringModels.DIM_LOCATION_FIT).getScore(), mode);
         }
         for (String mode : List.of("Not fully remote", "Fully Remote Interview", "100% remote technical support",
-                "Not hybrid", "Hybrid interview")) {
+                "Not hybrid", "Hybrid interview", "Hybrid Cloud Architect", "Hybrid App Developer")) {
             job.setJobName("Engineer (" + mode + ")");
+            job.setJobDescription("");
             assertEquals(26.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
                     .get(ScoringModels.DIM_LOCATION_FIT).getScore(), mode);
         }
 
+        // 英文前置/后置否定不得误判为全远程或混合办公
+        for (String negatedJd : List.of(
+                "We do not support fully remote work. On-site only.",
+                "We don't offer fully remote roles.",
+                "Fully remote is not available.",
+                "Fully remote work is unsupported for this position.",
+                "This is not a Hybrid position.",
+                "Hybrid work is not offered.",
+                "Hybrid: N/A",
+                "WFH is not supported.")) {
+            job.setJobName("Software Engineer");
+            job.setJobDescription(negatedJd);
+            assertEquals(26.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                    .get(ScoringModels.DIM_LOCATION_FIT).getScore(), negatedJd);
+            assertFalse(PreScreenScoringService.isExplicitlyFullRemote(job), negatedJd);
+        }
+
+        // 技术名词中的 Hybrid（如 Hybrid Cloud / Hybrid App）不得压掉明确的全远程信号，跨句否定也不得误伤后句肯定
+        for (String fullRemoteCase : List.of(
+                "Hybrid Cloud Engineer，明确全远程办公",
+                "Hybrid App Developer (Fully Remote)",
+                "We do not require relocation. Fully remote work is supported.",
+                "Not onsite, but fully remote.")) {
+            job.setJobName("Engineer");
+            job.setJobDescription(fullRemoteCase);
+            assertEquals(90.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
+                    .get(ScoringModels.DIM_LOCATION_FIT).getScore(), fullRemoteCase);
+            assertTrue(PreScreenScoringService.isExplicitlyFullRemote(job), fullRemoteCase);
+        }
+
         profile.setRemotePreference("ONSITE_ONLY");
         job.setJobName("Engineer (Fully Remote)");
+        job.setJobDescription("");
         assertEquals(26.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
                 .get(ScoringModels.DIM_LOCATION_FIT).getScore());
     }

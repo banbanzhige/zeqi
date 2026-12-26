@@ -2387,6 +2387,7 @@ public class BossService {
         public Integer months;    // 月数（默认12）
         public Double medianK;    // 中位数K
         public Long annualTotal;  // 年包（单位：元）
+        public boolean annualQuoted; // 原挂牌文本是否为年薪口径（如 24万/年、年薪24-36万元）
     }
 
     /**
@@ -2417,10 +2418,15 @@ public class BossService {
         // 整数边界仅供兼容展示，中位数和年包保留原始区间的精度。
         info.medianK = (range.minK() + range.maxK()) / 2.0;
         info.annualTotal = Math.round(info.medianK * 1000 * info.months);
+        info.annualQuoted = range.annualQuoted();
         return info;
     }
 
-    public record MonthlySalaryRange(double minK, double maxK, int months) {}
+    public record MonthlySalaryRange(double minK, double maxK, int months, boolean annualQuoted) {
+        public MonthlySalaryRange(double minK, double maxK, int months) {
+            this(minK, maxK, months, false);
+        }
+    }
 
     public record StructuredSalary(
             String currency,
@@ -2614,7 +2620,7 @@ public class BossService {
             maxValK = tmp;
         }
 
-        return new MonthlySalaryRange(minValK, maxValK, months);
+        return new MonthlySalaryRange(minValK, maxValK, months, isAnnual);
     }
 
     private static Double toMonthlyK(double value, String unit, int divisor) {

@@ -387,6 +387,29 @@ class M3DecisionSystemTest {
                 .monthlySalaryK(16.25).salaryMonths(14.0).build());
         assertEquals(16.25, confirmed.monthlySalaryK());
         assertEquals(22.75, confirmed.annualCashMidWan());
+
+        // 挂牌为年薪时，仅补填发薪月数应保持原挂牌年包不变，并按最终月数反推月薪。
+        var annual13Job = sampleJob(304L, "合成企业", "分析师", "24万/年·13薪", "上海");
+        var annual13Default = OfferDecisionService.computeCompensation(annual13Job, null);
+        assertEquals(24.0, annual13Default.annualCashMidWan());
+        assertEquals(18.5, annual13Default.monthlySalaryK());
+        var annual13Override12 = OfferDecisionService.computeCompensation(annual13Job,
+                StructuredIntelFactsDto.builder().salaryMonths(12.0).build());
+        assertEquals(24.0, annual13Override12.annualCashMidWan());
+        assertEquals(20.0, annual13Override12.monthlySalaryK());
+
+        var annual12Job = sampleJob(305L, "合成企业", "分析师", "24万/年", "上海");
+        var annual12Override13 = OfferDecisionService.computeCompensation(annual12Job,
+                StructuredIntelFactsDto.builder().salaryMonths(13.0).build());
+        assertEquals(24.0, annual12Override13.annualCashMidWan());
+        assertEquals(18.5, annual12Override13.monthlySalaryK());
+
+        // 挂牌为月薪时，仅补填发薪月数应按月薪乘以薪数重算年包。
+        var monthlyJob = sampleJob(306L, "合成企业", "分析师", "20K", "上海");
+        var monthlyOverride13 = OfferDecisionService.computeCompensation(monthlyJob,
+                StructuredIntelFactsDto.builder().salaryMonths(13.0).build());
+        assertEquals(26.0, monthlyOverride13.annualCashMidWan());
+        assertEquals(20.0, monthlyOverride13.monthlySalaryK());
     }
 
     @Test
@@ -398,6 +421,15 @@ class M3DecisionSystemTest {
         intel.setAdapterRegistry(registry);
         var offer = new OfferDecisionService(intel, sql.getMapper(JobApplicationTrackerMapper.class), null, null);
         offer.setAdapterRegistry(registry);
+
+        // 薪资与作息均未核实时，仍保留默认 965 估算与补充作息的提醒。
+        var unconfirmedCard = offer.buildNegotiationCard("boss", job.getId(), 1L);
+        var unconfirmedSummary = offer.compareOffers(OfferCompareRequest.builder().useAi(false)
+                .items(List.of(OfferJobRef.builder().platform("boss").jobId(job.getId()).trackId(1L).build()))
+                .build()).getDecisionSummary();
+        assertTrue(unconfirmedCard.getNegotiationTips().stream().anyMatch(t -> t.contains("965") && t.contains("作息")));
+        assertTrue(unconfirmedSummary.getBlindSpotWarnings().stream().anyMatch(t -> t.contains("965") && t.contains("作息")));
+
         intel.addIntelLog("boss", job.getId(), IntelUpsertRequest.builder()
                 .structuredFacts(StructuredIntelFactsDto.builder().workSchedule("996").build()).build());
 
@@ -414,14 +446,14 @@ class M3DecisionSystemTest {
 
         var custom = OfferDecisionService.computeCompensation(job, StructuredIntelFactsDto.builder()
                 .weeklyWorkHours(48.0).build());
-        assertTrue(custom.workScheduleLabel().contains("48"));
-        assertFalse(custom.workScheduleLabel().contains("965"));
+        assertEquals("自定义工时（48h/周）", custom.workScheduleLabel());
+        assertEquals("自定义工时（52.5h/周）", OfferDecisionService.computeCompensation(job, StructuredIntelFactsDto.builder()
+                .weeklyWorkHours(52.5).build()).workScheduleLabel());
 
         intel.addIntelLog("boss", job.getId(), IntelUpsertRequest.builder()
                 .structuredFacts(StructuredIntelFactsDto.builder().weeklyWorkHours(55.0).build()).build());
         var label = offer.buildNegotiationCard("boss", job.getId(), 1L).getWorkScheduleLabel();
-        assertTrue(label.contains("996") && label.contains("55"));
-        assertFalse(label.contains("63"));
+        assertEquals("单休 / 996（55h/周）", label);
         assertTrue(intel.buildSanitizedIntelContext("boss", BossService.buildBossJobKey(job))
                 .promptBlock().contains(label));
     }
