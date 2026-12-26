@@ -52,7 +52,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.3";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.4";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -1605,8 +1605,10 @@ public class PreScreenScoringService {
         // 1. 目标岗位方向匹配（最多 +32 分，ASCII 词采用边界匹配防子串误命中）
         if (!targetRoles.isEmpty()) {
             int roleHits = 0;
+            boolean titleHit = false;
             for (String role : targetRoles) {
                 if (matchesTerm(titleLower, role)) {
+                    titleHit = true;
                     roleHits += 2;
                 } else if (matchesTerm(bodyLower, role)) {
                     roleHits += 1;
@@ -1614,8 +1616,8 @@ public class PreScreenScoringService {
             }
             double rolePts = Math.min(32.0, roleHits * 16.0);
             score += rolePts;
-            if (roleHits >= 2) notes.add("标题直中目标方向");
-            else if (roleHits == 1) notes.add("JD关联目标方向");
+            if (titleHit) notes.add("标题直中目标方向");
+            else if (roleHits > 0) notes.add("JD关联目标方向");
         } else {
             score += 16.0;
         }
@@ -1819,6 +1821,8 @@ public class PreScreenScoringService {
             "(?!\\s*(?:进行|参加|完成)?\\s*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))";
     private static final Pattern REMOTE_WORK_PATTERN = Pattern.compile(
             "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
+    private static final Pattern HYBRID_WORK_PATTERN = Pattern.compile(
+            "(?<!not )(?<!no )\\bhybrid\\b(?!\\s+(?:video\\s+)?(?:interview|screening|test|assessment))");
     private static final Pattern FULL_REMOTE_WORK_PATTERN = Pattern.compile(
             "(?:全|纯|完全|100\\s*[%％])\\s*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX
                     + "|(?<!not )(?<!not a )(?<!no )\\b(?:fully[ -]+|100\\s*%\\s*)remote\\b"
@@ -1843,9 +1847,14 @@ public class PreScreenScoringService {
         String address = safe(job.getCompanyAddress());
         String text = String.join("\n", location, address, safe(job.getJobName()),
                 safe(job.getJobLabels()), safe(job.getJobDescription())).toLowerCase(Locale.ROOT);
-        if (containsPositiveTerm(text, "混合办公") || matchesTerm(text, "hybrid")) {
-            return false;
-        }
+        return !isHybridWork(text) && hasFullRemoteSignal(location, address, text);
+    }
+
+    private static boolean isHybridWork(String text) {
+        return containsPositiveTerm(text, "混合办公") || hasRemoteWorkSignal(text, HYBRID_WORK_PATTERN);
+    }
+
+    private static boolean hasFullRemoteSignal(String location, String address, String text) {
         return listsRemoteLocation(location) || listsRemoteLocation(address)
                 || "远程办公".equals(location) || "居家办公".equals(location)
                 || hasRemoteWorkSignal(text, FULL_REMOTE_WORK_PATTERN);
@@ -1868,10 +1877,10 @@ public class PreScreenScoringService {
         List<String> targetRoles = profile.getTargetRoles() != null ? profile.getTargetRoles() : Collections.emptyList();
 
         String fullLoc = (loc + " " + addr).toLowerCase(Locale.ROOT);
-        String remoteContext = String.join("\n", loc, addr, title, labelsStr, jd);
-        boolean isFullRemote = listsRemoteLocation(loc) || listsRemoteLocation(addr)
-                || hasRemoteWorkSignal(remoteContext, REMOTE_WORK_PATTERN);
-        boolean isHybrid = containsPositiveTerm(remoteContext, "混合办公") || matchesTerm(remoteContext, "hybrid");
+        String remoteContext = String.join("\n", loc, addr, title, labelsStr, jd).toLowerCase(Locale.ROOT);
+        boolean isHybrid = isHybridWork(remoteContext);
+        boolean isFullRemote = !isHybrid && (hasFullRemoteSignal(loc, addr, remoteContext)
+                || hasRemoteWorkSignal(remoteContext, REMOTE_WORK_PATTERN));
         boolean onsiteOnly = "ONSITE_ONLY".equals(profile.getRemotePreference());
         if (loc.isBlank() && addr.isBlank() && (!isFullRemote || onsiteOnly)) {
             return unknownDimension(ScoringModels.DIM_LOCATION_FIT, "岗位未提供城市与办公地址");
