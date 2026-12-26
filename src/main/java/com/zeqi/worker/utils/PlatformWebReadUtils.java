@@ -384,6 +384,7 @@ public final class PlatformWebReadUtils {
 
     public static boolean isCommonVerificationUrl(String url) {
         if (url == null || url.isBlank()) return false;
+        if (com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(url)) return true;
         String lower = url.toLowerCase(Locale.ROOT);
         return lower.contains("/verify")
                 || lower.contains("captcha")

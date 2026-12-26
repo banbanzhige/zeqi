@@ -119,8 +119,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
         waitUntil(page, () -> !capturedPayloads.isEmpty() || isBossSecurityVerify(page) || isBossLoginPage(page) || hasExpectDom(page), 7_000);
 
         if (isBossSecurityVerify(page)) {
-            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED, "探测自选期望时遇到安全验证，已暂停保护账号");
+            return recordBossRiskPauseForExpect(page);
         }
         if (isBossLoginPage(page)) {
             if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
@@ -138,9 +137,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             parsed = readExpectationSnapshot(directBodies);
         }
         if (isBossSecurityVerify(page)) {
-            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-            return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED,
-                    "探测自选期望时遇到安全验证，已暂停保护账号");
+            return recordBossRiskPauseForExpect(page);
         }
         if (isBossLoginPage(page)) {
             if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
@@ -191,8 +188,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
         waitUntil(page, () -> isBossSecurityVerify(page) || isBossLoginPage(page) || hasFavoriteDom(page), 7_000);
 
         if (isBossSecurityVerify(page)) {
-            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-            return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED, "读取收藏列表时遇到安全验证，已暂停保护账号");
+            return recordBossRiskPauseForFavorite(page);
         }
         if (isBossLoginPage(page)) {
             if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
@@ -212,9 +208,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             String apiUrl = "/wapi/zprelation/interaction/geekGetJob?page=" + p + "&tag=4&isActive=true";
             List<String> bodies = fetchCandidateJsonInPage(page, List.of(apiUrl));
             if (isBossSecurityVerify(page)) {
-                if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-                return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED,
-                        "读取收藏列表时遇到安全验证，已暂停保护账号");
+                return recordBossRiskPauseForFavorite(page);
             }
             if (isBossLoginPage(page)) {
                 if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
@@ -262,8 +256,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                     favoriteTabClicked = true;
                     waitUntil(page, () -> !capturedPayloads.isEmpty() || isBossSecurityVerify(page), 5_000);
                     if (isBossSecurityVerify(page)) {
-                        if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-                        return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED, "读取收藏列表时遇到安全验证，已暂停保护账号");
+                        return recordBossRiskPauseForFavorite(page);
                     }
                     for (PlatformFavoriteItem item : parseFavoritesFromPayloads(capturedPayloads)) {
                         dedup.putIfAbsent(favoriteKey(item), item);
@@ -729,14 +722,33 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
         }
     }
 
+    private ExpectationDetectionResult recordBossRiskPauseForExpect(Page page) {
+        BossRiskDetector.RiskInspection risk = BossRiskDetector.inspectPage(page);
+        recordBossRiskCooldown(risk);
+        return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED,
+                risk.accountRestricted() && risk.reason() != null ? risk.reason() : "探测自选期望时遇到安全验证，已暂停保护账号");
+    }
+
+    private FavoriteListFetchResult recordBossRiskPauseForFavorite(Page page) {
+        BossRiskDetector.RiskInspection risk = BossRiskDetector.inspectPage(page);
+        recordBossRiskCooldown(risk);
+        return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED,
+                risk.accountRestricted() && risk.reason() != null ? risk.reason() : "读取收藏列表时遇到安全验证，已暂停保护账号");
+    }
+
+    private void recordBossRiskCooldown(BossRiskDetector.RiskInspection risk) {
+        if (platformRiskCooldown == null) return;
+        if (risk != null && risk.accountRestricted()) {
+            platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now(), risk.cooldownUntil(), risk.reason());
+        } else {
+            platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
+        }
+    }
+
     private static boolean isBossSecurityVerify(Page page) {
         try {
-            String url = page.url();
-            if (url == null) return false;
-            return url.contains("/web/user/safe/verify-slider")
-                    || url.contains("/web/passport/zp/verify")
-                    || url.contains("/web/passport/zp/security")
-                    || url.contains("security-check");
+            // [PIT-12] 统一经 BossRiskDetector 识别滑块与 403 账户受限页（2026-12-26 真机实证）
+            return BossRiskDetector.isBossRiskUrl(page.url());
         } catch (Exception ignored) {
             return false;
         }
@@ -745,8 +757,8 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
     private static boolean isBossLoginPage(Page page) {
         try {
             String url = page.url();
-            if (url == null) return false;
-            return url.contains("/web/user/") && !url.contains("verify-slider");
+            if (url == null || BossRiskDetector.isBossRiskUrl(url)) return false;
+            return url.contains("/web/user/");
         } catch (Exception ignored) {
             return false;
         }

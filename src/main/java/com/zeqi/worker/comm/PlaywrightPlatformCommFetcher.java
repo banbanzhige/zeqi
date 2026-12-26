@@ -172,6 +172,21 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         try {
             if (page == null || page.isClosed()) return null;
             String url = safeUrl(page);
+            // [PIT-12] 主标签页已处于 Boss 403/安全验证页时直接原地短路并写冷却，严禁返回 null 回退新建临时页再次访问（2026-12-26 真机实证）
+            if (com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(url)) {
+                var risk = com.zeqi.worker.boss.BossRiskDetector.inspectPage(page);
+                if (platformRiskCooldown != null) {
+                    if (risk.accountRestricted()) {
+                        platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now(), risk.cooldownUntil(), risk.reason());
+                    } else {
+                        platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
+                    }
+                }
+                String msg = risk.accountRestricted() && risk.reason() != null
+                        ? risk.reason()
+                        : "Boss直聘需要安全验证，请完成验证后再同步";
+                return FetchedCommBatch.riskPaused(ScoringModels.PLATFORM_BOSS, msg);
+            }
             if (!isAllowedDetailUrl(ScoringModels.PLATFORM_BOSS, url)
                     || !url.toLowerCase(Locale.ROOT).startsWith("https://www.zhipin.com/")
                     || isBossLoginOrVerify(page)) {
@@ -188,8 +203,8 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                       credentials: 'include', signal: controller.signal
                     });
                     const text = await r.text().catch(() => '');
-                    return { ok: r.ok, status: r.status, text };
-                  } catch (e) { return { ok: false, status: -1, text: String(e) }; }
+                    return { ok: r.ok, status: r.status, url: r.url || '', text };
+                  } catch (e) { return { ok: false, status: -1, url: '', text: String(e) }; }
                   finally { clearTimeout(deadline); }
                 }
                 """);
@@ -198,17 +213,23 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
                 friendJson = s;
             } else if (rawFriend instanceof Map<?, ?> m) {
                 boolean ok = Boolean.TRUE.equals(m.get("ok"));
-                Object status = m.get("status");
+                int status = parseHttpStatus(m.get("status"));
+                Object respUrlObj = m.get("url");
+                String respUrl = respUrlObj != null ? String.valueOf(respUrlObj) : "";
                 Object textObj = m.get("text");
                 String txt = textObj != null ? String.valueOf(textObj) : "";
-                if (!ok || !txt.startsWith("{")) {
+                FetchedCommBatch riskBatch = inspectBossFetchRiskResponse(ok, status, respUrl, txt);
+                if (riskBatch != null) {
+                    return riskBatch;
+                }
+                if (!ok || !txt.stripLeading().startsWith("{")) {
                     log.debug("Boss 零开页快路径接口未返回有效 JSON（status={}, json={}, length={}），回退后台临时页",
-                            status, txt.startsWith("{"), txt.length());
+                            status, txt.stripLeading().startsWith("{"), txt.length());
                     return null;
                 }
                 friendJson = txt;
             }
-            if (friendJson == null || !friendJson.startsWith("{")) {
+            if (friendJson == null || !friendJson.stripLeading().startsWith("{")) {
                 return null;
             }
             List<String> friendListPayloads = new ArrayList<>();
@@ -221,33 +242,11 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             }
 
             Set<String> interviewBossIds = new HashSet<>();
-            boolean authoritativeInterviewSet = false;
-            try {
-                Object labelJson = page.evaluate("""
-                    async () => {
-                      const controller = new AbortController();
-                      const deadline = setTimeout(() => controller.abort(), 5000);
-                      try {
-                        for (const path of [
-                          '/wapi/zprelation/friend/geekFilterByLabel?labelId=4',
-                          '/wapi/zprelation/friend/geekFilterByLabel.json?labelId=4'
-                        ]) {
-                          const r = await fetch(path, { credentials: 'include', signal: controller.signal });
-                          if (r.ok) {
-                            const txt = await r.text().catch(() => '');
-                            if (txt.startsWith('{')) return txt;
-                          }
-                        }
-                        return '';
-                      } catch (e) { return ''; }
-                      finally { clearTimeout(deadline); }
-                    }
-                    """);
-                if (labelJson instanceof String s && s.startsWith("{")) {
-                    authoritativeInterviewSet = collectBossInterviewIds(s, interviewBossIds);
-                }
-            } catch (Exception ignored) {
+            BossInterviewLabelFetchResult labelResult = fetchBossInterviewLabelsInPage(page, interviewBossIds);
+            if (labelResult.riskBatch() != null) {
+                return labelResult.riskBatch();
             }
+            boolean authoritativeInterviewSet = labelResult.authoritative();
 
             Map<String, FetchedCommItem> merged = new LinkedHashMap<>();
             for (String payload : friendListPayloads) {
@@ -266,6 +265,161 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         } catch (Exception e) {
             log.debug("Boss 零开页只读快路径未命中，回退后台临时页: {}", e.getMessage());
             return null;
+        }
+    }
+
+    private record BossInterviewLabelFetchResult(FetchedCommBatch riskBatch, boolean authoritative) {}
+
+    /**
+     * 在当前 Boss 页面内同源拉取「有面试」标签集合（热态零开页与普通临时后台页共用同一实现）：
+     * - 保留最终响应 URL 与 HTTP 状态码，命中风控 URL、同源 HTTP 403 或受限文案立刻短路并记录冷却；
+     * - 仅正常业务 JSON 才解析官方有面试集合。
+     */
+    private BossInterviewLabelFetchResult fetchBossInterviewLabelsInPage(Page page, Set<String> interviewBossIds) {
+        try {
+            Object labelRaw = page.evaluate("""
+                async () => {
+                  const controller = new AbortController();
+                  const deadline = setTimeout(() => controller.abort(), 5000);
+                  try {
+                    for (const path of [
+                      '/wapi/zprelation/friend/geekFilterByLabel?labelId=4',
+                      '/wapi/zprelation/friend/geekFilterByLabel.json?labelId=4'
+                    ]) {
+                      const r = await fetch(path, { credentials: 'include', signal: controller.signal });
+                      const text = await r.text().catch(() => '');
+                      const respUrl = r.url || '';
+                      const trimmed = text.trimStart();
+                      const lowerUrl = respUrl.toLowerCase();
+                      const looksRiskUrl = lowerUrl.includes('/web/passport/zp/403')
+                        || lowerUrl.includes('/web/passport/zp/verify')
+                        || lowerUrl.includes('/web/passport/zp/security')
+                        || lowerUrl.includes('/web/user/safe/verify-slider')
+                        || lowerUrl.includes('security-check')
+                        || lowerUrl.includes('sec.zhipin.com');
+                      if (looksRiskUrl || r.status === 403) {
+                        return { ok: r.ok, status: r.status, url: respUrl, text };
+                      }
+                      if (r.ok && trimmed.startsWith('{')) {
+                        return { ok: true, status: r.status, url: respUrl, text };
+                      }
+                      if (!trimmed.startsWith('{') && (text.includes('您的账户存在异常行为') || text.includes('已暂时被限制访问'))) {
+                        return { ok: r.ok, status: r.status, url: respUrl, text };
+                      }
+                    }
+                    return { ok: false, status: 0, url: '', text: '' };
+                  } catch (e) { return { ok: false, status: -1, url: '', text: String(e) }; }
+                  finally { clearTimeout(deadline); }
+                }
+                """);
+            String labelJson = null;
+            if (labelRaw instanceof String s) {
+                labelJson = s;
+            } else if (labelRaw instanceof Map<?, ?> m) {
+                boolean ok = Boolean.TRUE.equals(m.get("ok"));
+                int status = parseHttpStatus(m.get("status"));
+                Object respUrlObj = m.get("url");
+                String respUrl = respUrlObj != null ? String.valueOf(respUrlObj) : "";
+                Object textObj = m.get("text");
+                String txt = textObj != null ? String.valueOf(textObj) : "";
+                FetchedCommBatch labelRisk = inspectBossFetchRiskResponse(ok, status, respUrl, txt);
+                if (labelRisk != null) {
+                    return new BossInterviewLabelFetchResult(labelRisk, false);
+                }
+                if (ok && txt.stripLeading().startsWith("{")) {
+                    labelJson = txt;
+                }
+            }
+            if (labelJson != null && labelJson.stripLeading().startsWith("{")) {
+                return new BossInterviewLabelFetchResult(null, collectBossInterviewIds(labelJson, interviewBossIds));
+            }
+        } catch (Exception ignored) {
+        }
+        return new BossInterviewLabelFetchResult(null, false);
+    }
+
+    /**
+     * 校验 Boss 同源 fetch 响应是否命中风控/403：
+     * 1. 最终响应 URL 为 Boss 风控/403 URL -> 立刻短路并记录动态冷却；
+     * 2. 同源 HTTP 状态码为 403（即使未跳转 403 HTML 页或正文仅含 "Forbidden"）-> 立刻短路并写冷却；
+     * 3. 响应为正常成功业务 JSON（ok && code == 0）-> 绝不扫描好友聊天预览等用户可编辑文本；
+     * 4. 响应为非 0 错误 JSON -> 仅检查顶层错误字段；
+     * 5. 响应为非 JSON（如 403 HTML 错误页）-> 兜底检查受限文案并解析恢复时间。
+     */
+    private FetchedCommBatch inspectBossFetchRiskResponse(boolean ok, int status, String respUrl, String txt) {
+        String safeUrl = respUrl != null ? respUrl : "";
+        String safeTxt = txt != null ? txt : "";
+        if (com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(safeUrl)) {
+            boolean restricted = com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedUrl(safeUrl)
+                    || com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedText(safeTxt);
+            if (restricted) {
+                return recordBossAccountRestrictedPause(safeTxt);
+            }
+            if (platformRiskCooldown != null) {
+                platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
+            }
+            return FetchedCommBatch.riskPaused(ScoringModels.PLATFORM_BOSS, "Boss直聘需要安全验证，请完成验证后再同步");
+        }
+        if (status == 403) {
+            return recordBossAccountRestrictedPause(safeTxt);
+        }
+        String trimmed = safeTxt.stripLeading();
+        if (trimmed.startsWith("{")) {
+            try {
+                JsonNode root = MAPPER.readTree(trimmed);
+                if (root != null && root.isObject()) {
+                    boolean hasCode = root.has("code") && root.get("code").isInt();
+                    int code = hasCode ? root.get("code").asInt() : Integer.MIN_VALUE;
+                    if (ok && hasCode && code == 0) {
+                        return null;
+                    }
+                    String topLevelError = extractTopLevelJsonErrorText(root);
+                    if (com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedText(topLevelError)) {
+                        return recordBossAccountRestrictedPause(topLevelError);
+                    }
+                    return null;
+                }
+            } catch (Exception ignored) {
+                // 非合法 JSON，走下方非 JSON 兜底判断
+            }
+        }
+        if (com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedText(safeTxt)) {
+            return recordBossAccountRestrictedPause(safeTxt);
+        }
+        return null;
+    }
+
+    private FetchedCommBatch recordBossAccountRestrictedPause(String textForRecoveryTime) {
+        Instant until = com.zeqi.worker.boss.BossRiskDetector
+                .extractAccountRestrictedRecoveryTime(textForRecoveryTime, Instant.now()).orElse(null);
+        String reason = com.zeqi.worker.boss.BossRiskDetector
+                .buildAccountRestrictedPauseReason(until, java.time.ZoneId.systemDefault());
+        if (platformRiskCooldown != null) {
+            platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now(), until, reason);
+        }
+        return FetchedCommBatch.riskPaused(ScoringModels.PLATFORM_BOSS, reason);
+    }
+
+    private static String extractTopLevelJsonErrorText(JsonNode root) {
+        if (root == null || !root.isObject()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (String field : List.of("message", "msg", "errorMsg", "error", "zpData")) {
+            JsonNode node = root.get(field);
+            if (node != null && node.isTextual()) {
+                if (!sb.isEmpty()) sb.append(' ');
+                sb.append(node.asText());
+            }
+        }
+        return sb.toString();
+    }
+
+    private static int parseHttpStatus(Object raw) {
+        if (raw instanceof Number n) return n.intValue();
+        if (raw == null) return -1;
+        try {
+            return Integer.parseInt(String.valueOf(raw).trim());
+        } catch (Exception ignored) {
+            return -1;
         }
     }
 
@@ -1173,33 +1327,13 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (friendListPayloads.isEmpty()) return missingList(ScoringModels.PLATFORM_BOSS);
 
         // [PIT-09] 后台同步严禁点进聊天窗或拉取单会话历史（会立刻清未读并触发风控），仅只读拉取「有面试」标签集合与联系人列表最新一条摘要（2026-12-21 真机实证）
-        try {
-            Object labelJson = page.evaluate("""
-                async () => {
-                  const controller = new AbortController();
-                  const deadline = setTimeout(() => controller.abort(), 5000);
-                  try {
-                    for (const path of [
-                      '/wapi/zprelation/friend/geekFilterByLabel?labelId=4',
-                      '/wapi/zprelation/friend/geekFilterByLabel.json?labelId=4'
-                    ]) {
-                      const r = await fetch(path, { credentials: 'include', signal: controller.signal });
-                      if (r.ok) {
-                        const txt = await r.text().catch(() => '');
-                        if (txt.startsWith('{')) return txt;
-                      }
-                    }
-                    return '';
-                  } catch (e) { return ''; }
-                  finally { clearTimeout(deadline); }
-                }
-                """);
-            if (labelJson instanceof String s && s.startsWith("{")) {
-                if (collectBossInterviewIds(s, interviewBossIds)) {
-                    authoritativeInterviewSet.set(true);
-                }
-            }
-        } catch (Exception ignored) {}
+        BossInterviewLabelFetchResult labelResult = fetchBossInterviewLabelsInPage(page, interviewBossIds);
+        if (labelResult.riskBatch() != null) {
+            return labelResult.riskBatch();
+        }
+        if (labelResult.authoritative()) {
+            authoritativeInterviewSet.set(true);
+        }
         blocked = checkSyncPage(ScoringModels.PLATFORM_BOSS, page);
         if (blocked != null) return blocked;
 
@@ -2790,6 +2924,10 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
 
     private static boolean isVerificationUrl(String platform, String url) {
         if (!isAllowedDetailUrl(platform, url)) return false;
+        // [PIT-12] Boss 403 账户受限页必须纳入统一风控识别，禁止当瞬时异常退避重试（2026-12-26 真机实证）
+        if (ScoringModels.PLATFORM_BOSS.equals(platform) && com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(url)) {
+            return true;
+        }
         URI uri = parseUri(url);
         String path = lower(uri.getPath());
         return path.contains("/verify") || path.contains("captcha") || path.contains("security-check")
@@ -2857,6 +2995,14 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         }
         String label = ScoringModels.platformLabel(platform);
         if (verification) {
+            if (ScoringModels.PLATFORM_BOSS.equals(platform)
+                    && com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedUrl(url)) {
+                var risk = com.zeqi.worker.boss.BossRiskDetector.inspectPage(page);
+                if (platformRiskCooldown != null) {
+                    platformRiskCooldown.recordPause(platform, Instant.now(), risk.cooldownUntil(), risk.reason());
+                }
+                return FetchedJobDetail.riskPaused(risk.reason() != null ? risk.reason() : label + "账户访问受限（403），已暂停保护账号");
+            }
             if (platformRiskCooldown != null) platformRiskCooldown.recordPause(platform, Instant.now());
             return FetchedJobDetail.riskPaused(label + "详情页需要安全验证，已暂停保护账号");
         }
@@ -2888,6 +3034,18 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
         if (isVerificationUrl(platform, url)
                 || (ScoringModels.PLATFORM_JOB51.equals(platform) && hasVisibleJob51Verification(page))
                 || (ScoringModels.PLATFORM_ZHILIAN.equals(platform) && hasVisibleZhilianVerification(page))) {
+            if (ScoringModels.PLATFORM_BOSS.equals(platform)
+                    && com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedUrl(url)) {
+                var risk = com.zeqi.worker.boss.BossRiskDetector.inspectPage(page);
+                if (platformRiskCooldown != null) {
+                    platformRiskCooldown.recordPause(platform, Instant.now(), risk.cooldownUntil(), risk.reason());
+                }
+                return FetchedCommBatch.riskPaused(platform,
+                        risk.reason() != null ? risk.reason() : label + "账户访问受限（403），已自动暂停同步保护账号");
+            }
+            if (platformRiskCooldown != null) {
+                platformRiskCooldown.recordPause(platform, Instant.now());
+            }
             return FetchedCommBatch.riskPaused(platform, label + "需要安全验证，请完成验证后再同步");
         }
         boolean needsLogin = switch (platform) {

@@ -49,6 +49,57 @@ class BackgroundReadsTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void closeStillRecoversTemporaryReadPageAfterControlThreadUnblocks() throws Exception {
+        var manager = new PlaywrightManager();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var closed = new CountDownLatch(1);
+
+        var page = mock(Page.class);
+        when(page.isClosed()).thenReturn(false);
+        when(page.url()).thenReturn("https://www.zhipin.com/job_detail/abc.html");
+        doAnswer(inv -> {
+            closed.countDown();
+            return null;
+        }).when(page).close();
+
+        var ctx = mock(BrowserContext.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(manager, "context", ctx);
+        var temporaryReads = (java.util.Set<Page>) org.springframework.test.util.ReflectionTestUtils.getField(manager, "temporaryReads");
+        assertNotNull(temporaryReads);
+        temporaryReads.add(page);
+
+        Thread blocker = Thread.ofVirtual().start(() -> {
+            try {
+                manager.runOnPlaywright(() -> {
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            } catch (RuntimeException ignored) {
+            }
+        });
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            BackgroundReads.run(manager, "boss", () -> false, () -> {
+                BackgroundReads.close(page, java.time.Duration.ofMillis(100));
+                return null;
+            });
+            release.countDown();
+            assertTrue(closed.await(3, TimeUnit.SECONDS), "控制线程恢复后应自动关闭排队中的临时只读页");
+            manager.runOnPlaywright(() -> assertFalse(temporaryReads.contains(page), "临时只读页关闭后应移出 temporaryReads"));
+        } finally {
+            release.countDown();
+            blocker.join(3_000);
+            manager.destroy();
+        }
+    }
+
+    @Test
     @EnabledIfEnvironmentVariable(named = "BOSS_TEST_CHROME", matches = ".+")
     void realLoopbackIgnoresInvalidFirstResponseAndNeverParsesOnControlThread() throws Exception {
         var manager = new PlaywrightManager();

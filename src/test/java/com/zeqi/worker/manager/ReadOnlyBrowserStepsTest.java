@@ -236,6 +236,20 @@ class ReadOnlyBrowserStepsTest {
         }
     }
 
+    @Test
+    void cleanupStillDetachesListenersAfterControlThreadUnblocks() throws Exception {
+        var detached = new CountDownLatch(1);
+        var gate = blockController();
+        try {
+            steps.cleanup(detached::countDown, Duration.ofMillis(100));
+            assertEquals(1L, detached.getCount(), "控制线程阻塞时应先超时放行调用方");
+            gate.countDown();
+            assertTrue(detached.await(3, TimeUnit.SECONDS), "控制线程恢复后已排队的解绑清理命令必须继续执行");
+        } finally {
+            gate.countDown();
+        }
+    }
+
     private CountDownLatch blockController() throws InterruptedException {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);

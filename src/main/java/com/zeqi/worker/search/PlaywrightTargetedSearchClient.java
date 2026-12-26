@@ -240,7 +240,19 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
             page.navigate(url, new Page.NavigateOptions().setWaitUntil(WaitUntilState.DOMCONTENTLOADED).setTimeout(NAV_TIMEOUT_MS));
             waitForCondition(page, () -> !captured.isEmpty() || apiReceived.get() || apiError.get() != null || isBossBlocked(page), API_WAIT_MAX_MS);
             ApiPayloadVerdict err = apiError.get();
-            if ((err != null && err.isVerify()) || isSecurityVerifyUrl(safeUrl(page))) {
+            String landedUrl = safeUrl(page);
+            if ((err != null && err.isVerify()) || isSecurityVerifyUrl(landedUrl)) {
+                if (com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedUrl(landedUrl)) {
+                    var risk = com.zeqi.worker.boss.BossRiskDetector.inspectPage(page);
+                    if (platformRiskCooldown != null) {
+                        try {
+                            platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now(), risk.cooldownUntil(), risk.reason());
+                        } catch (Exception ignored) {}
+                    }
+                    return new LivePlatformSearchResult(ScoringModels.PLATFORM_BOSS, ExploreSearchModels.STATUS_VERIFY_REQUIRED,
+                            risk.reason() != null ? risk.reason() : "Boss 直聘提示账户访问受限（403），已立即停止并跳过",
+                            elapsed(start), List.of());
+                }
                 recordRiskCooldown(ScoringModels.PLATFORM_BOSS);
                 return new LivePlatformSearchResult(ScoringModels.PLATFORM_BOSS, ExploreSearchModels.STATUS_VERIFY_REQUIRED,
                         "触发 Boss 直聘安全验证，已立即停止并跳过", elapsed(start), List.of());
@@ -1027,6 +1039,9 @@ public class PlaywrightTargetedSearchClient implements TargetedPlatformSearchCli
 
     public static boolean isSecurityVerifyUrl(String url) {
         if (!isNonBlank(url)) return false;
+        if (com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(url)) {
+            return true;
+        }
         String base = stripQueryAndFragment(url).toLowerCase(Locale.ROOT);
         return base.contains("verify-slider")
                 || base.contains("verify")

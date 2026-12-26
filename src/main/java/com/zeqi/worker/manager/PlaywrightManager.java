@@ -126,7 +126,22 @@ public class PlaywrightManager {
     private final Set<String> pendingLoginChecks = new LinkedHashSet<>();
     @Getter(lombok.AccessLevel.NONE)
     private final Map<String, Long> lastLoginChecks = new HashMap<>();
+    @Getter(lombok.AccessLevel.NONE)
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> platformNavGenerations = new ConcurrentHashMap<>();
+    @Getter(lombok.AccessLevel.NONE)
+    private volatile Page lastRecordedBoss403Page = null;
+    @Getter(lombok.AccessLevel.NONE)
+    private volatile long lastRecordedBoss403NavGen = -1L;
     private int loginCursor;
+
+    private long platformNavGeneration(String key) {
+        var gen = platformNavGenerations.get(key);
+        return gen != null ? gen.get() : 0L;
+    }
+
+    private long bumpPlatformNavGeneration(String key) {
+        return platformNavGenerations.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicLong(0L)).incrementAndGet();
+    }
 
     // 登录状态追踪（平台 -> 是否已登录）
     private final Map<String, Boolean> loginStatus = new ConcurrentHashMap<>();
@@ -282,6 +297,9 @@ public class PlaywrightManager {
 
     @Autowired(required = false)
     private BrowserDiagnosticsService diagnosticsService;
+
+    @Autowired(required = false)
+    private com.zeqi.application.service.PlatformRiskCooldown platformRiskCooldown;
 
     private ZeQiRuntimeProperties getRuntimeProperties() {
         return runtimeProperties != null ? runtimeProperties : new ZeQiRuntimeProperties();
@@ -506,7 +524,34 @@ public class PlaywrightManager {
     void endEventWait() { pendingBrowserEvents.decrementAndGet(); }
     public boolean hasPendingBrowserEvents() { return pendingBrowserEvents.get() != 0; }
 
+    /** 共享 Playwright 控制线程超过有界等待上限无响应时抛出，用于立刻中止当前只读步进并释放运行态，防止界面永久卡在“采集中”。 */
+    public static final class PlaywrightStalledException extends RuntimeException {
+        private final String operationLabel;
+        private final long waitedSeconds;
+
+        public PlaywrightStalledException(String operationLabel, long waitedSeconds, String message) {
+            super(message);
+            this.operationLabel = operationLabel;
+            this.waitedSeconds = waitedSeconds;
+        }
+
+        public String operationLabel() {
+            return operationLabel;
+        }
+
+        public long waitedSeconds() {
+            return waitedSeconds;
+        }
+    }
+
+    private volatile String activePlaywrightOpLabel = "idle";
+    private volatile long activePlaywrightOpStartedNs = 0L;
+
     private <T> Future<T> submitPlaywrightTask(Callable<T> task, boolean onlyIfIdle) {
+        return submitPlaywrightTask("playwright-op", task, onlyIfIdle);
+    }
+
+    private <T> Future<T> submitPlaywrightTask(String opLabel, Callable<T> task, boolean onlyIfIdle) {
         synchronized (playwrightSubmissionLock) {
             if (onlyIfIdle) {
                 if (!playwrightQueueDepth.compareAndSet(0, 1)) return null;
@@ -519,14 +564,21 @@ public class PlaywrightManager {
                     playwrightQueueDepth.decrementAndGet();
                 }
             };
+            String label = (opLabel == null || opLabel.isBlank()) ? "playwright-op" : opLabel;
             try {
                 // 先在任务 finally 释放深度计数，再由 FutureTask 唤醒 get() 等待方，
                 // 避免调用方刚从 runOnPlaywright 返回就因 done() 尚未执行而误判 isPlaywrightBusy()=true；
                 // 任务在执行前被取消时，done() 兜底释放且 releaseOnce 保证至多扣减一次。
                 var command = new FutureTask<T>(() -> {
+                    String prevLabel = activePlaywrightOpLabel;
+                    long prevStarted = activePlaywrightOpStartedNs;
+                    activePlaywrightOpLabel = label;
+                    activePlaywrightOpStartedNs = System.nanoTime();
                     try {
                         return task.call();
                     } finally {
+                        activePlaywrightOpLabel = prevLabel;
+                        activePlaywrightOpStartedNs = prevStarted;
                         releaseOnce.run();
                     }
                 }) {
@@ -540,6 +592,165 @@ public class PlaywrightManager {
                 releaseOnce.run();
                 throw e;
             }
+        }
+    }
+
+    /**
+     * 在 Playwright 专用线程上有界等待结果；若底层渲染器或驱动挂起超过 timeout，
+     * 立即记脱敏诊断并抛出 {@link PlaywrightStalledException}，防止调用方无限卡死且无法清理任务运行态。
+     */
+    public <T> T callOnPlaywrightBounded(String opLabel, java.time.Duration timeout, Callable<T> task) {
+        if (onPlaywrightThread()) {
+            try {
+                return task.call();
+            } catch (Exception e) {
+                throw toRuntime(e);
+            }
+        }
+        long timeoutMs = Math.max(100L, timeout != null ? timeout.toMillis() : 60_000L);
+        String label = (opLabel == null || opLabel.isBlank()) ? "playwright-op" : opLabel;
+        AtomicBoolean claimed = new AtomicBoolean();
+        var owned = com.zeqi.worker.service.DeliveryAttempt.capture(task);
+        Future<T> command = submitPlaywrightTask(label, () -> {
+            if (!claimed.compareAndSet(false, true)) throw new java.util.concurrent.CancellationException();
+            return owned.call();
+        }, false);
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        boolean interrupted = false;
+        try {
+            for (;;) {
+                long remainingNs = deadlineNs - System.nanoTime();
+                if (remainingNs <= 0L) {
+                    if (claimed.compareAndSet(false, true)) {
+                        command.cancel(false);
+                    }
+                    throw buildPlaywrightStalledException(label, timeoutMs);
+                }
+                try {
+                    return command.get(remainingNs, TimeUnit.NANOSECONDS);
+                } catch (java.util.concurrent.TimeoutException te) {
+                    if (claimed.compareAndSet(false, true)) {
+                        command.cancel(false);
+                    }
+                    throw buildPlaywrightStalledException(label, timeoutMs);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    if (claimed.compareAndSet(false, true)) {
+                        command.cancel(false);
+                        throw new RuntimeException("等待Playwright任务被中断", e);
+                    }
+                }
+            }
+        } catch (ExecutionException e) {
+            throw toRuntime(e.getCause());
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    public void runOnPlaywrightBounded(String opLabel, java.time.Duration timeout, Runnable task) {
+        callOnPlaywrightBounded(opLabel, timeout, () -> {
+            task.run();
+            return null;
+        });
+    }
+
+    /**
+     * 在 Playwright 控制线程上执行资源清理/监听解绑任务并有界等待其完成：
+     * - 调用方最多等待 {@code waitBudget}，超时后立即放行，防止 finally 无限阻塞；
+     * - 绝不 cancel 已入队的清理任务，控制线程恢复后仍会自动关闭临时页并解绑监听，避免孤儿页或监听器泄露；
+     * - 不受当前线程中断标志影响，结束后按原样恢复中断态。
+     */
+    public void runCleanupOnPlaywrightBounded(String opLabel, java.time.Duration waitBudget, Runnable cleanup) {
+        if (cleanup == null) return;
+        String label = (opLabel == null || opLabel.isBlank()) ? "playwright-cleanup" : opLabel;
+        if (onPlaywrightThread()) {
+            try {
+                cleanup.run();
+            } catch (Exception e) {
+                log.debug("执行 {} 清理异常（忽略）: {}", label, e.getMessage());
+            }
+            return;
+        }
+        long timeoutMs = Math.max(50L, waitBudget != null ? waitBudget.toMillis() : 10_000L);
+        boolean interrupted = Thread.interrupted();
+        try {
+            Future<Void> queued = submitPlaywrightTask(label, () -> {
+                try {
+                    cleanup.run();
+                } catch (Exception e) {
+                    log.debug("迟到执行 {} 清理异常（忽略）: {}", label, e.getMessage());
+                }
+                return null;
+            }, false);
+            long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            for (;;) {
+                long remainingNs = deadlineNs - System.nanoTime();
+                if (remainingNs <= 0L) {
+                    log.warn("等待 {} 清理超时（{}ms），已放行调用方并保留后台迟到回收", label, timeoutMs);
+                    return;
+                }
+                try {
+                    queued.get(remainingNs, TimeUnit.NANOSECONDS);
+                    return;
+                } catch (java.util.concurrent.TimeoutException te) {
+                    log.warn("等待 {} 清理超时（{}ms），已放行调用方并保留后台迟到回收", label, timeoutMs);
+                    return;
+                } catch (InterruptedException ie) {
+                    interrupted = true;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("提交或等待 {} 清理异常（忽略）: {}", label, e.getMessage());
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    private PlaywrightStalledException buildPlaywrightStalledException(String requestedOp, long waitedMs) {
+        long waitedSec = Math.max(1L, Math.round(waitedMs / 1000.0));
+        String activeOp = activePlaywrightOpLabel;
+        long activeStarted = activePlaywrightOpStartedNs;
+        long activeSec = activeStarted > 0L ? Math.max(0L, TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - activeStarted)) : 0L;
+        String stackSummary = captureSanitizedPlaywrightThreadStackTop();
+        log.warn("Playwright 控制线程响应超时（请求={}，已等={}s，当前占用={}，已耗时={}s，队列深度={}）{}",
+                requestedOp, waitedSec, activeOp, activeSec, playwrightQueueDepth.get(),
+                stackSummary.isEmpty() ? "" : (" | top=" + stackSummary));
+        Map<String, Object> meta = new java.util.LinkedHashMap<>();
+        meta.put("requestedOp", requestedOp);
+        meta.put("waitedSeconds", waitedSec);
+        meta.put("activeOp", activeOp);
+        meta.put("activeSeconds", activeSec);
+        meta.put("queueDepth", playwrightQueueDepth.get());
+        if (detailedDiagnostics() && !stackSummary.isEmpty()) {
+            meta.put("stackTop", stackSummary);
+        }
+        recordDiagnostic("system", BrowserDiagnosticsService.CAT_COLLECT_DIAG, "WARN",
+                "PLAYWRIGHT_THREAD_STALLED",
+                "浏览器控制线程响应超时（" + waitedSec + "秒），已中止本次等待以防任务卡死",
+                meta);
+        return new PlaywrightStalledException(requestedOp, waitedSec,
+                "抓岗浏览器长时间无响应（超过 " + waitedSec + " 秒），已自动中止本次操作；若持续卡顿请重启择栖或重启浏览器");
+    }
+
+    private String captureSanitizedPlaywrightThreadStackTop() {
+        Thread t = ownerThread.get();
+        if (t == null) return "";
+        try {
+            StackTraceElement[] frames = t.getStackTrace();
+            if (frames == null || frames.length == 0) return "";
+            List<String> kept = new ArrayList<>(6);
+            for (StackTraceElement frame : frames) {
+                String cls = frame.getClassName();
+                if (cls.startsWith("com.zeqi.") || cls.startsWith("com.microsoft.playwright.")) {
+                    String simpleCls = cls.substring(cls.lastIndexOf('.') + 1);
+                    kept.add(simpleCls + "." + frame.getMethodName() + ":" + frame.getLineNumber());
+                    if (kept.size() >= 6) break;
+                }
+            }
+            return String.join(" <- ", kept);
+        } catch (Exception ignored) {
+            return "";
         }
     }
 
@@ -956,7 +1167,7 @@ public class PlaywrightManager {
     /** 就绪检查与初始化在同一控制线程上串行，调用方无需持有管理器锁等待驱动。 */
     public void ensurePlatformReady(String platform) {
         String key = normalizePlatform(platform);
-        runOnPlaywright(() -> {
+        runOnPlaywrightBounded("ensure-platform-ready:" + key, java.time.Duration.ofSeconds(180), () -> {
             if (!isPlatformReady(key)) ensurePlatformReadyInternal(key, false);
         });
     }
@@ -1570,6 +1781,11 @@ public class PlaywrightManager {
     }
 
     private void assignPlatformPage(String key, Page page) {
+        bumpPlatformNavGeneration(key);
+        if ("boss".equals(key)) {
+            lastRecordedBoss403Page = null;
+            lastRecordedBoss403NavGen = -1L;
+        }
         switch (key) {
             case "boss" -> bossPage = page;
             case "liepin" -> liepinPage = page;
@@ -1713,16 +1929,46 @@ public class PlaywrightManager {
             setLoginStatus("boss", false);
         } else {
             String initUrl = safePageUrl(bossPage);
-            boolean transientUnreachable = !navigateSuccess
-                    || (initUrl != null && initUrl.toLowerCase(Locale.ROOT).startsWith("chrome-error://"));
-            if (transientUnreachable && hasActivePlatformAuthCookie("boss") && !needsFreshPlatformAuth("boss")) {
-                log.warn("Boss直聘初始化页面暂不可达（当前页={}），本地鉴权凭证仍有效，暂不误判登录失效", stripUrlQuery(initUrl));
-            } else {
+            if (isBossSecurityVerifyUrl(initUrl)) {
+                recordBossRiskDetectedOnPage(bossPage, initUrl, "boss init");
                 setLoginStatus("boss", false);
+            } else {
+                boolean transientUnreachable = !navigateSuccess
+                        || (initUrl != null && initUrl.toLowerCase(Locale.ROOT).startsWith("chrome-error://"));
+                if (transientUnreachable && hasActivePlatformAuthCookie("boss") && !needsFreshPlatformAuth("boss")) {
+                    log.warn("Boss直聘初始化页面暂不可达（当前页={}），本地鉴权凭证仍有效，暂不误判登录失效", stripUrlQuery(initUrl));
+                } else {
+                    setLoginStatus("boss", false);
+                }
             }
         }
         // 设置登录状态监控
         setupLoginMonitoring(bossPage);
+    }
+
+    private void recordBossRiskDetectedOnPage(Page page, String currentUrl, String stage) {
+        boolean restricted = com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedUrl(currentUrl);
+        if (restricted) {
+            long navGen = platformNavGeneration("boss");
+            if (page != null && page == lastRecordedBoss403Page && navGen == lastRecordedBoss403NavGen) {
+                return;
+            }
+            var risk = com.zeqi.worker.boss.BossRiskDetector.inspectPage(page);
+            String msg = risk.reason() != null
+                    ? risk.reason()
+                    : "Boss直聘提示账户访问受限（403），已自动暂停监控与后台同步";
+            log.warn("Boss直聘在 {} 阶段命中 403 账户受限页（{}）：{}", stage, stripUrlQuery(currentUrl), msg);
+            if (platformRiskCooldown != null) {
+                platformRiskCooldown.recordPause("boss", java.time.Instant.now(), risk.cooldownUntil(), msg);
+            } else {
+                recordRiskVerifyHit("boss", "BOSS_ACCOUNT_RESTRICTED_403", msg, currentUrl);
+            }
+            lastRecordedBoss403Page = page;
+            lastRecordedBoss403NavGen = navGen;
+        } else {
+            log.warn("Boss直聘在 {} 阶段命中安全验证页（{}）", stage, stripUrlQuery(currentUrl));
+            recordRiskVerifyHit("boss", "BOSS_VERIFY_DETECTED", "Boss直聘触发安全验证，已暂停自动判断为已登录", currentUrl);
+        }
     }
 
     enum BossLoginState {
@@ -1732,14 +1978,8 @@ public class PlaywrightManager {
     }
 
     static boolean isBossSecurityVerifyUrl(String url) {
-        if (url == null || url.isBlank()) {
-            return false;
-        }
-        String lower = stripUrlQuery(url).toLowerCase(Locale.ROOT);
-        return lower.contains("/web/user/safe/verify-slider")
-                || lower.contains("/web/passport/zp/verify")
-                || lower.contains("/web/passport/zp/security")
-                || lower.contains("security-check");
+        // [PIT-12] 统一经 BossRiskDetector 识别滑块、安全校验与 403 账户受限页（2026-12-26 真机实证）
+        return com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(url);
     }
 
     static boolean isBossLoginUrl(String url) {
@@ -4466,15 +4706,33 @@ public class PlaywrightManager {
             if ("boss".equals(platform)) {
                 BossLoginState observed = observeBossLogin(page);
                 if (observed == BossLoginState.SIGNED_OUT) {
+                    lastRecordedBoss403Page = null;
+                    lastRecordedBoss403NavGen = -1L;
                     if (isLoggedIn("boss")) {
                         log.warn("检测到 Boss 直聘登录态已失效（当前页={}），已同步更新为未登录", stripUrlQuery(safePageUrl(page)));
                     }
                     setLoginStatus("boss", false);
                 } else if (observed == BossLoginState.SIGNED_IN) {
+                    lastRecordedBoss403Page = null;
+                    lastRecordedBoss403NavGen = -1L;
                     if (!isLoggedIn("boss")) {
                         onLoginSuccess("boss");
                     } else {
                         syncAuthCookiesIfRotated("boss", "boss session cookie rotated", false);
+                    }
+                } else {
+                    String currentUrl = safePageUrl(page);
+                    if (com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedUrl(currentUrl)) {
+                        long navGen = platformNavGeneration("boss");
+                        boolean sameStalePage = page != null
+                                && page == lastRecordedBoss403Page
+                                && navGen == lastRecordedBoss403NavGen;
+                        if (!sameStalePage) {
+                            recordBossRiskDetectedOnPage(page, currentUrl, "login-monitor");
+                        }
+                        if (isLoggedIn("boss")) {
+                            setLoginStatus("boss", false);
+                        }
                     }
                 }
             }
@@ -4518,8 +4776,29 @@ public class PlaywrightManager {
             }
             String currentUrl = safePageUrl(bossPage);
             if (isBossSecurityVerifyUrl(currentUrl)) {
-                markLoginInteractionActive("boss");
-                return false;
+                boolean expired403 = com.zeqi.worker.boss.BossRiskDetector.isBossAccountRestrictedUrl(currentUrl)
+                        && (platformRiskCooldown == null || !platformRiskCooldown.isActive("boss", java.time.Instant.now()));
+                if (!expired403) {
+                    markLoginInteractionActive("boss");
+                    return false;
+                }
+                // 冷却已到期且由用户主动点击「去登录 Boss」时，帮用户跳离旧 403 页复核是否已解封
+                try {
+                    bossPage.navigate(BOSS_ENTRY_URL, new Page.NavigateOptions()
+                            .setTimeout(60_000)
+                            .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
+                } catch (Exception ignored) {
+                }
+                if (checkIfLoggedIn()) {
+                    onLoginSuccess("boss");
+                    return true;
+                }
+                currentUrl = safePageUrl(bossPage);
+                if (isBossSecurityVerifyUrl(currentUrl)) {
+                    recordBossRiskDetectedOnPage(bossPage, currentUrl, "manual-login-recheck");
+                    markLoginInteractionActive("boss");
+                    return false;
+                }
             }
             if (prepareExpiredSessionLogin("boss") || !isBossLoginUrl(currentUrl)) {
                 bossPage.navigate("https://www.zhipin.com/web/user/?ka=header-login",
@@ -5058,7 +5337,10 @@ public class PlaywrightManager {
     private void observeNavigation(String key, Page page) {
         Frame main = page.mainFrame();
         page.onFrameNavigated(frame -> {
-            if (frame == main && getPlatformPage(key) == page) pendingLoginChecks.add(key);
+            if (frame == main && getPlatformPage(key) == page) {
+                bumpPlatformNavGeneration(key);
+                pendingLoginChecks.add(key);
+            }
         });
     }
 
@@ -5372,8 +5654,15 @@ public class PlaywrightManager {
         String observedDraftSig = null;
         for (Page p : pages) {
             if (p == null || isControlledGuidePage(p)) continue;
+            if (scanPages.containsKey(p) || temporaryReads.contains(p)) continue;
             try {
                 if (p.isClosed()) continue;
+                String pageUrl = safePageUrl(p);
+                if (isBlankWorkPageUrl(pageUrl)
+                        || pageUrl.toLowerCase(Locale.ROOT).startsWith("chrome-error://")
+                        || com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(pageUrl)) {
+                    continue;
+                }
                 Object state = p.evaluate("""
                     () => {
                       if (document.visibilityState !== 'visible') return '';
@@ -5437,7 +5726,23 @@ public class PlaywrightManager {
      */
     public Page preservePlatformPageIfUserBrowsing(String platform) {
         String key = normalizePlatform(platform);
-        return callOnPlaywright(() -> isPlatformReady(key) ? preservePlatformPageOnPlaywrightThread(key, false) : null);
+        AtomicBoolean timedOut = new AtomicBoolean(false);
+        try {
+            return callOnPlaywrightBounded("preserve-scan-page:" + key, java.time.Duration.ofSeconds(30), () -> {
+                if (timedOut.get() || !isPlatformReady(key)) return null;
+                Page created = preservePlatformPageOnPlaywrightThread(key, false);
+                if (created != null && timedOut.get()) {
+                    scanPages.remove(created, key);
+                    deliveryWorkPages.remove(created);
+                    closeQuietly(created, key + "超时遗留后台扫描页");
+                    return null;
+                }
+                return created;
+            });
+        } catch (PlaywrightStalledException e) {
+            timedOut.set(true);
+            throw e;
+        }
     }
 
     /**
@@ -5511,37 +5816,38 @@ public class PlaywrightManager {
     }
 
     private void releaseBackgroundWorkPage(String platform, Page workPage, boolean keepOpenForUserAction, boolean forDelivery) {
+        releaseBackgroundWorkPage(platform, workPage, keepOpenForUserAction, forDelivery, java.time.Duration.ofSeconds(10));
+    }
+
+    void releaseBackgroundWorkPage(String platform, Page workPage, boolean keepOpenForUserAction, boolean forDelivery,
+                                   java.time.Duration waitBudget) {
         if (workPage == null) return;
         String key = normalizePlatform(platform);
-        try {
-            callOnPlaywright(() -> {
-                boolean isDelivery = forDelivery || deliveryWorkPages.contains(workPage);
-                if (keepOpenForUserAction) {
-                    if (isBlankWorkPageUrl(safePageUrl(workPage))
-                            && key.equals(scanPages.get(workPage))
-                            && !isControlledGuidePage(workPage)
-                            && workPage != getPlatformPage(key)) {
-                        // 例如 Boss 内部实际使用子详情页触发安全验证并已保留真页，外层仍停在 about:blank 的空工作页直接回收，避免留白页干扰用户。
-                        deliveryWorkPages.remove(workPage);
-                        closeQuietly(workPage, key + (isDelivery ? "单岗投递空白临时页" : "定时监控空白临时页"));
-                        scanPages.remove(workPage, key);
-                        return null;
-                    }
-                    scanPages.remove(workPage, key);
+        Runnable cleanupAction = () -> {
+            boolean isDelivery = forDelivery || deliveryWorkPages.contains(workPage);
+            if (keepOpenForUserAction) {
+                if (isBlankWorkPageUrl(safePageUrl(workPage))
+                        && key.equals(scanPages.get(workPage))
+                        && !isControlledGuidePage(workPage)
+                        && workPage != getPlatformPage(key)) {
+                    // 例如 Boss 内部实际使用子详情页触发安全验证并已保留真页，外层仍停在 about:blank 的空工作页直接回收，避免留白页干扰用户。
                     deliveryWorkPages.remove(workPage);
-                    if (isDelivery) {
-                        log.info("单岗投递触发安全验证或结果待核对，已保留 {} 临时后台页供用户手动核对处理", key);
-                    } else {
-                        log.info("定时巡检触发安全验证，已保留 {} 后台扫描页供用户手动核对处理", key);
-                    }
-                    return null;
+                    closeQuietly(workPage, key + (isDelivery ? "单岗投递空白临时页" : "定时监控空白临时页"));
+                    scanPages.remove(workPage, key);
+                    return;
                 }
-                releaseBackgroundWorkPageOnPlaywrightThread(key, workPage, isDelivery);
-                return null;
-            });
-        } catch (Exception e) {
-            log.debug("清理 {} {}异常（忽略）: {}", key, forDelivery ? "单岗投递临时后台页" : "定时监控临时后台页", e.getMessage());
-        }
+                scanPages.remove(workPage, key);
+                deliveryWorkPages.remove(workPage);
+                if (isDelivery) {
+                    log.info("单岗投递触发安全验证或结果待核对，已保留 {} 临时后台页供用户手动核对处理", key);
+                } else {
+                    log.info("定时巡检触发安全验证，已保留 {} 后台扫描页供用户手动核对处理", key);
+                }
+                return;
+            }
+            releaseBackgroundWorkPageOnPlaywrightThread(key, workPage, isDelivery);
+        };
+        runCleanupOnPlaywrightBounded("release-background-page", waitBudget, cleanupAction);
     }
 
     /** 详情本来就是只读子页的目标。用户改开提醒页、进入聊天/账号或留下草稿后，任务不再持有该页。 */
@@ -5551,13 +5857,20 @@ public class PlaywrightManager {
     }
 
     void closeReadPage(String platform, Page page) {
-        if (page.isClosed()) return;
+        if (page.isClosed()) {
+            temporaryReads.remove(page);
+            return;
+        }
         if (context != null && !temporaryReads.contains(page)) return;
         if (protectedReadPage(platform, page) || hasActiveChatDraftOnPage(page)) {
             temporaryReads.remove(page);
             return;
         }
-        page.close();
+        try {
+            page.close();
+        } finally {
+            temporaryReads.remove(page);
+        }
     }
 
     private void releaseScheduledBackgroundScanPageOnPlaywrightThread(String key, Page scanPage) {
@@ -5598,6 +5911,12 @@ public class PlaywrightManager {
         if (page == null) return false;
         try {
             if (page.isClosed()) return false;
+            String pageUrl = safePageUrl(page);
+            if (isBlankWorkPageUrl(pageUrl)
+                    || pageUrl.toLowerCase(Locale.ROOT).startsWith("chrome-error://")
+                    || com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(pageUrl)) {
+                return false;
+            }
             Object active = page.evaluate("""
                 () => {
                   const el = document.activeElement;
@@ -5665,8 +5984,7 @@ public class PlaywrightManager {
         String url = stripQueryAndFragment(rawUrl).toLowerCase(Locale.ROOT);
         return switch (platform) {
             case "boss" -> url.contains("/web/geek/chat")
-                    || url.contains("/web/user/safe/verify-slider") || url.contains("/web/passport/zp/verify")
-                    || url.contains("/web/passport/zp/security") || url.contains("security-check")
+                    || com.zeqi.worker.boss.BossRiskDetector.isBossRiskUrl(url)
                     || url.contains("/job_detail/")
                     || url.contains("/web/geek/resume")
                     || url.contains("/web/geek/account");

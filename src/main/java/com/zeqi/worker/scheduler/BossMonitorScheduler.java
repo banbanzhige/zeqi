@@ -68,6 +68,7 @@ public class BossMonitorScheduler {
             new com.zeqi.worker.utils.PendingQueueWaterlineGuard();
 
     private volatile boolean pausedByRisk = false;
+    private volatile boolean pausedByPersistedCooldown = false;
     private volatile String pauseReason = null;
     private volatile LocalDateTime lastScanAt = null;
     private volatile LocalDateTime nextScanAt = null;
@@ -122,6 +123,31 @@ public class BossMonitorScheduler {
         }
     }
 
+    private void syncRiskPauseFromCooldown() {
+        java.util.Optional<com.zeqi.application.service.PlatformRiskCooldown.CooldownState> state =
+                bossJobService.getActiveRiskCooldownState();
+        if (state != null && state.isPresent()) {
+            if (!pausedByRisk) {
+                pausedByRisk = true;
+                pausedByPersistedCooldown = true;
+            }
+            String persistedReason = state.get().pauseReason();
+            if (persistedReason != null && !persistedReason.isBlank()) {
+                pauseReason = persistedReason;
+                if ("尚未执行监控扫描".equals(lastMessage) || "监控已就绪，即将开始首轮扫描".equals(lastMessage)) {
+                    lastMessage = persistedReason;
+                }
+            } else if (pauseReason == null || pauseReason.isBlank()) {
+                pauseReason = "触发 Boss 安全验证或风控保护，定时监控正处于冷却暂停期";
+            }
+            nextScanAt = null;
+        } else if (pausedByPersistedCooldown) {
+            pausedByRisk = false;
+            pausedByPersistedCooldown = false;
+            pauseReason = null;
+        }
+    }
+
     private void checkSchedule() {
         BossConfig config;
         try {
@@ -137,6 +163,7 @@ public class BossMonitorScheduler {
             return;
         }
 
+        syncRiskPauseFromCooldown();
         if (pausedByRisk || bossJobService.isInRiskCooldown()) {
             return;
         }
@@ -282,6 +309,7 @@ public class BossMonitorScheduler {
                 return resp;
             }
             pausedByRisk = false;
+            pausedByPersistedCooldown = false;
             pauseReason = null;
             List<Long> ids = requestedTrackIds == null ? null : List.copyOf(requestedTrackIds);
             dispatched = true;
@@ -315,6 +343,7 @@ public class BossMonitorScheduler {
                 nextScanAt = null;
                 if (resetRiskPause) {
                     pausedByRisk = false;
+                    pausedByPersistedCooldown = false;
                     pauseReason = null;
                     lastMessage = "定时监控已关闭";
                 } else if (!pausedByRisk) {
@@ -323,6 +352,7 @@ public class BossMonitorScheduler {
             } else {
                 if (resetRiskPause) {
                     pausedByRisk = false;
+                    pausedByPersistedCooldown = false;
                     pauseReason = null;
                 }
                 if (!pausedByRisk) {
@@ -369,6 +399,7 @@ public class BossMonitorScheduler {
         boolean fullRefreshExisting = config != null && Boolean.TRUE.equals(config.getFullRefreshExisting());
         int monitorDetailCooldownHours = com.zeqi.worker.utils.CollectionLimitPolicy.clampDetailCooldownHours(
                 config != null ? config.getMonitorDetailCooldownHours() : null);
+        syncRiskPauseFromCooldown();
         boolean inRiskCooldown = bossJobService.isInRiskCooldown();
         int todayDetailFetchCount = bossService.countTodayDetailFetches();
         int todayDetailRemaining = Math.max(0, monitorDailyDetailLimit - todayDetailFetchCount);
@@ -514,6 +545,7 @@ public class BossMonitorScheduler {
     }
 
     private Map<String, Object> getCachedStatus() {
+        syncRiskPauseFromCooldown();
         Map<String, Object> status = new LinkedHashMap<>();
         BossJobService.RunHistoryItem lastRun = bossJobService.getLastRun();
         String effectiveLastScanAt = lastScanAt != null ? lastScanAt.format(DT_FMT) : null;
@@ -576,11 +608,26 @@ public class BossMonitorScheduler {
             lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
             lastDeliveredCount = summary.deliveredCount();
             if (summary.hitSecurityVerify()) {
+                boolean isAccountRestricted = summary.riskPauseUntil() != null
+                        || (summary.riskPauseReason() != null && summary.riskPauseReason().contains("403"));
                 pausedByRisk = true;
-                pauseReason = "触发 Boss 安全验证，已自动暂停监控，请完成滑块验证后点击「立即扫描」或重新保存配置恢复";
+                // 命中带冷却期的 403 账户受限时交由持久化冷却到期自动解除；普通滑块验证仍需人工确认后恢复。
+                pausedByPersistedCooldown = isAccountRestricted && bossJobService.isInRiskCooldown();
+                pauseReason = (summary.riskPauseReason() != null && !summary.riskPauseReason().isBlank())
+                        ? summary.riskPauseReason()
+                        : "触发 Boss 安全验证，已自动暂停监控，请完成滑块验证后点击「立即扫描」或重新保存配置恢复";
                 lastMessage = pauseReason;
                 nextScanAt = null;
                 return;
+            }
+            if ("MANUAL".equalsIgnoreCase(triggerSource) && !summary.stoppedByUser() && !summary.hitLoginExpired()
+                    && summary.scannedCount() > 0 && bossJobService.getActiveRiskCooldownState()
+                    .map(st -> st.pauseReason() != null && st.pauseReason().contains("403")).orElse(false)) {
+                // 用户在 403 账户受限后手动发起扫描且确认真实扫出岗位，说明官方已提前解封，自动清理 403 暂停态
+                bossJobService.clearRiskCooldown();
+                pausedByRisk = false;
+                pausedByPersistedCooldown = false;
+                pauseReason = null;
             }
             if (summary.hitLoginExpired()) {
                 lastMessage = "Boss直聘登录态已失效，请重新扫码登录";

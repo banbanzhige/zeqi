@@ -47,6 +47,9 @@ public class ScoringSchemaInitializer {
                         last_paused_at_ms INTEGER NOT NULL
                     )
                     """);
+            var cooldownCols = loadTableColumns(stmt, "platform_risk_cooldown");
+            addColumnIfMissing(stmt, cooldownCols, "platform_risk_cooldown", "cooldown_until_ms", "INTEGER");
+            addColumnIfMissing(stmt, cooldownCols, "platform_risk_cooldown", "pause_reason", "TEXT");
             stmt.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS platform_attempt_budget (
                         platform TEXT NOT NULL,

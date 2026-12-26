@@ -81,22 +81,24 @@ public final class ReadOnlyBrowserSteps {
                 () -> BackgroundReads.navigate(page, url, 45));
     }
 
+    private static final Duration STEP_CALL_TIMEOUT = Duration.ofSeconds(60);
+    private static final Duration CLEANUP_CALL_TIMEOUT = Duration.ofSeconds(10);
+
     public <T> T call(Supplier<T> action) {
         checkActive();
-        return manager.callOnPlaywright(() -> {
+        return manager.callOnPlaywrightBounded("readonly-step", STEP_CALL_TIMEOUT, () -> {
             checkActive();
             return action.get();
         });
     }
 
-    // 解绑监听不受停止标志影响，不能因平台线程被中断而跳过。
+    // 解绑监听不受停止标志与中断态影响；超时仅放行调用方但不 cancel 已入队的清理命令，控制线程恢复后仍会自动解绑。
     public void cleanup(Runnable detach) {
-        boolean interrupted = Thread.interrupted();
-        try {
-            manager.runOnPlaywright(detach);
-        } finally {
-            if (interrupted) Thread.currentThread().interrupt();
-        }
+        cleanup(detach, CLEANUP_CALL_TIMEOUT);
+    }
+
+    void cleanup(Runnable detach, Duration waitBudget) {
+        manager.runCleanupOnPlaywrightBounded("readonly-cleanup", waitBudget, detach);
     }
 
     /**
@@ -116,7 +118,7 @@ public final class ReadOnlyBrowserSteps {
         var event = new GetEvent(matches);
         manager.beginEventWait();
         try {
-            manager.callOnPlaywright(() -> {
+            manager.callOnPlaywrightBounded("readonly-action", STEP_CALL_TIMEOUT, () -> {
                 checkActive();
                 if (expired(deadline)) return null;
                 if (page.isClosed()) throw new IllegalStateException("采集页面已关闭");

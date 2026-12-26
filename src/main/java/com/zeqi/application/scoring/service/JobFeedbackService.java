@@ -94,6 +94,9 @@ public class JobFeedbackService {
     @Autowired(required = false)
     private JobApplicationTrackerMapper applicationTrackerMapper;
 
+    @Autowired(required = false)
+    private BossService bossService;
+
     @Autowired
     public JobFeedbackService(
             @Autowired(required = false) JobFeedbackMapper feedbackMapper,
@@ -113,6 +116,10 @@ public class JobFeedbackService {
     ) {
         this.starredJobService = starredJobService;
         this.applicationTrackerMapper = applicationTrackerMapper;
+    }
+
+    public void setBossServiceForTesting(BossService bossService) {
+        this.bossService = bossService;
     }
 
     @Data
@@ -602,8 +609,10 @@ public class JobFeedbackService {
             return Collections.emptyList();
         }
 
-        Set<String> whitelistLower = buildUserProtectedTermsLower(profile, observedIndustries);
+        BossService.BlacklistSnapshot globalBlacklist = loadGlobalBlacklistForSuggestions();
+        Set<String> whitelistLower = buildUserProtectedTermsLower(profile, observedIndustries, globalBlacklist);
         List<String> userCoreAndRoleLower = buildUserRoleAndSkillLowerList(profile);
+        List<String> activeExcludeRules = buildActiveExcludeRules(profile, globalBlacklist);
 
         // 从有效负样本中提取候选词（岗位原生标签先按统一标签规则拆分再逐词验证，确保推荐核验与落库评分完全一致）。
         Map<String, String> candidatesByLower = new LinkedHashMap<>();
@@ -611,14 +620,14 @@ public class JobFeedbackService {
         for (JobTextSample neg : negativePool) {
             for (String splitLabel : PreferenceProfileService.splitAndCleanTagList(neg.labels())) {
                 String clean = cleanCandidateTerm(splitLabel);
-                if (clean != null && !isBlockedCandidate(clean, whitelistLower, userCoreAndRoleLower)) {
+                if (clean != null && !isBlockedCandidate(clean, whitelistLower, userCoreAndRoleLower, activeExcludeRules)) {
                     candidatesByLower.putIfAbsent(clean.toLowerCase(Locale.ROOT), clean);
                 }
             }
             for (String pitfall : COMMON_PITFALL_TERMS) {
                 for (String splitPitfall : PreferenceProfileService.splitAndCleanTagList(List.of(pitfall))) {
                     if (PreScreenScoringService.matchesExcludeKeyword(neg.haystackLower(), splitPitfall)
-                            && !isBlockedCandidate(splitPitfall, whitelistLower, userCoreAndRoleLower)) {
+                            && !isBlockedCandidate(splitPitfall, whitelistLower, userCoreAndRoleLower, activeExcludeRules)) {
                         candidatesByLower.putIfAbsent(splitPitfall.toLowerCase(Locale.ROOT), splitPitfall);
                     }
                 }
@@ -629,7 +638,7 @@ public class JobFeedbackService {
                 for (String canon : PreferenceProfileService.splitAndCleanTagList(List.of(rawCanon))) {
                     if (canon.length() < 2 || canon.length() > 14) continue;
                     if (PreScreenScoringService.matchesExcludeKeyword(neg.haystackLower(), canon)
-                            && !isBlockedCandidate(canon, whitelistLower, userCoreAndRoleLower)) {
+                            && !isBlockedCandidate(canon, whitelistLower, userCoreAndRoleLower, activeExcludeRules)) {
                         candidatesByLower.putIfAbsent(canon.toLowerCase(Locale.ROOT), canon);
                     }
                 }
@@ -915,11 +924,59 @@ public class JobFeedbackService {
         return latest == null || !latest.isBefore(since);
     }
 
-    private static Set<String> buildUserProtectedTermsLower(PreferenceProfileDto profile, Set<String> observedIndustries) {
+    private BossService.BlacklistSnapshot loadGlobalBlacklistForSuggestions() {
+        if (bossService == null) return BossService.BlacklistSnapshot.EMPTY;
+        try {
+            BossService.BlacklistSnapshot snap = BossService.fetchLiveBlacklistSnapshot(bossService);
+            return snap != null ? snap : BossService.BlacklistSnapshot.EMPTY;
+        } catch (Exception e) {
+            log.warn("读取全局黑名单用于过滤调优建议失败（降级仅参考方向排雷词）: {}", e.getMessage());
+            return BossService.BlacklistSnapshot.EMPTY;
+        }
+    }
+
+    private static List<String> buildActiveExcludeRules(
+            PreferenceProfileDto profile,
+            BossService.BlacklistSnapshot globalBlacklist
+    ) {
+        Map<String, String> dedup = new LinkedHashMap<>();
+        if (profile != null && profile.getExcludeKeywords() != null) {
+            for (String kw : PreferenceProfileService.splitAndCleanTagList(profile.getExcludeKeywords())) {
+                dedup.putIfAbsent(kw.toLowerCase(Locale.ROOT), kw);
+            }
+        }
+        if (globalBlacklist != null) {
+            for (String raw : globalBlacklist.jobs()) {
+                for (String part : BossService.splitBlacklistInput("job", raw)) {
+                    dedup.putIfAbsent(part.toLowerCase(Locale.ROOT), part);
+                }
+            }
+            for (String raw : globalBlacklist.jobContents()) {
+                for (String part : BossService.splitBlacklistInput("job_content", raw)) {
+                    dedup.putIfAbsent(part.toLowerCase(Locale.ROOT), part);
+                }
+            }
+        }
+        return new ArrayList<>(dedup.values());
+    }
+
+    private static Set<String> buildUserProtectedTermsLower(
+            PreferenceProfileDto profile,
+            Set<String> observedIndustries,
+            BossService.BlacklistSnapshot globalBlacklist
+    ) {
         Set<String> protectedLower = new HashSet<>();
         if (observedIndustries != null) {
             for (String ind : observedIndustries) {
                 if (isNonBlank(ind)) protectedLower.add(ind.trim().toLowerCase(Locale.ROOT));
+            }
+        }
+        if (globalBlacklist != null) {
+            for (String raw : globalBlacklist.jobs()) {
+                addAllLower(protectedLower, BossService.splitBlacklistInput("job", raw));
+            }
+            for (String raw : globalBlacklist.jobContents()) {
+                addAllLower(protectedLower, BossService.splitBlacklistInput("job_content", raw));
             }
         }
         if (profile == null) return protectedLower;
@@ -979,12 +1036,21 @@ public class JobFeedbackService {
     private static boolean isBlockedCandidate(
             String term,
             Set<String> whitelistLower,
-            List<String> userCoreAndRoleLower
+            List<String> userCoreAndRoleLower,
+            List<String> activeExcludeRules
     ) {
         String lower = term.trim().toLowerCase(Locale.ROOT);
         if (lower.length() < 2) return true;
         if (LABEL_STOP_WORDS.contains(term.trim())) return true;
         if (whitelistLower.contains(lower)) return true;
+        // 若候选词本身已被全局黑名单（岗位标题/正文）或当前方向排雷词按同一匹配器覆盖（如已有 DPU 时不再推荐 DPU硬盘），跳过重复建议。
+        if (activeExcludeRules != null) {
+            for (String existingRule : activeExcludeRules) {
+                if (PreScreenScoringService.matchesExcludeKeyword(lower, existingRule)) {
+                    return true;
+                }
+            }
+        }
         // 若候选词本身就是用户目标岗位名或核心技能的一部分（如「运维」之于「运维工程师」），严禁推荐排雷。
         for (String userTerm : userCoreAndRoleLower) {
             if (userTerm.contains(lower)) {

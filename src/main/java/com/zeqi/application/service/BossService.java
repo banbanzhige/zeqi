@@ -829,9 +829,28 @@ public class BossService {
         return getBlacklistByType("job_content");
     }
 
+    private static final Pattern BLACKLIST_GENERAL_SPLIT_PATTERN = Pattern.compile("[,，、;；\\r\\n]+");
+    /** 公司名称与招聘者姓名/职位可能合法包含英文逗号（如 "Apple, Inc."、"Smith, John"），仅按中文顿号、中文逗号、分号与换行拆分 */
+    private static final Pattern BLACKLIST_PRESERVE_ASCII_COMMA_SPLIT_PATTERN = Pattern.compile("[，、;；\\r\\n]+");
+    private static final Pattern BLACKLIST_CONTROL_CHARS = Pattern.compile("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F\\u200B-\\u200D\\uFEFF]");
+    /** Java String.strip() 不清除 U+00A0/U+2007/U+202F 等不换行空格，统一归一为半角空格后再 strip */
+    private static final Pattern BLACKLIST_NBSP_CHARS = Pattern.compile("[\\u00A0\\u2007\\u202F]");
+
+    private static String normalizeBlacklistToken(String raw) {
+        if (raw == null) return "";
+        String noCtrl = BLACKLIST_CONTROL_CHARS.matcher(raw).replaceAll("");
+        return BLACKLIST_NBSP_CHARS.matcher(noCtrl).replaceAll(" ").strip();
+    }
+
+    public record BlacklistAddOutcome(List<String> added, List<String> skipped) {
+        public boolean hasAdded() {
+            return added != null && !added.isEmpty();
+        }
+    }
+
     public static String normalizeBlacklistType(String rawType) {
         if (rawType == null || rawType.isBlank()) return "company";
-        String normalized = rawType.trim().toLowerCase(Locale.ROOT);
+        String normalized = rawType.strip().toLowerCase(Locale.ROOT);
         return switch (normalized) {
             case "company", "job", "job_content", "recruiter" -> normalized;
             default -> normalized;
@@ -839,39 +858,160 @@ public class BossService {
     }
 
     /**
-     * 添加黑名单
+     * 按黑名单类型拆分多词输入并忽略英文大小写去重（保留首次出现的写法，同时使用 strip 去除全角空格等 Unicode 空白）：
+     * - job / job_content：按中英文逗号、中文顿号、中英文分号与换行拆分；
+     * - company / recruiter：按中文顿号、中文逗号、中英文分号与换行拆分，保留外企英文名及英文姓名/头衔中的半角逗号。
+     */
+    public static List<String> splitBlacklistInput(String rawType, String rawValue) {
+        if (rawValue == null || rawValue.isBlank()) return List.of();
+        String normType = normalizeBlacklistType(rawType);
+        Pattern splitter = ("company".equals(normType) || "recruiter".equals(normType))
+                ? BLACKLIST_PRESERVE_ASCII_COMMA_SPLIT_PATTERN
+                : BLACKLIST_GENERAL_SPLIT_PATTERN;
+        java.util.LinkedHashMap<String, String> dedup = new java.util.LinkedHashMap<>();
+        for (String part : splitter.split(rawValue)) {
+            String clean = normalizeBlacklistToken(part);
+            if (clean.isEmpty()) continue;
+            dedup.putIfAbsent(clean.toLowerCase(Locale.ROOT), clean);
+        }
+        return new ArrayList<>(dedup.values());
+    }
+
+    /**
+     * 添加黑名单（自动拆词并按同类型忽略大小写逐词去重）。
      *
      * @param type  类型
-     * @param value 值
-     * @return 是否成功
+     * @param value 值（可包含多词分隔符）
+     * @return 是否至少新增了 1 条
      */
     public boolean addBlacklist(String type, String value) {
-        if (value == null || value.isBlank()) {
-            return false;
+        return addBlacklistExpanded(type, value).hasAdded();
+    }
+
+    /**
+     * 拆分并增量添加黑名单，返回实际新增项与因重复跳过的项。
+     */
+    public BlacklistAddOutcome addBlacklistExpanded(String type, String value) {
+        List<String> terms = splitBlacklistInput(type, value);
+        if (terms.isEmpty()) {
+            return new BlacklistAddOutcome(List.of(), List.of());
         }
         String normType = normalizeBlacklistType(type);
-        String cleanValue = value.trim();
-        // 检查是否已存在（同类型忽略大小写去重）
         LambdaQueryWrapper<BlacklistEntity> wrapper = new LambdaQueryWrapper<>();
         wrapper.eq(BlacklistEntity::getType, normType);
         List<BlacklistEntity> existing = blacklistMapper.selectList(wrapper);
-        for (BlacklistEntity row : existing) {
-            if (row != null && row.getValue() != null
-                    && row.getValue().trim().equalsIgnoreCase(cleanValue)) {
-                return false; // 已存在
+        Set<String> existingLower = new HashSet<>();
+        if (existing != null) {
+            for (BlacklistEntity row : existing) {
+                if (row == null || row.getValue() == null) continue;
+                String v = normalizeBlacklistToken(row.getValue());
+                if (!v.isEmpty()) {
+                    existingLower.add(v.toLowerCase(Locale.ROOT));
+                }
             }
         }
 
-        BlacklistEntity entity = new BlacklistEntity();
-        entity.setType(normType);
-        entity.setValue(cleanValue);
-        entity.setCreatedAt(LocalDateTime.now());
-        entity.setUpdatedAt(LocalDateTime.now());
-        boolean inserted = blacklistMapper.insert(entity) > 0;
-        if (inserted) {
+        List<String> added = new ArrayList<>();
+        List<String> skipped = new ArrayList<>();
+        LocalDateTime now = LocalDateTime.now();
+        for (String term : terms) {
+            String lower = term.toLowerCase(Locale.ROOT);
+            if (!existingLower.add(lower)) {
+                skipped.add(term);
+                continue;
+            }
+            BlacklistEntity entity = new BlacklistEntity();
+            entity.setType(normType);
+            entity.setValue(term);
+            entity.setCreatedAt(now);
+            entity.setUpdatedAt(now);
+            if (blacklistMapper.insert(entity) > 0) {
+                added.add(term);
+            } else {
+                skipped.add(term);
+            }
+        }
+        if (!added.isEmpty()) {
             blacklistVersion.incrementAndGet();
         }
-        return inserted;
+        return new BlacklistAddOutcome(List.copyOf(added), List.copyOf(skipped));
+    }
+
+    /**
+     * 幂等清洗历史存量中的粘连黑名单条目（如「暖通、机电、PLC、NPU」）及同类型大小写重复项：
+     * 先按类型拆词补插缺失子词，再删除原粘连/重复旧行，确保升级后立即生效且绝不丢失有效规则。
+     *
+     * @return 发生拆解或去重清理的旧条目数（0 表示当前库已干净）
+     */
+    public int sanitizeLegacyCompositeBlacklist() {
+        List<BlacklistEntity> all = blacklistMapper.selectList(null);
+        if (all == null || all.isEmpty()) return 0;
+
+        Map<String, List<BlacklistEntity>> byType = new java.util.LinkedHashMap<>();
+        for (BlacklistEntity row : all) {
+            if (row == null) continue;
+            String normType = normalizeBlacklistType(row.getType());
+            byType.computeIfAbsent(normType, k -> new ArrayList<>()).add(row);
+        }
+
+        int cleanedRows = 0;
+        LocalDateTime now = LocalDateTime.now();
+        for (Map.Entry<String, List<BlacklistEntity>> entry : byType.entrySet()) {
+            String type = entry.getKey();
+            List<BlacklistEntity> rows = entry.getValue();
+            // 优先保留已有独立词的原写法，再补入粘连串拆出的子词
+            java.util.LinkedHashMap<String, String> desiredByLower = new java.util.LinkedHashMap<>();
+            List<Long> idsToDelete = new ArrayList<>();
+            Set<String> keptCleanLower = new HashSet<>();
+
+            for (BlacklistEntity row : rows) {
+                String rawVal = row.getValue() != null ? row.getValue() : "";
+                List<String> parts = splitBlacklistInput(type, rawVal);
+                boolean isSingleClean = parts.size() == 1
+                        && parts.get(0).equals(rawVal)
+                        && type.equals(row.getType());
+                if (isSingleClean) {
+                    String lower = parts.get(0).toLowerCase(Locale.ROOT);
+                    if (keptCleanLower.add(lower)) {
+                        desiredByLower.putIfAbsent(lower, parts.get(0));
+                    } else if (row.getId() != null) {
+                        // 同类型大小写重复的冗余旧行
+                        idsToDelete.add(row.getId());
+                    }
+                } else {
+                    for (String part : parts) {
+                        desiredByLower.putIfAbsent(part.toLowerCase(Locale.ROOT), part);
+                    }
+                    if (row.getId() != null) {
+                        idsToDelete.add(row.getId());
+                    }
+                }
+            }
+
+            if (idsToDelete.isEmpty()) continue;
+
+            // 先插入尚未以独立行存在的子词，避免中途异常丢失规则
+            for (Map.Entry<String, String> target : desiredByLower.entrySet()) {
+                if (keptCleanLower.contains(target.getKey())) continue;
+                BlacklistEntity inserted = new BlacklistEntity();
+                inserted.setType(type);
+                inserted.setValue(target.getValue());
+                inserted.setCreatedAt(now);
+                inserted.setUpdatedAt(now);
+                blacklistMapper.insert(inserted);
+                keptCleanLower.add(target.getKey());
+            }
+            for (Long oldId : idsToDelete) {
+                blacklistMapper.deleteById(oldId);
+                cleanedRows++;
+            }
+        }
+
+        if (cleanedRows > 0) {
+            blacklistVersion.incrementAndGet();
+            log.info("已幂等清洗全局黑名单中的历史粘连/重复条目（清理 {} 条旧记录并拆分为独立子词）", cleanedRows);
+        }
+        return cleanedRows;
     }
 
     /**

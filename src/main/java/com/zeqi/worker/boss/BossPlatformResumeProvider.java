@@ -101,9 +101,7 @@ public class BossPlatformResumeProvider implements PlatformResumeProvider {
                 || hasResumeDom(page), 8_000);
 
         if (isBossSecurityVerify(page)) {
-            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-            return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_BOSS,
-                    PlatformResumeModels.STATUS_RISK_PAUSED, "读取 Boss 在线简历时触发安全验证，已暂停保护账号");
+            return recordBossResumeRiskPause(page);
         }
         if (isBossLoginPage(page)) {
             return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_BOSS,
@@ -142,9 +140,7 @@ public class BossPlatformResumeProvider implements PlatformResumeProvider {
         attachmentNames.addAll(extractAttachmentNamesFromDom(page));
 
         if (isBossSecurityVerify(page)) {
-            if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
-            return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_BOSS,
-                    PlatformResumeModels.STATUS_RISK_PAUSED, "读取 Boss 在线简历时触发安全验证，已暂停保护账号");
+            return recordBossResumeRiskPause(page);
         }
         if (isBossLoginPage(page)) {
             return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_BOSS,
@@ -476,9 +472,27 @@ public class BossPlatformResumeProvider implements PlatformResumeProvider {
         return bodies;
     }
 
+    private PlatformResumeFetchResult recordBossResumeRiskPause(Page page) {
+        BossRiskDetector.RiskInspection risk = BossRiskDetector.inspectPage(page);
+        if (platformRiskCooldown != null) {
+            if (risk.accountRestricted()) {
+                platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now(), risk.cooldownUntil(), risk.reason());
+            } else {
+                platformRiskCooldown.recordPause(ScoringModels.PLATFORM_BOSS, Instant.now());
+            }
+        }
+        return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_BOSS,
+                PlatformResumeModels.STATUS_RISK_PAUSED,
+                risk.accountRestricted() && risk.reason() != null ? risk.reason() : "读取 Boss 在线简历时触发安全验证，已暂停保护账号");
+    }
+
     private static boolean isBossSecurityVerify(Page page) {
         try {
             String url = page.url();
+            // [PIT-12] 统一经 BossRiskDetector 识别滑块与 403 账户受限页（2026-12-26 真机实证）
+            if (BossRiskDetector.isBossRiskUrl(url)) {
+                return true;
+            }
             if (url != null && (url.contains("verify-slider") || url.contains("safe/verify") || url.contains("security"))) {
                 return true;
             }
@@ -492,7 +506,8 @@ public class BossPlatformResumeProvider implements PlatformResumeProvider {
     private static boolean isBossLoginPage(Page page) {
         try {
             String url = page.url();
-            return url != null && (url.contains("/web/user") || url.contains("/login"));
+            if (url == null || BossRiskDetector.isBossRiskUrl(url)) return false;
+            return url.contains("/web/user") || url.contains("/login");
         } catch (Exception e) {
             return false;
         }

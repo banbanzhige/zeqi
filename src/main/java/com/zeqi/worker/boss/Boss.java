@@ -200,8 +200,33 @@ public class Boss {
             Map<Long, List<Long>> newJobIdsByTrack,
             boolean stoppedByUser,
             DetailBudgetCap detailBudgetCap,
-            boolean hitLoginExpired
+            boolean hitLoginExpired,
+            java.time.Instant riskPauseUntil,
+            String riskPauseReason
     ) {
+        public RunSummary(
+                ExecutionMode mode,
+                int scannedCount,
+                int newJobCount,
+                int qualifiedNewJobCount,
+                int deliveredCount,
+                boolean hitSecurityVerify,
+                boolean hitDailyLimit,
+                List<NewJobDigest> qualifiedNewJobs,
+                int listRefreshedCount,
+                int detailClickedCount,
+                int changeDetectedCount,
+                List<Long> newJobIds,
+                Map<Long, List<Long>> newJobIdsByTrack,
+                boolean stoppedByUser,
+                DetailBudgetCap detailBudgetCap,
+                boolean hitLoginExpired
+        ) {
+            this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
+                    hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
+                    newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, hitLoginExpired, null, null);
+        }
+
         public RunSummary(
                 ExecutionMode mode,
                 int scannedCount,
@@ -221,7 +246,7 @@ public class Boss {
         ) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, false);
+                    newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, false, null, null);
         }
 
         public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
@@ -231,7 +256,7 @@ public class Boss {
                           boolean stoppedByUser) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, stoppedByUser, DetailBudgetCap.NONE, false);
+                    newJobIds, newJobIdsByTrack, stoppedByUser, DetailBudgetCap.NONE, false, null, null);
         }
 
         public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
@@ -240,25 +265,35 @@ public class Boss {
                           int changeDetectedCount, List<Long> newJobIds, Map<Long, List<Long>> newJobIdsByTrack) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, false, DetailBudgetCap.NONE, false);
+                    newJobIds, newJobIdsByTrack, false, DetailBudgetCap.NONE, false, null, null);
         }
 
         public RunSummary asStoppedByUser() {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
-                    changeDetectedCount, newJobIds, newJobIdsByTrack, true, detailBudgetCap, hitLoginExpired);
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, true, detailBudgetCap, hitLoginExpired,
+                    riskPauseUntil, riskPauseReason);
         }
 
         public RunSummary withDetailBudgetCap(DetailBudgetCap cap) {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
-                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, cap, hitLoginExpired);
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, cap, hitLoginExpired,
+                    riskPauseUntil, riskPauseReason);
         }
 
         public RunSummary withLoginExpired(boolean loginExpired) {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
-                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, loginExpired);
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, loginExpired,
+                    riskPauseUntil, riskPauseReason);
+        }
+
+        public RunSummary withRiskPauseDetails(java.time.Instant pauseUntil, String pauseReason) {
+            return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
+                    hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, hitLoginExpired,
+                    pauseUntil, pauseReason);
         }
 
         public RunSummary(
@@ -397,6 +432,8 @@ public class Boss {
     private int activeCardCursorIndex = 0;
     private boolean hitSecurityVerify = false;
     private volatile boolean hitLoginExpired = false;
+    private java.time.Instant riskPauseUntil = null;
+    private String riskPauseReason = null;
     private boolean hitDailyLimit = false;
     private DetailBudgetCap detailBudgetCap = DetailBudgetCap.NONE;
     private final List<NewJobDigest> qualifiedNewJobs = new ArrayList<>();
@@ -729,6 +766,8 @@ public class Boss {
         activeCardCursorIndex = 0;
         hitSecurityVerify = false;
         hitLoginExpired = false;
+        riskPauseUntil = null;
+        riskPauseReason = null;
         hitDailyLimit = false;
         detailBudgetCap = DetailBudgetCap.NONE;
         qualifiedNewJobs.clear();
@@ -800,9 +839,13 @@ public class Boss {
             }
         } catch (SecurityVerifyPausedException e) {
             hitSecurityVerify = true;
-            log.warn("触发安全验证，提前结束本轮扫描: {}", e.getMessage());
+            log.warn("触发安全验证或风控限制，提前结束本轮扫描: {}", e.getMessage());
             if (progressCallback != null) {
-                progressCallback.accept("触发Boss安全验证，本轮已暂停，请在浏览器完成验证", 0, 0);
+                progressCallback.accept(
+                        riskPauseReason != null && !riskPauseReason.isBlank()
+                                ? riskPauseReason
+                                : "触发Boss安全验证，本轮已暂停，请在浏览器完成验证",
+                        0, 0);
             }
         }
 
@@ -819,7 +862,8 @@ public class Boss {
                 detailClickedCount,
                 changeDetectedCount,
                 List.copyOf(newJobIds)
-        ).withDetailBudgetCap(detailBudgetCap).withLoginExpired(hitLoginExpired);
+        ).withDetailBudgetCap(detailBudgetCap).withLoginExpired(hitLoginExpired)
+                .withRiskPauseDetails(riskPauseUntil, riskPauseReason);
     }
 
     /**
@@ -1983,7 +2027,7 @@ public class Boss {
             log.info("【{}】岗位处理完毕！自动打招呼数量:{}", keyword, postCount);
             } catch (SecurityVerifyPausedException e) {
                 throw e;
-            } catch (CancellationException e) {
+            } catch (CancellationException | com.zeqi.worker.manager.PlaywrightManager.PlaywrightStalledException e) {
                 throw e;
             } catch (Exception e) {
                 if (page == null || browserRead(() -> page.isClosed())) throw e;
@@ -3280,7 +3324,7 @@ public class Boss {
                 openJobList(keyword, targetUrl, cityCode);
                 waitForJobList(keyword);
                 return;
-            } catch (SecurityVerifyPausedException e) {
+            } catch (SecurityVerifyPausedException | CancellationException | com.zeqi.worker.manager.PlaywrightManager.PlaywrightStalledException e) {
                 throw e;
             } catch (RuntimeException e) {
                 warnIfSecurityCheck(keyword);
@@ -3349,7 +3393,7 @@ public class Boss {
                 warnIfSecurityCheck(keyword);
                 log.info("岗位列表容器已出现（第{}次尝试）", attempt);
                 return;
-            } catch (SecurityVerifyPausedException e) {
+            } catch (SecurityVerifyPausedException | CancellationException | com.zeqi.worker.manager.PlaywrightManager.PlaywrightStalledException e) {
                 throw e;
             } catch (Exception e) {
                 warnIfSecurityCheck(keyword);
@@ -3364,7 +3408,7 @@ public class Boss {
     private String safeUrl() {
         try {
             return browserRead(() -> page.url());
-        } catch (CancellationException e) {
+        } catch (CancellationException | com.zeqi.worker.manager.PlaywrightManager.PlaywrightStalledException e) {
             throw e;
         } catch (SecurityVerifyPausedException e) {
             throw e;
@@ -3379,6 +3423,13 @@ public class Boss {
     private void dumpListPageStructure() {
         if (diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) return;
         try {
+            String curUrl = safePageUrl(page);
+            if (curUrl.isBlank()
+                    || curUrl.toLowerCase(Locale.ROOT).startsWith("chrome-error://")
+                    || isSecurityVerifyUrl(curUrl)
+                    || isBossLoginRedirectUrl(curUrl)) {
+                return;
+            }
             Object info = page.evaluate("""
                     () => {
                       const uls = Array.from(document.querySelectorAll('ul,div'))
@@ -6812,13 +6863,8 @@ public class Boss {
      * 导致真正遇到验证时程序把关键词当失败跳过，人也不知道要去过验证。
      */
     private static boolean isSecurityVerifyUrl(String url) {
-        if (url == null) {
-            return false;
-        }
-        return url.contains("/web/user/safe/verify-slider")
-                || url.contains("/web/passport/zp/verify")
-                || url.contains("/web/passport/zp/security")
-                || url.contains("security-check");
+        // [PIT-12] 统一经 BossRiskDetector 识别滑块、安全校验与 403 账户受限页（2026-12-26 真机实证）
+        return BossRiskDetector.isBossRiskUrl(url);
     }
 
     /**
@@ -6844,6 +6890,20 @@ public class Boss {
     private void waitForSliderVerify(Page page) {
         hitSecurityVerify = true;
         int verifyHits = securityVerifyHitsInRun.incrementAndGet();
+
+        String currentUrl = readSteps == null ? safePageUrl(page) : browserRead(page::url);
+        if (BossRiskDetector.isBossAccountRestrictedUrl(currentUrl)) {
+            BossRiskDetector.RiskInspection risk = readSteps == null
+                    ? BossRiskDetector.inspectPage(page)
+                    : browserRead(() -> BossRiskDetector.inspectPage(page));
+            riskPauseUntil = risk.cooldownUntil();
+            riskPauseReason = risk.reason() != null
+                    ? risk.reason()
+                    : "Boss直聘提示账户访问受限（403），已自动暂停监控与后台同步，请勿频繁刷新并等待官方恢复";
+            persistActiveCursorCheckpoint();
+            Bot.sendBossSecurityAlert(riskPauseReason);
+            throw new SecurityVerifyPausedException(riskPauseReason);
+        }
 
         if (shouldTripVerifyCircuitBreaker(executionMode, verifyHits)) {
             persistActiveCursorCheckpoint();

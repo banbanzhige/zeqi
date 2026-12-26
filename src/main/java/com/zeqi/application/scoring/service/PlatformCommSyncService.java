@@ -512,6 +512,11 @@ public class PlatformCommSyncService {
                         }
                         lastAutoAttemptAt.put(platform, completedAt);
                     }
+                    if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(batch.status())
+                            && platformRiskCooldown != null
+                            && !platformRiskCooldown.isActive(platform, Instant.now())) {
+                        platformRiskCooldown.recordPause(platform, Instant.now());
+                    }
                     int keptFetched = prevState != null && prevState.getFetchedCount() != null ? prevState.getFetchedCount() : 0;
                     int keptUnread = prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0;
                     saveSyncState(session, platform, prevState, batch.status(), batch.message(),
@@ -684,6 +689,11 @@ public class PlatformCommSyncService {
                         lastFailedAttempt.remove(platform);
                     } else {
                         lastFailedAttempt.put(platform, completedAt);
+                    }
+                    if (PlatformCommFetcher.STATUS_RISK_PAUSED.equals(batch.status())
+                            && platformRiskCooldown != null
+                            && !platformRiskCooldown.isActive(platform, Instant.now())) {
+                        platformRiskCooldown.recordPause(platform, Instant.now());
                     }
                     int keptFetched = prevState != null && prevState.getFetchedCount() != null ? prevState.getFetchedCount() : 0;
                     int keptUnread = prevState != null && prevState.getUnreadTotal() != null ? prevState.getUnreadTotal() : 0;

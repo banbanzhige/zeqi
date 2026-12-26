@@ -47,6 +47,9 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
     @Autowired(required = false)
     private PreScreenScoringService preScreenScoringService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.service.BossService bossService;
+
     @Override
     public void run(String... args) {
         boolean clearLegacySalary = ScoringWriteLock.executeInWriteTransaction(
@@ -66,14 +69,42 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
         }
         try {
             Map<Long, PreferenceProfileDto> dirtyTracks = jobTrackService.sanitizeLegacyDirtyTagData();
-            if (!dirtyTracks.isEmpty() && preScreenScoringService != null) {
-                for (Map.Entry<Long, PreferenceProfileDto> entry : dirtyTracks.entrySet()) {
-                    preScreenScoringService.markAiDeepReportsStaleForTrack(entry.getKey());
-                    preScreenScoringService.rescoreAllPlatforms(entry.getValue(), entry.getKey());
+            int cleanedBlacklist = 0;
+            if (bossService != null) {
+                cleanedBlacklist = ScoringWriteLock.executeInWriteTransaction(
+                        transactionManager, null, bossService::sanitizeLegacyCompositeBlacklist);
+            }
+            if (preScreenScoringService != null) {
+                if (cleanedBlacklist > 0) {
+                    // 全局黑名单拆词清洗影响所有求职方向，逐方向独立隔离重算，单方向异常不阻断其余方向
+                    for (var track : jobTrackService.listTrackEntities()) {
+                        if (track == null || track.getId() == null) continue;
+                        try {
+                            PreferenceProfileDto trackProfile = dirtyTracks.getOrDefault(
+                                    track.getId(), jobTrackService.getProfileForTrack(track.getId()));
+                            if (dirtyTracks.containsKey(track.getId())) {
+                                preScreenScoringService.markAiDeepReportsStaleForTrack(track.getId());
+                            }
+                            if (trackProfile != null) {
+                                preScreenScoringService.rescoreAllPlatforms(trackProfile, track.getId());
+                            }
+                        } catch (Exception trackErr) {
+                            log.warn("启动清洗黑名单后刷新求职方向(trackId={})评分失败: {}", track.getId(), trackErr.getMessage());
+                        }
+                    }
+                } else if (!dirtyTracks.isEmpty()) {
+                    for (Map.Entry<Long, PreferenceProfileDto> entry : dirtyTracks.entrySet()) {
+                        try {
+                            preScreenScoringService.markAiDeepReportsStaleForTrack(entry.getKey());
+                            preScreenScoringService.rescoreAllPlatforms(entry.getValue(), entry.getKey());
+                        } catch (Exception trackErr) {
+                            log.warn("启动清洗粘连标签后刷新求职方向(trackId={})评分失败: {}", entry.getKey(), trackErr.getMessage());
+                        }
+                    }
                 }
             }
         } catch (Exception e) {
-            log.warn("启动幂等清洗历史粘连标签数据时跳过: {}", e.getMessage());
+            log.warn("启动幂等清洗历史粘连标签与黑名单数据时跳过: {}", e.getMessage());
         }
     }
 

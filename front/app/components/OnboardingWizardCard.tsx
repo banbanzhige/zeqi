@@ -38,14 +38,15 @@ import {
   mergeSmartFillResult,
 } from '@/lib/onboarding-tasks'
 import { isImeSafeEnter } from '@/lib/utils'
-import { splitTagInput } from '@/lib/tag-input'
 import {
   type BlacklistItem,
   type BlacklistType,
   BLACKLIST_TYPE_SHORT_LABELS,
   ONBOARDING_BLACKLIST_PRESETS,
+  applyMultilineBlacklistPaste,
   blacklistEntryKey,
   normalizeBlacklistType,
+  splitBlacklistInput,
 } from '@/lib/blacklist-presets'
 import {
   type JobTrack,
@@ -1177,7 +1178,7 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   }
 
   const commitCustomBlacklistInput = () => {
-    const parts = splitTagInput(customBlacklistInput)
+    const parts = splitBlacklistInput(customBlacklistType, customBlacklistInput)
     if (parts.length === 0) return
     setPendingBlacklistItems((prev) => {
       const seen = new Set<string>([
@@ -1232,7 +1233,7 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
     for (const item of pendingBlacklistItems) {
       enqueueBlacklist(item.type, item.value)
     }
-    for (const part of splitTagInput(customBlacklistInput)) {
+    for (const part of splitBlacklistInput(customBlacklistType, customBlacklistInput)) {
       enqueueBlacklist(customBlacklistType, part)
     }
 
@@ -2569,6 +2570,18 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
               <Input
                 value={customBlacklistInput}
                 onChange={(e) => setCustomBlacklistInput(e.target.value)}
+                onPaste={(e) => {
+                  const next = applyMultilineBlacklistPaste(
+                    customBlacklistInput,
+                    e.clipboardData.getData('text'),
+                    e.currentTarget.selectionStart,
+                    e.currentTarget.selectionEnd
+                  )
+                  if (next !== null) {
+                    e.preventDefault()
+                    setCustomBlacklistInput(next)
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (isImeSafeEnter(e)) {
                     e.preventDefault()

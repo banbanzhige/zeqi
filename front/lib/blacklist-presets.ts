@@ -1,3 +1,5 @@
+import { splitTagInput } from './tag-input'
+
 export type BlacklistType = 'company' | 'job' | 'job_content' | 'recruiter'
 
 export type BlacklistItem = {
@@ -66,5 +68,72 @@ export function normalizeBlacklistType(raw?: string): BlacklistType {
 }
 
 export function blacklistEntryKey(type: BlacklistType, value: string): string {
-  return `${type}:${value.trim().toLowerCase()}`
+  const clean = value
+    .replace(CONTROL_CHARS_REGEX, '')
+    .replace(NBSP_CHARS_REGEX, ' ')
+    .trim()
+  return `${type}:${clean.toLowerCase()}`
+}
+
+const PRESERVE_ASCII_COMMA_SPLIT_REGEX = /[，、;；\r\n]+/
+const CONTROL_CHARS_REGEX = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\uFEFF]/g
+const NBSP_CHARS_REGEX = /[\u00A0\u2007\u202F]/g
+
+/**
+ * 按黑名单类型拆分多词输入并忽略大小写去重（与后端 BossService.splitBlacklistInput 保持一致）：
+ * - job / job_content：按中英文逗号、顿号、分号与换行拆分；
+ * - company / recruiter：按中文逗号、顿号、分号与换行拆分，保留外企名与英文姓名/头衔中的半角逗号（如 "Apple, Inc."、"Smith, John"）。
+ */
+export function splitBlacklistInput(type: BlacklistType, raw: string): string[] {
+  if (!raw) return []
+  const normalizedRaw = raw.replace(CONTROL_CHARS_REGEX, '').replace(NBSP_CHARS_REGEX, ' ')
+  const parts =
+    type === 'company' || type === 'recruiter'
+      ? normalizedRaw
+          .split(PRESERVE_ASCII_COMMA_SPLIT_REGEX)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : splitTagInput(normalizedRaw)
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const part of parts) {
+    const key = part.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    unique.push(part)
+  }
+  return unique
+}
+
+/**
+ * 将剪贴板中的多行文本规范化为单行输入可识别的顿号「、」分隔串，
+ * 避免从表格/备忘录复制多行黑名单粘贴到单行 <input> 时被浏览器直接吞掉换行导致粘词。
+ * 单行粘贴返回 null，保持浏览器默认粘贴行为不变。
+ */
+export function normalizeMultilineBlacklistPaste(pastedText: string): string | null {
+  if (!pastedText || !/[\r\n]/.test(pastedText)) return null
+  const lines = pastedText
+    .replace(CONTROL_CHARS_REGEX, '')
+    .replace(NBSP_CHARS_REGEX, ' ')
+    .split(/\r?\n+/)
+    .map((line) => line.trim().replace(/[，、;；]+$/g, '').trim())
+    .filter(Boolean)
+  return lines.join('、')
+}
+
+export function applyMultilineBlacklistPaste(
+  currentValue: string,
+  pastedText: string,
+  selectionStart: number | null,
+  selectionEnd: number | null
+): string | null {
+  const normalized = normalizeMultilineBlacklistPaste(pastedText)
+  if (normalized === null) return null
+  const start = selectionStart ?? currentValue.length
+  const end = selectionEnd ?? currentValue.length
+  const before = currentValue.slice(0, start)
+  const after = currentValue.slice(end)
+  const needPrefixSep = before.trim().length > 0 && !/[,，、;；]\s*$/.test(before) && normalized.length > 0
+  const needSuffixSep = after.trim().length > 0 && !/^\s*[,，、;；]/.test(after) && normalized.length > 0
+  return `${before}${needPrefixSep ? '、' : ''}${normalized}${needSuffixSep ? '、' : ''}${after}`
 }

@@ -250,11 +250,11 @@ public final class BackgroundReads {
                 checkActive();
                 return true;
             } finally {
-                boolean interrupted = Thread.interrupted();
-                try { scope.manager().runOnPlaywright(this::detach); }
-                finally {
+                try {
+                    // 超时放行但不 cancel 解绑命令：控制线程恢复后仍会卸载监听器，避免残留监听泄露。
+                    scope.manager().runCleanupOnPlaywrightBounded("background-read-detach", java.time.Duration.ofSeconds(10), this::detach);
+                } finally {
                     scope.manager().endEventWait();
-                    if (interrupted) Thread.currentThread().interrupt();
                 }
             }
         }
@@ -264,19 +264,23 @@ public final class BackgroundReads {
         Scope scope = ACTIVE.get();
         if (scope == null) return command.get(); // 兼容已经在控制线程执行的独占读取
         scope.check();
-        return scope.manager().callOnPlaywright(() -> {
+        return scope.manager().callOnPlaywrightBounded("background-read", java.time.Duration.ofSeconds(60), () -> {
             scope.check();
             return command.get();
         });
     }
 
     public static void close(Page page) {
+        close(page, java.time.Duration.ofSeconds(10));
+    }
+
+    static void close(Page page, java.time.Duration waitBudget) {
         if (page == null) return;
         var scope = ACTIVE.get();
         if (scope == null) { page.close(); return; }
-        boolean interrupted = Thread.interrupted();
-        try { scope.manager().runOnPlaywright(() -> scope.manager().closeReadPage(scope.platform(), page)); }
-        finally { if (interrupted) Thread.currentThread().interrupt(); }
+        // 超时放行但不 cancel 回收命令：控制线程恢复后仍会自动关闭临时页并移出 temporaryReads。
+        scope.manager().runCleanupOnPlaywrightBounded("background-read-close", waitBudget,
+                () -> scope.manager().closeReadPage(scope.platform(), page));
     }
 
     public static void pause(Page page, int millis) {
@@ -314,15 +318,13 @@ public final class BackgroundReads {
             return null;
         } finally {
             var scope = ACTIVE.get();
-            if (!Thread.currentThread().isInterrupted()) {
-                try {
-                    scope.manager().runOnPlaywright(() -> {
-                        if (!page.isClosed()) {
-                            try { page.evaluate("id => { delete window[id] }", key); }
-                            catch (RuntimeException ignored) {}
-                        }
-                    });
-                } catch (RuntimeException ignored) {}
+            if (scope != null) {
+                scope.manager().runCleanupOnPlaywrightBounded("background-read-eval-cleanup", java.time.Duration.ofSeconds(5), () -> {
+                    if (!page.isClosed()) {
+                        try { page.evaluate("id => { delete window[id] }", key); }
+                        catch (RuntimeException ignored) {}
+                    }
+                });
             }
         }
     }

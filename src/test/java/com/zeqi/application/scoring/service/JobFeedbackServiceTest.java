@@ -688,6 +688,78 @@ class JobFeedbackServiceTest {
                 "多方向工作区未指定 trackId 时严禁把多方向拒岗混合生成可执行调优建议");
     }
 
+    @Test
+    void roleMismatchSuggestionsExcludeTermsAlreadyCoveredByGlobalBlacklist() {
+        JobFeedbackMapper mapper = mock(JobFeedbackMapper.class);
+        LocalDateTime now = LocalDateTime.now();
+
+        List<JobFeedbackEntity> feedbacks = new ArrayList<>();
+        List<CanonicalJob> jobs = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            feedbacks.add(row((long) i, "boss", "IGNORE", "ROLE_MISMATCH", "IT", "500-999人", 18.0, now.minusDays(1)));
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey("boss:k" + i)
+                    .jobName("服务器运维工程师")
+                    .jobLabels("[\"NPU\",\"DPU硬盘\",\"驻场\"]")
+                    .jobDescription("需要熟悉 NPU 推理集群与 DPU硬盘 维护，长期客户现场驻场")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        for (int i = 11; i <= 25; i++) {
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey("boss:k" + i)
+                    .jobName("Linux 运维工程师")
+                    .jobLabels("[\"Linux\",\"自动化运维\"]")
+                    .jobDescription("负责公司内部服务器日常运维与监控")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        when(mapper.selectList(any())).thenReturn(feedbacks);
+
+        PlatformJobAdapter bossAdapter = mock(PlatformJobAdapter.class);
+        when(bossAdapter.platform()).thenReturn(ScoringModels.PLATFORM_BOSS);
+        when(bossAdapter.listAllJobs()).thenReturn(jobs);
+
+        PlatformJobAdapterRegistry reg = mock(PlatformJobAdapterRegistry.class);
+        when(reg.listAllAdapters()).thenReturn(List.of(bossAdapter));
+        when(reg.find(ScoringModels.PLATFORM_BOSS)).thenReturn(Optional.of(bossAdapter));
+
+        PreferenceProfileService profileSvc = mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux"))
+                .excludeKeywords(List.of())
+                .hardVetoRules(new HardVetoRules())
+                .build());
+
+        com.zeqi.application.service.BossService bossService = mock(com.zeqi.application.service.BossService.class);
+        when(bossService.getBlacklistVersion()).thenReturn(2L);
+        when(bossService.loadLiveBlacklistSnapshot()).thenReturn(new com.zeqi.application.service.BossService.BlacklistSnapshot(
+                Set.of(), Set.of(), Set.of("NPU", "DPU"), Set.of(), 2L
+        ));
+
+        JobFeedbackService svc = new JobFeedbackService(mapper, reg, profileSvc, null);
+        svc.setBossServiceForTesting(bossService);
+
+        JobFeedbackService.FeedbackInsightsDto insights = svc.getInsights(30, null);
+        List<String> suggestedValues = insights.getSuggestions().stream()
+                .filter(s -> JobFeedbackService.SUGGEST_ADD_EXCLUDE_KEYWORD.equals(s.getActionType()))
+                .map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue)
+                .toList();
+
+        assertFalse(suggestedValues.contains("NPU"), "NPU 已在全局黑名单中，不应重复推荐");
+        assertFalse(suggestedValues.contains("DPU硬盘"), "DPU 已在全局黑名单中且覆盖 DPU硬盘，不应重复推荐");
+        assertTrue(suggestedValues.contains("驻场"), "未在全局黑名单中的高频负特征仍应正常推荐");
+    }
+
     private static JobFeedbackEntity row(
             Long id, String platform, String action, String reason, String industry, String scale, Double salaryK, LocalDateTime at
     ) {

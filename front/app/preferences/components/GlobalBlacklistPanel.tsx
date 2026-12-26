@@ -15,8 +15,10 @@ import {
   type BlacklistItem,
   type BlacklistType,
   BLACKLIST_QUICK_SUGGESTIONS,
+  applyMultilineBlacklistPaste,
   blacklistEntryKey,
   normalizeBlacklistType,
+  splitBlacklistInput,
 } from '@/lib/blacklist-presets'
 
 export type { BlacklistItem, BlacklistType }
@@ -26,10 +28,10 @@ type Props = {
 }
 
 const PLACEHOLDERS: Record<BlacklistType, string> = {
-  company: '输入公司名称或简称（如现东家、劳务派遣、人力资源）回车添加',
-  job: '输入不想投的岗位标题词（如电销、销售、兼职、实习），不误伤正文背景描述',
-  job_content: '输入藏在正文里的雷词（如招转培、培训贷、无底薪），自动跳过“非/无/不”否定句',
-  recruiter: '输入要跳过的 HR 姓名或职位（如某位 HR 名字、猎头），姓名和职位都会匹配',
+  company: '输入公司名称或简称（支持顿号/中文逗号一次加多条，如现东家、劳务派遣）回车添加',
+  job: '输入不想投的岗位标题词（支持顿号/逗号一次加多条，如电销、销售、兼职），不误伤正文背景',
+  job_content: '输入藏在正文里的雷词（支持顿号/逗号一次加多条，如招转培、培训贷、无底薪），自动跳过否定句',
+  recruiter: '输入要跳过的 HR 姓名或职位（支持顿号/中文逗号一次加多条，如某位 HR、猎头），姓名和职位都会匹配',
 }
 
 export default function GlobalBlacklistPanel({ onCountChange }: Props) {
@@ -80,23 +82,43 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
   }, [items])
 
   const addEntry = async (rawValue: string, targetType: BlacklistType, clearInput: boolean) => {
-    const clean = rawValue.trim()
-    if (!clean || submitting) return
-    if (existingKeys.has(blacklistEntryKey(targetType, clean))) {
-      setFeedback({
-        success: true,
-        text: `「${clean}」已在对应黑名单中`,
-        privacyText: '该条目已在对应黑名单中',
-      })
+    const terms = splitBlacklistInput(targetType, rawValue)
+    if (terms.length === 0 || submitting) return
+    const toAdd: string[] = []
+    const alreadyExisting: string[] = []
+    for (const term of terms) {
+      if (existingKeys.has(blacklistEntryKey(targetType, term))) {
+        alreadyExisting.push(term)
+      } else {
+        toAdd.push(term)
+      }
+    }
+    if (toAdd.length === 0) {
+      if (clearInput) setKeyword('')
+      setFeedback(
+        terms.length === 1
+          ? {
+              success: true,
+              text: `「${terms[0]}」已在对应黑名单中`,
+              privacyText: '该条目已在对应黑名单中',
+            }
+          : {
+              success: true,
+              text: `输入的 ${terms.length} 个词条均已在对应黑名单中（${alreadyExisting.join('、')}）`,
+              privacyText: `输入的 ${terms.length} 个词条均已在对应黑名单中`,
+            }
+      )
       return
     }
     setSubmitting(true)
     setFeedback(null)
     try {
-      const res = await fetch(`${API_BASE}/api/boss/config/blacklist`, {
+      const res = await fetch(`${API_BASE}/api/boss/config/blacklist/batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ value: clean, type: targetType }),
+        body: JSON.stringify({
+          items: toAdd.map((value) => ({ type: targetType, value })),
+        }),
       })
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
@@ -104,13 +126,47 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
         setFeedback({ success: false, text: err.message || fallback, privacyText: fallback })
         return
       }
+      const data = await res.json().catch(() => ({}))
       if (clearInput) setKeyword('')
-      await fetchBlacklist()
-      setFeedback({
-        success: true,
-        text: `已添加「${clean}」至全局黑名单，所有方向与平台立即生效`,
-        privacyText: '已添加全局黑名单条目，所有方向与平台立即生效',
-      })
+      if (Array.isArray(data?.blacklist)) {
+        const normalized: BlacklistItem[] = data.blacklist.map(
+          (item: { id: number; value: string; type?: string }) => ({
+            id: item.id,
+            value: item.value,
+            type: normalizeBlacklistType(item.type),
+          })
+        )
+        setItems(normalized)
+        onCountChange?.(normalized.length)
+      } else {
+        await fetchBlacklist()
+      }
+      const addedValues: string[] = Array.isArray(data?.addedValues) ? data.addedValues : toAdd
+      const serverSkippedCount = typeof data?.skippedCount === 'number' ? data.skippedCount : 0
+      const totalSkipped = alreadyExisting.length + serverSkippedCount
+      if (addedValues.length === 0) {
+        setFeedback({
+          success: true,
+          text:
+            terms.length === 1
+              ? `「${terms[0]}」已在对应黑名单中`
+              : `输入的 ${terms.length} 个词条均已在对应黑名单中`,
+          privacyText: '输入的词条均已在对应黑名单中',
+        })
+      } else if (addedValues.length === 1 && totalSkipped === 0) {
+        setFeedback({
+          success: true,
+          text: `已添加「${addedValues[0]}」至全局黑名单，所有方向与平台立即生效`,
+          privacyText: '已添加全局黑名单条目，所有方向与平台立即生效',
+        })
+      } else {
+        const skipHint = totalSkipped > 0 ? `，已跳过 ${totalSkipped} 条重复词` : ''
+        setFeedback({
+          success: true,
+          text: `已拆词新增 ${addedValues.length} 条至全局黑名单（${addedValues.join('、')}）${skipHint}，所有方向与平台立即生效`,
+          privacyText: `已拆词新增 ${addedValues.length} 条至全局黑名单${skipHint}，所有方向与平台立即生效`,
+        })
+      }
     } catch {
       setFeedback({ success: false, text: '添加黑名单失败，请检查后端连接' })
     } finally {
@@ -216,6 +272,18 @@ export default function GlobalBlacklistPanel({ onCountChange }: Props) {
             className="privacy-mask"
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
+            onPaste={(e) => {
+              const next = applyMultilineBlacklistPaste(
+                keyword,
+                e.clipboardData.getData('text'),
+                e.currentTarget.selectionStart,
+                e.currentTarget.selectionEnd
+              )
+              if (next !== null) {
+                e.preventDefault()
+                setKeyword(next)
+              }
+            }}
             placeholder={PLACEHOLDERS[type]}
             onKeyDown={(e) => {
               if (isImeSafeEnter(e)) {

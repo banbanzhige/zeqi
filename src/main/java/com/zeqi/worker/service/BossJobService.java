@@ -426,6 +426,8 @@ public class BossJobService implements JobPlatformService {
                 int totalScanned = 0, totalNew = 0, totalQualified = 0, totalDelivered = 0;
                 int totalListRefreshed = 0, totalDetailClicked = 0, totalChanges = 0;
                 boolean anyRisk = false, anyLoginExpired = false, anyDailyLimit = false, anyResult = false;
+                Instant mergedRiskPauseUntil = null;
+                String mergedRiskPauseReason = null;
                 Boss.DetailBudgetCap detailBudgetCap = Boss.DetailBudgetCap.NONE;
                 List<Boss.NewJobDigest> allQualifiedDigests = new ArrayList<>();
                 List<Long> allNewIds = new ArrayList<>();
@@ -509,6 +511,13 @@ public class BossJobService implements JobPlatformService {
                         anyRisk |= sub.hitSecurityVerify();
                         anyLoginExpired |= sub.hitLoginExpired();
                         anyDailyLimit |= sub.hitDailyLimit();
+                        if (sub.riskPauseUntil() != null
+                                && (mergedRiskPauseUntil == null || sub.riskPauseUntil().isAfter(mergedRiskPauseUntil))) {
+                            mergedRiskPauseUntil = sub.riskPauseUntil();
+                        }
+                        if (mergedRiskPauseReason == null && sub.riskPauseReason() != null && !sub.riskPauseReason().isBlank()) {
+                            mergedRiskPauseReason = sub.riskPauseReason();
+                        }
                         detailBudgetCap = detailBudgetCap.merge(sub.detailBudgetCap());
                         if (sub.qualifiedNewJobs() != null) allQualifiedDigests.addAll(sub.qualifiedNewJobs());
                         if (sub.newJobIds() != null && !sub.newJobIds().isEmpty()) {
@@ -540,23 +549,34 @@ public class BossJobService implements JobPlatformService {
                         mode, totalScanned, totalNew, totalQualified, totalDelivered,
                         anyRisk, anyDailyLimit, allQualifiedDigests,
                         totalListRefreshed, totalDetailClicked, totalChanges, allNewIds, Map.copyOf(trackNewJobs)
-                ).withDetailBudgetCap(detailBudgetCap).withLoginExpired(anyLoginExpired) : null;
+                ).withDetailBudgetCap(detailBudgetCap).withLoginExpired(anyLoginExpired)
+                        .withRiskPauseDetails(mergedRiskPauseUntil, mergedRiskPauseReason) : null;
             }
             boolean wasStopped = shouldStop();
             if (summary != null && summary.hitSecurityVerify()) {
                 keepScheduledPageOpen = true;
-                platformRiskCooldown.recordPause(PLATFORM, Instant.now());
+                if (summary.riskPauseUntil() != null
+                        || (summary.riskPauseReason() != null && !summary.riskPauseReason().isBlank())) {
+                    platformRiskCooldown.recordPause(PLATFORM, Instant.now(),
+                            summary.riskPauseUntil(), summary.riskPauseReason());
+                } else {
+                    platformRiskCooldown.recordPause(PLATFORM, Instant.now());
+                }
             }
 
             // 正常纯采集页面收尾后交出浏览器名额，风险页、登录失效和停止现场继续独占保护。
             if (run != null && !Boolean.TRUE.equals(baseConfig.getAutoGreet())
                     && summary != null && summary.deliveredCount() == 0
                     && !summary.hitSecurityVerify() && !summary.hitLoginExpired() && !wasStopped) {
-                playwrightManager.runOnPlaywright(() -> {
-                    if (playwrightManager.sessionGeneration(PLATFORM) == scanSession) {
-                        playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
-                    }
-                });
+                try {
+                    playwrightManager.runOnPlaywrightBounded("boss-scan-cookie-sync", Duration.ofSeconds(10), () -> {
+                        if (playwrightManager.sessionGeneration(PLATFORM) == scanSession) {
+                            playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
+                        }
+                    });
+                } catch (PlaywrightManager.PlaywrightStalledException stalled) {
+                    log.warn("Boss 扫描收尾同步 Cookie 时控制线程响应超时，已跳过同步继续释放运行态: {}", stalled.getMessage());
+                }
                 finishScanBrowser(ephemeralScheduledPage, keepScheduledPageOpen);
                 browserFinished = true;
                 run.releaseBrowser();
@@ -656,7 +676,9 @@ public class BossJobService implements JobPlatformService {
                             modeLabel, trackParen, summary.scannedCount(), summary.newJobCount());
                 } else if (summary.hitSecurityVerify()) {
                     runStatus = "RISK_PAUSED";
-                    doneText = String.format("%s遇安全验证暂停%s：已扫 %d 条，新发现 %d 条",
+                    doneText = (summary.riskPauseReason() != null && !summary.riskPauseReason().isBlank())
+                            ? summary.riskPauseReason()
+                            : String.format("%s遇安全验证暂停%s：已扫 %d 条，新发现 %d 条",
                             modeLabel, trackParen, summary.scannedCount(), summary.newJobCount());
                     cb.accept(JobProgressMessage.warning(PLATFORM, doneText));
                 } else if (wasStopped) {
@@ -1255,10 +1277,18 @@ public class BossJobService implements JobPlatformService {
     }
 
     /**
-     * 当前是否处于风控触发后的 24h 降速冷却期内。
+     * 当前是否处于风控触发后的冷却期内（默认 24h，命中 Boss 403 账户受限按平台声明恢复时间延长）。
      */
     public boolean isInRiskCooldown() {
         return platformRiskCooldown.isActive(PLATFORM, Instant.now());
+    }
+
+    public java.util.Optional<PlatformRiskCooldown.CooldownState> getActiveRiskCooldownState() {
+        return platformRiskCooldown.getActiveState(PLATFORM, Instant.now());
+    }
+
+    public void clearRiskCooldown() {
+        platformRiskCooldown.clear(PLATFORM);
     }
 
     /**

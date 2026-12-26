@@ -134,6 +134,9 @@ public class PlatformExpectationService {
     @Autowired(required = false)
     private com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService;
 
+    @Autowired(required = false)
+    private com.zeqi.application.service.PlatformRiskCooldown platformRiskCooldown;
+
     @Autowired
     private ApplicationEventPublisher eventPublisher;
 
@@ -162,6 +165,10 @@ public class PlatformExpectationService {
 
     public void setDiagnosticsServiceForTesting(com.zeqi.application.diagnostics.BrowserDiagnosticsService diagnosticsService) {
         this.diagnosticsService = diagnosticsService;
+    }
+
+    public void setPlatformRiskCooldownForTesting(com.zeqi.application.service.PlatformRiskCooldown platformRiskCooldown) {
+        this.platformRiskCooldown = platformRiskCooldown;
     }
 
     public void setZhilianServiceForTesting(ZhilianService zhilianService) {
@@ -215,6 +222,10 @@ public class PlatformExpectationService {
     public boolean shouldAutoSyncOnLogin(String rawPlatform) {
         String platform = ScoringModels.normalizePlatform(rawPlatform);
         if (!supportsExpectationDetection(platform)) {
+            return false;
+        }
+        // [PIT-12] 平台处于风控/账户受限冷却期内时，严禁登录后自动开只读页拉取自选期望，避免反复刺激受限账号（2026-12-26 真机实证）
+        if (platformRiskCooldown != null && platformRiskCooldown.isActive(platform, java.time.Instant.now())) {
             return false;
         }
         PlatformExpectationSyncStateEntity state = syncStateMapper.selectById(platform);
@@ -311,6 +322,13 @@ public class PlatformExpectationService {
         PlatformExpectationProvider provider = findExpectationProvider(platform);
         if (provider == null) {
             return buildOverview(platform, false, "该平台暂未接入自选期望自动探测");
+        }
+        if (autoTriggered && platformRiskCooldown != null && platformRiskCooldown.isActive(platform, java.time.Instant.now())) {
+            String reason = platformRiskCooldown.getActiveState(platform, java.time.Instant.now())
+                    .map(com.zeqi.application.service.PlatformRiskCooldown.CooldownState::pauseReason)
+                    .filter(s -> s != null && !s.isBlank())
+                    .orElse("该平台当前处于风控冷却期内，已暂停自动同步自选求职期望");
+            return buildOverview(platform, false, reason);
         }
         if (autoTriggered && !shouldAutoSyncOnLogin(platform)) {
             return buildOverview(platform, false, "6 小时内已同步过平台自选期望，沿用本地缓存");

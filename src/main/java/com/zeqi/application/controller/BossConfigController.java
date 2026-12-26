@@ -391,19 +391,25 @@ public class BossConfigController {
     public record BatchBlacklistRequest(List<BatchBlacklistItem> items) {}
 
     /**
-     * 添加黑名单
+     * 添加黑名单（自动支持多词分隔符拆词并逐词忽略大小写去重，仅触发单次评分刷新）
      */
     @PostMapping("/blacklist")
     public BlacklistEntity addBlacklist(@RequestBody BlacklistEntity blacklist) {
-        String value = blacklist.getValue() != null ? blacklist.getValue().trim() : "";
+        String rawValue = blacklist.getValue() != null ? blacklist.getValue().trim() : "";
         String type = sanitizeBlacklistType(blacklist.getType());
         blacklist.setType(type);
-        blacklist.setValue(value);
+        List<String> terms = com.zeqi.application.service.BossService.splitBlacklistInput(type, rawValue);
+        blacklist.setValue(terms.size() == 1 ? terms.get(0) : rawValue);
 
-        boolean success = !value.isBlank() && bossService.addBlacklist(type, value);
-        if (success) {
+        int addedCount = 0;
+        for (String term : terms) {
+            if (bossService.addBlacklist(type, term)) {
+                addedCount++;
+            }
+        }
+        if (addedCount > 0) {
             triggerBlacklistScoringRefresh();
-            if (jobFeedbackService != null && "company".equalsIgnoreCase(type) && !value.isBlank()
+            if (jobFeedbackService != null && "company".equalsIgnoreCase(type) && !terms.isEmpty()
                     && (blacklist.getReasonCode() != null && !blacklist.getReasonCode().isBlank()
                     || blacklist.getJobId() != null)) {
                 try {
@@ -415,7 +421,7 @@ public class BossConfigController {
                             .reasonCode(blacklist.getReasonCode() != null ? blacklist.getReasonCode()
                                     : com.zeqi.application.scoring.service.JobFeedbackService.REASON_COMPANY_RISK)
                             .reasonNote(blacklist.getReasonNote())
-                            .companyName(value)
+                            .companyName(terms.get(0))
                             .build());
                 } catch (Exception ignore) {}
             }
@@ -428,7 +434,7 @@ public class BossConfigController {
     }
 
     /**
-     * 批量增量添加全局黑名单（供新手向导与快捷点选一次性提交，仅触发单次评分刷新，绝不删除已有条目）。
+     * 批量增量添加全局黑名单（供新手向导与面板多词输入一次性提交：自动拆词、逐词去重、仅触发单次评分刷新，绝不删除已有条目）。
      */
     @PostMapping("/blacklist/batch")
     public ResponseEntity<Map<String, Object>> addBlacklistBatch(@RequestBody(required = false) BatchBlacklistRequest request) {
@@ -439,23 +445,40 @@ public class BossConfigController {
                     "message", "单次最多批量添加 200 条黑名单"
             ));
         }
-        int addedCount = 0;
-        int skippedCount = 0;
-        java.util.Set<String> seenInBatch = new java.util.HashSet<>();
+        List<BatchBlacklistItem> expanded = new java.util.ArrayList<>();
         for (BatchBlacklistItem item : rawItems) {
             if (item == null || item.value() == null) continue;
-            String value = item.value().trim();
-            if (value.isBlank()) continue;
             String type = sanitizeBlacklistType(item.type());
+            for (String part : com.zeqi.application.service.BossService.splitBlacklistInput(type, item.value())) {
+                expanded.add(new BatchBlacklistItem(type, part));
+                if (expanded.size() > 200) {
+                    return ResponseEntity.badRequest().body(Map.of(
+                            "success", false,
+                            "message", "拆词后单次最多批量添加 200 条黑名单"
+                    ));
+                }
+            }
+        }
+        int addedCount = 0;
+        int skippedCount = 0;
+        List<String> addedValues = new java.util.ArrayList<>();
+        List<String> skippedValues = new java.util.ArrayList<>();
+        java.util.Set<String> seenInBatch = new java.util.HashSet<>();
+        for (BatchBlacklistItem item : expanded) {
+            String value = item.value();
+            String type = item.type();
             String dedupeKey = type + ":" + value.toLowerCase(java.util.Locale.ROOT);
             if (!seenInBatch.add(dedupeKey)) {
                 skippedCount++;
+                skippedValues.add(value);
                 continue;
             }
             if (bossService.addBlacklist(type, value)) {
                 addedCount++;
+                addedValues.add(value);
             } else {
                 skippedCount++;
+                skippedValues.add(value);
             }
         }
         if (addedCount > 0) {
@@ -466,6 +489,8 @@ public class BossConfigController {
         resp.put("success", true);
         resp.put("addedCount", addedCount);
         resp.put("skippedCount", skippedCount);
+        resp.put("addedValues", addedValues);
+        resp.put("skippedValues", skippedValues);
         resp.put("totalCount", latest.size());
         resp.put("blacklist", latest);
         return ResponseEntity.ok(resp);
