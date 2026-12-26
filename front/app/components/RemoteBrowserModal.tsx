@@ -127,8 +127,10 @@ export default function RemoteBrowserModal({
       if (doc?.head && !doc.getElementById('zeqi-novnc-fit')) {
         const style = doc.createElement('style')
         style.id = 'zeqi-novnc-fit'
-        // 仅隐藏外层 _screen 的子像素假滚动条，不改 <canvas> 自身宽高，确保鼠标与滑块拖拽坐标 100% 精准
-        style.textContent = 'html, body, #noVNC_container, #noVNC_container > div { overflow: hidden !important; }'
+        // 1) 隐藏外层 _screen 在 Windows DPI 缩放下的 1px 子像素假滚动条（不改 <canvas> 宽高以保持键鼠坐标精准）；
+        // 2) 重置 noVNC 1.0.0 base.css 自带的 #noVNC_container { border-bottom-right-radius: 800px 600px }，避免 overflow:hidden 裁出右下角大弧形黑边。
+        style.textContent =
+          'html, body, #noVNC_container, #noVNC_container > div { overflow: hidden !important; border-radius: 0 !important; background-color: #020617 !important; }'
         doc.head.appendChild(style)
       }
       const win = iframeRef.current?.contentWindow
@@ -454,7 +456,7 @@ export default function RemoteBrowserModal({
               ? 'h-[calc(100vh-1rem)] w-[calc(100vw-1rem)]'
               : customSize
               ? ''
-              : 'h-[min(86vh,860px)] w-[min(96vw,1280px)]'
+              : 'h-[min(86vh,856px)] w-[min(96vw,1272px)]'
           }`}
         >
           {/* 顶部工具栏 */}
@@ -474,12 +476,13 @@ export default function RemoteBrowserModal({
                   </span>
                 </div>
                 <p className="text-[11px] text-muted-foreground truncate">
-                  {reason || `可拖拽右下角自由调大小；点「收起」缩到右下角随时秒开，关窗不中断抓岗，闲置 ${idleMinutes} 分钟自动停流`}
+                  {reason || `拖拽右下角可自由调大小；点右上角「—」临时收起随时秒开，关窗不中断抓岗，闲置 ${idleMinutes} 分钟自动停流`}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {/* 左侧功能组：全部带清晰中文，低误触 */}
               <Button
                 type="button"
                 size="sm"
@@ -504,29 +507,33 @@ export default function RemoteBrowserModal({
                 <RefreshCw className="h-3.5 w-3.5 mr-1" />
                 重连
               </Button>
-              {onMinimizedChange && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onMinimizedChange(true)}
-                  className="h-7 px-2.5 text-xs border-primary/35 text-primary hover:bg-primary/10"
-                  title="临时收起到右下角悬浮条（保持画布热连接，随时 0 秒展开）"
-                >
-                  <Minus className="h-3.5 w-3.5 mr-1" />
-                  收起
-                </Button>
-              )}
-              <button
+              <Button
                 type="button"
+                size="sm"
+                variant="outline"
                 disabled={stoppingStream}
                 onClick={() => void handleStopStreamAndClose()}
-                aria-label="停止投屏并关闭"
-                title="立即停止容器投屏进程释放资源（不影响后台抓岗任务；平时只需点「收起」或「×」）"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer disabled:opacity-50"
+                className="h-7 px-2.5 text-xs text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10"
+                title="立即停止容器投屏进程释放资源（不影响后台抓岗任务；平时点右侧「—」收起或「×」关闭即可）"
               >
-                <PowerOff className="h-3.5 w-3.5" />
-              </button>
+                <PowerOff className="h-3.5 w-3.5 mr-1" />
+                停止投屏
+              </Button>
+
+              <span aria-hidden="true" className="mx-1 h-4 w-px bg-slate-200 dark:bg-white/10" />
+
+              {/* 右侧标准窗口控制三联：最小化收起 / 全屏 / 关闭 */}
+              {onMinimizedChange && (
+                <button
+                  type="button"
+                  onClick={() => onMinimizedChange(true)}
+                  aria-label="收起远程画布到右下角"
+                  title="临时收起到右下角悬浮条（保持画布热连接，随时 0 秒展开）"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+                >
+                  <Minus className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setFullscreen((f) => !f)}
@@ -541,7 +548,7 @@ export default function RemoteBrowserModal({
                 onClick={onClose}
                 aria-label="关闭远程画布"
                 title="关闭画布窗口（释放前端带宽，后台抓岗不受影响，容器投屏待命 15 分钟）"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
