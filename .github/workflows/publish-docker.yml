@@ -1,0 +1,320 @@
+name: Publish Official Docker Image (GHCR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: '发布通道：auto（按版本号自动区分 beta/stable）、beta（仅推版本与 :beta）或 stable（推版本、次版本与 :latest）'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - beta
+          - stable
+      template_release_version:
+        description: '（可选）构建阶段拉取纯净模板库的已签发官方版本号（强制 Ed25519 验签）；留空自动取 latest 正式版'
+        required: false
+        default: ''
+        type: string
+      push:
+        description: '冒烟验证通过后是否推送至 GHCR（取消勾选可用于纯云端构建与冒烟预检）'
+        required: false
+        default: true
+        type: boolean
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-docker-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-smoke-publish:
+    name: Build, Smoke Test & Publish Docker (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Resolve Version, Channel & Tags
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_TPL_VER: ${{ inputs.template_release_version }}
+          INPUT_PUSH: ${{ inputs.push }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+
+          APP_VER="$(grep -oE '^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"' build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if ! printf '%s\n' "$APP_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "无法从 build.gradle.kts 解析合法版本号: ${APP_VER}" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "release" ] && [ -n "$RELEASE_TAG" ]; then
+            if [ "$RELEASE_TAG" != "v${APP_VER}" ]; then
+              echo "Release Tag (${RELEASE_TAG}) 与当前代码版本 (v${APP_VER}) 不一致，已中止" >&2
+              exit 1
+            fi
+          fi
+
+          IS_PRERELEASE=0
+          if printf '%s\n' "$APP_VER" | grep -q '-'; then
+            IS_PRERELEASE=1
+          fi
+
+          if [ "$EVENT_NAME" = "release" ]; then
+            SHOULD_PUSH="true"
+            if [ "$RELEASE_PRERELEASE" = "true" ] || [ "$IS_PRERELEASE" -eq 1 ]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="stable"
+            fi
+          else
+            SHOULD_PUSH="${INPUT_PUSH:-true}"
+            CHANNEL="${INPUT_CHANNEL:-auto}"
+            if [ "$CHANNEL" = "auto" ]; then
+              if [ "$IS_PRERELEASE" -eq 1 ]; then
+                CHANNEL="beta"
+              else
+                CHANNEL="stable"
+              fi
+            fi
+            if [ "$CHANNEL" = "stable" ] && [ "$IS_PRERELEASE" -eq 1 ]; then
+              echo "安全防呆：预发布版本号 (${APP_VER}) 禁止发布到 stable / :latest 通道，请选择 auto 或 beta" >&2
+              exit 1
+            fi
+          fi
+
+          TPL_VER="${INPUT_TPL_VER#v}"
+          if [ -z "$TPL_VER" ]; then
+            LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+            TPL_VER="${LATEST_TAG#v}"
+          fi
+          if ! printf '%s\n' "$TPL_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "无法解析有效的模板库来源版本号: ${TPL_VER}" >&2
+            exit 1
+          fi
+
+          IMAGE_NAME="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          MINOR_VER="$(printf '%s' "$APP_VER" | sed -E 's/^([0-9]+\.[0-9]+)\..*/\1/')"
+          if [ "$CHANNEL" = "beta" ]; then
+            TAGS="${IMAGE_NAME}:v${APP_VER},${IMAGE_NAME}:beta"
+          else
+            TAGS="${IMAGE_NAME}:v${APP_VER},${IMAGE_NAME}:${MINOR_VER},${IMAGE_NAME}:latest"
+          fi
+
+          CREATED_AT="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          echo "app_version=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "should_push=${SHOULD_PUSH}" >> "$GITHUB_OUTPUT"
+          echo "template_release_version=${TPL_VER}" >> "$GITHUB_OUTPUT"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "created_at=${CREATED_AT}" >> "$GITHUB_OUTPUT"
+
+          echo "版本: v${APP_VER} | 通道: ${CHANNEL} | 推送: ${SHOULD_PUSH}"
+          echo "模板库来源（强制 Ed25519 验签）: v${TPL_VER}"
+          echo "目标标签: ${TAGS}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Local Image for Smoke Verification (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: zeqi:smoke
+          build-args: |
+            ZEQI_TEMPLATE_RELEASE_VERSION=${{ steps.meta.outputs.template_release_version }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.app_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created_at }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Automated Container Smoke Verification
+        env:
+          EXPECTED_VER: ${{ steps.meta.outputs.app_version }}
+        run: |
+          set -euo pipefail
+
+          SMOKE_DATA="$(mktemp -d /tmp/zeqi-docker-smoke.XXXXXX)"
+          chmod 777 "$SMOKE_DATA"
+          CONTAINER_NAME="zeqi-smoke-${GITHUB_RUN_ID}"
+          SMOKE_PORT=19527
+
+          cleanup() {
+            local rc=$?
+            if [ "$rc" -ne 0 ]; then
+              echo "=== 容器日志（失败排查） ===" >&2
+              docker logs --tail 120 "$CONTAINER_NAME" >&2 || true
+            fi
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            rm -rf "$SMOKE_DATA" || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          echo "[1/5] 启动容器（模拟真实 NAS / Linux 单卷与真沙箱配置）..."
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            --shm-size=2g \
+            --security-opt seccomp=unconfined \
+            -p "127.0.0.1:${SMOKE_PORT}:9527" \
+            -v "${SMOKE_DATA}:/data" \
+            -v "${PWD}/scripts/verify-bundled-chromium.cjs:/tmp/verify-bundled-chromium.cjs:ro" \
+            -e PUID=1000 \
+            -e PGID=1000 \
+            -e ZEQI_REMOTE_BROWSER_ENABLED=true \
+            -e ZEQI_BROWSER_NO_SANDBOX=false \
+            zeqi:smoke
+
+          echo "[2/5] 等待服务健康就绪并核验版本号..."
+          HEALTH_OK=0
+          HEALTH_JSON=""
+          for _ in $(seq 1 60); do
+            HEALTH_JSON="$(curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/api/health" 2>/dev/null || true)"
+            if printf '%s' "$HEALTH_JSON" | grep -q '"service":"ZeQi"' \
+              && printf '%s' "$HEALTH_JSON" | grep -q '"ready":true' \
+              && printf '%s' "$HEALTH_JSON" | grep -q "\"version\":\"${EXPECTED_VER}\""; then
+              HEALTH_OK=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "容器后端未在 60 秒内达到预期版本 (${EXPECTED_VER}) 与就绪态，最后返回: ${HEALTH_JSON}" >&2
+            exit 1
+          fi
+          echo "  health: ${HEALTH_JSON}"
+
+          echo "[3/5] 核验单卷初始化、访问锁 401 门禁、前端静态页与待机进程..."
+          test -s "${SMOKE_DATA}/db/zeqi.db"
+          test -s "${SMOKE_DATA}/setup-token.txt"
+          curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/" | grep -qi '<html'
+
+          AUTH_JSON="$(curl -fsS --noproxy '*' "http://127.0.0.1:${SMOKE_PORT}/api/auth/status")"
+          echo "  auth: ${AUTH_JSON}"
+          printf '%s' "$AUTH_JSON" | grep -q '"runMode":"SERVER"'
+          printf '%s' "$AUTH_JSON" | grep -q '"lockRequired":true'
+          printf '%s' "$AUTH_JSON" | grep -q '"setupRequired":true'
+          printf '%s' "$AUTH_JSON" | grep -q '"authenticated":false'
+
+          for protected_path in "/api/boss/jobs" "/api/remote-browser/status" "/remote-browser/vnc.html"; do
+            CODE="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${SMOKE_PORT}${protected_path}")"
+            if [ "$CODE" != "401" ]; then
+              echo "安全门禁失败：未登录访问 ${protected_path} 期望 401，实际 ${CODE}" >&2
+              exit 1
+            fi
+          done
+
+          PID1_CMD="$(docker exec "$CONTAINER_NAME" sh -c "tr '\0' ' ' < /proc/1/cmdline" 2>/dev/null || docker exec "$CONTAINER_NAME" ps -p 1 -o comm=)"
+          echo "  PID 1: ${PID1_CMD}"
+          if ! printf '%s' "$PID1_CMD" | grep -q 'tini'; then
+            echo "容器 PID 1 异常（期望 tini，实际 ${PID1_CMD}）" >&2
+            exit 1
+          fi
+          if docker exec "$CONTAINER_NAME" pgrep -x x11vnc >/dev/null 2>&1; then
+            echo "待机态不应常驻 x11vnc" >&2
+            exit 1
+          fi
+
+          echo "[4/5] 核验内置开源 Chromium、Patchright 反检测与 BSD 许可..."
+          docker exec -u 1000:1000 -e HOME=/tmp -e XDG_CONFIG_HOME=/tmp -e XDG_CACHE_HOME=/tmp "$CONTAINER_NAME" \
+            /app/runtime/node/bin/node /tmp/verify-bundled-chromium.cjs \
+            /app/runtime/patchright-driver/package /app/runtime/chrome/chrome
+
+          echo "[5/5] 核验优雅停机（SIGTERM 退出码 0 且不触发 137 强杀）..."
+          docker stop -t 30 "$CONTAINER_NAME" >/dev/null
+          EXIT_CODE="$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME")"
+          echo "  stop exit code: ${EXIT_CODE}"
+          if [ "$EXIT_CODE" != "0" ] && [ "$EXIT_CODE" != "143" ]; then
+            echo "优雅停机退出码异常（期望 0 或 143，实际 ${EXIT_CODE}）" >&2
+            exit 1
+          fi
+          echo "全部 Docker 容器冒烟检查通过。"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: steps.meta.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Verified Image to GHCR
+        id: push
+        if: steps.meta.outputs.should_push == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            ZEQI_TEMPLATE_RELEASE_VERSION=${{ steps.meta.outputs.template_release_version }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.app_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created_at }}
+          cache-from: type=gha
+
+      - name: Write Publish Summary
+        env:
+          APP_VER: ${{ steps.meta.outputs.app_version }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          SHOULD_PUSH: ${{ steps.meta.outputs.should_push }}
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "## 择栖 ZeQi 官方 Docker 镜像构建报告（v${APP_VER}）"
+            echo ""
+            echo "- **架构**：\`linux/amd64\`"
+            echo "- **发布通道**：\`${CHANNEL}\`"
+            echo "- **容器冒烟验收**：通过（模板库初始化 / 单端口 9527 访问锁 401 门禁 / 开源 Chromium 与 Patchright 校验 / 优雅停机）"
+            if [ "${SHOULD_PUSH}" = "true" ]; then
+              echo "- **镜像 Digest**：\`${DIGEST}\`"
+              echo "- **已推送标签**："
+              IFS=',' read -ra TAG_ARR <<< "${TAGS}"
+              for t in "${TAG_ARR[@]}"; do
+                echo "  - \`${t}\`"
+              done
+              echo ""
+              echo "### 快速拉取命令"
+              echo '```bash'
+              if [ "${CHANNEL}" = "beta" ]; then
+                echo "docker pull ${IMAGE_NAME}:beta"
+                echo "docker pull ${IMAGE_NAME}:v${APP_VER}"
+              else
+                echo "docker pull ${IMAGE_NAME}:latest"
+                echo "docker pull ${IMAGE_NAME}:v${APP_VER}"
+              fi
+              echo '```'
+              echo ""
+              echo "> 首次推送 GHCR 后，请前往 GitHub 仓库右侧 **Packages → zeqi → Package settings** 将可见性设为 **Public**，普通用户即可免登录拉取。"
+            else
+              echo "- **推送状态**：已跳过推送（仅执行云端构包与冒烟验证）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
