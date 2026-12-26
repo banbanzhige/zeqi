@@ -974,7 +974,7 @@ public class OfferDecisionService {
         if (job != null && isNonBlank(job.getSalary())) {
             BossService.SalaryInfo si = BossService.parseSalary(job.getSalary());
             if (monthlyK == null && si != null && si.medianK > 0) {
-                monthlyK = ScoringAggregator.round1(si.medianK);
+                monthlyK = si.medianK;
             }
             if (si != null && si.months != null) listedMonths = si.months.doubleValue();
         }
@@ -1025,9 +1025,11 @@ public class OfferDecisionService {
             }
         }
 
+        // 挂牌月薪只在展示时取整到一位小数，避免年薪折算再乘回薪数时放大误差。
+        if (!firstHandSalary && monthlyK != null) monthlyK = ScoringAggregator.round1(monthlyK);
         String source = firstHandSalary ? "FIRST_HAND" : "LISTED_ESTIMATE";
         String scheduleLabel = firstHandSchedule
-                ? M3DecisionModels.workScheduleLabel(normSchedule)
+                ? M3DecisionModels.workScheduleLabel(rawSchedule, facts.getWeeklyWorkHours())
                 : "默认双休 965 估算（40h/周）";
 
         return new CompensationMetrics(
@@ -1138,7 +1140,7 @@ public class OfferDecisionService {
         List<String> blindSpots = new ArrayList<>();
         for (OfferCompareItemDto it : items) {
             if (!"FIRST_HAND".equals(it.getCompensationSource())) {
-                blindSpots.add(shortOfferLabel(it) + " 仍为挂牌薪资与默认 965 估算，建议先回填一手薪资/作息再拍板");
+                blindSpots.add(shortOfferLabel(it) + " 仍按挂牌薪资估算，建议先核实实际薪资和发薪月数再拍板");
             } else if (it.getCoverageRatio() != null && it.getCoverageRatio() < 0.6) {
                 blindSpots.add(String.format(Locale.ROOT, "%s 维度证据覆盖率仅 %d%%，存在较多待核实盲区",
                         shortOfferLabel(it), Math.round(it.getCoverageRatio() * 100)));
@@ -1256,7 +1258,7 @@ public class OfferDecisionService {
     ) {
         List<String> tips = new ArrayList<>();
         if (!"FIRST_HAND".equals(comp.source())) {
-            tips.add("当前基于挂牌月薪与双休 965 估算，建议在「一手情报」中补充实聊月薪/月数/作息以获取精准有效时薪。");
+            tips.add("当前按挂牌薪资估算，建议在「一手情报」中补充实聊月薪和发薪月数，以便计算有效时薪。");
         }
         if (comp.monthlySalaryK() != null && bm != null && bm.getP50K() != null) {
             if (comp.monthlySalaryK() < bm.getP50K()) {

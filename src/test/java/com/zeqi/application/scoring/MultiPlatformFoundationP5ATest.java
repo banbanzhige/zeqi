@@ -99,6 +99,27 @@ class MultiPlatformFoundationP5ATest {
     }
 
     @Test
+    void annualPrefixesAndSuffixesGiveTheSameMonthlyRange() {
+        var expected = BossService.parseMonthlySalaryRange("24-36万/年");
+        for (String salary : List.of("年薪24-36万元", "年薪：24 万至 36 万", "每年24-36万")) {
+            assertEquals(expected, BossService.parseMonthlySalaryRange(salary), salary);
+            assertEquals(300_000L, BossService.parseSalary(salary).annualTotal, salary);
+        }
+        assertEquals(260_000L, BossService.parseSalary("26万/年·13薪").annualTotal);
+        assertEquals(240_000L, BossService.parseSalary("月薪2万元").annualTotal);
+    }
+
+    @Test
+    void salaryMedianUsesUnroundedMonthlyBounds() {
+        var single = BossService.parseSalary("7500元/月");
+        assertEquals(7.5, single.medianK);
+        assertEquals(90_000L, single.annualTotal);
+        var range = BossService.parseSalary("8.5-10.5K·13薪");
+        assertEquals(9.5, range.medianK);
+        assertEquals(123_500L, range.annualTotal);
+    }
+
+    @Test
     void schemaInitializerIdempotentlyMigratesMultiPlatformTables(@TempDir Path tempDir) throws Exception {
         SQLiteDataSource ds = new SQLiteDataSource();
         ds.setUrl("jdbc:sqlite:" + tempDir.resolve("p5a-test.db"));

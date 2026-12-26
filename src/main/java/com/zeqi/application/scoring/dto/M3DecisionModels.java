@@ -80,15 +80,25 @@ public final class M3DecisionModels {
     }
 
     public static String workScheduleLabel(String schedule) {
-        if (schedule == null || schedule.isBlank()) return "默认按双休 965 估算";
-        return switch (normalizeWorkSchedule(schedule)) {
-            case SCHEDULE_965 -> "双休 965（约 40h/周）";
-            case SCHEDULE_FLEXIBLE -> "弹性双休（约 42h/周）";
-            case SCHEDULE_995 -> "双休加班 995（约 52.5h/周）";
-            case SCHEDULE_BIG_SMALL -> "大小周（约 52h/周）";
-            case SCHEDULE_996 -> "单休 / 996（约 63h/周）";
-            default -> "自定义工时";
+        return workScheduleLabel(schedule, null);
+    }
+
+    public static String workScheduleLabel(String schedule, Double weeklyHours) {
+        String normalized = normalizeWorkSchedule(schedule);
+        if (normalized == null && weeklyHours == null) return "默认按双休 965 估算";
+        return switch (normalized != null ? normalized : SCHEDULE_OTHER) {
+            case SCHEDULE_965 -> "双休 965" + hoursLabel(weeklyHours, "40");
+            case SCHEDULE_FLEXIBLE -> "弹性双休" + hoursLabel(weeklyHours, "42");
+            case SCHEDULE_995 -> "双休加班 995" + hoursLabel(weeklyHours, "52.5");
+            case SCHEDULE_BIG_SMALL -> "大小周" + hoursLabel(weeklyHours, "52");
+            case SCHEDULE_996 -> "单休 / 996" + hoursLabel(weeklyHours, "63");
+            default -> "自定义工时" + hoursLabel(weeklyHours, null);
         };
+    }
+
+    private static String hoursLabel(Double actual, String estimate) {
+        if (actual != null) return "（" + actual + "h/周）";
+        return estimate == null ? "" : "（约 " + estimate + "h/周）";
     }
 
     public static String normalizeFocusMode(String raw) {
@@ -351,7 +361,7 @@ public final class M3DecisionModels {
         private String companyName;
         private String jobName;
         private String listedSalary;
-        /** FIRST_HAND（基于一手情报）| LISTED_ESTIMATE（基于挂牌薪资与默认 965 估算） */
+        /** FIRST_HAND（一手月薪）| LISTED_ESTIMATE（挂牌薪资估算），作息单独取值。 */
         private String compensationSource;
         private StructuredIntelFactsDto confirmedFacts;
         private MarketSalaryBenchmarkDto marketBenchmark;
