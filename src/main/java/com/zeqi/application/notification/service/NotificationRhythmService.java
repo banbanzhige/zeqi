@@ -532,13 +532,9 @@ public class NotificationRhythmService {
         boolean subscribed = dispatchService.hasEnabledChannelForScope(NotificationModels.SCOPE_DAILY_DIGEST);
         String next = null;
         if (policy.isEnabled() && policy.isDigestEnabled() && subscribed) {
-            next = times.stream().map(time -> {
-                var slot = now.toLocalDate().atTime(time);
-                if (now.isAfter(slot.plusMinutes(15)) || dispatchService.hasProcessedDedupKey(digestSlotKey(slot))) {
-                    slot = slot.plusDays(1);
-                }
-                return slot;
-            }).min(Comparator.naturalOrder()).map(LocalDateTime::toString).orElse(null);
+            next = digestSlotsFromWindow(now, times)
+                    .filter(slot -> !dispatchService.hasProcessedDedupKey(digestSlotKey(slot)))
+                    .findFirst().map(LocalDateTime::toString).orElse(null);
         }
         var recent = dispatchService.listRecentLogs(20).stream()
                 .map(log -> new DeliveryStatus(log.getId(), log.getEventType(), log.getChannelType(),
@@ -600,10 +596,17 @@ public class NotificationRhythmService {
     }
 
     private static List<LocalDateTime> dueDigestSlots(LocalDateTime now, NotificationPolicyDto policy) {
-        return digestTimes(policy).stream()
-                .flatMap(time -> Stream.of(now.toLocalDate().minusDays(1).atTime(time), now.toLocalDate().atTime(time)))
-                .filter(slot -> !now.isBefore(slot) && !now.isAfter(slot.plusMinutes(15)))
+        return digestSlotsFromWindow(now, digestTimes(policy))
+                .takeWhile(slot -> !slot.isAfter(now))
                 .toList();
+    }
+
+    /** 按日期再按时刻列出仍可补发及后续的简报，保证跨午夜时先处理前一天。 */
+    private static Stream<LocalDateTime> digestSlotsFromWindow(LocalDateTime now, List<LocalTime> sortedTimes) {
+        var today = now.toLocalDate();
+        return Stream.of(today.minusDays(1), today, today.plusDays(1))
+                .flatMap(date -> sortedTimes.stream().map(date::atTime))
+                .filter(slot -> !now.isAfter(slot.plusMinutes(15)));
     }
 
     private static List<LocalTime> digestTimes(NotificationPolicyDto policy) {
