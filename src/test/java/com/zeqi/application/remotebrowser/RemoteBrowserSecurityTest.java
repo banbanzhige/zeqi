@@ -400,7 +400,11 @@ class RemoteBrowserSecurityTest {
         assertFalse(fakeX11vnc.isAlive(), "超过空闲阈值必须停止 x11vnc");
         assertFalse(fakeWebsockify.isAlive(), "超过空闲阈值必须停止 websockify");
 
-        // 4. 端口已被非受管进程占用时必须快速失败（绝不静默复用未知服务；注入 displayReady=true 保证在无 Xvfb 的 CI 上必测端口占用分支）
+        // 4. Xvfb 未就绪时优先拦截；就绪且端口已被非受管进程占用时必须快速失败（绝不静默复用未知服务）
+        RemoteBrowserProcessManager noDisplayMgr = new RemoteBrowserProcessManager(props, mutableClock, 2, () -> false);
+        java.io.IOException xvfbEx = assertThrows(java.io.IOException.class, noDisplayMgr::ensureStreamingReady);
+        assertTrue(xvfbEx.getMessage().contains("Xvfb"), "虚拟显示未就绪时必须明确提示 Xvfb 异常: " + xvfbEx.getMessage());
+
         try (java.net.ServerSocket occupied = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
             ZeQiRuntimeProperties portConflictProps = serverProps(tempDir.resolve("port-conflict"), true);
             portConflictProps.getRemoteBrowser().setVncPort(occupied.getLocalPort());

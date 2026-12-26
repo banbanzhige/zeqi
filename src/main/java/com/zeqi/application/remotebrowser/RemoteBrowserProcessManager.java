@@ -238,7 +238,9 @@ public class RemoteBrowserProcessManager {
             touchActivity();
             boolean startedX11vnc = false;
             if (!isAlive(x11vncProcess)) {
-                verifyLinuxXvfbSocketReady(display);
+                if (!isDisplayReady()) {
+                    throw new IOException("容器内虚拟显示 Xvfb (" + display + ") 未运行或已退出，请重启容器并检查日志");
+                }
                 // 禁止静默复用非本进程管理的端口占用者，防止 --network=host 或端口冲突时桥接到未知本机服务
                 if (isPortOpen(vncHost, vncPort, 200)) {
                     throw new IOException("本地 VNC 端口 " + vncHost + ":" + vncPort + " 已被其他进程占用，拒绝静默复用");
@@ -313,21 +315,6 @@ public class RemoteBrowserProcessManager {
                 "-xkb",
                 "-quiet"
         );
-    }
-
-    private static void verifyLinuxXvfbSocketReady(String display) throws IOException {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        if (!os.contains("linux")) {
-            return;
-        }
-        Matcher m = DISPLAY_NUM_PATTERN.matcher(display != null ? display.trim() : "");
-        if (!m.matches()) {
-            return;
-        }
-        Path socketPath = Path.of("/tmp/.X11-unix/X" + m.group(1));
-        if (!Files.exists(socketPath)) {
-            throw new IOException("容器内虚拟显示 Xvfb (" + display + ") 未运行或已退出，请重启容器并检查日志");
-        }
     }
 
     /**
