@@ -274,6 +274,58 @@ class SkillCatalogServiceTest {
     }
 
     @Test
+    void propertySecurityAndBlueCollarEntriesExtractFromMixedChineseEnglishJd() {
+        var byKey = CrossIndustrySkillCatalog.builtinByKey();
+        Map<String, String> expectedCategories = Map.of(
+                "builtin:trd_security_patrol", CrossIndustrySkillCatalog.CAT_TRADE_SERVICE,
+                "builtin:trd_fire_operator", CrossIndustrySkillCatalog.CAT_TRADE_SERVICE,
+                "builtin:trd_cctv_monitoring", CrossIndustrySkillCatalog.CAT_TRADE_SERVICE,
+                "builtin:trd_property_service", CrossIndustrySkillCatalog.CAT_TRADE_SERVICE,
+                "builtin:trd_building_maintenance", CrossIndustrySkillCatalog.CAT_TRADE_SERVICE,
+                "builtin:eng_special_operation", CrossIndustrySkillCatalog.CAT_ENGINEERING_SUPPLY,
+                "builtin:trd_cleaning_greening", CrossIndustrySkillCatalog.CAT_TRADE_SERVICE,
+                "builtin:trd_forklift_warehouse", CrossIndustrySkillCatalog.CAT_TRADE_SERVICE);
+        expectedCategories.forEach((key, category) -> {
+            var def = byKey.get(key);
+            assertNotNull(def, "缺少新增词条: " + key);
+            assertEquals(category, def.category(), key + " 分类归属不正确");
+        });
+
+        List<String> extracted = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "负责秩序维护与保安巡逻，持保安员证，兼顾停车场管理与车辆引导，security guard 经验优先；"
+                        + "消防设施操作员持中级消控证，熟悉消防中控值守，fire safety operator；"
+                        + "监控值机负责安防监控与视频监控，cctv monitoring / video surveillance；"
+                        + "物业客服兼物业管家，负责业主服务，property concierge / resident services；"
+                        + "水电维修与楼宇设施维护，building maintenance / facility maintenance；"
+                        + "持特种作业操作证、电工证与高处作业证，special operation certificate；"
+                        + "保洁主管负责保洁绿化与绿化养护，facility cleaning / janitorial management；"
+                        + "仓配操作持叉车证，叉车司机负责 pda扫码 与理货员工作，forklift operator。", 30);
+        for (String canonical : List.of("秩序维护/保安巡逻", "消防设施操作员/消控证", "监控值机/安防监控",
+                "物业客服/物业管家", "水电维修/楼宇设施维护", "特种作业操作证", "保洁绿化管理", "仓配操作/叉车")) {
+            assertTrue(extracted.contains(canonical), canonical + " 应被正向命中: " + extracted);
+        }
+    }
+
+    @Test
+    void itSecurityAndGenericSoftwareJdsDoNotHitPropertySecurityEntries() {
+        List<String> propertySecurityEntries = List.of("秩序维护/保安巡逻", "消防设施操作员/消控证",
+                "监控值机/安防监控", "物业客服/物业管家", "水电维修/楼宇设施维护",
+                "特种作业操作证", "保洁绿化管理", "仓配操作/叉车");
+        List<String> unrelatedJds = List.of(
+                "Own security monitoring and network security for cloud services; "
+                        + "build monitoring dashboards, alerting and incident response for backend systems.",
+                "负责通用后台运维与软件项目交付，维护 customer service 工具和 property management 软件，"
+                        + "做数据 cleaning、security 审计与 parking 页面开发，maintenance technician 仅为内部工单角色名。");
+        for (String jd : unrelatedJds) {
+            List<String> extracted = CrossIndustrySkillCatalog.extractSkillsFromText(jd, 30);
+            for (String canonical : propertySecurityEntries) {
+                assertFalse(extracted.contains(canonical),
+                        "IT/通用软件 JD 不应误伤物业安保词条 " + canonical + ": " + extracted);
+            }
+        }
+    }
+
+    @Test
     void englishAliasesStayInsideTheIndustryContextThatJustifiesThem() {
         String languageJd = "responsibilities: ielts 6.5+ or toefl 95+, worked as a backend engineer at a saas company";
         assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill(languageJd, "英语/外语能力"),

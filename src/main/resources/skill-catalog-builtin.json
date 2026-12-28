@@ -200,6 +200,7 @@
     { "key": "builtin:eng_constr_mgmt", "canonical": "施工组织/进度管理", "category": "ENGINEERING_SUPPLY", "aliases": ["施工组织设计", "危大工程", "工程验收", "竣工验收", "primavera"] },
     { "key": "builtin:eng_power", "canonical": "电力/输配电自动化", "category": "ENGINEERING_SUPPLY", "aliases": ["电力系统", "继电保护", "变配电", "输配电", "scada", "dcs"] },
     { "key": "builtin:eng_textile", "canonical": "纺织/面辅料工艺", "category": "ENGINEERING_SUPPLY", "aliases": ["面辅料", "纺织工艺", "印染", "排料", "车缝工艺", "面料检验"] },
+    { "key": "builtin:eng_special_operation", "canonical": "特种作业操作证", "category": "ENGINEERING_SUPPLY", "aliases": ["特种作业操作证", "特种作业证", "电工证", "焊工证", "高处作业证", "special operation certificate"] },
 
     { "key": "builtin:med_clinical", "canonical": "临床试验/CRA/CRC", "category": "MEDICAL_HEALTH", "aliases": ["临床试验", "cra", "crc", "临床监查", "gcp", "临床协调", "药物警戒", "clinical trial", "pharmacovigilance"] },
     { "key": "builtin:med_reg_gmp", "canonical": "医药注册/GMP质量", "category": "MEDICAL_HEALTH", "aliases": ["药品注册", "器械注册", "gmp", "gsp", "glp", "注册申报", "nmpa", "fda", "质量受权人", "regulatory affairs", "drug registration"] },
@@ -238,6 +239,13 @@
     { "key": "builtin:trd_key_account", "canonical": "商超渠道/KA管理", "category": "TRADE_SERVICE", "aliases": ["商超渠道", "ka卖场", "进场谈判", "堆头陈列", "门店损耗", "key account retail"] },
     { "key": "builtin:trd_supply_fin", "canonical": "供应链金融/保理", "category": "TRADE_SERVICE", "aliases": ["供应链金融", "供应链保理", "商业保理", "应收账款融资", "出口信用保险", "invoice financing"] },
     { "key": "builtin:trd_logistics_net", "canonical": "物流网络规划", "category": "TRADE_SERVICE", "aliases": ["配送网络", "干线运输", "城配", "逆向物流", "物流成本优化", "logistics network", "delivery routing"] },
+    { "key": "builtin:trd_security_patrol", "canonical": "秩序维护/保安巡逻", "category": "TRADE_SERVICE", "aliases": ["秩序维护", "保安巡逻", "保安员证", "门岗", "巡逻岗", "停车场管理", "车辆引导", "security guard", "parking management"] },
+    { "key": "builtin:trd_fire_operator", "canonical": "消防设施操作员/消控证", "category": "TRADE_SERVICE", "aliases": ["消防设施操作员", "消控证", "中级消控", "消防中控", "消控员", "fire safety operator", "fire protection operator"] },
+    { "key": "builtin:trd_cctv_monitoring", "canonical": "监控值机/安防监控", "category": "TRADE_SERVICE", "aliases": ["监控值机", "安防监控", "视频监控", "cctv monitoring", "video surveillance", "security control room"] },
+    { "key": "builtin:trd_property_service", "canonical": "物业客服/物业管家", "category": "TRADE_SERVICE", "aliases": ["物业客服", "物业管家", "业主服务", "property concierge", "resident services"] },
+    { "key": "builtin:trd_building_maintenance", "canonical": "水电维修/楼宇设施维护", "category": "TRADE_SERVICE", "aliases": ["水电维修", "水电工", "物业维修", "楼宇设施维护", "building maintenance", "facility maintenance"] },
+    { "key": "builtin:trd_cleaning_greening", "canonical": "保洁绿化管理", "category": "TRADE_SERVICE", "aliases": ["保洁绿化", "保洁主管", "保洁管理", "绿化养护", "绿化管理", "facility cleaning", "janitorial management"] },
+    { "key": "builtin:trd_forklift_warehouse", "canonical": "仓配操作/叉车", "category": "TRADE_SERVICE", "aliases": ["仓配操作", "叉车证", "叉车操作", "叉车司机", "pda扫码", "理货员", "forklift operator"] },
 
     { "key": "builtin:gen_data_bi", "canonical": "数据分析/BI", "category": "GENERAL", "aliases": ["数据分析", "tableau", "powerbi", "power bi", "数据复盘", "指标体系", "商业分析", "bi看板", "finebi", "帆软", "quickbi", "business intelligence", "data analysis", "dashboard"] },
     { "key": "builtin:gen_office", "canonical": "Excel/Office办公", "category": "GENERAL", "aliases": ["excel", "数据透视表", "vlookup", "vba", "ppt", "office", "wps", "演示汇报", "visio", "powerpoint", "spreadsheet"] },
