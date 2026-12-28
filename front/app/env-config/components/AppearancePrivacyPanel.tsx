@@ -21,6 +21,7 @@ import { Switch } from '@/components/ui/switch'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import AccessLockSettingsCard from './AccessLockSettingsCard'
 import AnonymousPresenceRow from './AnonymousPresenceRow'
+import BackupMigrationCard from './BackupMigrationCard'
 import { API_BASE } from '@/lib/api'
 import {
   CHART_MOTION_CHANGED_EVENT,
@@ -525,6 +526,9 @@ export default function AppearancePrivacyPanel() {
 
       {/* 2.5 全端访问密码锁 */}
       <AccessLockSettingsCard />
+
+      {/* 2.6 全局一键数据备份与跨端迁移 */}
+      <BackupMigrationCard isServerMode={isServerMode} />
 
       {/* 3. 桌面窗口关闭行为（SERVER 容器/NAS 模式自动隐藏） */}
       {!isServerMode && (

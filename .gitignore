@@ -56,6 +56,10 @@ chromedriver
 /data/boss/resume/
 /data/resumes/
 /data/intel-images/
+# DEV 态恢复前自动留存的本机热备回滚包与临时预检暂存目录，绝不能提交
+/data/backups/
+/data/.backup-staging/
+zeqi-backup-*.zip
 # 本机运行诊断模式与脱敏诊断事件仅留本机，绝不能提交
 /data/diagnostics/
 # 本地访问密码锁哈希凭证、会话哈希、MCP 访问令牌哈希与临时重置/初始化文件，绝不能提交
