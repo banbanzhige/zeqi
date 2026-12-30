@@ -618,6 +618,7 @@ public class AiGatewayMirrorStore {
         if (host.contains("volces.com")) return "火山方舟豆包";
         if (host.contains("siliconflow.")) return "硅基流动";
         if (host.contains("openrouter.ai")) return "OpenRouter";
+        if (host.equals("api.aimlapi.com")) return "AI/ML API";
         if (host.contains("generativelanguage.googleapis.com")) return "Gemini";
         if (host.contains("openai.com")) return "OpenAI";
         if (host.contains("hunyuan.cloud.tencent.com")) return "腾讯混元";
