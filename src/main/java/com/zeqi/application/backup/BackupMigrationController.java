@@ -3,6 +3,7 @@ package com.zeqi.application.backup;
 import com.zeqi.application.backup.BackupModels.BackupOverviewDto;
 import com.zeqi.application.backup.BackupModels.RestoreApplyDto;
 import com.zeqi.application.backup.BackupModels.RestoreInspectDto;
+import com.zeqi.application.security.AuthLockService;
 import com.zeqi.application.security.LocalAccessGuard;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
@@ -59,12 +60,21 @@ public class BackupMigrationController {
      * 使用 POST 配合自定义头触发 CSRF 校验，防止恶意页面跨站诱导下载。
      */
     @PostMapping("/export")
-    public ResponseEntity<StreamingResponseBody> exportBackup(
+    public ResponseEntity<?> exportBackup(
             @RequestParam(name = "includeSecrets", defaultValue = "false") boolean includeSecrets,
             HttpServletRequest request
     ) throws IOException {
         LocalAccessGuard.requireLocalAccess(request, ACCESS_DENIED_MSG);
-        BackupMigrationService.ExportedZip exported = backupService.exportBackup(includeSecrets);
+        ResponseEntity<Map<String, Object>> csrfErr = requireSameOriginWriteHeader(request);
+        if (csrfErr != null) {
+            return csrfErr;
+        }
+        BackupMigrationService.ExportedZip exported;
+        try {
+            exported = backupService.exportBackup(includeSecrets);
+        } catch (BackupMigrationService.BusyTaskException e) {
+            return conflictBusy(e.getMessage());
+        }
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.parseMediaType("application/zip"));
@@ -97,6 +107,10 @@ public class BackupMigrationController {
     @PostMapping("/inspect")
     public ResponseEntity<?> inspectBackup(HttpServletRequest request) {
         LocalAccessGuard.requireLocalAccess(request, ACCESS_DENIED_MSG);
+        ResponseEntity<Map<String, Object>> csrfErr = requireSameOriginWriteHeader(request);
+        if (csrfErr != null) {
+            return csrfErr;
+        }
         try {
             RestoreInspectDto dto;
             if (request instanceof MultipartHttpServletRequest multipartRequest) {
@@ -115,6 +129,8 @@ public class BackupMigrationController {
             return ResponseEntity.ok()
                     .cacheControl(CacheControl.noStore())
                     .body(dto);
+        } catch (BackupMigrationService.BusyTaskException e) {
+            return conflictBusy(e.getMessage());
         } catch (IllegalArgumentException | IOException e) {
             log.warn("备份包预检未通过: {}", e.getMessage());
             return badRequest(e.getMessage());
@@ -130,6 +146,10 @@ public class BackupMigrationController {
             HttpServletRequest request
     ) {
         LocalAccessGuard.requireLocalAccess(request, ACCESS_DENIED_MSG);
+        ResponseEntity<Map<String, Object>> csrfErr = requireSameOriginWriteHeader(request);
+        if (csrfErr != null) {
+            return csrfErr;
+        }
         String inspectToken = body != null && body.get("inspectToken") != null
                 ? String.valueOf(body.get("inspectToken")).trim()
                 : "";
@@ -143,19 +163,13 @@ public class BackupMigrationController {
                     .cacheControl(CacheControl.noStore())
                     .body(result);
         } catch (BackupMigrationService.BusyTaskException e) {
-            Map<String, Object> err = new LinkedHashMap<>();
-            err.put("success", false);
-            err.put("busy", true);
-            err.put("message", e.getMessage());
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .cacheControl(CacheControl.noStore())
-                    .body(err);
+            return conflictBusy(e.getMessage());
         } catch (IllegalArgumentException e) {
             return badRequest(e.getMessage());
         } catch (BackupMigrationService.RestoreFailedAndRolledBackException e) {
             Map<String, Object> err = new LinkedHashMap<>();
             err.put("success", false);
-            err.put("rolledBack", true);
+            err.put("rolledBack", e.isRolledBack());
             err.put("message", e.getMessage());
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .cacheControl(CacheControl.noStore())
@@ -169,6 +183,32 @@ public class BackupMigrationController {
                     .cacheControl(CacheControl.noStore())
                     .body(err);
         }
+    }
+
+    /**
+     * 即使桌面/开发模式未开启 Web 密码锁，所有写/导出接口仍强制校验 X-ZeQi-Request: 1 自定义头，
+     * 触发浏览器 CORS 预检并拦截跨站表单/页面静默诱导调用。
+     */
+    private static ResponseEntity<Map<String, Object>> requireSameOriginWriteHeader(HttpServletRequest request) {
+        if (!AuthLockService.CSRF_HEADER_VALUE.equals(request.getHeader(AuthLockService.CSRF_HEADER_NAME))) {
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("success", false);
+            err.put("message", "请从择栖工作台页面执行备份与恢复操作");
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .cacheControl(CacheControl.noStore())
+                    .body(err);
+        }
+        return null;
+    }
+
+    private static ResponseEntity<Map<String, Object>> conflictBusy(String message) {
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("success", false);
+        err.put("busy", true);
+        err.put("message", message);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .cacheControl(CacheControl.noStore())
+                .body(err);
     }
 
     private static ResponseEntity<Map<String, Object>> badRequest(String message) {

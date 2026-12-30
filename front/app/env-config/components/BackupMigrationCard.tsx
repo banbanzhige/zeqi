@@ -37,6 +37,19 @@ function formatLocalTime(iso?: string | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+function formatRunModeLabel(rawMode?: string | null): string {
+  switch ((rawMode || '').toUpperCase()) {
+    case 'DESKTOP':
+      return '桌面端'
+    case 'SERVER':
+      return 'NAS / 容器服务端'
+    case 'DEV':
+      return '本地开发模式'
+    default:
+      return rawMode || '未知环境'
+  }
+}
+
 export default function BackupMigrationCard({ isServerMode }: { isServerMode: boolean }) {
   const [overview, setOverview] = useState<BackupOverviewDto | null>(null)
   const [loadingOverview, setLoadingOverview] = useState(true)
@@ -45,7 +58,12 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
   const [includeSecrets, setIncludeSecrets] = useState(false)
   const [confirmSecretExportOpen, setConfirmSecretExportOpen] = useState(false)
   const [exporting, setExporting] = useState(false)
-  const [exportFeedback, setExportFeedback] = useState<{ ok: boolean; text: string } | null>(null)
+  const [exportFeedback, setExportFeedback] = useState<{
+    ok: boolean
+    fileName?: string
+    sizeText?: string
+    text: string
+  } | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null)
@@ -75,17 +93,21 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
     void loadOverview()
   }, [loadOverview])
 
+  const restartPending = Boolean(overview?.restartRequiredPending || restoreResult?.restartRecommended)
+
   const executeExport = async (withSecrets: boolean) => {
-    if (exporting) return
+    if (exporting || restoring || restartPending) return
     setExporting(true)
     setExportFeedback(null)
     try {
       const res = await downloadBackupArchive(withSecrets)
       setExportFeedback({
         ok: true,
-        text: `已导出迁徙包 ${res.fileName}（${formatBackupBytes(res.sizeBytes)}）${
-          withSecrets ? '，包含 AI 与推送配置密钥，请妥善保管离线文件。' : '，已自动剥离 API Key、推送密钥与平台登录态。'
-        }`,
+        fileName: res.fileName,
+        sizeText: formatBackupBytes(res.sizeBytes),
+        text: withSecrets
+          ? '包含 AI 与推送配置密钥，请妥善保管离线文件并在迁移后及时删除。'
+          : '已自动剥离 API Key、自定义请求头、推送密钥与平台登录态。',
       })
     } catch (err) {
       setExportFeedback({
@@ -98,7 +120,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
   }
 
   const handleClickExport = () => {
-    if (exporting) return
+    if (exporting || restoring || restartPending) return
     if (includeSecrets) {
       setConfirmSecretExportOpen(true)
       return
@@ -176,9 +198,28 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {/* 恢复后待重启持久化提示（刷新页面不丢失） */}
+        {overview?.restartRequiredPending && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3.5 py-3 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 leading-5">
+              <div className="font-semibold">数据已恢复完成，等待重启生效</div>
+              <p>
+                为防止内存里的旧配置覆盖刚恢复的新数据，后台采集与分析任务已自动暂停。
+                {isServerMode
+                  ? '请在 NAS / Docker 容器管理面板重启择栖容器（或执行 docker compose restart），重启后即可恢复正常使用。'
+                  : '请先完全关闭并重新打开择栖桌面应用，重启后即可恢复正常使用。'}
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* 当前数据概览 */}
         {overviewError ? (
-          <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+          <div role="alert" className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 privacy-mask">
             {overviewError}
           </div>
         ) : (
@@ -230,13 +271,13 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 <span>导出跨端迁徙包（ZIP）</span>
               </div>
               <p className="text-xs text-muted-foreground leading-5">
-                采用 SQLite 事务热备（<code className="font-mono text-[11px]">VACUUM INTO</code>），无需停止服务即可安全打包数据库、简历原件与情报截图；永不打包浏览器登录目录与访问密码锁文件。
+                采用在线一致性热备，无需停止服务即可安全打包数据库、简历原件与一手情报截图；永不打包浏览器登录目录与访问密码锁文件。
               </p>
             </div>
             <Button
               type="button"
               size="sm"
-              disabled={exporting}
+              disabled={exporting || restoring || restartPending}
               onClick={handleClickExport}
               className="h-9 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0"
             >
@@ -266,11 +307,12 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 )}
               </div>
               <p className="text-[11px] text-muted-foreground leading-4">
-                默认关闭：自动清空 AI API Key、推送 Webhook/密钥、高德 Key、代理密码及平台 Cookie 并擦除数据库空闲页；开启后仍不会打包浏览器登录态与密码锁。
+                默认关闭：自动清空 AI API Key、自定义请求头、推送密钥、高德 Key、代理密码及平台 Cookie 并清理残留片段；开启后仍不会打包浏览器登录态与密码锁。
               </p>
             </div>
             <Switch
               checked={includeSecrets}
+              disabled={exporting || restoring || restartPending}
               onCheckedChange={setIncludeSecrets}
               aria-label="同时保留 AI 与推送配置密钥"
             />
@@ -299,7 +341,15 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
               ) : (
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
               )}
-              <span className="privacy-mask break-all">{exportFeedback.text}</span>
+              {exportFeedback.ok && exportFeedback.fileName ? (
+                <span className="break-all">
+                  已导出迁徙包{' '}
+                  <code className="font-mono privacy-mask-strong">{exportFeedback.fileName}</code>
+                  {exportFeedback.sizeText ? `（${exportFeedback.sizeText}）` : ''}，{exportFeedback.text}
+                </span>
+              ) : (
+                <span className="privacy-mask break-all">{exportFeedback.text}</span>
+              )}
             </div>
           )}
         </div>
@@ -328,7 +378,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={inspecting || restoring}
+                disabled={inspecting || restoring || restartPending}
                 onClick={() => fileInputRef.current?.click()}
                 className="h-9 px-3.5 text-xs shrink-0"
               >
@@ -352,9 +402,9 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
               <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
               <div className="space-y-0.5">
                 <div className="font-semibold">
-                  校验未通过{selectedFileName ? <span className="ml-1 font-normal privacy-mask">（{selectedFileName}）</span> : null}
+                  校验未通过{selectedFileName ? <span className="ml-1 font-normal privacy-mask-strong">（{selectedFileName}）</span> : null}
                 </div>
-                <p>{inspectError}</p>
+                <p className="privacy-mask break-all">{inspectError}</p>
               </div>
             </div>
           )}
@@ -368,7 +418,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                     备份包校验通过
                   </span>
                   {selectedFileName && (
-                    <span className="font-mono text-[11px] text-muted-foreground privacy-mask">{selectedFileName}</span>
+                    <span className="font-mono text-[11px] text-muted-foreground privacy-mask-strong">{selectedFileName}</span>
                   )}
                 </div>
                 <span
@@ -391,7 +441,9 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 </div>
                 <div className="rounded-lg border border-border/60 bg-background/80 px-2.5 py-1.5">
                   <div className="text-muted-foreground">来源环境</div>
-                  <div className="font-medium text-foreground truncate">{inspected.sourceOs} · {inspected.sourceRunMode}</div>
+                  <div className="font-medium text-foreground truncate">
+                    {inspected.sourceOs} · {formatRunModeLabel(inspected.sourceRunMode)}
+                  </div>
                 </div>
                 <div className="rounded-lg border border-border/60 bg-background/80 px-2.5 py-1.5">
                   <div className="text-muted-foreground">岗位 / 方向 / 跟踪</div>
@@ -429,6 +481,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                   onClick={() => {
                     setInspected(null)
                     setSelectedFileName(null)
+                    setRestoreError(null)
                   }}
                   className="h-8 px-3 text-xs"
                 >
@@ -437,8 +490,11 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 <Button
                   type="button"
                   size="sm"
-                  disabled={restoring || Boolean(inspected.busyReason)}
-                  onClick={() => setConfirmRestoreOpen(true)}
+                  disabled={restoring || restartPending || Boolean(inspected.busyReason)}
+                  onClick={() => {
+                    setRestoreError(null)
+                    setConfirmRestoreOpen(true)
+                  }}
                   className="h-8 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                 >
                   {restoring ? (
@@ -470,13 +526,13 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
                 <span>数据恢复已完成</span>
               </div>
-              <p className="leading-5 privacy-mask-strong break-all">{restoreResult.message}</p>
+              <p className="leading-5 break-words">{restoreResult.message}</p>
               {restoreResult.rollbackBackupPath && (
                 <p className="text-[11px] opacity-90">
                   自动回滚副本路径：<code className="font-mono privacy-mask-strong">{restoreResult.rollbackBackupPath}</code>
                   {isServerMode
-                    ? '（建议在宿主机执行 docker compose restart 刷新全部内存配置）'
-                    : '（建议重启择栖客户端以刷新全部内存配置与定时计划）'}
+                    ? '（请在 NAS / 容器管理面板重启容器，或执行 docker compose restart 使全部配置刷新生效）'
+                    : '（请关闭并重新打开择栖桌面应用，使全部配置与定时计划刷新生效）'}
                 </p>
               )}
             </div>
@@ -523,7 +579,10 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
       <ConfirmDialog
         open={confirmRestoreOpen}
         onClose={() => {
-          if (!restoring) setConfirmRestoreOpen(false)
+          if (!restoring) {
+            setConfirmRestoreOpen(false)
+            setRestoreError(null)
+          }
         }}
         title="确认覆盖恢复当前业务数据？"
         description={

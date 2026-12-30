@@ -122,6 +122,8 @@ class BackupMigrationServiceTest {
                 assertFalse(rawDbLatin1.contains("amap-secret-777"), "导出库字节中不得残留高德 Key");
                 assertFalse(rawDbLatin1.contains("smtp-secret-456"), "导出库字节中不得残留 SMTP 通道密钥");
                 assertFalse(rawDbLatin1.contains("C:/Custom/Chrome/chrome.exe"), "导出库应清空跨系统失效的 BROWSER_CUSTOM_PATH");
+                assertFalse(rawDbLatin1.contains("Bearer gw-secret-header-token"), "导出库字节中不得残留 customHeaders Authorization 凭据");
+                assertFalse(rawDbLatin1.contains("corp_sid=header-cookie-secret"), "导出库字节中不得残留 customHeaders Cookie 凭据");
 
                 // SQL 级检查：WAL 新写入岗位完整保留，业务字典保留，敏感字段均已清空
                 Path inspectDb = tempDir.resolve("check-sanitized.db");
@@ -132,9 +134,13 @@ class BackupMigrationServiceTest {
                     assertEquals(0L, queryLong(s, "SELECT COUNT(*) FROM cookie"));
                     assertEquals("", queryString(s, "SELECT api_key FROM ai_provider_profile WHERE id = 'p1'"));
                     assertEquals("http://127.0.0.1:7897", queryString(s, "SELECT proxy_url FROM ai_provider_profile WHERE id = 'p1'"));
+                    String extraJson = queryString(s, "SELECT extra_params_json FROM ai_provider_profile WHERE id = 'p1'");
+                    assertFalse(extraJson.contains("customHeaders"), "默认脱敏应移除 extra_params_json 中的 customHeaders");
+                    assertTrue(extraJson.contains("modelMetaOverrides"), "默认脱敏应保留 modelMetaOverrides 等非敏感配置");
                     assertEquals("", queryString(s, "SELECT config_value FROM config WHERE config_key = 'API_KEY'"));
                     assertEquals("", queryString(s, "SELECT config_value FROM config WHERE config_key = 'AMAP_WEB_KEY'"));
                     assertEquals("", queryString(s, "SELECT config_value FROM config WHERE config_key = 'BROWSER_CUSTOM_PATH'"));
+                    assertEquals("BUNDLED_FIRST", queryString(s, "SELECT config_value FROM config WHERE config_key = 'BROWSER_ENGINE_MODE'"));
                     assertEquals("http://proxy.internal:8080", queryString(s, "SELECT config_value FROM config WHERE config_key = 'AI_PROXY'"));
                     assertEquals("zh-CN", queryString(s, "SELECT config_value FROM config WHERE config_key = 'UI_LANG'"));
                     assertEquals(0L, queryLong(s, "SELECT enabled FROM notification_channel WHERE id = 1"));
@@ -239,13 +245,14 @@ class BackupMigrationServiceTest {
 
     @Test
     void fullExportModifyInspectRestoreRoundTripAndAutomaticRollbackOnFailure(@TempDir Path tempDir) throws Exception {
-        Path dataRoot = tempDir.resolve("roundtrip");
+        // 故意使用含空格与中文的 macOS/Windows 典型数据目录，验证 SQLiteConnection.getDatabase().restore(...) 兼容空格路径
+        Path dataRoot = tempDir.resolve("Application Support").resolve("ZeQi data 中文目录");
         try (HikariDataSource ds = createSeededWalDataSource(dataRoot)) {
             seedSampleAssetsAndSensitiveFiles(dataRoot);
             ZeQiRuntimeProperties props = runtimeProps(dataRoot, "server");
             AtomicReference<String> busyRef = new AtomicReference<>(null);
             BackupMigrationService service = new BackupMigrationService(
-                    props, ds, "1.2.9", Clock.systemUTC(), busyRef::get);
+                    props, ds, "1.2.10", Clock.systemUTC(), busyRef::get);
 
             // 1. 导出备份包
             BackupMigrationService.ExportedZip exported = service.exportBackup(false);
@@ -276,13 +283,31 @@ class BackupMigrationServiceTest {
                     () -> service.applyRestore(inspected.getInspectToken()));
             busyRef.set(null);
 
-            // 5. 注入中途失败钩子，验证自动回滚不损原库与原附件
+            // 5. 注入中途失败钩子，同时验证恢复期间并发 inspectBackup 被互斥拦截、自动回滚成功返回 rolledBack=true
+            AtomicReference<Exception> concurrentInspectErr = new AtomicReference<>();
             service.afterDbRestoreHookForTest = () -> {
+                Thread t = new Thread(() -> {
+                    try {
+                        service.inspectBackup(new ByteArrayInputStream(backupBytes));
+                    } catch (Exception ex) {
+                        concurrentInspectErr.set(ex);
+                    }
+                });
+                t.start();
+                try {
+                    t.join(5000);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
                 throw new RuntimeException("模拟磁盘写入中断");
             };
-            assertThrows(BackupMigrationService.RestoreFailedAndRolledBackException.class,
+            BackupMigrationService.RestoreFailedAndRolledBackException rbSuccessEx = assertThrows(
+                    BackupMigrationService.RestoreFailedAndRolledBackException.class,
                     () -> service.applyRestore(inspected.getInspectToken()));
             service.afterDbRestoreHookForTest = null;
+            assertTrue(rbSuccessEx.isRolledBack(), "自动回滚全部成功时应标记 rolledBack=true");
+            assertInstanceOf(BackupMigrationService.BusyTaskException.class, concurrentInspectErr.get(),
+                    "恢复执行期间并发预检必须返回 BusyTaskException，严禁删掉正在恢复的暂存目录");
 
             // 断言自动回滚后仍保留恢复前的临时数据与附件
             try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
@@ -290,7 +315,22 @@ class BackupMigrationServiceTest {
             }
             assertEquals("NEW_UNWANTED_CONTENT", Files.readString(props.resolveResumeDir().resolve("master.pdf"), StandardCharsets.UTF_8));
 
-            // 6. 正常执行恢复闭环
+            // 5b. 模拟回滚阶段也失败时，必须如实返回 rolledBack=false 并提示使用回滚包手动恢复
+            service.afterDbRestoreHookForTest = () -> {
+                throw new RuntimeException("模拟恢复中途异常");
+            };
+            service.beforeRollbackDbHookForTest = () -> {
+                throw new RuntimeException("模拟回滚写库异常");
+            };
+            BackupMigrationService.RestoreFailedAndRolledBackException rbFailEx = assertThrows(
+                    BackupMigrationService.RestoreFailedAndRolledBackException.class,
+                    () -> service.applyRestore(inspected.getInspectToken()));
+            service.afterDbRestoreHookForTest = null;
+            service.beforeRollbackDbHookForTest = null;
+            assertFalse(rbFailEx.isRolledBack(), "数据库回滚失败时严禁误报 rolledBack=true");
+            assertTrue(rbFailEx.getMessage().contains("手动恢复"), "回滚失败应提示使用回滚副本手动恢复");
+
+            // 6. 正常执行恢复闭环（带空格目录路径）
             RestoreApplyDto applied = service.applyRestore(inspected.getInspectToken());
             assertTrue(applied.isSuccess());
             assertTrue(applied.isRestartRecommended());
@@ -308,15 +348,24 @@ class BackupMigrationServiceTest {
             assertEquals("BOSS_CARD_PNG", Files.readString(props.resolveBossResumeDir().resolve("card.png"), StandardCharsets.UTF_8));
             assertEquals("INTEL_SHOT_PNG", Files.readString(props.resolveIntelImageDir().resolve("interview.png"), StandardCharsets.UTF_8));
             assertTrue(Files.isRegularFile(props.resolveAuthLockFile()), "恢复业务数据绝不得破坏本机访问密码锁");
+
+            // 7. 恢复成功后 /overview 应持久暴露 restartRequiredPending=true，且导出/预检被阻止直到重启
+            var postOverview = service.getOverview();
+            assertTrue(postOverview.isRestartRequiredPending(), "恢复成功后应向前端暴露待重启冻结态");
+            assertNotNull(postOverview.getBusyReason());
+            assertTrue(postOverview.getBusyReason().contains("重启"));
+            assertThrows(BackupMigrationService.BusyTaskException.class, () -> service.exportBackup(false));
+            assertThrows(BackupMigrationService.BusyTaskException.class,
+                    () -> service.inspectBackup(new ByteArrayInputStream(backupBytes)));
         }
     }
 
     @Test
-    void controllerEnforcesLocalAccessGuardAndAuthVerifiedSession(@TempDir Path tempDir) throws Exception {
+    void controllerEnforcesLocalAccessGuardAuthVerifiedSessionAndSameOriginHeader(@TempDir Path tempDir) throws Exception {
         Path dataRoot = tempDir.resolve("auth-check");
         try (HikariDataSource ds = createSeededWalDataSource(dataRoot)) {
             BackupMigrationService service = new BackupMigrationService(
-                    runtimeProps(dataRoot, "server"), ds, "1.2.9", Clock.systemUTC(), () -> null);
+                    runtimeProps(dataRoot, "server"), ds, "1.2.10", Clock.systemUTC(), () -> null);
             BackupMigrationController controller = new BackupMigrationController(service);
 
             // 远端未认证请求一律 403
@@ -334,6 +383,18 @@ class BackupMigrationServiceTest {
             assertEquals(200, resp.getStatusCode().value());
             assertNotNull(resp.getBody());
             assertTrue(resp.getBody().isSuccess());
+
+            // 即使本机回环请求，缺少 X-ZeQi-Request: 1 自定义头也必须被写接口 403 拦截（防跨站静默诱导导出/恢复）
+            MockHttpServletRequest localNoCsrfExport = new MockHttpServletRequest("POST", "/api/backup/export");
+            localNoCsrfExport.setServerName("127.0.0.1");
+            localNoCsrfExport.setRemoteAddr("127.0.0.1");
+            assertEquals(403, controller.exportBackup(false, localNoCsrfExport).getStatusCode().value());
+
+            MockHttpServletRequest localNoCsrfRestore = new MockHttpServletRequest("POST", "/api/backup/restore");
+            localNoCsrfRestore.setServerName("127.0.0.1");
+            localNoCsrfRestore.setRemoteAddr("127.0.0.1");
+            assertEquals(403, controller.applyRestore(Map.of("inspectToken", "x", "confirmed", true), localNoCsrfRestore)
+                    .getStatusCode().value());
         }
     }
 
@@ -359,7 +420,7 @@ class BackupMigrationServiceTest {
             s.execute("CREATE TABLE boss_config (id INTEGER PRIMARY KEY, keywords TEXT)");
             s.execute("CREATE TABLE boss_data (id INTEGER PRIMARY KEY, job_name TEXT, company_name TEXT)");
             s.execute("CREATE TABLE cookie (id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT, cookie_value TEXT)");
-            s.execute("CREATE TABLE ai_provider_profile (id TEXT PRIMARY KEY, name TEXT, api_key TEXT, proxy_url TEXT)");
+            s.execute("CREATE TABLE ai_provider_profile (id TEXT PRIMARY KEY, name TEXT, api_key TEXT, proxy_url TEXT, extra_params_json TEXT)");
             s.execute("CREATE TABLE notification_channel (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, channel_type TEXT, enabled INTEGER, config_json TEXT)");
             s.execute("CREATE TABLE user_resume (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT)");
             s.execute("CREATE TABLE job_track (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)");
@@ -369,11 +430,12 @@ class BackupMigrationServiceTest {
             s.executeUpdate("INSERT INTO boss_config (id, keywords) VALUES (1, 'Java')");
             s.executeUpdate("INSERT INTO boss_data (id, job_name, company_name) VALUES (1, '资深架构师', '择栖科技')");
             s.executeUpdate("INSERT INTO cookie (platform, cookie_value) VALUES ('boss', 'boss-session-cookie-xyz')");
-            s.executeUpdate("INSERT INTO ai_provider_profile (id, name, api_key, proxy_url) VALUES ('p1', 'Main', 'sk-live-secret-999', 'http://alice:TopSecretProxyPass@127.0.0.1:7897')");
+            s.executeUpdate("INSERT INTO ai_provider_profile (id, name, api_key, proxy_url, extra_params_json) VALUES ('p1', 'Main', 'sk-live-secret-999', 'http://alice:TopSecretProxyPass@127.0.0.1:7897', '{\"customHeaders\":{\"Authorization\":\"Bearer gw-secret-header-token\",\"Cookie\":\"corp_sid=header-cookie-secret\"},\"modelMetaOverrides\":{\"gpt-4o\":{\"maxContext\":128000}}}')");
             s.executeUpdate("INSERT INTO config (config_key, config_value) VALUES ('API_KEY', 'sk-live-secret-999')");
             s.executeUpdate("INSERT INTO config (config_key, config_value) VALUES ('AMAP_WEB_KEY', 'amap-secret-777')");
             s.executeUpdate("INSERT INTO config (config_key, config_value) VALUES ('AI_PROXY', 'http://bob:TopSecretProxyPass@proxy.internal:8080')");
             s.executeUpdate("INSERT INTO config (config_key, config_value) VALUES ('BROWSER_CUSTOM_PATH', 'C:/Custom/Chrome/chrome.exe')");
+            s.executeUpdate("INSERT INTO config (config_key, config_value) VALUES ('BROWSER_ENGINE_MODE', 'CUSTOM')");
             s.executeUpdate("INSERT INTO config (config_key, config_value) VALUES ('UI_LANG', 'zh-CN')");
             s.executeUpdate("INSERT INTO notification_channel (id, name, channel_type, enabled, config_json) VALUES (1, '企微', 'WECOM', 1, '{\"webhookUrl\":\"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom-secret-key-888\",\"titlePrefix\":\"ZeQi\"}')");
             s.executeUpdate("INSERT INTO notification_channel (id, name, channel_type, enabled, config_json) VALUES (2, '邮件', 'EMAIL_SMTP', 1, '{\"host\":\"smtp.example.com\",\"customSmtpCred\":\"smtp-secret-456\"}')");

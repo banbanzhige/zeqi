@@ -281,6 +281,10 @@ public class PlatformCommSyncService {
         return syncRunning.get();
     }
 
+    public boolean isDetailFetchRunning() {
+        return detailFetchRunning.get();
+    }
+
     /**
      * 读取自动拉取配置（持久化于 config 表；无 ConfigService 时回退内存配置供单测使用）。
      */

@@ -244,6 +244,10 @@ public class JobAvailabilityVerifyService {
         return (run != null && !run.dismissed) ? run.toSnapshot() : VerifySnapshot.idle(normPlatform);
     }
 
+    public boolean hasRunningVerification() {
+        return latestRuns.values().stream().anyMatch(run -> run != null && "RUNNING".equals(run.state));
+    }
+
     public VerifySnapshot requestStop(String rawPlatform, String runId) {
         String normPlatform = ScoringModels.normalizePlatform(rawPlatform);
         MutableRun run = latestRuns.get(normPlatform);

@@ -544,6 +544,10 @@ public class NotificationRhythmService {
                 subscribed, next, digestInFlight.get(), recent);
     }
 
+    public boolean isDeliveryInFlight() {
+        return digestInFlight.get() || !alertsInFlight.isEmpty();
+    }
+
     public void changeDigestPlan(Long revision, Boolean enabled, List<String> times) {
         var current = dispatchService.readStoredPolicy();
         if (revision == null || !revision.equals(current.getRevision())) {

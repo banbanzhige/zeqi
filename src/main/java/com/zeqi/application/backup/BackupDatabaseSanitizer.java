@@ -119,6 +119,7 @@ final class BackupDatabaseSanitizer {
         String url = "jdbc:sqlite:" + snapshotDb.toAbsolutePath().normalize().toString().replace('\\', '/');
         int cookiesCleared = 0;
         int aiKeysCleared = 0;
+        int customHeadersCleared = 0;
         int configSecretsCleared = 0;
         int notificationSecretsCleared = 0;
         int proxyCredentialsStripped = 0;
@@ -134,17 +135,20 @@ final class BackupDatabaseSanitizer {
                 stmt.executeUpdate("DELETE FROM cookie");
             }
 
-            // 2. 跨端迁徙包顺带清空跨系统会失效的本机浏览器自定义路径（本机回滚包保留）
+            // 2. 跨端迁徙包顺带清空跨系统会失效的本机浏览器自定义路径，并把 CUSTOM 引擎模式重置为默认（本机回滚包保留）
             if (!preserveMachineLocalPaths && tables.contains("config")) {
                 clearMachineLocalConfigKeys(conn);
             }
 
             if (!includeSecrets) {
-                // 3. 清空 AI 模型池 api_key 并剥离 proxy_url 中的账号密码
+                // 3. 清空 AI 模型池 api_key、剥离 proxy_url 中的账号密码，并移除 extra_params_json 中的 customHeaders 凭据头
                 if (tables.contains("ai_provider_profile")) {
                     aiKeysCleared = stmt.executeUpdate(
                             "UPDATE ai_provider_profile SET api_key = '' WHERE api_key IS NOT NULL AND TRIM(api_key) <> ''");
                     proxyCredentialsStripped += stripProxyUrlsInTable(conn, "ai_provider_profile", "id", "proxy_url");
+                    if (hasColumn(conn, "ai_provider_profile", "extra_params_json")) {
+                        customHeadersCleared += stripCustomHeadersInAiProviders(conn);
+                    }
                 }
 
                 // 4. 清空 config 表中的 API Key / Webhook / 搜索 Key / 高德 Key，并剥离代理键中的账号密码
@@ -175,6 +179,7 @@ final class BackupDatabaseSanitizer {
         return SanitizedSummary.builder()
                 .cookiesCleared(cookiesCleared)
                 .aiKeysCleared(aiKeysCleared)
+                .customHeadersCleared(customHeadersCleared)
                 .configSecretsCleared(configSecretsCleared)
                 .notificationSecretsCleared(notificationSecretsCleared)
                 .proxyCredentialsStripped(proxyCredentialsStripped)
@@ -329,6 +334,69 @@ final class BackupDatabaseSanitizer {
                 ps.addBatch();
             }
             ps.executeBatch();
+        }
+        // 原机器若选择了 CUSTOM 自定义浏览器路径模式，迁徙清空路径后需联动重置为默认模式，避免新机器拉起浏览器必败
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE config SET config_value = 'BUNDLED_FIRST' "
+                        + "WHERE UPPER(config_key) = 'BROWSER_ENGINE_MODE' AND UPPER(TRIM(COALESCE(config_value, ''))) = 'CUSTOM'")) {
+            ps.executeUpdate();
+        }
+    }
+
+    private static int stripCustomHeadersInAiProviders(Connection conn) throws SQLException {
+        int strippedCount = 0;
+        List<String[]> updates = new ArrayList<>();
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT id, extra_params_json FROM ai_provider_profile")) {
+            while (rs.next()) {
+                String id = rs.getString(1);
+                String rawExtra = rs.getString(2);
+                if (rawExtra == null || rawExtra.isBlank()) {
+                    continue;
+                }
+                String cleaned = stripCustomHeadersFromExtraJson(rawExtra);
+                if (cleaned != null) {
+                    updates.add(new String[]{cleaned, id});
+                    strippedCount++;
+                }
+            }
+        }
+        if (!updates.isEmpty()) {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE ai_provider_profile SET extra_params_json = ? WHERE id = ?")) {
+                for (String[] row : updates) {
+                    ps.setString(1, row[0]);
+                    ps.setString(2, row[1]);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+        }
+        return strippedCount;
+    }
+
+    /**
+     * 剥离 ai_provider_profile.extra_params_json 中的 customHeaders（可能含 Authorization / Cookie / 企业网关凭据头），
+     * 完整保留 modelMetaOverrides 等非敏感配置字段；对齐主干 AiGatewayMirrorStore.stripCustomHeadersFromExtraJson。
+     * 返回 null 表示不包含 customHeaders、无需改写。
+     */
+    static String stripCustomHeadersFromExtraJson(String rawExtraJson) {
+        if (rawExtraJson == null || rawExtraJson.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode root = MAPPER.readTree(rawExtraJson);
+            if (!(root instanceof ObjectNode obj)) {
+                return "{}";
+            }
+            if (!obj.has("customHeaders")) {
+                return null;
+            }
+            obj.remove("customHeaders");
+            return MAPPER.writeValueAsString(obj);
+        } catch (Exception e) {
+            // 畸形 JSON 宁可清空，避免携带未知凭据头
+            return "{}";
         }
     }
 

@@ -40,6 +40,7 @@ public final class BackupModels {
     public static class SanitizedSummary {
         private int cookiesCleared;
         private int aiKeysCleared;
+        private int customHeadersCleared;
         private int configSecretsCleared;
         private int notificationSecretsCleared;
         private int proxyCredentialsStripped;
@@ -88,6 +89,7 @@ public final class BackupModels {
         private int intelImageFileCount;
         private long totalEstimatedBytes;
         private String busyReason;
+        private boolean restartRequiredPending;
         @Builder.Default
         private List<RollbackBackupSummary> recentRollbackBackups = new ArrayList<>();
     }

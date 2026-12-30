@@ -59,11 +59,62 @@ test('inspectBackupArchive streams raw application/zip and applyBackupRestore se
   assert.equal(inspected.inspectToken, 'tok-123')
   assert.equal(calls[0].init.method, 'POST')
   assert.equal(calls[0].init.headers['Content-Type'], 'application/zip')
+  assert.equal(calls[0].init.headers['X-ZeQi-Request'], '1')
 
   const restored = await mod.applyBackupRestore('tok-123')
   assert.equal(restored.success, true)
   assert.equal(restored.restartRecommended, true)
+  assert.equal(calls[1].init.headers['X-ZeQi-Request'], '1')
   const sentBody = JSON.parse(calls[1].init.body)
   assert.equal(sentBody.inspectToken, 'tok-123')
   assert.equal(sentBody.confirmed, true)
+})
+
+test('downloadBackupArchive sends X-ZeQi-Request header and defers URL.revokeObjectURL by 30s', async () => {
+  const scheduled = []
+  const revoked = []
+  const calls = []
+  const exports = {}
+  runInNewContext(outputText, {
+    exports,
+    fetch: async (url, init) => {
+      calls.push({ url, init })
+      return new Response(new Blob(['PK\x03\x04']), {
+        status: 200,
+        headers: {
+          'content-disposition': "attachment; filename*=UTF-8''zeqi-backup-v1.2.10.zip",
+        },
+      })
+    },
+    Response,
+    URL: {
+      createObjectURL: () => 'blob:zeqi-test-url',
+      revokeObjectURL: (u) => revoked.push(u),
+    },
+    document: {
+      createElement: () => ({
+        href: '',
+        download: '',
+        rel: '',
+        style: {},
+        click() {},
+        remove() {},
+      }),
+      body: { appendChild() {} },
+    },
+    setTimeout: (fn, ms) => {
+      scheduled.push({ fn, ms })
+      return 1
+    },
+    require: (name) => (name === '@/lib/api' ? { API_BASE: 'http://127.0.0.1:9527' } : {}),
+  })
+
+  const res = await exports.downloadBackupArchive(false)
+  assert.equal(res.fileName, 'zeqi-backup-v1.2.10.zip')
+  assert.equal(calls[0].init.headers['X-ZeQi-Request'], '1')
+  assert.equal(revoked.length, 0, 'URL.revokeObjectURL must NOT be called synchronously')
+  assert.equal(scheduled.length, 1)
+  assert.equal(scheduled[0].ms, 30_000)
+  scheduled[0].fn()
+  assert.deepEqual(revoked, ['blob:zeqi-test-url'])
 })

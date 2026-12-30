@@ -18,6 +18,7 @@ export interface BackupOverviewDto {
   intelImageFileCount: number
   totalEstimatedBytes: number
   busyReason: string | null
+  restartRequiredPending?: boolean
   recentRollbackBackups: RollbackBackupSummary[]
 }
 
@@ -91,6 +92,9 @@ export async function fetchBackupOverview(signal?: AbortSignal): Promise<BackupO
 export async function downloadBackupArchive(includeSecrets: boolean): Promise<{ fileName: string; sizeBytes: number }> {
   const res = await fetch(`${API_BASE}/api/backup/export?includeSecrets=${includeSecrets ? 'true' : 'false'}`, {
     method: 'POST',
+    headers: {
+      'X-ZeQi-Request': '1',
+    },
     cache: 'no-store',
   })
   if (!res.ok) {
@@ -113,16 +117,16 @@ export async function downloadBackupArchive(includeSecrets: boolean): Promise<{ 
   }
 
   const url = URL.createObjectURL(blob)
-  try {
-    const a = document.createElement('a')
-    a.href = url
-    a.download = fileName
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-  } finally {
-    URL.revokeObjectURL(url)
-  }
+  const a = document.createElement('a')
+  a.href = url
+  a.download = fileName
+  a.rel = 'noopener'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  // 延迟 30 秒再释放 Blob URL，避免桌面 WebView / 部分浏览器在下载流接管前被同步销毁导致下载截断
+  setTimeout(() => URL.revokeObjectURL(url), 30_000)
   return { fileName, sizeBytes: blob.size }
 }
 
@@ -131,6 +135,7 @@ export async function inspectBackupArchive(file: File): Promise<RestoreInspectDt
     method: 'POST',
     headers: {
       'Content-Type': 'application/zip',
+      'X-ZeQi-Request': '1',
     },
     body: file,
     cache: 'no-store',
@@ -147,6 +152,7 @@ export async function applyBackupRestore(inspectToken: string): Promise<RestoreA
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      'X-ZeQi-Request': '1',
     },
     body: JSON.stringify({
       inspectToken,

@@ -11,14 +11,21 @@ import com.zeqi.application.backup.BackupZipSupport.ExtractedBundle;
 import com.zeqi.application.backup.BackupZipSupport.StagedSourceFile;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
 import com.zeqi.application.notification.channel.NotificationChannelSender;
+import com.zeqi.application.notification.service.NotificationRhythmService;
 import com.zeqi.application.scoring.service.JobAnalysisQueueService;
+import com.zeqi.application.scoring.service.JobAvailabilityVerifyService;
+import com.zeqi.application.scoring.service.OnboardingTaskService;
+import com.zeqi.application.scoring.service.PlatformCommSyncService;
+import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.soe.service.SoeMonitorScheduler;
 import com.zeqi.application.update.UpdateModels;
+import com.zeqi.worker.gxrc.GxrcMonitorScheduler;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zeqi.worker.service.BossJobService;
 import com.zeqi.worker.service.Job51JobService;
 import com.zeqi.worker.service.LiepinJobService;
 import com.zeqi.worker.service.ZhilianJobService;
+import com.zeqi.worker.wpin.WpinMonitorScheduler;
 import com.zaxxer.hikari.HikariDataSource;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
@@ -27,6 +34,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.info.BuildProperties;
 import org.springframework.stereotype.Service;
+import org.sqlite.SQLiteConnection;
+import org.sqlite.SQLiteErrorCode;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -90,6 +99,12 @@ public class BackupMigrationService {
     private final ObjectProvider<PlatformMonitorCoordinator> monitorCoordinatorProvider;
     private final ObjectProvider<JobAnalysisQueueService> aiQueueServiceProvider;
     private final ObjectProvider<SoeMonitorScheduler> soeMonitorSchedulerProvider;
+    private final ObjectProvider<WpinMonitorScheduler> wpinMonitorSchedulerProvider;
+    private final ObjectProvider<GxrcMonitorScheduler> gxrcMonitorSchedulerProvider;
+    private final ObjectProvider<PlatformCommSyncService> commSyncServiceProvider;
+    private final ObjectProvider<JobAvailabilityVerifyService> availabilityVerifyServiceProvider;
+    private final ObjectProvider<OnboardingTaskService> onboardingTaskServiceProvider;
+    private final ObjectProvider<NotificationRhythmService> notificationRhythmServiceProvider;
     private final ObjectProvider<BossJobService> bossJobServiceProvider;
     private final ObjectProvider<LiepinJobService> liepinJobServiceProvider;
     private final ObjectProvider<ZhilianJobService> zhilianJobServiceProvider;
@@ -101,12 +116,16 @@ public class BackupMigrationService {
     private final Map<String, Set<String>> channelSecretFieldsOverride;
 
     private final ReentrantLock restoreLock = new ReentrantLock();
+    /** 恢复成功后保持冻结待重启标记，刷新页面后仍可通过 /overview 清晰提示用户重启 */
+    private volatile boolean restoreCompletedPendingRestart = false;
     /** 轻量单槽位预检暂存：每次新上传预检自动替换并清理上一份临时目录，避免堆积磁盘 */
     private final Object stagedSlotLock = new Object();
     private StagedInspection activeStagedInspection;
 
     /** 仅用于单测注入「库替换后、目录切换前失败」以验证自动回滚闭环 */
     volatile Runnable afterDbRestoreHookForTest;
+    /** 仅用于单测注入「回滚阶段也失败」以验证 rolledBack=false 准确上报 */
+    volatile Runnable beforeRollbackDbHookForTest;
 
     public record ExportedZip(Path tempFile, String fileName, long sizeBytes, BackupManifest manifest) {}
 
@@ -127,12 +146,18 @@ public class BackupMigrationService {
             ObjectProvider<PlatformMonitorCoordinator> monitorCoordinatorProvider,
             ObjectProvider<JobAnalysisQueueService> aiQueueServiceProvider,
             ObjectProvider<SoeMonitorScheduler> soeMonitorSchedulerProvider,
+            ObjectProvider<WpinMonitorScheduler> wpinMonitorSchedulerProvider,
+            ObjectProvider<GxrcMonitorScheduler> gxrcMonitorSchedulerProvider,
+            ObjectProvider<PlatformCommSyncService> commSyncServiceProvider,
+            ObjectProvider<JobAvailabilityVerifyService> availabilityVerifyServiceProvider,
+            ObjectProvider<OnboardingTaskService> onboardingTaskServiceProvider,
+            ObjectProvider<NotificationRhythmService> notificationRhythmServiceProvider,
             ObjectProvider<BossJobService> bossJobServiceProvider,
             ObjectProvider<LiepinJobService> liepinJobServiceProvider,
             ObjectProvider<ZhilianJobService> zhilianJobServiceProvider,
             ObjectProvider<Job51JobService> job51JobServiceProvider,
             ObjectProvider<List<NotificationChannelSender>> notificationSendersProvider,
-            @Value("${spring.info.app.version:1.2.9}") String fallbackVersion
+            @Value("${spring.info.app.version:}") String fallbackVersion
     ) {
         this.runtimeProperties = runtimeProperties;
         this.dataSource = dataSource;
@@ -140,6 +165,12 @@ public class BackupMigrationService {
         this.monitorCoordinatorProvider = monitorCoordinatorProvider;
         this.aiQueueServiceProvider = aiQueueServiceProvider;
         this.soeMonitorSchedulerProvider = soeMonitorSchedulerProvider;
+        this.wpinMonitorSchedulerProvider = wpinMonitorSchedulerProvider;
+        this.gxrcMonitorSchedulerProvider = gxrcMonitorSchedulerProvider;
+        this.commSyncServiceProvider = commSyncServiceProvider;
+        this.availabilityVerifyServiceProvider = availabilityVerifyServiceProvider;
+        this.onboardingTaskServiceProvider = onboardingTaskServiceProvider;
+        this.notificationRhythmServiceProvider = notificationRhythmServiceProvider;
         this.bossJobServiceProvider = bossJobServiceProvider;
         this.liepinJobServiceProvider = liepinJobServiceProvider;
         this.zhilianJobServiceProvider = zhilianJobServiceProvider;
@@ -177,6 +208,12 @@ public class BackupMigrationService {
         this.monitorCoordinatorProvider = null;
         this.aiQueueServiceProvider = null;
         this.soeMonitorSchedulerProvider = null;
+        this.wpinMonitorSchedulerProvider = null;
+        this.gxrcMonitorSchedulerProvider = null;
+        this.commSyncServiceProvider = null;
+        this.availabilityVerifyServiceProvider = null;
+        this.onboardingTaskServiceProvider = null;
+        this.notificationRhythmServiceProvider = null;
         this.bossJobServiceProvider = null;
         this.liepinJobServiceProvider = null;
         this.zhilianJobServiceProvider = null;
@@ -214,126 +251,155 @@ public class BackupMigrationService {
                 .intelImageFileCount(intelImages.size())
                 .totalEstimatedBytes(totalBytes)
                 .busyReason(resolveBusyReason())
+                .restartRequiredPending(restoreCompletedPendingRestart)
                 .recentRollbackBackups(listRecentRollbackBackups(backupDir))
                 .build();
     }
 
     /**
      * 导出完整迁徙包至临时 ZIP 文件（调用方流式输出后在 finally 中删除 {@link ExportedZip#tempFile()}）。
+     * 与恢复互斥，防止恢复执行期间或恢复待重启窗口导出半态数据。
      */
     public ExportedZip exportBackup(boolean includeSecrets) throws IOException {
-        Path stagingRoot = resolveStagingRoot();
-        Files.createDirectories(stagingRoot);
-        Path workDir = Files.createTempDirectory(stagingRoot, "export-");
-        Path outZip = Files.createTempFile(stagingRoot, "zeqi-export-", ".zip");
+        if (restoreCompletedPendingRestart) {
+            throw new BusyTaskException("数据已恢复完成，请先重启择栖应用刷新内存配置后再导出备份");
+        }
+        if (!restoreLock.tryLock()) {
+            throw new BusyTaskException("当前正在执行备份预检或数据恢复，请稍候再导出");
+        }
         try {
-            BackupManifest manifest = buildBackupBundleIntoZip(workDir, outZip, includeSecrets);
-            String ver = resolveCurrentVersion().replaceAll("[^0-9A-Za-z._-]", "_");
-            String ts = LocalDateTime.ofInstant(clock.instant(), ZoneId.systemDefault()).format(TS_FMT);
-            String suffix = includeSecrets ? "-with-secrets" : "";
-            String fileName = "zeqi-backup-v" + ver + "-" + ts + suffix + ".zip";
-            return new ExportedZip(outZip, fileName, Files.size(outZip), manifest);
-        } catch (IOException | RuntimeException e) {
-            Files.deleteIfExists(outZip);
-            throw e;
+            if (restoreCompletedPendingRestart) {
+                throw new BusyTaskException("数据已恢复完成，请先重启择栖应用刷新内存配置后再导出备份");
+            }
+            Path stagingRoot = resolveStagingRoot();
+            Files.createDirectories(stagingRoot);
+            Path workDir = Files.createTempDirectory(stagingRoot, "export-");
+            Path outZip = Files.createTempFile(stagingRoot, "zeqi-export-", ".zip");
+            try {
+                BackupManifest manifest = buildBackupBundleIntoZip(workDir, outZip, includeSecrets);
+                String ver = resolveCurrentVersion().replaceAll("[^0-9A-Za-z._-]", "_");
+                String ts = LocalDateTime.ofInstant(clock.instant(), ZoneId.systemDefault()).format(TS_FMT);
+                String suffix = includeSecrets ? "-with-secrets" : "";
+                String fileName = "zeqi-backup-v" + ver + "-" + ts + suffix + ".zip";
+                return new ExportedZip(outZip, fileName, Files.size(outZip), manifest);
+            } catch (IOException | RuntimeException e) {
+                Files.deleteIfExists(outZip);
+                throw e;
+            } finally {
+                deleteDirectoryQuietly(workDir);
+            }
         } finally {
-            deleteDirectoryQuietly(workDir);
+            restoreLock.unlock();
         }
     }
 
     /**
      * 第 1 步（只读预检）：接收上传的迁徙包 ZIP，完成防 Zip Slip 解压、SHA-256 全量校验与 SQLite 完整性校验。
+     * 与 {@link #applyRestore} 共享互斥锁，防止恢复执行中覆盖或删除正在使用的单槽位暂存目录。
      */
     public RestoreInspectDto inspectBackup(InputStream zipInputStream) throws IOException {
-        evictExpiredInspections();
-        Path stagingRoot = resolveStagingRoot();
-        Files.createDirectories(stagingRoot);
-
-        String token = UUID.randomUUID().toString().replace("-", "");
-        Path inspectDir = stagingRoot.resolve("inspect-" + token);
-        Files.createDirectories(inspectDir);
-        Path uploadedZip = inspectDir.resolve("upload.zip");
-        Path extractedDir = inspectDir.resolve("extracted");
-
+        if (restoreCompletedPendingRestart) {
+            throw new BusyTaskException("数据已恢复完成，请先重启择栖应用后再进行新的校验或恢复");
+        }
+        if (!restoreLock.tryLock()) {
+            throw new BusyTaskException("当前已有备份校验或数据恢复任务正在执行，请稍候再试");
+        }
         try {
-            copyBounded(zipInputStream, uploadedZip, MAX_UPLOAD_ZIP_BYTES);
-            ExtractedBundle bundle = BackupZipSupport.extractAndVerifyZip(uploadedZip, extractedDir);
-            // 上传原包已完成校验与解压，删除原 ZIP 降低磁盘占用
-            Files.deleteIfExists(uploadedZip);
+            if (restoreCompletedPendingRestart) {
+                throw new BusyTaskException("数据已恢复完成，请先重启择栖应用后再进行新的校验或恢复");
+            }
+            evictExpiredInspections();
+            Path stagingRoot = resolveStagingRoot();
+            Files.createDirectories(stagingRoot);
 
-            Path stagedDb = bundle.extractedFiles().get(BackupModels.DB_ENTRY);
-            TableRowSummary rowSummary = BackupDatabaseSanitizer.verifyDatabaseSnapshot(stagedDb);
+            String token = UUID.randomUUID().toString().replace("-", "");
+            Path inspectDir = stagingRoot.resolve("inspect-" + token);
+            Files.createDirectories(inspectDir);
+            Path uploadedZip = inspectDir.resolve("upload.zip");
+            Path extractedDir = inspectDir.resolve("extracted");
 
-            BackupManifest manifest = bundle.manifest();
-            String currentVer = resolveCurrentVersion();
-            String sourceVer = manifest.getAppVersion() != null && !manifest.getAppVersion().isBlank()
-                    ? UpdateModels.normalizeVersion(manifest.getAppVersion())
-                    : "unknown";
+            try {
+                copyBounded(zipInputStream, uploadedZip, MAX_UPLOAD_ZIP_BYTES);
+                ExtractedBundle bundle = BackupZipSupport.extractAndVerifyZip(uploadedZip, extractedDir);
+                // 上传原包已完成校验与解压，删除原 ZIP 降低磁盘占用
+                Files.deleteIfExists(uploadedZip);
 
-            boolean compatible = true;
-            String versionWarning = null;
-            List<String> warnings = new ArrayList<>();
-            if (UpdateModels.isValidVersion(sourceVer) && UpdateModels.isValidVersion(currentVer)) {
-                int cmp = UpdateModels.compareVersions(sourceVer, currentVer);
-                if (cmp > 0) {
-                    compatible = false;
-                    versionWarning = "该备份包来自更新版本（v" + sourceVer + "），高于当前版本（v" + currentVer
-                            + "），强行恢复可能存在字段差异，建议先升级择栖后再恢复。";
-                    warnings.add(versionWarning);
+                Path stagedDb = bundle.extractedFiles().get(BackupModels.DB_ENTRY);
+                TableRowSummary rowSummary = BackupDatabaseSanitizer.verifyDatabaseSnapshot(stagedDb);
+
+                BackupManifest manifest = bundle.manifest();
+                String currentVer = resolveCurrentVersion();
+                String sourceVer = manifest.getAppVersion() != null && !manifest.getAppVersion().isBlank()
+                        ? UpdateModels.normalizeVersion(manifest.getAppVersion())
+                        : "unknown";
+
+                boolean compatible = true;
+                String versionWarning = null;
+                List<String> warnings = new ArrayList<>();
+                if (UpdateModels.isValidVersion(sourceVer) && UpdateModels.isValidVersion(currentVer)) {
+                    int cmp = UpdateModels.compareVersions(sourceVer, currentVer);
+                    if (cmp > 0) {
+                        compatible = false;
+                        versionWarning = "该备份包来自更新版本（v" + sourceVer + "），高于当前版本（v" + currentVer
+                                + "），强行恢复可能存在字段差异，建议先升级择栖后再恢复。";
+                        warnings.add(versionWarning);
+                    }
                 }
-            }
-            if (!manifest.isIncludeSecrets()) {
-                warnings.add("该备份包为安全脱敏包：不含平台登录 Cookie、AI API Key 与消息推送密钥，恢复后需按需重新扫码登录及填写密钥。");
-            } else {
-                warnings.add("该备份包包含导出的 AI 与推送配置密钥（不含浏览器登录态），恢复后请妥善保管并及时清理本地备份文件。");
-            }
+                if (!manifest.isIncludeSecrets()) {
+                    warnings.add("该备份包为安全脱敏包：不含平台登录 Cookie、AI API Key、自定义请求头与消息推送密钥，恢复后需按需重新扫码登录及填写密钥。");
+                } else {
+                    warnings.add("该备份包包含导出的 AI 与推送配置密钥（不含浏览器登录态），恢复后请妥善保管并及时清理本地备份文件。");
+                }
 
-            int resumeCount = 0;
-            int bossResumeCount = 0;
-            int intelImageCount = 0;
-            long dbSizeBytes = Files.size(stagedDb);
-            for (String p : bundle.extractedFiles().keySet()) {
-                if (p.startsWith("resumes/")) resumeCount++;
-                else if (p.startsWith("boss/resume/")) bossResumeCount++;
-                else if (p.startsWith("intel-images/")) intelImageCount++;
+                int resumeCount = 0;
+                int bossResumeCount = 0;
+                int intelImageCount = 0;
+                long dbSizeBytes = Files.size(stagedDb);
+                for (String p : bundle.extractedFiles().keySet()) {
+                    if (p.startsWith("resumes/")) resumeCount++;
+                    else if (p.startsWith("boss/resume/")) bossResumeCount++;
+                    else if (p.startsWith("intel-images/")) intelImageCount++;
+                }
+
+                String busy = resolveBusyReason();
+                if (busy != null) {
+                    warnings.add("当前检测到后台任务正在运行：" + busy);
+                }
+
+                Instant now = clock.instant();
+                Instant expiresAt = now.plus(STAGED_INSPECTION_TTL);
+                replaceStagedInspection(new StagedInspection(token, inspectDir, bundle, rowSummary, now, expiresAt));
+
+                return RestoreInspectDto.builder()
+                        .success(true)
+                        .message("备份包完整性与数据库校验通过，请核对摘要后确认恢复。")
+                        .inspectToken(token)
+                        .expiresAt(expiresAt.toString())
+                        .schemaVersion(manifest.getSchemaVersion())
+                        .appVersion(sourceVer)
+                        .currentAppVersion(currentVer)
+                        .versionCompatible(compatible)
+                        .versionWarning(versionWarning)
+                        .exportedAt(manifest.getExportedAt())
+                        .sourceOs(manifest.getSourceOs())
+                        .sourceRunMode(manifest.getSourceRunMode())
+                        .includeSecrets(manifest.isIncludeSecrets())
+                        .fileCount(bundle.extractedFiles().size())
+                        .dbSizeBytes(dbSizeBytes)
+                        .resumeFileCount(resumeCount)
+                        .bossResumeFileCount(bossResumeCount)
+                        .intelImageFileCount(intelImageCount)
+                        .totalSizeBytes(bundle.totalBytes())
+                        .tableRowSummary(rowSummary)
+                        .busyReason(busy)
+                        .warnings(warnings)
+                        .build();
+            } catch (IOException | RuntimeException e) {
+                deleteDirectoryQuietly(inspectDir);
+                throw e;
             }
-
-            String busy = resolveBusyReason();
-            if (busy != null) {
-                warnings.add("当前检测到后台任务正在运行：" + busy);
-            }
-
-            Instant now = clock.instant();
-            Instant expiresAt = now.plus(STAGED_INSPECTION_TTL);
-            replaceStagedInspection(new StagedInspection(token, inspectDir, bundle, rowSummary, now, expiresAt));
-
-            return RestoreInspectDto.builder()
-                    .success(true)
-                    .message("备份包完整性与数据库校验通过，请核对摘要后确认恢复。")
-                    .inspectToken(token)
-                    .expiresAt(expiresAt.toString())
-                    .schemaVersion(manifest.getSchemaVersion())
-                    .appVersion(sourceVer)
-                    .currentAppVersion(currentVer)
-                    .versionCompatible(compatible)
-                    .versionWarning(versionWarning)
-                    .exportedAt(manifest.getExportedAt())
-                    .sourceOs(manifest.getSourceOs())
-                    .sourceRunMode(manifest.getSourceRunMode())
-                    .includeSecrets(manifest.isIncludeSecrets())
-                    .fileCount(bundle.extractedFiles().size())
-                    .dbSizeBytes(dbSizeBytes)
-                    .resumeFileCount(resumeCount)
-                    .bossResumeFileCount(bossResumeCount)
-                    .intelImageFileCount(intelImageCount)
-                    .totalSizeBytes(bundle.totalBytes())
-                    .tableRowSummary(rowSummary)
-                    .busyReason(busy)
-                    .warnings(warnings)
-                    .build();
-        } catch (IOException | RuntimeException e) {
-            deleteDirectoryQuietly(inspectDir);
-            throw e;
+        } finally {
+            restoreLock.unlock();
         }
     }
 
@@ -359,6 +425,9 @@ public class BackupMigrationService {
         Path rollbackTempDir = null;
 
         try {
+            if (restoreCompletedPendingRestart) {
+                throw new BusyTaskException("数据已恢复完成，当前后台任务已冻结，请先重启择栖应用后再操作");
+            }
             staged = getValidStagedInspection(inspectToken.trim());
             if (staged == null) {
                 throw new IllegalArgumentException("预检结果已过期或不存在，请重新选择备份包进行校验");
@@ -433,12 +502,16 @@ public class BackupMigrationService {
 
                 clearStagedInspectionIfMatches(staged.token());
                 keepFrozenAfterSuccess = true;
+                restoreCompletedPendingRestart = true;
 
                 String restoredVer = staged.bundle().manifest().getAppVersion();
                 boolean includeSecrets = staged.bundle().manifest().isIncludeSecrets();
                 String rollbackRelPath = formatRelativeToDataRoot(rollbackZip);
-                String msg = "数据恢复成功，已自动在 " + rollbackRelPath + " 留存恢复前的本机热备回滚副本，并已保持后台任务冻结以防内存旧配置写脏新库。"
-                        + "请立即重启择栖应用（Docker 请执行 docker compose restart），确保所有内存配置与定时计划完整刷新生效"
+                String restartGuide = runtimeProperties.getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.SERVER
+                        ? "请立即重启择栖服务（在 NAS / 容器管理面板点击重启，或执行 docker compose restart）"
+                        : "请立即关闭并重新打开择栖桌面应用";
+                String msg = "数据恢复成功，已自动留存恢复前的本机完整回滚副本，并已暂停后台任务防止旧内存配置写脏新库。"
+                        + restartGuide + "，确保所有配置与定时计划完整刷新生效"
                         + (includeSecrets ? "。" : "；由于该备份为安全脱敏包，重启后请按需重新扫码登录平台并填写 AI/推送密钥。");
 
                 log.info("迁徙包恢复完成: version={}, files={}, rollback={}",
@@ -457,21 +530,29 @@ public class BackupMigrationService {
                         .build();
             } catch (Exception restoreEx) {
                 log.error("恢复迁徙包过程中发生异常，正在自动回滚原库与原数据目录: {}", restoreEx.getMessage(), restoreEx);
-                rollbackDirectories(swappedOldDirs);
+                boolean dirsRolledBack = rollbackDirectories(swappedOldDirs);
+                boolean dbRolledBack = !dbRestored;
                 if (dbRestored) {
                     try {
+                        Runnable rbHook = this.beforeRollbackDbHookForTest;
+                        if (rbHook != null) {
+                            rbHook.run();
+                        }
                         restoreLiveDatabaseFromSnapshot(rollbackLiveDbSnapshot);
+                        dbRolledBack = true;
                         log.info("已成功将活跃 SQLite 数据库自动回滚至恢复前快照");
                     } catch (Exception rbEx) {
                         log.error("自动回滚数据库快照失败（请使用 {} 手动恢复）: {}", rollbackZip, rbEx.getMessage(), rbEx);
                         restoreEx.addSuppressed(rbEx);
                     }
                 }
-                throw new RestoreFailedAndRolledBackException(
-                        "恢复失败，已自动回滚保留原有数据（本机回滚副本：" + formatRelativeToDataRoot(rollbackZip)
-                                + "）。失败原因：" + restoreEx.getMessage(),
-                        restoreEx
-                );
+                boolean fullyRolledBack = dirsRolledBack && dbRolledBack;
+                String rollbackRelPath = formatRelativeToDataRoot(rollbackZip);
+                String errorMsg = fullyRolledBack
+                        ? "恢复失败，已自动回滚保留原有数据（本机回滚副本：" + rollbackRelPath + "）。失败原因：" + restoreEx.getMessage()
+                        : "恢复失败且自动回滚未能完整完成，请勿继续写入数据，立即使用恢复前自动留存的完整回滚副本（"
+                                + rollbackRelPath + "）手动恢复。失败原因：" + restoreEx.getMessage();
+                throw new RestoreFailedAndRolledBackException(errorMsg, restoreEx, fullyRolledBack);
             }
         } finally {
             deleteDirectoryQuietly(rollbackTempDir);
@@ -566,37 +647,50 @@ public class BackupMigrationService {
     }
 
     /**
-     * 使用 SQLite 在线备份 API（{@code restore from}）将校验通过的快照原子写回活跃数据库，
-     * 兼容 Windows / macOS / Linux 下开启 HikariCP 与 WAL 模式的实时文件锁场景。
+     * 通过 {@link SQLiteConnection#getDatabase()}{@code .restore(...)} 直接调用 SQLite 在线备份 API 将校验通过的快照原子写回活跃库：
+     * <ul>
+     *     <li>绕过 {@code ExtendedCommand$RestoreCommand} 按空白切分参数的正则限制，完美兼容 macOS {@code Application Support} 等含空格/中文路径；</li>
+     *     <li>显式指定 {@code sleepTimeMillis=100, nTimeouts=50, pagesPerStep=100} 锁等待策略，并持有 {@link ScoringWriteLock#LOCK} 防止并发写库冲突。</li>
+     * </ul>
      */
     private void restoreLiveDatabaseFromSnapshot(Path snapshotDb) throws IOException {
         if (!Files.isRegularFile(snapshotDb)) {
             throw new IOException("待恢复数据库快照不存在");
         }
-        evictIdlePoolConnections();
-        String sourcePath = snapshotDb.toAbsolutePath().normalize().toString().replace('\\', '/');
-        try (Connection conn = dataSource.getConnection()) {
-            try (Statement pragmaStmt = conn.createStatement()) {
-                pragmaStmt.execute("PRAGMA busy_timeout = 10000");
-            }
-            try (Statement stmt = conn.createStatement()) {
-                stmt.executeUpdate("restore from " + sourcePath);
-                try (ResultSet rs = stmt.executeQuery("PRAGMA integrity_check")) {
-                    if (!rs.next() || !"ok".equalsIgnoreCase(rs.getString(1))) {
-                        throw new IOException("恢复后数据库完整性校验失败");
+        ScoringWriteLock.LOCK.lock();
+        try {
+            evictIdlePoolConnections();
+            String sourcePath = snapshotDb.toAbsolutePath().normalize().toString().replace('\\', '/');
+            try (Connection conn = dataSource.getConnection()) {
+                try (Statement pragmaStmt = conn.createStatement()) {
+                    pragmaStmt.execute("PRAGMA busy_timeout = 10000");
+                }
+                SQLiteConnection sqliteConn = conn.unwrap(SQLiteConnection.class);
+                int rc = sqliteConn.getDatabase().restore("main", sourcePath, null, 100, 50, 100);
+                if (rc != SQLiteErrorCode.SQLITE_OK.code) {
+                    throw new IOException("SQLite 在线恢复返回非成功状态码（code=" + rc + "）");
+                }
+                try (Statement stmt = conn.createStatement()) {
+                    try (ResultSet rs = stmt.executeQuery("PRAGMA integrity_check")) {
+                        if (!rs.next() || !"ok".equalsIgnoreCase(rs.getString(1))) {
+                            throw new IOException("恢复后数据库完整性校验失败");
+                        }
+                    }
+                    try {
+                        stmt.execute("PRAGMA journal_mode = WAL");
+                        stmt.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+                    } catch (SQLException ignored) {
+                        // 某些只读/内存测试库可能忽略 WAL 设置
                     }
                 }
-                try {
-                    stmt.execute("PRAGMA journal_mode = WAL");
-                    stmt.execute("PRAGMA wal_checkpoint(TRUNCATE)");
-                } catch (SQLException ignored) {
-                    // 某些只读/内存测试库可能忽略 WAL 设置
-                }
+                ScoringWriteLock.markDataMutated();
+            } catch (SQLException e) {
+                throw new IOException("写回恢复数据库失败: " + e.getMessage(), e);
+            } finally {
+                evictIdlePoolConnections();
             }
-        } catch (SQLException e) {
-            throw new IOException("写回恢复数据库失败: " + e.getMessage(), e);
         } finally {
-            evictIdlePoolConnections();
+            ScoringWriteLock.LOCK.unlock();
         }
     }
 
@@ -658,22 +752,33 @@ public class BackupMigrationService {
         }
     }
 
-    private void rollbackDirectories(Map<Path, Path> swappedOldDirs) {
+    private boolean rollbackDirectories(Map<Path, Path> swappedOldDirs) {
+        boolean allSucceeded = true;
         for (Map.Entry<Path, Path> entry : swappedOldDirs.entrySet()) {
             Path targetDir = entry.getKey();
             Path oldBackupDir = entry.getValue();
             try {
                 deleteDirectoryQuietly(targetDir);
+                if (Files.exists(targetDir, LinkOption.NOFOLLOW_LINKS)) {
+                    log.error("回滚目录 {} 时未能清理残留目录", targetDir);
+                    allSucceeded = false;
+                    continue;
+                }
                 if (oldBackupDir != null && Files.exists(oldBackupDir, LinkOption.NOFOLLOW_LINKS)) {
                     Files.move(oldBackupDir, targetDir, StandardCopyOption.REPLACE_EXISTING);
                 }
             } catch (Exception e) {
                 log.error("回滚目录 {} 失败: {}", targetDir, e.getMessage());
+                allSucceeded = false;
             }
         }
+        return allSucceeded;
     }
 
     public String resolveBusyReason() {
+        if (restoreCompletedPendingRestart) {
+            return "数据已恢复完成，当前后台任务已冻结以保护新数据；请先重启择栖应用后再继续操作";
+        }
         if (busyReasonOverride != null) {
             return busyReasonOverride.get();
         }
@@ -688,6 +793,10 @@ public class BackupMigrationService {
         }
         SoeMonitorScheduler soe = soeMonitorSchedulerProvider != null ? soeMonitorSchedulerProvider.getIfAvailable() : null;
         if (soe != null && soe.isRunning()) return "央国企招聘巡检任务正在运行中，请先停止或等待完成后再恢复";
+        WpinMonitorScheduler wpin = wpinMonitorSchedulerProvider != null ? wpinMonitorSchedulerProvider.getIfAvailable() : null;
+        if (wpin != null && wpin.isRunning()) return "外聘网采集任务正在运行中，请先停止或等待完成后再恢复";
+        GxrcMonitorScheduler gxrc = gxrcMonitorSchedulerProvider != null ? gxrcMonitorSchedulerProvider.getIfAvailable() : null;
+        if (gxrc != null && gxrc.isRunning()) return "广西人才网采集任务正在运行中，请先停止或等待完成后再恢复";
         BossJobService boss = bossJobServiceProvider != null ? bossJobServiceProvider.getIfAvailable() : null;
         if (boss != null && boss.isRunning()) return "Boss 直聘采集任务正在运行中，请先停止或等待完成后再恢复";
         LiepinJobService liepin = liepinJobServiceProvider != null ? liepinJobServiceProvider.getIfAvailable() : null;
@@ -696,6 +805,37 @@ public class BackupMigrationService {
         if (zhilian != null && zhilian.isRunning()) return "智联招聘采集任务正在运行中，请先停止或等待完成后再恢复";
         Job51JobService job51 = job51JobServiceProvider != null ? job51JobServiceProvider.getIfAvailable() : null;
         if (job51 != null && job51.isRunning()) return "51job 采集任务正在运行中，请先停止或等待完成后再恢复";
+
+        PlatformCommSyncService commSync = commSyncServiceProvider != null ? commSyncServiceProvider.getIfAvailable() : null;
+        if (commSync != null && (commSync.isSyncRunning() || commSync.isDetailFetchRunning())) {
+            return "跨平台沟通记录或岗位详情补拉任务正在运行中，请等待完成后再恢复";
+        }
+        JobAvailabilityVerifyService verifyService = availabilityVerifyServiceProvider != null
+                ? availabilityVerifyServiceProvider.getIfAvailable()
+                : null;
+        if (verifyService != null && verifyService.hasRunningVerification()) {
+            return "岗位在招状态核验任务正在运行中，请等待完成或先停止后再恢复";
+        }
+        OnboardingTaskService onboarding = onboardingTaskServiceProvider != null
+                ? onboardingTaskServiceProvider.getIfAvailable()
+                : null;
+        if (onboarding != null) {
+            var snap = onboarding.getSnapshot();
+            if (snap != null) {
+                boolean resumeBusy = snap.resumeSyncs() != null
+                        && snap.resumeSyncs().values().stream().anyMatch(t -> t != null && t.running());
+                boolean smartFillBusy = snap.smartFill() != null && snap.smartFill().running();
+                if (resumeBusy || smartFillBusy) {
+                    return "简历同步或智能建轨分析任务正在运行中，请等待完成后再恢复";
+                }
+            }
+        }
+        NotificationRhythmService rhythm = notificationRhythmServiceProvider != null
+                ? notificationRhythmServiceProvider.getIfAvailable()
+                : null;
+        if (rhythm != null && rhythm.isDeliveryInFlight()) {
+            return "定时推送简报或平台告警正在发送汇总中，请稍候完成后再恢复";
+        }
 
         JobAnalysisQueueService aiQueue = aiQueueServiceProvider != null ? aiQueueServiceProvider.getIfAvailable() : null;
         if (aiQueue != null) {
@@ -712,7 +852,16 @@ public class BackupMigrationService {
         if (bp != null && bp.getVersion() != null && !bp.getVersion().isBlank()) {
             return UpdateModels.normalizeVersion(bp.getVersion());
         }
-        return UpdateModels.normalizeVersion(fallbackVersion);
+        if (fallbackVersion != null && !fallbackVersion.isBlank()) {
+            return UpdateModels.normalizeVersion(fallbackVersion);
+        }
+        String implVersion = BackupMigrationService.class.getPackage() != null
+                ? BackupMigrationService.class.getPackage().getImplementationVersion()
+                : null;
+        if (implVersion != null && !implVersion.isBlank()) {
+            return UpdateModels.normalizeVersion(implVersion);
+        }
+        return "unknown";
     }
 
     private Path resolveActiveDatabasePath() throws IOException {
@@ -970,8 +1119,15 @@ public class BackupMigrationService {
     }
 
     public static class RestoreFailedAndRolledBackException extends IOException {
-        public RestoreFailedAndRolledBackException(String message, Throwable cause) {
+        private final boolean rolledBack;
+
+        public RestoreFailedAndRolledBackException(String message, Throwable cause, boolean rolledBack) {
             super(message, cause);
+            this.rolledBack = rolledBack;
+        }
+
+        public boolean isRolledBack() {
+            return rolledBack;
         }
     }
 }
