@@ -1004,6 +1004,149 @@ class BackupMigrationServiceTest {
         verify(uncommittedResp).resetBuffer();
     }
 
+    @Test
+    void exportToleratesPreExistingResumeDriftAndRestoresCleanlyUnderSpaceChinesePathWhileAbortingConcurrentChange(
+            @TempDir Path tempDir
+    ) throws Exception {
+        Path sourceRoot = tempDir.resolve("Application Support").resolve("ZeQi 导出源目录");
+        Path targetRoot = tempDir.resolve("Application Support").resolve("ZeQi 恢复目标目录");
+        byte[] exportedZipBytes;
+
+        try (HikariDataSource ds = createSeededWalDataSource(sourceRoot)) {
+            seedSampleAssetsAndSensitiveFiles(sourceRoot);
+            Path resumeFile = sourceRoot.resolve("resumes").resolve("master.pdf");
+            String actualDiskSha = BackupZipSupport.sha256Hex(resumeFile);
+            String staleSha = "a".repeat(64);
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.execute("ALTER TABLE user_resume ADD COLUMN relative_path TEXT");
+                s.execute("ALTER TABLE user_resume ADD COLUMN file_sha256 TEXT");
+                // 历史/刚发生的静止漂移（无 2 分钟冷却锁死：即使文件时间戳就是当前时刻也应立即可导出）
+                s.executeUpdate("UPDATE user_resume SET relative_path = 'master.pdf', file_sha256 = '" + staleSha + "'");
+                // 历史缺件：库内仍登记但磁盘原件早已不存在
+                s.executeUpdate("INSERT INTO user_resume (title, relative_path, file_sha256) VALUES ('已删原件', '42/source.md', '"
+                        + "b".repeat(64) + "')");
+            }
+
+            BackupMigrationService service = new BackupMigrationService(
+                    runtimeProps(sourceRoot, "server"), ds, "1.2.11", Clock.systemUTC(), () -> null);
+
+            BackupMigrationService.ExportedZip exported = service.exportBackup(false);
+            exportedZipBytes = Files.readAllBytes(exported.tempFile());
+            assertTrue(exportedZipBytes.length > 0, "导出前已静止存在的漂移/缺件不得阻断导出");
+            Files.deleteIfExists(exported.tempFile());
+
+            // 导出窗口内并发替换原件——即使攻击者/工具故意把 mtime 伪造回 2 小时前，SHA-256 基线对比仍必须精准拦截
+            service.afterDbSnapshotBeforePackHookForTest = () -> {
+                try {
+                    Files.writeString(resumeFile, "REPLACED_DURING_EXPORT_WITH_OLD_MTIME", StandardCharsets.UTF_8);
+                    Files.setLastModifiedTime(resumeFile, java.nio.file.attribute.FileTime.fromMillis(
+                            System.currentTimeMillis() - Duration.ofHours(2).toMillis()));
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            };
+            assertThrows(BackupMigrationService.BusyTaskException.class, () -> service.exportBackup(false));
+
+            // 导出窗口内并发删除拍快照前仍存在的原件同样必须中止
+            Files.writeString(resumeFile, "PDF_MASTER_RESUME_BYTES", StandardCharsets.UTF_8);
+            assertEquals(actualDiskSha, BackupZipSupport.sha256Hex(resumeFile));
+            service.afterDbSnapshotBeforePackHookForTest = () -> {
+                try {
+                    Files.deleteIfExists(resumeFile);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            };
+            assertThrows(BackupMigrationService.BusyTaskException.class, () -> service.exportBackup(false));
+            service.afterDbSnapshotBeforePackHookForTest = null;
+        }
+
+        // 含空格与中文路径下的预检 + 恢复全链路校验
+        try (HikariDataSource targetDs = createSeededWalDataSource(targetRoot)) {
+            BackupMigrationService targetService = new BackupMigrationService(
+                    runtimeProps(targetRoot, "server"), targetDs, "1.2.11", Clock.systemUTC(), () -> null);
+            RestoreInspectDto inspected = targetService.inspectBackup(new ByteArrayInputStream(exportedZipBytes));
+            assertTrue(inspected.isSuccess());
+            assertEquals(2L, inspected.getTableRowSummary().getResumesCount());
+
+            RestoreApplyDto applied = targetService.applyRestore(inspected.getInspectToken());
+            assertTrue(applied.isSuccess());
+            assertEquals("PDF_MASTER_RESUME_BYTES",
+                    Files.readString(targetRoot.resolve("resumes").resolve("master.pdf"), StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void ioErrorBeforeFirstStreamedByteOverwritesZipHeadersWithCleanJsonErrorInMockMvc(@TempDir Path tempDir) throws Exception {
+        // 模拟 exportBackup 返回后、StreamingResponseBody 后台线程打开文件前临时 ZIP 已被外部清理
+        Path vanishedZip = tempDir.resolve("vanished-before-stream.zip");
+        long staleZipSize = 4096L;
+        BackupManifest manifest = BackupManifest.builder()
+                .schemaVersion(BackupModels.SUPPORTED_SCHEMA_VERSION)
+                .appVersion("1.2.11")
+                .files(List.of(ManifestFileEntry.builder().path(BackupModels.DB_ENTRY).size(1024L).sha256("0".repeat(64)).build()))
+                .build();
+        BackupMigrationService serviceMock = mock(BackupMigrationService.class);
+        when(serviceMock.exportBackup(false)).thenReturn(
+                new BackupMigrationService.ExportedZip(vanishedZip, "zeqi-backup-v1.2.11.zip", staleZipSize, manifest));
+
+        BackupMigrationController controller = new BackupMigrationController(serviceMock);
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller)
+                .addFilter((req, res, chain) -> {
+                    ((jakarta.servlet.http.HttpServletResponse) res).setHeader("Access-Control-Allow-Origin", "http://127.0.0.1:3000");
+                    chain.doFilter(req, res);
+                })
+                .build();
+
+        MvcResult asyncStart = mockMvc.perform(post("/api/backup/export")
+                        .header(AuthLockService.CSRF_HEADER_NAME, AuthLockService.CSRF_HEADER_VALUE)
+                        .with(r -> {
+                            r.setServerName("127.0.0.1");
+                            r.setRemoteAddr("127.0.0.1");
+                            return r;
+                        }))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+
+        // 1. 验证真实 Servlet 容器（如 Tomcat AsyncContext.dispatch 复用同一未提交 Response 实例）下的残留 ZIP 头覆盖
+        var initialContainerResp = asyncStart.getResponse();
+        assertEquals("application/zip", initialContainerResp.getContentType());
+        assertEquals(staleZipSize, initialContainerResp.getContentLengthLong());
+        assertTrue(String.valueOf(initialContainerResp.getHeader(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION))
+                .startsWith("attachment"));
+
+        var directErr = controller.handleIoError(new IOException("temp zip vanished"), initialContainerResp);
+        assertNotNull(directErr);
+        assertEquals(500, directErr.getStatusCode().value());
+        assertTrue(initialContainerResp.getContentType().startsWith("application/json"),
+                "复用同一未提交 Response 时必须将 Content-Type 从 application/zip 覆盖为 application/json");
+        assertEquals("inline", initialContainerResp.getHeader(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION),
+                "复用同一未提交 Response 时必须将 attachment 下载头覆盖为 inline");
+        assertEquals(directErr.getBody().length, initialContainerResp.getContentLengthLong(),
+                "复用同一未提交 Response 时必须将旧 ZIP Content-Length 覆盖为精确 JSON 字节数");
+        assertEquals("http://127.0.0.1:3000", initialContainerResp.getHeader("Access-Control-Allow-Origin"),
+                "不得误清前置过滤器写入的 CORS 响应头");
+
+        // 2. 验证完整 Spring MVC WebAsyncManager -> asyncDispatch -> @ExceptionHandler(IOException) 链路
+        MvcResult finished = mockMvc.perform(asyncDispatch(asyncStart))
+                .andExpect(status().isInternalServerError())
+                .andReturn();
+
+        var httpResp = finished.getResponse();
+        byte[] errBytes = httpResp.getContentAsByteArray();
+        assertTrue(httpResp.getContentType() != null && httpResp.getContentType().startsWith("application/json"),
+                "异步分发错误响应必须为 application/json，实际: " + httpResp.getContentType());
+        String finalDisp = httpResp.getHeader(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION);
+        assertTrue(finalDisp == null || !finalDisp.toLowerCase().contains("attachment"),
+                "异步分发错误响应不得携带 attachment 下载头");
+        assertEquals(errBytes.length, httpResp.getContentLengthLong(),
+                "Content-Length 必须精确匹配 JSON 报错体字节数，不得残留 ZIP 大小或非法 -1");
+        assertEquals("http://127.0.0.1:3000", httpResp.getHeader("Access-Control-Allow-Origin"),
+                "不得误清前置过滤器写入的 CORS 响应头");
+        Map<?, ?> parsed = new ObjectMapper().readValue(errBytes, Map.class);
+        assertEquals(Boolean.FALSE, parsed.get("success"));
+    }
+
     private static ZeQiRuntimeProperties runtimeProps(Path dataRoot, String runMode) {
         ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
         props.setRunMode(runMode);

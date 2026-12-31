@@ -199,3 +199,17 @@ test('cancelBackupInspection distinguishes cleared, busy and error outcomes (R3)
   mode = 'error'
   assert.equal(await mod.cancelBackupInspection('tok-cancel-3'), 'error')
 })
+
+test('BackupMigrationCard wraps every rendered rollbackIncompleteBackupPath in privacy-mask-strong', () => {
+  const cardSource = readFileSync(
+    new URL('../app/env-config/components/BackupMigrationCard.tsx', import.meta.url),
+    'utf8'
+  )
+  assert.equal(
+    cardSource.includes('${overview?.rollbackIncompleteBackupPath'),
+    false,
+    'rollbackIncompleteBackupPath must not be interpolated into an unmasked template string'
+  )
+  const maskMatches = cardSource.match(/privacy-mask-strong[^>]*>\s*\{overview(?:\?)?\.rollbackIncompleteBackupPath/g) || []
+  assert.equal(maskMatches.length, 2, 'both alert banner and self-recovery confirm dialog must mask rollback path')
+})

@@ -514,7 +514,7 @@ public class BackupMigrationService {
                 rollbackFileName = ROLLBACK_PREFIX + ts + "-" + UUID.randomUUID().toString().substring(0, 8) + ".zip";
                 rollbackZip = backupsDir.resolve(rollbackFileName);
                 rollbackTempZip = backupsDir.resolve("." + rollbackFileName + ".tmp");
-                buildBackupBundleIntoZipWithSnapshot(rollbackLiveDbSnapshot, rollbackTempDir, rollbackTempZip, true, true, false);
+                buildBackupBundleIntoZipWithSnapshot(rollbackLiveDbSnapshot, rollbackTempDir, rollbackTempZip, true, true, null);
                 moveReplacingAtomically(rollbackTempZip, rollbackZip);
                 rollbackTempZip = null;
                 rotateRollbackBackups(backupsDir);
@@ -709,14 +709,38 @@ public class BackupMigrationService {
         return monitorCoordinatorProvider != null ? monitorCoordinatorProvider.getIfAvailable() : null;
     }
 
+    /**
+     * 导出拍快照前的简历目录 SHA-256 基线：用于精确区分「导出窗口内并发替换/新增/删除」（必须中止）与
+     * 「导出前就已静止存在的历史漂移或缺件」（如复制简历时原件缺失回退写入的 source.md、用户曾手动删除的原件），
+     * 既不在刚发生漂移后误拦导出，也不被保留旧文件修改时间的并发替换绕过。
+     */
+    private record ResumeConsistencyBaseline(Map<String, String> preSnapshotHashesByZipPath) {}
+
+    private ResumeConsistencyBaseline captureResumeConsistencyBaseline() throws IOException {
+        Map<String, String> hashes = new HashMap<>();
+        for (StagedSourceFile f : BackupZipSupport.collectDirectoryFiles(runtimeProperties.resolveResumeDir(), "resumes")) {
+            try {
+                hashes.put(f.zipPath(), BackupZipSupport.sha256Hex(f.sourceFile()).toLowerCase(Locale.ROOT));
+            } catch (java.nio.file.NoSuchFileException e) {
+                throw new BusyTaskException("导出期间检测到简历原件发生变更（" + f.zipPath()
+                        + " 在采集基线时被移除），已中止本次导出以确保一致性，请稍后重试");
+            }
+        }
+        return new ResumeConsistencyBaseline(hashes);
+    }
+
     private BackupManifest buildBackupBundleIntoZip(Path workDir, Path outputZip, boolean includeSecrets) throws IOException {
+        ResumeConsistencyBaseline baseline = captureResumeConsistencyBaseline();
+        // 排空采样前已落盘但尚未提交 SQLite 事务的简历写锁，确保其新摘要已进入快照库（锁内无 I/O，零长耗时阻塞）
+        ScoringWriteLock.LOCK.lock();
+        ScoringWriteLock.LOCK.unlock();
         Path rawSnapshot = workDir.resolve("zeqi-snapshot.db");
         snapshotLiveDatabase(rawSnapshot);
         Runnable hook = this.afterDbSnapshotBeforePackHookForTest;
         if (hook != null) {
             hook.run();
         }
-        return buildBackupBundleIntoZipWithSnapshot(rawSnapshot, workDir, outputZip, includeSecrets, false, true);
+        return buildBackupBundleIntoZipWithSnapshot(rawSnapshot, workDir, outputZip, includeSecrets, false, baseline);
     }
 
     private BackupManifest buildBackupBundleIntoZipWithSnapshot(
@@ -725,8 +749,9 @@ public class BackupMigrationService {
             Path outputZip,
             boolean includeSecrets,
             boolean preserveMachineLocalPaths,
-            boolean verifyResumeConsistency
+            ResumeConsistencyBaseline resumeBaseline
     ) throws IOException {
+        boolean verifyResumeConsistency = resumeBaseline != null;
         Path dbCopyForPack = workDir.resolve("pack-zeqi.db");
         Files.copy(rawSnapshot, dbCopyForPack, StandardCopyOption.REPLACE_EXISTING);
 
@@ -767,13 +792,23 @@ public class BackupMigrationService {
                     }
                 }
             }
+            int preExistingDrift = 0;
             for (Map.Entry<String, String> expected : expectedResumeHashes.entrySet()) {
-                String actual = packedHashes.get(expected.getKey());
+                String zipPath = expected.getKey();
+                String actual = packedHashes.get(zipPath);
                 if (actual == null || !expected.getValue().equals(actual)) {
+                    String preSha = resumeBaseline.preSnapshotHashesByZipPath().get(zipPath);
+                    if (java.util.Objects.equals(preSha, actual)) {
+                        preExistingDrift++;
+                        continue;
+                    }
                     Files.deleteIfExists(outputZip);
-                    throw new BusyTaskException("导出期间检测到简历原件发生变更（" + expected.getKey()
+                    throw new BusyTaskException("导出期间检测到简历原件发生变更（" + zipPath
                             + " 与数据库快照摘要不一致），已中止本次导出以确保一致性，请稍后重试");
                 }
+            }
+            if (preExistingDrift > 0) {
+                log.warn("导出备份时发现 {} 份简历原件在导出前就已缺失或与库内摘要不一致（非导出期间改动），已按磁盘现状打包", preExistingDrift);
             }
         }
         return written;

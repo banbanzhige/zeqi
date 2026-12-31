@@ -1,5 +1,7 @@
 package com.zeqi.application.backup;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.backup.BackupModels.BackupOverviewDto;
 import com.zeqi.application.backup.BackupModels.RestoreApplyDto;
 import com.zeqi.application.backup.BackupModels.RestoreInspectDto;
@@ -46,6 +48,7 @@ import java.util.Map;
 public class BackupMigrationController {
 
     private static final String ACCESS_DENIED_MSG = "数据备份与恢复仅允许本机或已通过访问密码锁解锁的会话访问";
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
 
     private final BackupMigrationService backupService;
 
@@ -227,23 +230,39 @@ public class BackupMigrationController {
     }
 
     @ExceptionHandler(IOException.class)
-    public ResponseEntity<Map<String, Object>> handleIoError(IOException e, HttpServletResponse response) {
+    public ResponseEntity<byte[]> handleIoError(IOException e, HttpServletResponse response) {
         if ((response != null && response.isCommitted())
                 || e instanceof org.springframework.web.context.request.async.AsyncRequestNotUsableException) {
             log.debug("备份流式响应在传输期间中止（忽略 JSON 报错回写）: {}", e.getMessage());
             return null;
         }
-        if (response != null) {
-            response.resetBuffer();
-        }
         log.warn("备份与恢复 I/O 失败: {}", e.getMessage());
         Map<String, Object> err = new LinkedHashMap<>();
         err.put("success", false);
         err.put("message", (e.getMessage() != null && !e.getMessage().isBlank()) ? e.getMessage() : "备份或恢复处理失败");
+        byte[] body;
+        try {
+            body = JSON_MAPPER.writeValueAsBytes(err);
+        } catch (JsonProcessingException ex) {
+            body = "{\"success\":false,\"message\":\"备份或恢复处理失败\"}".getBytes(StandardCharsets.UTF_8);
+        }
+        if (response != null) {
+            response.resetBuffer();
+            // 流式导出在写出首字节前失败时，Spring 已把 ZIP 的 Content-Type / Content-Length / Content-Disposition
+            // 写入未提交的响应；resetBuffer() 不会回退响应头，而 reset() 会误清过滤器已写入的 CORS / 安全响应头。
+            // 此处按实际 JSON 字节长度与类型显式覆盖，杜绝残留附件头、application/zip 类型或旧长度声明。
+            if (response.containsHeader(HttpHeaders.CONTENT_DISPOSITION)) {
+                response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "inline");
+            }
+            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+            response.setContentLengthLong(body.length);
+        }
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                 .contentType(MediaType.APPLICATION_JSON)
+                .contentLength(body.length)
                 .cacheControl(CacheControl.noStore())
-                .body(err);
+                .body(body);
     }
 
     static final class SameOriginHeaderRequiredException extends RuntimeException {
