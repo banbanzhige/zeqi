@@ -1,5 +1,5 @@
 {
-  "catalogVersion": "2026.12.2",
+  "catalogVersion": "2026.12.3",
   "sources": [
     {
       "id": "iguopin_cujiuye",
@@ -528,6 +528,96 @@
       "autoEnableByProvince": false,
       "supportsKeywordQuery": false,
       "description": "湖北文旅集团官网公示公告专栏，含集团及所属企业公开招聘公告"
+    },
+    {
+      "id": "jiangxi_jxcc_recruit",
+      "name": "江西铜业集团 · 招聘公告",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "江西铜业集团有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "有色金属",
+      "province": "江西",
+      "officialDomain": "www.jxcc.com",
+      "homeUrl": "https://www.jxcc.com/join/recruitmentAnnouncement.html",
+      "listUrl": "https://www.jxcc.com/join/recruitmentAnnouncement.html",
+      "defaultEnabled": false,
+      "autoEnableByProvince": false,
+      "supportsKeywordQuery": false,
+      "description": "江铜集团官网全球招募-招聘公告专栏，含集团及所属企业校招社招公告"
+    },
+    {
+      "id": "jiangxi_jxrag_recruit",
+      "name": "江西铁航集团 · 招聘专区",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "江西省铁路航空投资集团有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "铁路航空投资",
+      "province": "江西",
+      "officialDomain": "www.jxrag.com.cn",
+      "homeUrl": "https://www.jxrag.com.cn/1836239160690888706/category.shtml",
+      "listUrl": "https://www.jxrag.com.cn/1836239160690888706/category.shtml",
+      "defaultEnabled": false,
+      "autoEnableByProvince": false,
+      "supportsKeywordQuery": false,
+      "description": "江西铁航集团官网招聘专区，含集团及所属企业校招社招公告"
+    },
+    {
+      "id": "jiangxi_jxgsgl_recruit",
+      "name": "江西交投集团 · 加入我们",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "江西省交通投资集团有限责任公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "高速公路与交通投资",
+      "province": "江西",
+      "officialDomain": "www.jxgsgl.com",
+      "homeUrl": "https://www.jxgsgl.com/id_zpzl202405171645523566/column.shtml",
+      "listUrl": "https://www.jxgsgl.com/id_zpzl202405171645523566/column.shtml",
+      "defaultEnabled": false,
+      "autoEnableByProvince": false,
+      "supportsKeywordQuery": false,
+      "description": "江西交投集团官网加入我们-招聘专栏，含集团校招社招与博士引进公告"
+    },
+    {
+      "id": "jiangxi_cjic_recruit",
+      "name": "中国江西国际 · 公告信息",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "中国江西国际经济技术合作有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "国际工程承包",
+      "province": "江西",
+      "officialDomain": "www.cjic.cn",
+      "homeUrl": "https://www.cjic.cn/public.jhtml",
+      "listUrl": "https://www.cjic.cn/public.jhtml",
+      "defaultEnabled": false,
+      "autoEnableByProvince": false,
+      "supportsKeywordQuery": false,
+      "description": "江西国际公司官网公告信息专栏，含公司及所属企业公开招聘公告"
+    },
+    {
+      "id": "jiangxi_wnq_recruit",
+      "name": "江西万年青水泥 · 招聘信息",
+      "engine": "HTML_NOTICE",
+      "tier": "L4_OFFICIAL_NOTICE",
+      "groupName": "江西万年青水泥股份有限公司",
+      "companyNature": "省属国企",
+      "companyTier": "PROVINCIAL_SOE",
+      "industry": "水泥建材",
+      "province": "江西",
+      "officialDomain": "www.wnq.com.cn",
+      "homeUrl": "https://www.wnq.com.cn/news/38/",
+      "listUrl": "https://www.wnq.com.cn/news/38/",
+      "defaultEnabled": false,
+      "autoEnableByProvince": false,
+      "supportsKeywordQuery": false,
+      "description": "江西万年青水泥官网招聘信息专栏，含江西省建材集团及所属企业校招社招公告"
     }
   ],
   "officialPortals": [
@@ -656,6 +746,24 @@
       "officialDomain": "www.jobhb.com",
       "url": "https://www.jobhb.com/",
       "note": "湖北省人才发展集团旗下官方人才平台，省属国企与事业单位招聘公告及考试报名常用发布渠道，站点为前端渲染应用，请直达官网查看"
+    },
+    {
+      "id": "portal_jiangxi_gzw_rczp",
+      "name": "江西省国资委人才招聘",
+      "groupName": "江西省国有资产监督管理委员会",
+      "industry": "省级国资招聘专栏",
+      "officialDomain": "gzw.jiangxi.gov.cn",
+      "url": "https://gzw.jiangxi.gov.cn/jxsgzw/rczp/",
+      "note": "江西省国资委官网人才招聘专栏，汇总省属及市属国企招聘公告，列表为前端模板渲染，请直达官网查看"
+    },
+    {
+      "id": "portal_jxrcfw",
+      "name": "江西人才服务网",
+      "groupName": "江西省人才发展集团",
+      "industry": "省级人才平台",
+      "officialDomain": "www.jxrcfw.com",
+      "url": "https://www.jxrcfw.com/exam/list",
+      "note": "江西省人才发展集团官方网络平台，省属国企招聘公告与考试报名常用发布渠道，站点为前端渲染应用，请直达官网查看"
     }
   ],
   "calendarMilestones": [
