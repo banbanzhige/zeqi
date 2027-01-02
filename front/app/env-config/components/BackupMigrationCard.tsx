@@ -646,7 +646,13 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
         description={
           inspected
             ? rollbackIncomplete
-              ? `将使用备份包（v${inspected.appVersion}，共 ${inspected.fileCount} 项文件，含 ${inspected.tableRowSummary.jobsCount} 条岗位与 ${inspected.tableRowSummary.resumesCount} 份简历档案）执行自救恢复，覆盖当前处于不完整状态的本地数据库与附件目录。本次自救会继续保护最初留存的完好回滚副本（${overview?.rollbackIncompleteBackupPath || 'backups/'}），不会生成新的正式回滚包。`
+              ? (
+                <>
+                  {`将使用备份包（v${inspected.appVersion}，共 ${inspected.fileCount} 项文件，含 ${inspected.tableRowSummary.jobsCount} 条岗位与 ${inspected.tableRowSummary.resumesCount} 份简历档案）执行自救恢复，覆盖当前处于不完整状态的本地数据库与附件目录。本次自救会继续保护最初留存的完好回滚副本（`}
+                  <code className="font-mono privacy-mask-strong">{overview?.rollbackIncompleteBackupPath || 'backups/'}</code>
+                  {'），不会生成新的正式回滚包。'}
+                </>
+              )
               : `将使用备份包（v${inspected.appVersion}，共 ${inspected.fileCount} 项文件，含 ${inspected.tableRowSummary.jobsCount} 条岗位与 ${inspected.tableRowSummary.resumesCount} 份简历档案）覆盖当前本地数据库与附件目录。执行前系统会自动在 backups/ 目录留存当前完整数据回滚副本，若发生异常将自动回滚不损原库。`
             : '确认从已校验的备份包恢复数据？'
         }
