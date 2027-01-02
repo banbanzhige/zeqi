@@ -326,6 +326,59 @@ class SkillCatalogServiceTest {
     }
 
     @Test
+    void medicalHealthEntriesExtractFromMixedChineseEnglishClinicalJd() {
+        var byKey = CrossIndustrySkillCatalog.builtinByKey();
+        for (String key : List.of("builtin:med_lab", "builtin:med_pharmacist", "builtin:med_drg",
+                "builtin:med_public_health", "builtin:med_dental", "builtin:med_tcm",
+                "builtin:med_psych", "builtin:med_records", "builtin:med_imaging",
+                "builtin:med_anesthesia")) {
+            var def = byKey.get(key);
+            assertNotNull(def, "缺少新增词条: " + key);
+            assertEquals(CrossIndustrySkillCatalog.CAT_MEDICAL_HEALTH, def.category(),
+                    key + " 分类归属不正确");
+        }
+
+        List<String> extracted = CrossIndustrySkillCatalog.extractSkillsFromText(
+                "医学检验科招聘检验技师，熟悉临床检验流程，medical laboratory 经验优先；"
+                        + "临床药师负责临床药学与药事管理，做处方审核，clinical pharmacist；"
+                        + "医保支付岗熟悉医保结算与医保审核，了解 drg付费、dip医保与 drg/dip 分组规则；"
+                        + "公共卫生方向在疾控中心做流行病学调查，public health 背景；"
+                        + "口腔医学岗位招口腔医师与口腔技师，熟悉义齿加工，dental technician；"
+                        + "中医针灸推拿招针灸师与推拿师，acupuncture 经验；"
+                        + "心理咨询师提供心理治疗服务，psychological counseling / psychotherapy；"
+                        + "病案管理负责病案编码与电子病历质控，熟悉 icd编码，electronic medical record；"
+                        + "医学影像技术招放射技师与影像技师，熟悉 ct操作与核磁共振，medical imaging；"
+                        + "麻醉科招麻醉医师，急诊重症与重症医学方向，icu护理经验，anesthesiology / critical care。", 30);
+        for (String canonical : List.of("医学检验/检验技师", "临床药师/药事管理", "医保支付/DRG分组",
+                "公共卫生/疾控", "口腔医学/口腔技师", "中医针灸推拿", "心理咨询/心理治疗",
+                "病案管理/电子病历", "医学影像技术", "麻醉/急诊重症")) {
+            assertTrue(extracted.contains(canonical), canonical + " 应被正向命中: " + extracted);
+        }
+    }
+
+    @Test
+    void itManufacturingAndGenericJdsDoNotHitMedicalHealthEntries() {
+        List<String> medicalEntries = List.of("医学检验/检验技师", "临床药师/药事管理", "医保支付/DRG分组",
+                "公共卫生/疾控", "口腔医学/口腔技师", "中医针灸推拿", "心理咨询/心理治疗",
+                "病案管理/电子病历", "医学影像技术", "麻醉/急诊重症");
+        List<String> unrelatedJds = List.of(
+                "电子制造产线熟悉 DIP 封装与 DIP 插件工艺，负责来料检验与面料检验，"
+                        + "跟踪 Cycle Time CT 与产线节拍，手机影像模组测试经验优先。",
+                "Backend engineer: build data pipelines on AWS EMR, apply DIP dependency inversion, "
+                        + "integrate ICU4J and ICU internationalization components, document the icd interface "
+                        + "spec, and review his pull requests for the imaging pipeline.",
+                "通用文案岗位要求良好心理素质与沟通能力，负责口腔咨询接待与客户回访，"
+                        + "持有执业药师证书者优先，日常做数据整理与报表维护。");
+        for (String jd : unrelatedJds) {
+            List<String> extracted = CrossIndustrySkillCatalog.extractSkillsFromText(jd, 30);
+            for (String canonical : medicalEntries) {
+                assertFalse(extracted.contains(canonical),
+                        "IT/电子制造/通用文案 JD 不应误伤医疗词条 " + canonical + ": " + extracted);
+            }
+        }
+    }
+
+    @Test
     void englishAliasesStayInsideTheIndustryContextThatJustifiesThem() {
         String languageJd = "responsibilities: ielts 6.5+ or toefl 95+, worked as a backend engineer at a saas company";
         assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill(languageJd, "英语/外语能力"),
