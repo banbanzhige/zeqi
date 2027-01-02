@@ -2541,6 +2541,9 @@ public class UserResumeService {
 
                     String newRelPath = entity.getId() + "/source." + (src.getFileExt() != null ? src.getFileExt() : "md");
                     String newImgRelPath = null;
+                    String finalFileExt = src.getFileExt();
+                    Long finalFileSize = src.getFileSize();
+                    String finalFileSha256 = entity.getFileSha256();
                     try {
                         Path dir = resolveSafePath(storageDir, String.valueOf(entity.getId()));
                         Files.createDirectories(dir);
@@ -2548,9 +2551,13 @@ public class UserResumeService {
                             Files.copy(srcFile, resolveSafePath(storageDir, newRelPath), StandardCopyOption.REPLACE_EXISTING);
                         } else {
                             String fallbackText = src.getStructuredMarkdown() != null ? src.getStructuredMarkdown() : "";
+                            byte[] fallbackBytes = fallbackText.getBytes(StandardCharsets.UTF_8);
                             Path dst = resolveSafePath(storageDir, entity.getId() + "/source.md");
-                            Files.writeString(dst, fallbackText, StandardCharsets.UTF_8);
+                            Files.write(dst, fallbackBytes);
                             newRelPath = entity.getId() + "/source.md";
+                            finalFileExt = "md";
+                            finalFileSize = (long) fallbackBytes.length;
+                            finalFileSha256 = computeSha256Bytes(fallbackBytes);
                         }
                         if (!tailored && srcImage != null && Files.isRegularFile(srcImage)) {
                             String imgExt = extractLowerExtension(srcImage.getFileName().toString());
@@ -2567,9 +2574,15 @@ public class UserResumeService {
                     patch.setId(entity.getId());
                     patch.setRelativePath(newRelPath);
                     patch.setImageRelativePath(newImgRelPath);
+                    patch.setFileExt(finalFileExt);
+                    patch.setFileSize(finalFileSize);
+                    patch.setFileSha256(finalFileSha256);
                     userResumeMapper.updateById(patch);
                     entity.setRelativePath(newRelPath);
                     entity.setImageRelativePath(newImgRelPath);
+                    entity.setFileExt(finalFileExt);
+                    entity.setFileSize(finalFileSize);
+                    entity.setFileSha256(finalFileSha256);
                     return entity;
                 }
         );

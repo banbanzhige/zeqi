@@ -1068,6 +1068,8 @@ class BackupMigrationServiceTest {
             RestoreInspectDto inspected = targetService.inspectBackup(new ByteArrayInputStream(exportedZipBytes));
             assertTrue(inspected.isSuccess());
             assertEquals(2L, inspected.getTableRowSummary().getResumesCount());
+            assertTrue(inspected.getWarnings().stream().anyMatch(w -> w.contains("1 份简历未附带本地原件文件")),
+                    "恢复预检应仅提示真正缺件的 1 份简历，不误报原件仍在磁盘的摘要漂移: " + inspected.getWarnings());
 
             RestoreApplyDto applied = targetService.applyRestore(inspected.getInspectToken());
             assertTrue(applied.isSuccess());

@@ -269,6 +269,52 @@ class SoeCollectorRegressionTest {
     }
 
     @Test
+    void noticeCardStripsHtmlCommentsAndCollectorRejectsHuaweiCloudWaf() throws Exception {
+        String commentedCardHtml = """
+                <a href="/2127206671364235265/news.shtml">
+                  <div class="rqi-right-flex">
+                    <!--<div class="rqi-data">-->
+                    <!--  <div class="rqi-data-top">30</div>-->
+                    <!--  <div>2026-11-30</div>-->
+                    <!--</div>-->
+                    <div class="rqi-text">
+                      <div class="rqi-title">江西省铁路航空投资集团有限公司2027年度第一批校园招聘公告</div>
+                      <!--<div class="rqi-content">江西铁航集团2027年度第一批校园招聘公告</div>-->
+                    </div>
+                    <div class="rqi-data-top">2026-11-30</div>
+                  </div>
+                </a>
+                """;
+        var source = SourceItemView.builder()
+                .id("jiangxi_jxrag_recruit")
+                .name("江西铁航集团 · 招聘专区")
+                .engine(SoeModels.ENGINE_HTML_NOTICE)
+                .province("江西")
+                .build();
+        var items = HtmlNoticeAndRssCollector.parseNoticeHtml(
+                commentedCardHtml, URI.create("https://www.jxrag.com.cn/1836239160690888706/category.shtml"), source);
+        assertEquals(1, items.size());
+        assertEquals("江西省铁路航空投资集团有限公司2027年度第一批校园招聘公告", items.getFirst().getJobName());
+        assertEquals("江西省铁路航空投资集团", items.getFirst().getCompanyName());
+        assertEquals(LocalDateTime.of(2026, 11, 30, 0, 0), items.getFirst().getPublishedAt());
+
+        String wafHtml = """
+                <html><head><meta http-equiv="Server" content="HuaweiCloudWAF"></head>
+                <body><noscript><h1><strong>Please Enable JavaScript and Cookie.</strong></h1></noscript></body></html>
+                """;
+        URI wafUri = URI.create("https://example.test/column.shtml");
+        var http = mock(HttpClient.class);
+        var wafSource = SourceItemView.builder().engine(SoeModels.ENGINE_HTML_NOTICE).listUrl(wafUri.toString()).id("waf").build();
+        var wafResp = response(200, wafHtml, wafUri, null);
+        try (var transport = mockStatic(SoeSourceValidator.class)) {
+            transport.when(() -> SoeSourceValidator.validatePublicHttpUrl(wafUri.toString(), false)).thenReturn(wafUri);
+            transport.when(() -> SoeSourceValidator.sendPublic(eq(http), any(HttpRequest.class))).thenReturn(wafResp);
+            assertThrows(IllegalStateException.class,
+                    () -> new HtmlNoticeAndRssCollector(http).collect(wafSource, SoeService.defaultConfigDto(), List.of(), List.of(), () -> false));
+        }
+    }
+
+    @Test
     void noticeCardMatchesTrackBySourceIndustry() {
         var source = SourceItemView.builder().id("example").province("湖北").industry("金融服务").build();
         var item = HtmlNoticeAndRssCollector.parseNoticeHtml(

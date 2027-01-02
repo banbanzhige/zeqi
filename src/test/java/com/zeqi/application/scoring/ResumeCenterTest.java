@@ -989,6 +989,22 @@ class ResumeCenterTest {
         assertTrue(cloned.resume().isHasImageResume(), "复制版本应连带复制独立图片简历");
         assertEquals(2L, resumeService.countMasterResumes());
 
+        // 4.1 源简历磁盘原件缺失时回退写出 source.md，必须同步更新 fileExt/fileSize/fileSha256 防止备份导出漂移
+        UserResumeEntity clonedRow = resumeMapper.selectById(cloned.resume().getId());
+        Files.deleteIfExists(runtimeProps.resolveResumeDir().resolve(clonedRow.getRelativePath()));
+        var fallbackClone = resumeService.duplicateResume(cloned.resume().getId(), "缺原件回退副本");
+        UserResumeEntity fallbackRow = resumeMapper.selectById(fallbackClone.resume().getId());
+        Path fallbackFile = runtimeProps.resolveResumeDir().resolve(fallbackRow.getRelativePath());
+        assertTrue(Files.isRegularFile(fallbackFile));
+        assertEquals("md", fallbackRow.getFileExt());
+        assertEquals(Files.size(fallbackFile), fallbackRow.getFileSize());
+        assertEquals(
+                java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(fallbackFile))),
+                fallbackRow.getFileSha256(),
+                "回退生成 source.md 时 fileSha256 必须与磁盘字节一致"
+        );
+        resumeService.deleteResume(fallbackClone.resume().getId());
+
         // 5. AI 岗位定制工作台闭环（Mock LLM + 绑定 Boss 岗位 #999）
         BossJobDataEntity mockJob = new BossJobDataEntity();
         mockJob.setId(999L);

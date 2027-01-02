@@ -83,10 +83,13 @@ async function checkSource(src) {
     }
   } else if (src.engine === 'HTML_NOTICE') {
     const r = await fetchCheck(src.listUrl || src.homeUrl);
-    if (r.ok && r.status === 200 && !r.text.includes('$_ts')) {
+    const isRuishu = Boolean(r.text?.includes('$_ts'));
+    const isHuaweiWaf = Boolean(r.text?.includes('HuaweiCloudWAF') && r.text?.includes('Please Enable JavaScript'));
+    if (r.ok && r.status === 200 && !isRuishu && !isHuaweiWaf) {
       result = { state: 'PASS', info: `HTML len=${r.text.length}` };
     } else {
-      result = { state: 'FAIL', info: r.error || `HTTP ${r.status}${r.text?.includes('$_ts') ? ' (Ruishu WAF)' : ''}` };
+      const wafTag = isRuishu ? ' (Ruishu WAF)' : (isHuaweiWaf ? ' (HuaweiCloudWAF)' : '');
+      result = { state: 'FAIL', info: r.error || `HTTP ${r.status}${wafTag}` };
     }
   } else {
     result = { state: 'WARN', info: `未知引擎 ${src.engine}` };

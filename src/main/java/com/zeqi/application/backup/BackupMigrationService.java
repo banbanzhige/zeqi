@@ -395,6 +395,17 @@ public class BackupMigrationService {
                     else if (p.startsWith("intel-images/")) intelImageCount++;
                 }
 
+                Map<String, String> expectedResumeFiles = BackupDatabaseSanitizer.readExpectedResumeFileHashes(stagedDb);
+                int missingResumeFiles = 0;
+                for (String expectedPath : expectedResumeFiles.keySet()) {
+                    if (!bundle.extractedFiles().containsKey(expectedPath)) {
+                        missingResumeFiles++;
+                    }
+                }
+                if (missingResumeFiles > 0) {
+                    warnings.add("该备份包有 " + missingResumeFiles + " 份简历未附带本地原件文件（简历正文与解析记录仍已保留），恢复后如需下载原件请按需重新上传。");
+                }
+
                 String busy = resolveBusyReason();
 
                 Instant now = clock.instant();

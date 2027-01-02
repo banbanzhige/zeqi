@@ -1,5 +1,5 @@
 {
-  "catalogVersion": "2026.12.3",
+  "catalogVersion": "2027.1.1",
   "sources": [
     {
       "id": "iguopin_cujiuye",
@@ -566,24 +566,6 @@
       "description": "江西铁航集团官网招聘专区，含集团及所属企业校招社招公告"
     },
     {
-      "id": "jiangxi_jxgsgl_recruit",
-      "name": "江西交投集团 · 加入我们",
-      "engine": "HTML_NOTICE",
-      "tier": "L4_OFFICIAL_NOTICE",
-      "groupName": "江西省交通投资集团有限责任公司",
-      "companyNature": "省属国企",
-      "companyTier": "PROVINCIAL_SOE",
-      "industry": "高速公路与交通投资",
-      "province": "江西",
-      "officialDomain": "www.jxgsgl.com",
-      "homeUrl": "https://www.jxgsgl.com/id_zpzl202405171645523566/column.shtml",
-      "listUrl": "https://www.jxgsgl.com/id_zpzl202405171645523566/column.shtml",
-      "defaultEnabled": false,
-      "autoEnableByProvince": false,
-      "supportsKeywordQuery": false,
-      "description": "江西交投集团官网加入我们-招聘专栏，含集团校招社招与博士引进公告"
-    },
-    {
       "id": "jiangxi_cjic_recruit",
       "name": "中国江西国际 · 公告信息",
       "engine": "HTML_NOTICE",
@@ -764,6 +746,15 @@
       "officialDomain": "www.jxrcfw.com",
       "url": "https://www.jxrcfw.com/exam/list",
       "note": "江西省人才发展集团官方网络平台，省属国企招聘公告与考试报名常用发布渠道，站点为前端渲染应用，请直达官网查看"
+    },
+    {
+      "id": "portal_jiangxi_jxgsgl",
+      "name": "江西交投集团 · 加入我们",
+      "groupName": "江西省交通投资集团有限责任公司",
+      "industry": "高速公路与交通投资",
+      "officialDomain": "www.jxgsgl.com",
+      "url": "https://www.jxgsgl.com/id_zpzl202405171645523566/column.shtml",
+      "note": "江西省交通投资集团官网招聘专栏，站点启用了动态安全防护（JS 挑战），请直达官网查看校招社招与博士引进公告"
     }
   ],
   "calendarMilestones": [

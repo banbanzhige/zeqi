@@ -58,6 +58,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             "<a\\b[^>]*?href\\s*=\\s*[\"']([^\"'#][^\"']*)[\"'][^>]*>([\\s\\S]*?)</a>",
             Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern HTML_COMMENT_PATTERN = Pattern.compile("<!--[\\s\\S]*?-->");
     private static final Pattern TITLE_ATTR_PATTERN = Pattern.compile("title\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
     private static final Pattern POSITIVE_RECRUIT = Pattern.compile("(招聘|招录|招考|选聘|校招|社招|人才引进|博士后|管培生|实习生|诚聘|纳贤|英培计划)");
     private static final Pattern NEGATIVE_PROCUREMENT = Pattern.compile(
@@ -150,7 +151,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
                 : source.getHomeUrl();
         URI uri = SoeSourceValidator.validatePublicHttpUrl(targetUrl, false);
         HttpResponse<String> resp = sendGet(uri);
-        if (resp.statusCode() == 412 || (resp.body() != null && resp.body().contains("$_ts"))) {
+        if (resp.statusCode() == 412 || isDynamicWafChallengePage(resp.body())) {
             throw new IllegalStateException("目标站点触发动态安全防护（HTTP " + resp.statusCode() + "），已跳过");
         }
         if (resp.statusCode() != 200) {
@@ -230,7 +231,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
 
             URI validatedNextUri = SoeSourceValidator.validatePublicHttpUrl(nextUri.toString(), false);
             HttpResponse<String> nextResp = sendGet(validatedNextUri);
-            if (nextResp.statusCode() == 412 || (nextResp.body() != null && nextResp.body().contains("$_ts"))) {
+            if (nextResp.statusCode() == 412 || isDynamicWafChallengePage(nextResp.body())) {
                 log.warn("sydw_gxrc_recruit 翻页第 {} 页触发动态安全防护（HTTP {}），保留已采集页", nextPage, nextResp.statusCode());
                 break;
             }
@@ -691,9 +692,16 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         return m.find() ? cleanHtmlText(m.group(1)) : null;
     }
 
+    static boolean isDynamicWafChallengePage(String body) {
+        if (body == null || body.isEmpty()) return false;
+        return body.contains("$_ts")
+                || (body.contains("HuaweiCloudWAF") && body.contains("Please Enable JavaScript"));
+    }
+
     private static String cleanHtmlText(String raw) {
         if (raw == null) return null;
-        String s = raw.replaceAll("<[^>]+>", " ")
+        String s = HTML_COMMENT_PATTERN.matcher(raw).replaceAll(" ")
+                .replaceAll("<[^>]+>", " ")
                 .replace("&nbsp;", " ")
                 .replace("&amp;", "&")
                 .replace("&quot;", "\"")
